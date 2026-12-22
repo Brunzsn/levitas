@@ -27,6 +27,7 @@ impl Interpreter {
                         if let Some(global_slot) = self.vm_global_assigned_slot(fi, name) {
                             return self.vm_method_call_global(fi, proto, meta, global_slot, dest, line);
                         }
+                        return self.vm_method_call_import(fi, proto, meta, name, dest, line);
                     }
                 }
             }
@@ -120,6 +121,56 @@ impl Interpreter {
         let out = call_method_on_value_readonly(receiver, id, method, args_slice, line)?;
         self.vm_store_dest(fi, dest, out);
         Ok(())
+    }
+
+    /// Bare imported-binding empty-segment fast path: namespace imports
+    /// (`import mod as m; m.fn()`) and imported host/channel values are
+    /// immutable import slots. Arguments are evaluated first; the import is
+    /// then re-read once and common callable receivers dispatch directly,
+    /// avoiding the generic place-resolution path. Rare receiver kinds fall
+    /// back to the generic inner path with the already-evaluated arguments.
+    pub(in crate::interpreter) fn vm_method_call_import(
+        &mut self,
+        fi: usize,
+        proto: &Proto,
+        meta: &MethodMeta,
+        name: &str,
+        dest: u16,
+        line: usize,
+    ) -> IResult<()> {
+        let module_id = self.vm_frames[fi].module_id;
+        let method = &meta.method;
+        let id = meta.id;
+        let is_copy = meta.flags.contains(MethodFlags::COPY);
+        let small_args = self.vm_small_args(fi, proto, &meta.args, line)?;
+        let args_slice = small_args.as_slice();
+        let imported = self.loader.modules.get(module_id)
+            .and_then(|env| env.imports.get(name))
+            .cloned();
+        let Some(receiver_value) = imported else {
+            return self.vm_method_call_inner(fi, proto, meta, dest, line, args_slice, &[]);
+        };
+        if !is_copy {
+            match &receiver_value {
+                Value::Module(_) => {
+                    let out = self.vm_call_module_export_slice(&receiver_value, method, args_slice, line)?;
+                    self.vm_store_dest(fi, dest, out);
+                    return Ok(());
+                }
+                Value::Host(_) => {
+                    let out = self.dispatch_host_method(&receiver_value, method, args_slice, line)?;
+                    self.vm_store_dest(fi, dest, out);
+                    return Ok(());
+                }
+                Value::Channel(_) => {
+                    let out = self.vm_channel_method(&receiver_value, id, method, args_slice, line)?;
+                    self.vm_store_dest(fi, dest, out);
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        self.vm_method_call_inner(fi, proto, meta, dest, line, args_slice, &[])
     }
 
     /// Bare module-global empty-segment fast path (#144): takes or
