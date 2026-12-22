@@ -14,7 +14,7 @@ use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::Duration;
 
 // ---------------------------------------------------------------------------
@@ -133,6 +133,29 @@ fn module_ref<'a>(cctx: &HostCallContext) -> &'a PluginModuleInner {
     // SAFETY: HostCallContext is stack-scoped to calls whose caller keeps the
     // module Arc alive for the entire call.
     unsafe { &*cctx.module }
+}
+
+/// Process-resident plugin reference captured by hot dispatch closures and
+/// async operations. Plugin modules/libraries are kept in the loader's global
+/// registry for the process lifetime (SPEC 10.8), so hot dispatch avoids a
+/// per-call Weak upgrade (atomic RMW) and linear host-type lookup.
+#[derive(Clone, Copy)]
+pub(crate) struct ModuleRef(*const PluginModuleInner);
+
+// SAFETY: the pointer targets an Arc-owned PluginModuleInner kept resident by
+// the plugin loader registry for the process lifetime; callers only read it.
+unsafe impl Send for ModuleRef {}
+unsafe impl Sync for ModuleRef {}
+
+impl ModuleRef {
+    pub(crate) fn new(inner: &Arc<PluginModuleInner>) -> Self {
+        ModuleRef(Arc::as_ptr(inner))
+    }
+
+    fn get(self) -> &'static PluginModuleInner {
+        // SAFETY: see type-level invariant above.
+        unsafe { &*self.0 }
+    }
 }
 
 fn store_error(cctx: &mut HostCallContext, kind: &str, message: &str) {
@@ -1203,12 +1226,12 @@ fn context_for_export(
 pub(crate) fn invoke_native_export(
     func: LvNativeFn,
     qualified_name: &str,
-    module: Arc<PluginModuleInner>,
+    module: &PluginModuleInner,
     host_ctx: &mut dyn HostContext,
     args: &[Value],
 ) -> NativeResult {
     let mut out: LvHandle = null_mut();
-    let mut cctx = context_for_export(host_ctx, &module);
+    let mut cctx = context_for_export(host_ctx, module);
     let ctx_ptr = &mut cctx as *mut HostCallContext as *mut LvContext;
     // SAFETY: ctx_ptr is live for the call; args ownership transfers to shim.
     let status = boxed_arg_handles(args, |arg_handles, argc| {
@@ -1269,7 +1292,7 @@ fn async_start_from_out(
     status: LvStatus,
     out: &LvAsyncStartOut,
     cctx: &mut HostCallContext,
-    module: Arc<PluginModuleInner>,
+    module: ModuleRef,
     qualified_name: &str,
 ) -> Result<AsyncNativeStart, HostError> {
     if status != LV_OK {
@@ -1323,7 +1346,7 @@ fn async_start_from_out(
 pub(crate) fn invoke_async_export(
     func: LvAsyncNativeFn,
     qualified_name: &str,
-    module: Arc<PluginModuleInner>,
+    module: &Arc<PluginModuleInner>,
     host_ctx: &mut dyn HostContext,
     args: &[Value],
 ) -> Result<AsyncNativeStart, HostError> {
@@ -1333,18 +1356,18 @@ pub(crate) fn invoke_async_export(
         value: null_mut(),
         op: null_mut(),
     };
-    let mut cctx = context_for_export(host_ctx, &module);
+    let mut cctx = context_for_export(host_ctx, module);
     let ctx_ptr = &mut cctx as *mut HostCallContext as *mut LvContext;
     // SAFETY: ctx_ptr is live for the call; args ownership transfers to shim.
     let status = boxed_arg_handles(args, |arg_handles, argc| {
         func(ctx_ptr, arg_handles, argc, &mut out)
     });
-    async_start_from_out(status, &out, &mut cctx, module, qualified_name)
+    async_start_from_out(status, &out, &mut cctx, ModuleRef::new(module), qualified_name)
 }
 
 pub(crate) struct PluginHostOp {
     pub(crate) op: *mut LvHostOp,
-    pub(crate) module: Arc<PluginModuleInner>,
+    pub(crate) module: ModuleRef,
     pub(crate) qualified: String,
 }
 
@@ -1364,7 +1387,7 @@ impl HostOp for PluginHostOp {
         let op_ctx_ptr = context as *const HostOpContext<'_> as *const HostOpContext<'static>;
         let mut cctx = HostCallContext {
             host: host_ptr,
-            module: module_raw(&self.module),
+            module: module_raw(self.module.get()),
             op_ctx: Some(op_ctx_ptr),
             op_waker: Some(waker_ptr as *mut c_void),
             last_error: None,
@@ -1456,16 +1479,16 @@ pub(crate) fn build_host_type_template(
     inner: &Arc<PluginModuleInner>,
     def: &HostTypeDef,
 ) -> Result<HostTypeRuntime, HostError> {
-    let weak: Weak<PluginModuleInner> = Arc::downgrade(inner);
+    let module = ModuleRef::new(inner);
+    let dispatch = def.dispatch;
     let mut builder: HostType<PluginHostState> = HostType::new(def.name.clone());
 
     if def.display_op != LV_OP_NONE {
-        let weak = weak.clone();
         let type_id = def.type_id;
         let op_id = def.display_op;
         let fallback_name = def.name.clone();
         builder = builder.display(move |state: &PluginHostState| {
-            dispatch_display(&weak, type_id, op_id, state, &fallback_name)
+            dispatch_display(module, dispatch, type_id, op_id, state, &fallback_name)
         });
     }
 
@@ -1475,32 +1498,29 @@ pub(crate) fn build_host_type_template(
         let qualified = format!("{}.{}", def.name, method.name);
         match method.kind {
             LV_HOST_METHOD_READ_ONLY => {
-                let weak = weak.clone();
                 builder = builder.read_only_method(
                     method.name.clone(),
                     method.arity,
                     move |ctx, state, args| {
-                        dispatch_method(&weak, type_id, op_id, &qualified, ctx, state, args)
+                        dispatch_method(module, dispatch, type_id, op_id, &qualified, ctx, state, args)
                     },
                 );
             }
             LV_HOST_METHOD_MUTATING => {
-                let weak = weak.clone();
                 builder = builder.mutating_method(
                     method.name.clone(),
                     method.arity,
                     move |ctx, state, args| {
-                        dispatch_method(&weak, type_id, op_id, &qualified, ctx, state, args)
+                        dispatch_method(module, dispatch, type_id, op_id, &qualified, ctx, state, args)
                     },
                 );
             }
             LV_HOST_METHOD_ASYNC => {
-                let weak = weak.clone();
                 builder = builder.async_method(
                     method.name.clone(),
                     method.arity,
                     move |ctx, state, args| {
-                        dispatch_async_method(&weak, type_id, op_id, &qualified, ctx, state, args)
+                        dispatch_async_method(module, dispatch, type_id, op_id, &qualified, ctx, state, args)
                     },
                 );
             }
@@ -1514,44 +1534,41 @@ pub(crate) fn build_host_type_template(
     }
 
     for property in &def.properties {
-        let weak = weak.clone();
         let type_id = def.type_id;
         let op_id = property.op_id;
         let qualified = format!("{}.{}", def.name, property.name);
         builder = builder.property(property.name.clone(), move |ctx, state| {
-            dispatch_property(&weak, type_id, op_id, &qualified, ctx, state)
+            dispatch_property(module, dispatch, type_id, op_id, &qualified, ctx, state)
         });
     }
 
     if def.eq_op != LV_OP_NONE {
-        let weak_eq = weak.clone();
         let eq_type = def.type_id;
         let eq_op = def.eq_op;
-        let weak_hash = weak.clone();
         let hash_type = def.type_id;
         let hash_op = def.hash_op;
         builder = builder.value_equality(
             move |a: &PluginHostState, b: &PluginHostState| {
-                dispatch_eq(&weak_eq, eq_type, eq_op, a, b)
+                dispatch_eq(module, dispatch, eq_type, eq_op, a, b)
             },
-            move |state: &PluginHostState| dispatch_hash(&weak_hash, hash_type, hash_op, state),
+            move |state: &PluginHostState| {
+                dispatch_hash(module, dispatch, hash_type, hash_op, state)
+            },
         );
     }
 
     if def.step_op != LV_OP_NONE {
-        let weak = weak.clone();
         let type_id = def.type_id;
         let op_id = def.step_op;
         builder = builder.iterator(move |state: &PluginHostState| {
-            dispatch_step(&weak, type_id, op_id, state)
+            dispatch_step(module, dispatch, type_id, op_id, state)
         });
     }
     if def.close_op != LV_OP_NONE {
-        let weak = weak.clone();
         let type_id = def.type_id;
         let op_id = def.close_op;
         builder = builder.close(move |state: &PluginHostState| {
-            dispatch_close(&weak, type_id, op_id, state)
+            dispatch_close(module, dispatch, type_id, op_id, state)
         });
     }
 
@@ -1560,19 +1577,17 @@ pub(crate) fn build_host_type_template(
             builder = builder.local();
         }
         LV_HOST_POLICY_TRANSFER => {
-            let weak_t = weak.clone();
             let t_type = def.type_id;
             let t_op = def.transfer_op;
-            let weak_r = weak.clone();
             let r_type = def.type_id;
             let r_op = def.restore_op;
             let state_drop = def.state_drop;
             builder = builder.transfer(
                 move |state: &PluginHostState| {
-                    dispatch_transfer(&weak_t, t_type, t_op, state)
+                    dispatch_transfer(module, dispatch, t_type, t_op, state)
                 },
                 move |payload: &dyn Any| {
-                    dispatch_restore(&weak_r, r_type, r_op, state_drop, payload)
+                    dispatch_restore(module, dispatch, r_type, r_op, state_drop, payload)
                 },
             );
         }
@@ -1592,18 +1607,13 @@ pub(crate) fn build_host_type_template(
     Ok(HostTypeRuntime {
         type_id: def.type_id,
         name: def.name.clone(),
-        dispatch: def.dispatch,
         template,
     })
 }
 
-fn upgrade_module(weak: &Weak<PluginModuleInner>) -> Result<Arc<PluginModuleInner>, HostError> {
-    weak.upgrade()
-        .ok_or_else(|| HostError::host("plugin module is no longer loaded"))
-}
-
 fn dispatch_method(
-    weak: &Weak<PluginModuleInner>,
+    module: ModuleRef,
+    dispatch: LvHostTypeDispatchFn,
     type_id: u64,
     op_id: u64,
     qualified: &str,
@@ -1611,14 +1621,11 @@ fn dispatch_method(
     state: &PluginHostState,
     args: &[Value],
 ) -> NativeResult {
-    let module = upgrade_module(weak)?;
-    let runtime = module
-        .host_type(type_id)
-        .ok_or_else(|| HostError::host(format!("host type id {} is not available", type_id)))?;
+    let module = module.get();
     let mut out: LvHandle = null_mut();
     let mut cctx = HostCallContext {
         host: Some(host_raw(host)),
-        module: module_raw(&module),
+        module: module_raw(module),
         op_ctx: None,
         op_waker: None,
         last_error: None,
@@ -1626,7 +1633,7 @@ fn dispatch_method(
     let ctx_ptr = &mut cctx as *mut HostCallContext as *mut LvContext;
     // SAFETY: dispatch pointer and state pointer belong to the loaded plugin.
     let status = boxed_arg_handles(args, |arg_handles, argc| {
-        (runtime.dispatch)(
+        dispatch(
             ctx_ptr,
             LV_HOST_OP_METHOD,
             type_id,
@@ -1656,27 +1663,24 @@ fn dispatch_method(
 }
 
 fn dispatch_property(
-    weak: &Weak<PluginModuleInner>,
+    module: ModuleRef,
+    dispatch: LvHostTypeDispatchFn,
     type_id: u64,
     op_id: u64,
     qualified: &str,
     host: &mut dyn HostContext,
     state: &PluginHostState,
 ) -> NativeResult {
-    let module = upgrade_module(weak)?;
-    let runtime = module
-        .host_type(type_id)
-        .ok_or_else(|| HostError::host(format!("host type id {} is not available", type_id)))?;
     let mut out: LvHandle = null_mut();
     let mut cctx = HostCallContext {
         host: Some(host_raw(host)),
-        module: module_raw(&module),
+        module: module_raw(module.get()),
         op_ctx: None,
         op_waker: None,
         last_error: None,
     };
     let ctx_ptr = &mut cctx as *mut HostCallContext as *mut LvContext;
-    let status = (runtime.dispatch)(
+    let status = dispatch(
         ctx_ptr,
         LV_HOST_OP_PROPERTY,
         type_id,
@@ -1705,7 +1709,8 @@ fn dispatch_property(
 }
 
 fn dispatch_async_method(
-    weak: &Weak<PluginModuleInner>,
+    module: ModuleRef,
+    dispatch: LvHostTypeDispatchFn,
     type_id: u64,
     op_id: u64,
     qualified: &str,
@@ -1713,21 +1718,17 @@ fn dispatch_async_method(
     state: &PluginHostState,
     args: &[Value],
 ) -> Result<AsyncNativeStart, HostError> {
-    let module = upgrade_module(weak)?;
-    let runtime = module
-        .host_type(type_id)
-        .ok_or_else(|| HostError::host(format!("host type id {} is not available", type_id)))?;
     let mut out = LvAsyncStartOut { kind: 0, _reserved: 0, value: null_mut(), op: null_mut() };
     let mut cctx = HostCallContext {
         host: Some(host_raw(host)),
-        module: module_raw(&module),
+        module: module_raw(module.get()),
         op_ctx: None,
         op_waker: None,
         last_error: None,
     };
     let ctx_ptr = &mut cctx as *mut HostCallContext as *mut LvContext;
     let status = boxed_arg_handles(args, |arg_handles, argc| {
-        (runtime.dispatch)(
+        dispatch(
             ctx_ptr,
             LV_HOST_OP_ASYNC_METHOD,
             type_id,
@@ -1743,28 +1744,23 @@ fn dispatch_async_method(
 }
 
 fn dispatch_display(
-    weak: &Weak<PluginModuleInner>,
+    module: ModuleRef,
+    dispatch: LvHostTypeDispatchFn,
     type_id: u64,
     op_id: u64,
     state: &PluginHostState,
     fallback_name: &str,
 ) -> String {
-    let Ok(module) = upgrade_module(weak) else {
-        return format!("<host {}>", fallback_name);
-    };
-    let Some(runtime) = module.host_type(type_id) else {
-        return format!("<host {}>", fallback_name);
-    };
     let mut out = LvBuffer { ptr: null_mut(), len: 0, free: None };
     let mut cctx = HostCallContext {
         host: None,
-        module: module_raw(&module),
+        module: module_raw(module.get()),
         op_ctx: None,
         op_waker: None,
         last_error: None,
     };
     let ctx_ptr = &mut cctx as *mut HostCallContext as *mut LvContext;
-    let status = (runtime.dispatch)(
+    let status = dispatch(
         ctx_ptr,
         LV_HOST_OP_DISPLAY,
         type_id,
@@ -1801,15 +1797,14 @@ fn cleanup_buffer(buffer: &mut LvBuffer) {
 }
 
 fn dispatch_eq(
-    weak: &Weak<PluginModuleInner>,
+    module: ModuleRef,
+    dispatch: LvHostTypeDispatchFn,
     type_id: u64,
     op_id: u64,
     a: &PluginHostState,
     b: &PluginHostState,
 ) -> bool {
-    let Ok(module) = upgrade_module(weak) else {
-        return false;
-    };
+    let module = module.get();
     if a.type_id != type_id
         || b.type_id != type_id
         || a.module_id != module.module_id
@@ -1817,19 +1812,16 @@ fn dispatch_eq(
     {
         return false;
     }
-    let Some(runtime) = module.host_type(type_id) else {
-        return false;
-    };
     let mut out = LvBoolOut { value: 0 };
     let mut cctx = HostCallContext {
         host: None,
-        module: module_raw(&module),
+        module: module_raw(module),
         op_ctx: None,
         op_waker: None,
         last_error: None,
     };
     let ctx_ptr = &mut cctx as *mut HostCallContext as *mut LvContext;
-    let status = (runtime.dispatch)(
+    let status = dispatch(
         ctx_ptr,
         LV_HOST_OP_EQ,
         type_id,
@@ -1844,30 +1836,26 @@ fn dispatch_eq(
 }
 
 fn dispatch_hash(
-    weak: &Weak<PluginModuleInner>,
+    module: ModuleRef,
+    dispatch: LvHostTypeDispatchFn,
     type_id: u64,
     op_id: u64,
     state: &PluginHostState,
 ) -> u64 {
-    let Ok(module) = upgrade_module(weak) else {
-        return 0;
-    };
+    let module = module.get();
     if state.type_id != type_id || state.module_id != module.module_id {
         return 0;
     }
-    let Some(runtime) = module.host_type(type_id) else {
-        return 0;
-    };
     let mut out = LvU64Out { value: 0 };
     let mut cctx = HostCallContext {
         host: None,
-        module: module_raw(&module),
+        module: module_raw(module),
         op_ctx: None,
         op_waker: None,
         last_error: None,
     };
     let ctx_ptr = &mut cctx as *mut HostCallContext as *mut LvContext;
-    let status = (runtime.dispatch)(
+    let status = dispatch(
         ctx_ptr,
         LV_HOST_OP_HASH,
         type_id,
@@ -1882,25 +1870,22 @@ fn dispatch_hash(
 }
 
 fn dispatch_step(
-    weak: &Weak<PluginModuleInner>,
+    module: ModuleRef,
+    dispatch: LvHostTypeDispatchFn,
     type_id: u64,
     op_id: u64,
     state: &PluginHostState,
 ) -> Result<Option<Value>, HostError> {
-    let module = upgrade_module(weak)?;
-    let runtime = module
-        .host_type(type_id)
-        .ok_or_else(|| HostError::host(format!("host type id {} is not available", type_id)))?;
     let mut out = LvOptValueOut { kind: LV_OPT_NONE, _reserved: 0, value: null_mut() };
     let mut cctx = HostCallContext {
         host: None,
-        module: module_raw(&module),
+        module: module_raw(module.get()),
         op_ctx: None,
         op_waker: None,
         last_error: None,
     };
     let ctx_ptr = &mut cctx as *mut HostCallContext as *mut LvContext;
-    let status = (runtime.dispatch)(
+    let status = dispatch(
         ctx_ptr,
         LV_HOST_OP_STEP,
         type_id,
@@ -1936,24 +1921,21 @@ fn dispatch_step(
 }
 
 fn dispatch_close(
-    weak: &Weak<PluginModuleInner>,
+    module: ModuleRef,
+    dispatch: LvHostTypeDispatchFn,
     type_id: u64,
     op_id: u64,
     state: &PluginHostState,
 ) -> Result<(), HostError> {
-    let module = upgrade_module(weak)?;
-    let runtime = module
-        .host_type(type_id)
-        .ok_or_else(|| HostError::host(format!("host type id {} is not available", type_id)))?;
     let mut cctx = HostCallContext {
         host: None,
-        module: module_raw(&module),
+        module: module_raw(module.get()),
         op_ctx: None,
         op_waker: None,
         last_error: None,
     };
     let ctx_ptr = &mut cctx as *mut HostCallContext as *mut LvContext;
-    let status = (runtime.dispatch)(
+    let status = dispatch(
         ctx_ptr,
         LV_HOST_OP_CLOSE,
         type_id,
@@ -1972,25 +1954,22 @@ fn dispatch_close(
 }
 
 fn dispatch_transfer(
-    weak: &Weak<PluginModuleInner>,
+    module: ModuleRef,
+    dispatch: LvHostTypeDispatchFn,
     type_id: u64,
     op_id: u64,
     state: &PluginHostState,
 ) -> Result<Arc<dyn Any + Send + Sync>, HostError> {
-    let module = upgrade_module(weak)?;
-    let runtime = module
-        .host_type(type_id)
-        .ok_or_else(|| HostError::host(format!("host type id {} is not available", type_id)))?;
     let mut out = LvOpaqueOut { ptr: null_mut(), drop: None };
     let mut cctx = HostCallContext {
         host: None,
-        module: module_raw(&module),
+        module: module_raw(module.get()),
         op_ctx: None,
         op_waker: None,
         last_error: None,
     };
     let ctx_ptr = &mut cctx as *mut HostCallContext as *mut LvContext;
-    let status = (runtime.dispatch)(
+    let status = dispatch(
         ctx_ptr,
         LV_HOST_OP_TRANSFER,
         type_id,
@@ -2022,29 +2001,26 @@ fn dispatch_transfer(
 }
 
 fn dispatch_restore(
-    weak: &Weak<PluginModuleInner>,
+    module: ModuleRef,
+    dispatch: LvHostTypeDispatchFn,
     type_id: u64,
     op_id: u64,
     state_drop: LvStateDropFn,
     payload: &dyn Any,
 ) -> Result<PluginHostState, HostError> {
-    let module = upgrade_module(weak)?;
-    let runtime = module
-        .host_type(type_id)
-        .ok_or_else(|| HostError::host(format!("host type id {} is not available", type_id)))?;
     let Some(payload) = payload.downcast_ref::<PluginHostPayload>() else {
         return Err(HostError::host("host transfer payload has an unexpected type"));
     };
     let mut out = LvStateOut { ptr: null_mut() };
     let mut cctx = HostCallContext {
         host: None,
-        module: module_raw(&module),
+        module: module_raw(module.get()),
         op_ctx: None,
         op_waker: None,
         last_error: None,
     };
     let ctx_ptr = &mut cctx as *mut HostCallContext as *mut LvContext;
-    let status = (runtime.dispatch)(
+    let status = dispatch(
         ctx_ptr,
         LV_HOST_OP_RESTORE,
         type_id,
@@ -2061,7 +2037,7 @@ fn dispatch_restore(
     if out.ptr.is_null() {
         return Err(HostError::host("plugin restore returned a null state"));
     }
-    Ok(PluginHostState::new(out.ptr, state_drop, type_id, module.module_id))
+    Ok(PluginHostState::new(out.ptr, state_drop, type_id, module.get().module_id))
 }
 
 // ---------------------------------------------------------------------------

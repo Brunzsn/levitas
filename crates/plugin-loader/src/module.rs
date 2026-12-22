@@ -127,7 +127,6 @@ pub(crate) struct HostTypeRuntime {
     pub(crate) type_id: u64,
     #[allow(dead_code)]
     pub(crate) name: String,
-    pub(crate) dispatch: LvHostTypeDispatchFn,
     pub(crate) template: Arc<HostDescriptor>,
 }
 
@@ -720,7 +719,7 @@ impl PluginModule {
                         host::invoke_native_export(
                             func,
                             &qualified_for_closure,
-                            module.clone(),
+                            module.as_ref(),
                             ctx,
                             args,
                         )
@@ -738,7 +737,7 @@ impl PluginModule {
                         host::invoke_async_export(
                             func,
                             &qualified_for_closure,
-                            module.clone(),
+                            &module,
                             ctx,
                             args,
                         )

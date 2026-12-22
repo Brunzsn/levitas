@@ -1361,9 +1361,11 @@ trait ErasedHostType: Send + Sync {
 
 struct RegisteredHostType<T> {
     display: Option<HostDisplayFn<T>>,
-    methods: Vec<(u64, HostMethodFn<T>)>,
-    async_methods: Vec<(u64, AsyncHostMethodFn<T>)>,
-    properties: Vec<(u64, HostPropertyFn<T>)>,
+    methods: Vec<HostMethodFn<T>>,
+    async_methods: Vec<AsyncHostMethodFn<T>>,
+    async_base: u64,
+    properties: Vec<HostPropertyFn<T>>,
+    property_base: u64,
     eq: Option<HostEqFn<T>>,
     hash: Option<HostHashFn<T>>,
     step: Option<HostStepFn<T>>,
@@ -1394,6 +1396,34 @@ fn registry() -> &'static RwLock<Registry> {
             by_rust: HashMap::new(),
         })
     })
+}
+
+/// Lock-free dispatch snapshot published when the plugin entry completes
+/// registration. Hot host-method/property/iterator dispatches index this
+/// immutable table directly instead of taking the registration RwLock and
+/// cloning an Arc on every operation.
+struct HotRegistry {
+    by_id: Vec<Option<Arc<HostTypeEntry>>>,
+}
+
+static HOT_REGISTRY: OnceLock<HotRegistry> = OnceLock::new();
+
+fn publish_hot_registry() {
+    if HOT_REGISTRY.get().is_some() {
+        return;
+    }
+    let by_id = {
+        let reg = registry().read().unwrap_or_else(|e| e.into_inner());
+        let max_id = reg.by_id.keys().copied().max().unwrap_or(0) as usize;
+        let mut table: Vec<Option<Arc<HostTypeEntry>>> = vec![None; max_id + 1];
+        for (&id, entry) in &reg.by_id {
+            if let Some(slot) = table.get_mut(id as usize) {
+                *slot = Some(entry.clone());
+            }
+        }
+        table
+    };
+    let _ = HOT_REGISTRY.set(HotRegistry { by_id });
 }
 
 extern "C" fn __drop_state<T: 'static>(ptr: *mut c_void) {
@@ -1440,7 +1470,7 @@ impl<T: 'static> ErasedHostType for RegisteredHostType<T> {
     ) -> LvStatus {
         match kind {
             LV_HOST_OP_METHOD => {
-                let Some((_, func)) = self.methods.iter().find(|(op, _)| *op == op_id) else {
+                let Some(&func) = self.methods.get(op_id as usize) else {
                     return LV_ERR_INVALID;
                 };
                 if state.is_null() || out.is_null() {
@@ -1452,7 +1482,10 @@ impl<T: 'static> ErasedHostType for RegisteredHostType<T> {
                 })
             }
             LV_HOST_OP_ASYNC_METHOD => {
-                let Some((_, func)) = self.async_methods.iter().find(|(op, _)| *op == op_id) else {
+                let Some(&func) = op_id
+                    .checked_sub(self.async_base)
+                    .and_then(|index| self.async_methods.get(index as usize))
+                else {
                     return LV_ERR_INVALID;
                 };
                 if state.is_null() || out.is_null() {
@@ -1468,7 +1501,10 @@ impl<T: 'static> ErasedHostType for RegisteredHostType<T> {
                 )
             }
             LV_HOST_OP_PROPERTY => {
-                let Some((_, func)) = self.properties.iter().find(|(op, _)| *op == op_id) else {
+                let Some(&func) = op_id
+                    .checked_sub(self.property_base)
+                    .and_then(|index| self.properties.get(index as usize))
+                else {
                     return LV_ERR_INVALID;
                 };
                 if state.is_null() || out.is_null() {
@@ -1672,6 +1708,13 @@ extern "C" fn __sdk_host_dispatch(
     argc: usize,
     out: *mut c_void,
 ) -> LvStatus {
+    if let Some(hot) = HOT_REGISTRY.get() {
+        if let Some(entry) = hot.by_id.get(type_id as usize).and_then(Option::as_ref) {
+            return entry.erased.dispatch(ctx, kind, op_id, state, state2, args, argc, out);
+        }
+    }
+    // Fallback for late registration (not used by export_module!, whose
+    // types are all registered before __plugin_entry publishes the table).
     let entry = {
         let reg = registry().read().unwrap_or_else(|e| e.into_inner());
         reg.by_id.get(&type_id).cloned()
@@ -1720,8 +1763,9 @@ pub fn __register_host_type<T: 'static>(ht: HostType<T>) -> LvHostTypeDesc {
             arity,
             op_id,
         });
-        methods.push((op_id, func));
+        methods.push(func);
     }
+    let async_base = next_op;
     let mut async_methods = Vec::new();
     for (method_name, arity, func) in raw_async_methods {
         let op_id = next_op;
@@ -1736,8 +1780,9 @@ pub fn __register_host_type<T: 'static>(ht: HostType<T>) -> LvHostTypeDesc {
             arity,
             op_id,
         });
-        async_methods.push((op_id, func));
+        async_methods.push(func);
     }
+    let property_base = next_op;
     let mut prop_dispatch = Vec::new();
     let mut prop_meta = Vec::new();
     for (prop_name, func) in raw_properties {
@@ -1750,7 +1795,7 @@ pub fn __register_host_type<T: 'static>(ht: HostType<T>) -> LvHostTypeDesc {
             name_len,
             op_id,
         });
-        prop_dispatch.push((op_id, func));
+        prop_dispatch.push(func);
     }
     let mut alloc_op = || {
         let op = next_op;
@@ -1783,7 +1828,9 @@ pub fn __register_host_type<T: 'static>(ht: HostType<T>) -> LvHostTypeDesc {
         display,
         methods,
         async_methods,
+        async_base,
         properties: prop_dispatch,
+        property_base,
         eq,
         hash,
         step,
@@ -1874,6 +1921,7 @@ pub fn __plugin_entry(
         return LV_ERR_ABI;
     }
     HOST_API.store(host as *mut LvHostApi, Ordering::Release);
+    publish_hot_registry();
     LV_OK
 }
 
