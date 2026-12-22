@@ -2,6 +2,7 @@
 
 pub mod channel;
 pub mod error;
+pub mod fast_hash;
 pub mod host;
 pub mod number;
 pub mod ops;

@@ -529,7 +529,8 @@ impl Interpreter {
             }
             None => module.exports().to_vec(),
         };
-        let mut exports: HashMap<String, Value> = HashMap::new();
+        let mut exports: levitas_core::fast_hash::FastHashMap<String, Value> =
+            levitas_core::fast_hash::FastHashMap::default();
         for export in declared {
             match export {
                 NativeExport::Function { name, arity, func } => {

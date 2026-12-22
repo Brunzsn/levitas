@@ -203,7 +203,8 @@ impl ModuleLoader {
 
     pub(in crate::interpreter) fn freeze_exports(&mut self, module_id: usize) {
         let env = &mut self.modules[module_id];
-        let mut exports: HashMap<String, Value> = HashMap::new();
+        let mut exports: levitas_core::fast_hash::FastHashMap<String, Value> =
+            levitas_core::fast_hash::FastHashMap::default();
         for (idx, name) in env.global_names.iter().enumerate() {
             if name.starts_with('_') {
                 continue;

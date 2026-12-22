@@ -1,7 +1,7 @@
 //! Module environment/registry state owned by the module loader.
 
+use levitas_core::fast_hash::FastHashMap;
 use levitas_core::value::Value;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -17,17 +17,17 @@ pub(in crate::interpreter) struct ModuleEnv {
     /// Module-owned global storage (SPEC §13.4): each statically known global
     /// has a fixed slot; None means declared but not yet assigned.
     pub(in crate::interpreter) global_names: Vec<String>,
-    pub(in crate::interpreter) global_index: HashMap<String, usize>,
+    pub(in crate::interpreter) global_index: FastHashMap<String, usize>,
     pub(in crate::interpreter) global_slots: Vec<Option<Value>>,
-    pub(in crate::interpreter) imports: HashMap<String, Value>,
+    pub(in crate::interpreter) imports: FastHashMap<String, Value>,
     /// Symbolic import wiring (SPEC 10.7 module-environment transfer):
     /// binding name -> (dependency module id, exported name for
     /// `from ... import` bindings, `None` for namespace imports). The
     /// `imports` values alone cannot identify the dependency of a
     /// plain-data `from` import, so transfer rebuilds bindings from
     /// this map by module/export identity instead of copying values.
-    pub(in crate::interpreter) import_sources: HashMap<String, (usize, Option<String>)>,
-    pub(in crate::interpreter) exports: HashMap<String, Value>,
+    pub(in crate::interpreter) import_sources: FastHashMap<String, (usize, Option<String>)>,
+    pub(in crate::interpreter) exports: FastHashMap<String, Value>,
     pub(in crate::interpreter) initialized: bool,
 }
 
@@ -38,11 +38,11 @@ impl ModuleEnv {
             identity,
             canonical,
             global_names: Vec::new(),
-            global_index: HashMap::new(),
+            global_index: FastHashMap::default(),
             global_slots: Vec::new(),
-            imports: HashMap::new(),
-            import_sources: HashMap::new(),
-            exports: HashMap::new(),
+            imports: FastHashMap::default(),
+            import_sources: FastHashMap::default(),
+            exports: FastHashMap::default(),
             initialized: false,
         }
     }

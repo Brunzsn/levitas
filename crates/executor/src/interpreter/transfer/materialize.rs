@@ -58,7 +58,14 @@ impl PreparedModuleTransfer {
         for name in &self.native_modules {
             let dest_id = dest.ensure_native_module(name)?;
             native_map.insert(name.clone(), dest_id);
-            native_exports.insert(name.clone(), dest.loader.modules[dest_id].exports.clone());
+            native_exports.insert(
+                name.clone(),
+                dest.loader.modules[dest_id]
+                    .exports
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            );
         }
 
         let dest_interpreter_id = dest.id;
@@ -85,7 +92,8 @@ impl PreparedModuleTransfer {
             }
             dest.loader.modules[dest_id].global_slots = slots;
             if entry.source_initialized {
-                let mut exports: HashMap<String, Value> = HashMap::new();
+                let mut exports: levitas_core::fast_hash::FastHashMap<String, Value> =
+                    levitas_core::fast_hash::FastHashMap::default();
                 for (name, root) in &entry.export_roots {
                     exports.insert(name.clone(), values[*root].clone());
                 }
@@ -96,7 +104,8 @@ impl PreparedModuleTransfer {
                 // destination copy from its copied globals, exactly
                 // the snapshot a completed initialization would take.
                 let env = &dest.loader.modules[dest_id];
-                let mut exports: HashMap<String, Value> = HashMap::new();
+                let mut exports: levitas_core::fast_hash::FastHashMap<String, Value> =
+                    levitas_core::fast_hash::FastHashMap::default();
                 for (idx, name) in entry.global_names.iter().enumerate() {
                     if !name.starts_with('_') {
                         if let Some(Some(value)) = env.global_slots.get(idx) {

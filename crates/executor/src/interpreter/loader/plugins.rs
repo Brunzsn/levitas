@@ -11,7 +11,6 @@ use crate::interpreter::Interpreter;
 use levitas_core::host::{HostError, NativeFnVal};
 use levitas_core::Value;
 use levitas_plugin_loader::{PluginExport, PluginModule, library_filename};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -58,7 +57,8 @@ impl Interpreter {
             let mut ctx = self.host_context(0);
             plugin.instantiate(&mut ctx)?
         };
-        let mut exports: HashMap<String, Value> = HashMap::new();
+        let mut exports: levitas_core::fast_hash::FastHashMap<String, Value> =
+            levitas_core::fast_hash::FastHashMap::default();
         for export in instantiated {
             match export {
                 PluginExport::Function { name, arity, closure } => {

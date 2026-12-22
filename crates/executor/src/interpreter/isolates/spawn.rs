@@ -192,7 +192,14 @@ impl Interpreter {
         let mut native_exports: HashMap<String, HashMap<String, Value>> = HashMap::new();
         for name in &native_names {
             let id = self.ensure_native_module(name)?;
-            native_exports.insert(name.clone(), self.loader.modules[id].exports.clone());
+            native_exports.insert(
+                name.clone(),
+                self.loader.modules[id]
+                    .exports
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            );
         }
         let (record_types, enum_types) = self.parent_type_registry();
         let resolver = ReturnResolver {

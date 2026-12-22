@@ -171,7 +171,8 @@ impl Interpreter {
                 }
                 None => module.exports().to_vec(),
             };
-            let mut exports: HashMap<String, Value> = HashMap::new();
+            let mut exports: levitas_core::fast_hash::FastHashMap<String, Value> =
+                levitas_core::fast_hash::FastHashMap::default();
             for export in declared {
                 match export {
                     NativeExport::Function { name, arity, func } => {
@@ -208,7 +209,7 @@ impl Interpreter {
             }
             let id = self.loader.modules.len();
             let mut env = ModuleEnv::new(dotted.to_string(), Rc::from(identity.as_str()), None);
-            env.imports = HashMap::new();
+            env.imports = levitas_core::fast_hash::FastHashMap::default();
             env.exports = exports.into_iter().filter(|(name, _)| !name.starts_with('_')).collect();
             env.initialized = true;
             self.loader.modules.push(env);
