@@ -5203,7 +5203,7 @@ try { getlist().append(x=mark(1)) } catch e { r = e.message }
             drops: StdArc<AtomicUsize>,
         }
         impl HostOp for CountingOp {
-            fn poll(&mut self, _context: &HostOpContext) -> HostPoll<NativeResult> {
+            fn poll(&mut self, _context: &mut HostOpContext) -> HostPoll<NativeResult> {
                 HostPoll::Pending
             }
             fn cancel(&mut self) {

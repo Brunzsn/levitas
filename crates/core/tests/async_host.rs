@@ -2,7 +2,7 @@
 
 //! Integration tests for the async host-operation ABI (SPEC 10.6):
 //! Poll/HostOp/HostWaker, async native producers, async descriptor
-//! methods, and the engine-neutral driver hook. A stub context drives
+//! methods, and the driver hook. A stub context drives
 //! the state machine by hand exactly as the executor bridge does:
 //! arity-checked producer at start, then poll/cancel. Script-level
 //! execution is covered by the executor async-host-operation tests.
@@ -47,7 +47,7 @@ struct CountdownOp {
 }
 
 impl HostOp for CountdownOp {
-    fn poll(&mut self, context: &HostOpContext) -> Poll<NativeResult> {
+    fn poll(&mut self, context: &mut HostOpContext) -> Poll<NativeResult> {
         if self.left == 0 {
             return Poll::Ready(Ok(Value::int(self.owned)));
         }
@@ -93,11 +93,11 @@ fn poll_helpers_and_ready_op_state_machine() {
     assert_eq!(Poll::Ready(3).ready(), Some(3));
     assert_eq!(Poll::<i32>::Pending.ready(), None);
 
-    let ctx = HostOpContext::new(HostWaker::noop());
+    let mut ctx = HostOpContext::new(HostWaker::noop());
     let mut op = ReadyHostOp::ready(Value::int(9));
-    assert_eq!(op.poll(&ctx), Poll::Ready(Ok(Value::int(9))));
+    assert_eq!(op.poll(&mut ctx), Poll::Ready(Ok(Value::int(9))));
     // Second poll is a catchable host error, not a panic or fake value.
-    match op.poll(&ctx) {
+    match op.poll(&mut ctx) {
         Poll::Ready(Err(e)) => {
             assert_eq!(e.kind(), "host");
             assert!(e.message().contains("polled after completion"));
@@ -115,15 +115,15 @@ fn pending_op_polls_to_ready_and_cancel_is_observed() {
             wakes.fetch_add(1, Ordering::SeqCst);
         }
     });
-    let ctx = HostOpContext::new(waker);
+    let mut ctx = HostOpContext::new(waker);
     let (mut op, cancelled) = countdown(41, 2);
-    assert!(op.poll(&ctx).is_pending());
-    assert!(op.poll(&ctx).is_pending());
-    assert_eq!(op.poll(&ctx), Poll::Ready(Ok(Value::int(41))));
+    assert!(op.poll(&mut ctx).is_pending());
+    assert!(op.poll(&mut ctx).is_pending());
+    assert_eq!(op.poll(&mut ctx), Poll::Ready(Ok(Value::int(41))));
     assert!(!cancelled.load(Ordering::SeqCst));
 
     let (mut op, cancelled) = countdown(1, 5);
-    assert!(op.poll(&ctx).is_pending());
+    assert!(op.poll(&mut ctx).is_pending());
     op.cancel();
     assert!(cancelled.load(Ordering::SeqCst));
 }
@@ -132,7 +132,6 @@ fn pending_op_polls_to_ready_and_cancel_is_observed() {
 fn waker_is_clone_send_sync_and_wakes_across_threads() {
     assert_send_sync::<HostWaker>();
     assert_send_sync::<Arc<HostWaker>>();
-    assert_send_sync::<HostOpContext>();
     assert_clone::<HostWaker>();
 
     let wakes = Arc::new(AtomicUsize::new(0));
@@ -214,9 +213,9 @@ fn async_native_fn_val_metadata_and_sync_stub_errors() {
     let mut ctx = StubCtx;
     match producer(&mut ctx, &[Value::int(20)]) {
         Ok(AsyncNativeStart::Pending(mut op)) => {
-            let opctx = HostOpContext::new(HostWaker::noop());
-            assert!(op.poll(&opctx).is_pending());
-            assert_eq!(op.poll(&opctx), Poll::Ready(Ok(Value::int(20))));
+            let mut opctx = HostOpContext::new(HostWaker::noop());
+            assert!(op.poll(&mut opctx).is_pending());
+            assert_eq!(op.poll(&mut opctx), Poll::Ready(Ok(Value::int(20))));
         }
         other => panic!("expected pending, got {:?}", other),
     }
@@ -229,9 +228,9 @@ fn async_native_fn_val_metadata_and_sync_stub_errors() {
         assert_eq!(err.kind(), "arity");
         match val.start_async(&mut ctx, &[Value::int(3)]).expect("start_async") {
             AsyncNativeStart::Pending(mut op) => {
-                let opctx = HostOpContext::new(HostWaker::noop());
-                assert!(op.poll(&opctx).is_pending());
-                assert_eq!(op.poll(&opctx), Poll::Ready(Ok(Value::int(3))));
+                let mut opctx = HostOpContext::new(HostWaker::noop());
+                assert!(op.poll(&mut opctx).is_pending());
+                assert_eq!(op.poll(&mut opctx), Poll::Ready(Ok(Value::int(3))));
             }
             _ => panic!("expected pending"),
         }
@@ -339,9 +338,9 @@ fn async_host_method_descriptor_classification_and_start() {
 
     match host.start_async_method(&mut ctx, "fetch", &[Value::int(5)]).expect("start") {
         AsyncNativeStart::Pending(mut op) => {
-            let opctx = HostOpContext::new(HostWaker::noop());
-            assert!(op.poll(&opctx).is_pending());
-            assert_eq!(op.poll(&opctx), Poll::Ready(Ok(Value::int(15))));
+            let mut opctx = HostOpContext::new(HostWaker::noop());
+            assert!(op.poll(&mut opctx).is_pending());
+            assert_eq!(op.poll(&mut opctx), Poll::Ready(Ok(Value::int(15))));
         }
         _ => panic!("expected pending"),
     }

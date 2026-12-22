@@ -37,6 +37,12 @@
 //!   returning [`LV_ERR_PLUGIN`]; host-returned errors (for example from
 //!   `ctx_call`) are stored in the call context and copied with
 //!   [`LvHostApi::error_get`].
+//! - Pending async host operations are polled on the owning isolate thread
+//!   with a live call context just like synchronous exports, so `poll` may
+//!   call back into the engine (`ctx_call`, `ctx_invoke`, task/channel/stdio
+//!   helpers) and keep owned `LvHandle` values in its isolate-thread state
+//!   across polls. Only `Send + Sync` wakers and converted external data may
+//!   cross threads; `cancel`/`drop` have no host context.
 //! - The ABI version is [`LV_ABI_VERSION`]. Host and plugin must agree on
 //!   the exact version; incompatible layouts/sizes are rejected at load time
 //!   before any script code runs.
@@ -297,6 +303,13 @@ pub struct LvHostOpPollOut {
 
 /// Opaque plugin-owned host operation. The host calls vtable methods on the
 /// isolate thread and takes ownership of the pointer until `drop` is called.
+///
+/// A `poll` call receives an `LvContext` with the same live host bridge as
+/// a synchronous export: the plugin may call `ctx_call`, `ctx_callback`,
+/// `ctx_invoke`, task/channel/stdio helpers, and retain strong `LvHandle`
+/// values in its isolate-thread-owned operation state across polls. The
+/// context is valid only for the duration of the `poll` call. `cancel`
+/// and `drop` have no host context and must not call back into the engine.
 #[repr(C)]
 pub struct LvHostOp {
     pub state: *mut core::ffi::c_void,
@@ -305,6 +318,8 @@ pub struct LvHostOp {
 
 #[repr(C)]
 pub struct LvHostOpVtable {
+    /// Poll once on the owning isolate thread. `ctx` is a live call context
+    /// (with host reentry and host-operation waker/driver helpers).
     pub poll: extern "C" fn(
         op: *mut LvHostOp,
         ctx: *mut LvContext,

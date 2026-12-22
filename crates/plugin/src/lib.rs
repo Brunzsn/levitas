@@ -516,10 +516,22 @@ impl<T> Poll<T> {
 }
 
 /// Plugin-side async operation trait (mirrors the core HostOp contract).
-/// poll must not call back into the engine or block; external work may keep
-/// a cloned Waker and wake it from any thread.
+/// `poll` runs on the owning isolate thread with a live host context
+/// ([`HostOpContext`] dereferences to [`Context`], exposing `call`,
+/// `callback`/`invoke`, task/channel/stdio APIs, and so on), so a pending
+/// operation may call back into script code under the normal native
+/// reentrancy rule: never hold host-state borrows/locks across a call
+/// into the engine or across returning `Pending`. The operation may keep
+/// owned `Value` handles in its state across polls; they are released
+/// when the operation completes, is cancelled, or is dropped. External
+/// threads may only keep a cloned `Waker` (and converted `Send + Sync`
+/// data), never `Value` or `Context` handles.
 pub trait HostOp {
-    fn poll(&mut self, context: &HostOpContext) -> Poll<NativeResult>;
+    /// Poll the operation once with a live host context. The context and
+    /// anything reachable from it are only valid during this call.
+    fn poll(&mut self, context: &mut HostOpContext) -> Poll<NativeResult>;
+    /// Cancellation hook. Runs without a host context; release host
+    /// resources only and do not call back into the engine.
     fn cancel(&mut self) {}
 }
 
@@ -547,73 +559,85 @@ impl AsyncNativeStart {
     }
 }
 
-/// Engine-neutral context passed to HostOp::poll.
+/// Context passed to [`HostOp::poll`]. The waker/driver hooks are always
+/// available; while the runtime polls the operation on the owning isolate
+/// thread it also carries the live host context, so `HostOpContext`
+/// dereferences to [`Context`] for `call`, `callback`/`invoke`, task,
+/// channel, stdio, and value-bridge operations (SPEC 10.6). These
+/// references are valid only for the duration of the poll call; only the
+/// `Waker` and `Send + Sync` external data may outlive it or cross threads.
 pub struct HostOpContext {
-    raw: *mut LvContext,
+    context: Context,
 }
 
 impl HostOpContext {
     pub fn waker(&self) -> Waker {
-        let raw = if self.raw.is_null() {
+        let raw = if self.context.raw.is_null() {
             null_mut()
         } else {
-            (host_api().op_ctx_waker)(self.raw)
+            (host_api().op_ctx_waker)(self.context.raw)
         };
         Waker { raw }
     }
     pub fn wake(&self) {
-        if !self.raw.is_null() {
-            (host_api().op_ctx_wake)(self.raw);
+        if !self.context.raw.is_null() {
+            (host_api().op_ctx_wake)(self.context.raw);
         }
     }
     pub fn register_pending(&self) -> std::result::Result<(), Error> {
-        let status = if self.raw.is_null() {
+        let status = if self.context.raw.is_null() {
             LV_ERR_INVALID
         } else {
-            (host_api().op_ctx_register_pending)(self.raw)
+            (host_api().op_ctx_register_pending)(self.context.raw)
         };
         if status == LV_OK {
             Ok(())
         } else {
-            Err(error_from_ctx(self.raw, status, "host operation registration failed"))
+            Err(error_from_ctx(self.context.raw, status, "host operation registration failed"))
         }
     }
     pub fn schedule_wake_after(&self, delay: Duration) -> std::result::Result<(), Error> {
         if delay.subsec_nanos() >= 1_000_000_000 {
             return Err(Error::host("invalid waker delay"));
         }
-        let status = if self.raw.is_null() {
+        let status = if self.context.raw.is_null() {
             LV_ERR_INVALID
         } else {
-            (host_api().op_ctx_schedule_wake_after)(self.raw, delay.as_secs(), delay.subsec_nanos())
+            (host_api().op_ctx_schedule_wake_after)(self.context.raw, delay.as_secs(), delay.subsec_nanos())
         };
         if status == LV_OK {
             Ok(())
         } else {
-            Err(error_from_ctx(self.raw, status, "host wake scheduling failed"))
+            Err(error_from_ctx(self.context.raw, status, "host wake scheduling failed"))
         }
     }
     pub fn unregister_pending(&self) {
-        if !self.raw.is_null() {
-            (host_api().op_ctx_unregister_pending)(self.raw);
+        if !self.context.raw.is_null() {
+            (host_api().op_ctx_unregister_pending)(self.context.raw);
         }
     }
-    /// Construct a checked map without an active host Context (poll has no
-    /// engine back-call window, but value construction is allowed).
-    pub fn map(&self, pairs: Vec<(Value, Value)>) -> Result<Value> {
-        let abi_pairs: Vec<LvPair> = pairs
-            .iter()
-            .map(|(key, value)| LvPair { key: key.ptr, value: value.ptr })
-            .collect();
-        let mut out: LvHandle = null_mut();
-        let status = (host_api().value_new_map)(self.raw, abi_pairs.as_ptr(), abi_pairs.len(), &mut out);
-        if status == LV_OK && !out.is_null() {
-            Ok(Value::own(out))
-        } else if status == LV_OK {
-            Err(Error::host("map construction returned no value"))
-        } else {
-            Err(error_from_ctx(self.raw, status, "map construction failed"))
-        }
+    /// Full host context for this poll, exposing the same operations as a
+    /// synchronous export (`call`, `callback`, `invoke`, task/channel,
+    /// stdio, cells, host values). Valid only during the poll call.
+    pub fn host(&mut self) -> &mut Context {
+        &mut self.context
+    }
+    /// Construct a checked map during a poll.
+    pub fn map(&mut self, pairs: Vec<(Value, Value)>) -> Result<Value> {
+        self.context.map(pairs)
+    }
+}
+
+impl std::ops::Deref for HostOpContext {
+    type Target = Context;
+    fn deref(&self) -> &Context {
+        &self.context
+    }
+}
+
+impl std::ops::DerefMut for HostOpContext {
+    fn deref_mut(&mut self) -> &mut Context {
+        &mut self.context
     }
 }
 
@@ -646,8 +670,8 @@ extern "C" fn sdk_op_poll(
         return LV_ERR_PLUGIN;
     }
     let holder = unsafe { &mut *(state as *mut ErasedOp) };
-    let op_ctx = HostOpContext { raw: ctx };
-    let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| holder.op.poll(&op_ctx)));
+    let mut op_ctx = HostOpContext { context: Context { raw: ctx } };
+    let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| holder.op.poll(&mut op_ctx)));
     match outcome {
         Ok(Poll::Pending) => LV_OK,
         Ok(Poll::Ready(Ok(value))) => {

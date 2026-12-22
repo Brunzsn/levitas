@@ -2,27 +2,59 @@
 
 use super::*;
 
-/// Engine-neutral context handed to `HostOp::poll`. It carries no
-/// `HostContext`, so a pending operation cannot call back into the
-/// engine; it exposes only the task waker and the optional configured
-/// `HostAsyncDriver`.
-pub struct HostOpContext {
+/// Context handed to `HostOp::poll`. It exposes the task waker and the
+/// optional configured `HostAsyncDriver`, plus the engine
+/// `HostContext` while the runtime polls the operation on the owning
+/// isolate thread (SPEC 10.6). Through `host()` a pending operation can
+/// call script code, create/invoke callbacks, and use the rest of the
+/// native host API exactly like a synchronous native call, subject to
+/// the same reentrancy rule. The context is `!Send + !Sync` because of
+/// the borrowed host context.
+pub struct HostOpContext<'a> {
     waker: HostWaker,
     driver: Option<Arc<dyn HostAsyncDriver>>,
+    host: Option<&'a mut dyn HostContext>,
 }
 
-impl HostOpContext {
+impl HostOpContext<'static> {
     pub fn new(waker: HostWaker) -> Self {
-        HostOpContext { waker, driver: None }
+        HostOpContext { waker, driver: None, host: None }
     }
     pub fn with_driver(waker: HostWaker, driver: Option<Arc<dyn HostAsyncDriver>>) -> Self {
-        HostOpContext { waker, driver }
+        HostOpContext { waker, driver, host: None }
+    }
+}
+
+impl<'a> HostOpContext<'a> {
+    /// Build a poll context that also carries a live engine host context.
+    /// The executor uses this when polling pending operations; the host
+    /// reference is only valid for that poll call.
+    pub fn with_host(
+        waker: HostWaker,
+        driver: Option<Arc<dyn HostAsyncDriver>>,
+        host: &'a mut dyn HostContext,
+    ) -> Self {
+        HostOpContext { waker, driver, host: Some(host) }
     }
     pub fn waker(&self) -> &HostWaker {
         &self.waker
     }
     pub fn wake(&self) {
         self.waker.wake();
+    }
+    /// True when this poll was invoked with a live engine host context.
+    pub fn has_host(&self) -> bool {
+        self.host.is_some()
+    }
+    /// Borrow the live engine host context for the duration of this poll.
+    /// Returns `None` only when the operation is driven manually without
+    /// an engine (tests); the executor always supplies one. The returned
+    /// reference cannot outlive the poll call.
+    pub fn host(&mut self) -> Option<&mut dyn HostContext> {
+        match self.host {
+            Some(ref mut host) => Some(&mut **host),
+            None => None,
+        }
     }
     pub fn driver(&self) -> Option<&Arc<dyn HostAsyncDriver>> {
         self.driver.as_ref()

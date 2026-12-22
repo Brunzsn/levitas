@@ -290,6 +290,8 @@ fn embedder_plugin_async_host_types_and_context_bridge() {
             "import lvtestplugin\n\
              print(await lvtestplugin.async_double(21))\n\
              print(await lvtestplugin.async_later(41))\n\
+             handler = function(x) { return x + 1 }\n\
+             print(await lvtestplugin.async_invoke_later(handler, 40))\n\
              c = lvtestplugin.new_counter(5)\n\
              print(type(c), c, c.get(), c.value)\n\
              print(c.add(3), c.get(), c.value, await c.later())\n\
@@ -334,6 +336,7 @@ fn embedder_plugin_async_host_types_and_context_bridge() {
     assert_eq!(
         out.text(),
         "42\n\
+         42\n\
          42\n\
          host counter(5) 5 5\n\
          8 8 8 9\n\

@@ -13,12 +13,15 @@
 //! ready result or a pending owned `HostOp`. The runtime polls the
 //! operation on the isolate thread; the operation's waker
 //! (`HostWaker`) is `Send + Sync` and may be triggered from any
-//! thread to append the owning task to the ready queue. A `HostOp`
-//! must not call back into the engine from `poll`/`cancel` (its
-//! context is engine-neutral and carries no `HostContext`), must
-//! not hold `RefCell`/`Mutex` guards across a `Pending` return,
-//! and must not retain strong `Value` handles after the producer
-//! returns `Pending`. Cancellation is delivered (when unmasked and
+//! thread to append the owning task to the ready queue. The runtime
+//! polls each pending operation on the isolate thread with a live
+//! `HostOpContext` host bridge, so `poll` may call back into the
+//! engine (`call`/`invoke`/task/channel/stdio APIs) under the normal
+//! reentrancy rule, and may retain strong `Value` handles in its
+//! isolate-thread-owned state until completion/cancel/drop. `cancel`
+//! is a context-free cleanup hook and must not call back into the
+//! engine. Operations must not hold `RefCell`/`Mutex` guards across a
+//! `Pending` return. Cancellation is delivered (when unmasked and
 //! unshielded) by the runtime calling `cancel`, dropping the
 //! operation, and resuming the task with the `"cancelled"` error.
 //! The executor suspension bridge polls operations on the isolate thread
@@ -113,9 +116,9 @@ mod tests {
     fn poll_and_ready_op_unit() {
         assert!(Poll::<i32>::Pending.is_pending());
         assert_eq!(Poll::Ready(1).ready(), Some(1));
-        let ctx = HostOpContext::new(HostWaker::noop());
+        let mut ctx = HostOpContext::new(HostWaker::noop());
         let mut op = ReadyHostOp::ready(Value::int(3));
-        assert_eq!(op.poll(&ctx), Poll::Ready(Ok(Value::int(3))));
+        assert_eq!(op.poll(&mut ctx), Poll::Ready(Ok(Value::int(3))));
         let w1 = HostWaker::noop();
         let w2 = w1.clone();
         assert!(w1.same_handler(&w2));

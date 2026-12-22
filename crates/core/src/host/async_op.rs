@@ -152,21 +152,29 @@ pub(crate) fn no_driver_error() -> HostError {
 /// source behind its own synchronization) crosses threads.
 ///
 /// Contract:
-/// - `poll` must not call into the engine, hold host-state borrows
-///   across returning `Pending`, or retain strong `Value` handles
-///   (convert arguments to owned data in the producer, before
-///   returning `Pending`).
-/// - `cancel` is the cancellation hook: the runtime calls it when
-///   an unmasked cancellation is delivered to a task suspended on
-///   this operation, then drops the operation. (While shielded, the
-///   request is recorded but `cancel` is not called — SPEC 6.7.)
-///   `cancel` and `Drop` must release host resources and leave no
-///   callbacks or background work referencing isolate state; a cloned
-///   `HostWaker` held by an external source is the only permitted
+/// - `poll` runs on the owning isolate thread with a live
+///   [`HostOpContext`]. It may call into the engine through
+///   `context.host()` (`call`, `callback`/`invoke`, task/channel/stdio
+///   APIs) under the same reentrancy rule as synchronous native calls:
+///   never hold a host-state borrow/lock guard across a call into the
+///   engine or across returning `Pending`.
+/// - The operation may retain strong `Value` handles in its own
+///   isolate-thread-owned state across polls; they are released
+///   deterministically when the operation completes, is cancelled, or is
+///   dropped. Only `Send + Sync` handles (wakers and external data the
+///   operation explicitly converts) may cross threads.
+/// - `cancel` is the cancellation hook: the runtime calls it when an
+///   unmasked cancellation is delivered to a task suspended on this
+///   operation, then drops the operation. (While shielded, the request is
+///   recorded but `cancel` is not called — SPEC 6.7.) `cancel` receives no
+///   host context: it is a pure cleanup hook and must not call back into
+///   the engine. `cancel` and `Drop` must release host resources and
+///   leave no callbacks or background work referencing isolate state; a
+///   cloned `HostWaker` held by an external source is the only permitted
 ///   back-reference, and waking a dropped operation must be harmless
 ///   (the runtime ignores stale wakes).
 pub trait HostOp {
-    fn poll(&mut self, context: &HostOpContext) -> Poll<NativeResult>;
+    fn poll(&mut self, context: &mut HostOpContext<'_>) -> Poll<NativeResult>;
     /// Cancellation hook (SPEC 6.7/10.6). Default: no-op.
     fn cancel(&mut self) {}
 }
@@ -189,7 +197,7 @@ impl ReadyHostOp {
 }
 
 impl HostOp for ReadyHostOp {
-    fn poll(&mut self, _context: &HostOpContext) -> Poll<NativeResult> {
+    fn poll(&mut self, _context: &mut HostOpContext<'_>) -> Poll<NativeResult> {
         match self.result.take() {
             Some(r) => Poll::Ready(r),
             None => Poll::Ready(Err(HostError::host("host operation polled after completion"))),
@@ -258,9 +266,10 @@ impl From<BoxedHostOp> for AsyncNativeStart {
 
 /// Producer shape of an async native module function (SPEC 10.6):
 /// invoked by the bridge only when the lazy task starts, after arity
-/// validation. The producer extracts owned arguments and returns an
-/// immediate result or a pending `HostOp`; it must not retain strong
-/// `Value` handles in a returned pending operation.
+/// validation. The producer receives the active host context and returns
+/// an immediate result or a pending `HostOp`; a pending operation may
+/// retain strong `Value` handles in its isolate-thread-owned state (SPEC
+/// 10.6).
 pub type AsyncNativeFn =
     fn(&mut dyn HostContext, &[Value]) -> Result<AsyncNativeStart, HostError>;
 

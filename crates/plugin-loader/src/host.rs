@@ -52,13 +52,16 @@ pub(crate) fn take_handle_value(handle: LvHandle) -> Value {
 
 /// Concrete layout behind the opaque LvContext pointer.
 pub(crate) struct HostCallContext {
-    /// Active engine context, absent during host-operation poll and
-    /// engine-neutral host-type callbacks (display/hash/step/close/...).
+    /// Active engine context, absent only during engine-neutral host-type
+    /// callbacks (display/hash/step/close/...) or manually driven core
+    /// polls without a host. Present for plugin exports, producers,
+    /// method/property dispatch, and pending host-operation polls.
     host: Option<*mut dyn HostContext>,
     /// Defining plugin module, valid for the duration of the call.
     module: *const PluginModuleInner,
     /// Active host-operation poll context, when polling a plugin op.
-    op_ctx: Option<*const HostOpContext>,
+    /// Lifetime erased: the pointer is only dereferenced during `poll`.
+    op_ctx: Option<*const HostOpContext<'static>>,
     /// Owned waker handle handed to the plugin during one poll call.
     op_waker: Option<*mut c_void>,
     last_error: Option<(String, String)>,
@@ -1266,21 +1269,23 @@ pub(crate) struct PluginHostOp {
 }
 
 impl HostOp for PluginHostOp {
-    fn poll(&mut self, context: &HostOpContext) -> Poll<NativeResult> {
+    fn poll(&mut self, context: &mut HostOpContext<'_>) -> Poll<NativeResult> {
         if self.op.is_null() {
             return Poll::Ready(Err(HostError::host(format!(
                 "native plugin operation '{}' has no operation pointer",
                 self.qualified
             ))));
         }
+        let host_ptr = context.host().map(|host| host_raw(host));
         let waker_ptr = Box::into_raw(Box::new(WakerBox {
             refs: AtomicUsize::new(1),
             waker: context.waker().clone(),
         }));
+        let op_ctx_ptr = context as *const HostOpContext<'_> as *const HostOpContext<'static>;
         let mut cctx = HostCallContext {
-            host: None,
+            host: host_ptr,
             module: module_raw(&self.module),
-            op_ctx: Some(context as *const HostOpContext),
+            op_ctx: Some(op_ctx_ptr),
             op_waker: Some(waker_ptr as *mut c_void),
             last_error: None,
         };

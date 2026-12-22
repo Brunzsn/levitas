@@ -107,7 +107,7 @@ struct SleepOp {
 }
 
 impl HostOp for SleepOp {
-    fn poll(&mut self, context: &HostOpContext) -> Poll<NativeResult> {
+    fn poll(&mut self, context: &mut HostOpContext) -> Poll<NativeResult> {
         if self.delay.is_zero() && !self.scheduled {
             return Poll::Ready(Ok(Value::None));
         }

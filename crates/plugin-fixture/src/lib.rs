@@ -77,7 +77,7 @@ impl ThreadValueOp {
 }
 
 impl HostOp for ThreadValueOp {
-    fn poll(&mut self, context: &HostOpContext) -> Poll<NativeResult> {
+    fn poll(&mut self, context: &mut HostOpContext) -> Poll<NativeResult> {
         if !self.started {
             self.started = true;
             let done = self.done.clone();
@@ -104,6 +104,43 @@ fn async_double(_ctx: &mut Context, args: &[Value]) -> AsyncNativeResult {
 fn async_later(_ctx: &mut Context, args: &[Value]) -> AsyncNativeResult {
     let n = args[0].as_int()?;
     Ok(AsyncNativeStart::Pending(Box::new(ThreadValueOp::new(n + 1))))
+}
+
+/// Pending op that retains script Values/callbacks across polls and calls
+/// back into script from `poll` through the live host context.
+struct InvokeInPollOp {
+    callback: Callback,
+    callee: Value,
+    args: Vec<Value>,
+    pending: usize,
+}
+
+impl HostOp for InvokeInPollOp {
+    fn poll(&mut self, context: &mut HostOpContext) -> Poll<NativeResult> {
+        if self.pending > 0 {
+            self.pending -= 1;
+            context.wake();
+            return Poll::Pending;
+        }
+        let via_callback = match context.invoke(&self.callback, &self.args) {
+            Ok(value) => value,
+            Err(error) => return Poll::Ready(Err(error)),
+        };
+        match context.call(&self.callee, &[via_callback]) {
+            Ok(value) => Poll::Ready(Ok(value)),
+            Err(error) => Poll::Ready(Err(error)),
+        }
+    }
+}
+
+fn async_invoke_later(ctx: &mut Context, args: &[Value]) -> AsyncNativeResult {
+    let callback = ctx.callback(&args[0])?;
+    Ok(AsyncNativeStart::Pending(Box::new(InvokeInPollOp {
+        callback,
+        callee: args[0].clone(),
+        args: vec![args[1].clone()],
+        pending: 1,
+    })))
 }
 
 // ---- host values: local counter with methods, property, async method ------
@@ -410,6 +447,7 @@ export_module! {
     async_functions = {
         "async_double" => arity::exact(1) => async_double,
         "async_later" => arity::exact(1) => async_later,
+        "async_invoke_later" => arity::exact(2) => async_invoke_later,
     },
     constants = {
         "VERSION" => version,

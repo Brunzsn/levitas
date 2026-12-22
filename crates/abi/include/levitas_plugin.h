@@ -129,6 +129,12 @@ typedef struct LvHostOpPollOut {
     LvHandle value;
 } LvHostOpPollOut;
 
+/* A pending host operation's poll receives a full live LvContext on the
+ * owning isolate thread: host calls (ctx_call, ctx_callback, ctx_invoke,
+ * task/channel/stdio helpers, ...) work like a synchronous export, and the
+ * operation may retain owned LvHandle values in its isolate-thread state
+ * across polls. The context is valid only during the poll call. cancel and
+ * drop receive no context and must not call back into the engine. */
 typedef struct LvHostOpVtable {
     LvStatus (*poll)(LvHostOp *op, LvContext *ctx, LvHostOpPollOut *out);
     void (*cancel)(LvHostOp *op);

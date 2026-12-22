@@ -6,9 +6,9 @@ use levitas_core::host::BoxedHostOp;
 
 /// What an async host-operation task invokes when it starts (SPEC 10.6).
 /// Arguments/receiver are ordinary evaluated values captured at the call
-/// site (ordinary evaluation order already ran); the producer converts
-/// them to owned host data before returning a pending operation, so no
-/// strong Value is retained by the operation after the producer returns.
+/// site (ordinary evaluation order already ran); the producer runs with a
+/// live host context and may keep retained `Value` handles in the pending
+/// operation's isolate-thread-owned state until completion/cancel/drop.
 pub(crate) enum HostOpStart {
     Native { func: Rc<NativeFnVal>, args: Vec<Value>, line: usize },
     HostMethod { receiver: Value, method: String, args: Vec<Value>, line: usize },
@@ -35,8 +35,10 @@ impl Interpreter {
 
     /// Poll the pending host operation of `key` once (SPEC 10.6): the
     /// operation is taken out of its runtime first, so no engine locks
-    /// or borrows are held across `poll`, and `poll` receives only the
-    /// engine-neutral `HostOpContext` (no way back into the engine).
+    /// or borrows are held across `poll`. `poll` receives a live
+    /// `HostOpContext` carrying the engine host bridge, so a pending
+    /// operation may call back into script code on the isolate thread
+    /// under the normal native reentrancy rule.
     /// An unmasked pending cancellation is delivered here: cancel,
     /// unregister, drop, resume cancelled. Shielded tasks poll normally.
     pub(in crate::interpreter) fn vm_poll_host_op(&mut self, runtime: &Rc<RefCell<TaskRuntime>>) -> SliceResult {
@@ -55,8 +57,14 @@ impl Interpreter {
             drop(pending);
             return SliceResult::Failed(Self::vm_cancelled_error(line));
         }
-        let context = HostOpContext::with_driver(pending.waker.clone(), self.host_async_driver.clone());
-        match pending.op.poll(&context) {
+        let driver = self.host_async_driver.clone();
+        let waker = pending.waker.clone();
+        let polled = {
+            let mut host = self.host_context(line);
+            let mut context = HostOpContext::with_host(waker, driver, &mut host);
+            pending.op.poll(&mut context)
+        };
+        match polled {
             Poll::Ready(Ok(value)) => {
                 self.vm_unregister_host_waker(&pending.waker);
                 drop(pending);
@@ -80,7 +88,8 @@ impl Interpreter {
     /// unmasked pending cancellation before invoking the producer, run
     /// the producer once with a normal `HostContext` (it may call back
     /// into script while no runtime borrow is held), then complete on a
-    /// ready result or attach the pending operation and poll it once.
+    /// ready result or attach the pending operation and poll it once
+    /// (with a live host context, like any later poll).
     pub(in crate::interpreter) fn vm_run_host_op_start(&mut self, key: usize, runtime: &Rc<RefCell<TaskRuntime>>, start: HostOpStart) -> SliceResult {
         let line = match &start {
             HostOpStart::Native { line, .. } => *line,

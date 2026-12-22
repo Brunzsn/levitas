@@ -3980,18 +3980,25 @@ the contract; native code never constructs or touches engine state directly.
   the native producer to create a host operation (`HostOp`) implementing
   `poll(context) -> Poll<NativeResult>` and `cancel()`. The operation runs
   on the calling isolate's thread; its waker is `Send + Sync` and may be
-  triggered from any thread to append the owning task to the ready queue. A
-  host operation must not call back into the engine from `poll`/`cancel` and
-  must not retain strong `Value` handles after the producer returns: convert
-  arguments to owned host data before returning `Pending` (or return an
-  immediately ready result). When a pending cancellation is delivered to a
-  task whose operation is being started or is pending (the task is not
-  shielded), the runtime calls `cancel`, drops the operation, and resumes the
-  task with the `"cancelled"` error; a cancellation request that arrives while
-  the task is shielded is recorded but does not cancel the in-flight
-  operation while shielding remains active. `cancel` and `Drop` must release
-  all host resources deterministically and leave no script callbacks or
-  background work referencing isolate state.
+  triggered from any thread to append the owning task to the ready queue.
+  `poll` receives a live `HostOpContext` carrying an active `HostContext`,
+  so a pending operation may call back into the engine (`call`,
+  `callback`/`invoke`, and the task/channel/stdio host APIs) under the same
+  reentrancy rule as synchronous native calls: it must not hold host-state
+  borrow or lock guards across a call into the engine or across returning
+  `Pending`. The operation may retain strong `Value` handles in its
+  isolate-thread-owned state across polls; they are released
+  deterministically when the operation completes, is cancelled, or is
+  dropped, and only `Send + Sync` wakers and converted external data may
+  cross threads. `cancel` runs without a host context as a cleanup hook and
+  must not call back into the engine. When a pending cancellation is
+  delivered to a task whose operation is being started or is pending (the
+  task is not shielded), the runtime calls `cancel`, drops the operation,
+  and resumes the task with the `"cancelled"` error; a cancellation request
+  that arrives while the task is shielded is recorded but does not cancel
+  the in-flight operation while shielding remains active. `cancel` and
+  `Drop` must release all host resources deterministically and leave no
+  callbacks or background work referencing isolate state.
   Synchronous native calls execute to completion without suspending; they
   should be short and must not block waiting for other tasks or long-running
   work (expose waiting work as an async host operation instead).
@@ -5450,13 +5457,16 @@ the VM's observable behavior against it.
   completion; host callbacks may re-enter the VM, each call running until its
   own frame returns, and host errors convert to catchable runtime errors at
   the calling instruction's line. Async host calls create lazy tasks whose
-  `HostOp` is polled by the VM bridge on the owning isolate thread; wakers
-  enqueue the task through the thread-safe ready queue, and an unmasked
-  cancellation request calls the operation's cancel hook/drops it before
-  raising the cancellation error; requests arriving while the task is shielded
-  are recorded but do not cancel its operation (§10.6, §10.7). Native code
-  never holds a borrow/lock guard across a call into the engine or across
-  returning `Pending`.
+  `HostOp` is polled by the VM bridge on the owning isolate thread with a
+  live `HostContext`, so pending operations may call back into the engine
+  under the normal reentrancy rule and may retain strong `Value` handles in
+  isolate-thread-owned state until completion, cancellation, or drop;
+  wakers enqueue the task through the thread-safe ready queue, and an
+  unmasked cancellation request calls the operation's cancel hook/drops it
+  before raising the cancellation error; requests arriving while the task is
+  shielded are recorded but do not cancel its operation (§10.6, §10.7).
+  Native code never holds a borrow/lock guard across a call into the engine
+  or across returning `Pending`.
 - **Cells, tasks, channels, and cycle collection:** `std.cell` and tasks
   use shared handles collected by the isolate-local scoped collector of
   §10.5/§10.7 (temporary trial-decrement map over traceable shared-handle

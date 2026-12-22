@@ -9,8 +9,8 @@
 //! custom `HostAsyncDriver`, and producer reentrancy.
 
 use levitas_core::host::{
-    Arity, AsyncNativeStart, HostAsyncDriver, HostContext, HostError, HostOp, HostOpContext,
-    HostType, HostWaker, LazyTimerDriver, NativeModule, NativeResult, Poll,
+    Arity, AsyncNativeStart, Callback, HostAsyncDriver, HostContext, HostError, HostOp,
+    HostOpContext, HostType, HostWaker, LazyTimerDriver, NativeModule, NativeResult, Poll,
 };
 use levitas_core::Value;
 use levitas_executor::Interpreter;
@@ -67,7 +67,7 @@ struct CountdownOp {
 }
 
 impl HostOp for CountdownOp {
-    fn poll(&mut self, context: &HostOpContext) -> Poll<NativeResult> {
+    fn poll(&mut self, context: &mut HostOpContext) -> Poll<NativeResult> {
         self.polls.fetch_add(1, Ordering::SeqCst);
         if self.left == 0 {
             return Poll::Ready(Ok(Value::int(self.owned)));
@@ -117,7 +117,7 @@ struct FailPollOp {
 }
 
 impl HostOp for FailPollOp {
-    fn poll(&mut self, context: &HostOpContext) -> Poll<NativeResult> {
+    fn poll(&mut self, context: &mut HostOpContext) -> Poll<NativeResult> {
         if self.left == 0 {
             return Poll::Ready(Err(HostError::io("poll boom")));
         }
@@ -138,7 +138,7 @@ struct NeverOp {
 }
 
 impl HostOp for NeverOp {
-    fn poll(&mut self, context: &HostOpContext) -> Poll<NativeResult> {
+    fn poll(&mut self, context: &mut HostOpContext) -> Poll<NativeResult> {
         NEVER_POLL.fetch_add(1, Ordering::SeqCst);
         if NEVER_READY.load(Ordering::SeqCst) {
             return Poll::Ready(Ok(Value::int(self.owned)));
@@ -169,7 +169,7 @@ struct DrivenOp {
 }
 
 impl HostOp for DrivenOp {
-    fn poll(&mut self, context: &HostOpContext) -> Poll<NativeResult> {
+    fn poll(&mut self, context: &mut HostOpContext) -> Poll<NativeResult> {
         if !self.scheduled {
             self.scheduled = true;
             return match context.schedule_wake_after(Duration::from_millis(1)) {
@@ -197,6 +197,49 @@ fn reenter_fn(ctx: &mut dyn HostContext, args: &[Value]) -> Result<AsyncNativeSt
     let called = ctx.call(&args[0], &[])?;
     let base = args[1].as_i64()?;
     Ok(AsyncNativeStart::ready(Value::int(called.as_i64()? + base)))
+}
+
+/// Pending op that retains script Values/callbacks across polls and invokes
+/// them from `poll` through the live host context.
+struct InvokeInPollOp {
+    callback: Callback,
+    callee: Value,
+    arg: Value,
+    pending: usize,
+}
+
+impl HostOp for InvokeInPollOp {
+    fn poll(&mut self, context: &mut HostOpContext) -> Poll<NativeResult> {
+        if self.pending > 0 {
+            self.pending -= 1;
+            context.wake();
+            return Poll::Pending;
+        }
+        let Some(host) = context.host() else {
+            return Poll::Ready(Err(HostError::host("missing host context during poll")));
+        };
+        let via_callback = match host.invoke(&self.callback, &[self.arg.clone()]) {
+            Ok(value) => value,
+            Err(error) => return Poll::Ready(Err(error)),
+        };
+        match host.call(&self.callee, &[via_callback]) {
+            Ok(value) => Poll::Ready(Ok(value)),
+            Err(error) => Poll::Ready(Err(error)),
+        }
+    }
+}
+
+fn invoke_in_poll_fn(
+    ctx: &mut dyn HostContext,
+    args: &[Value],
+) -> Result<AsyncNativeStart, HostError> {
+    let callback = ctx.callback(&args[0]);
+    Ok(AsyncNativeStart::pending_op(InvokeInPollOp {
+        callback,
+        callee: args[0].clone(),
+        arg: args[1].clone(),
+        pending: 1,
+    }))
 }
 
 struct Thing {
@@ -248,6 +291,7 @@ fn hops_module() -> NativeModule {
         .async_function("never", Arity::Exact(1), never_fn)
         .async_function("driven", Arity::Exact(1), driven_fn)
         .async_function("reenter", Arity::Exact(2), reenter_fn)
+        .async_function("invoke_in_poll", Arity::Exact(2), invoke_in_poll_fn)
         .async_function("maybe", Arity::Range(0, Some(1)), maybe_fn)
         .function("call1", Arity::Exact(2), call1_fn)
         .function("make_thing", Arity::Exact(0), make_thing)
@@ -680,6 +724,22 @@ function cb() { return thing.get() }
 "#,
     );
     assert_eq!(v, "[15, \"task\", 12]");
+}
+
+#[test]
+fn pending_poll_has_live_host_context_and_may_retain_values() {
+    let _guard = SERIAL.lock().unwrap();
+    reset_statics();
+    let mut interp = interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from myapp.hops import invoke_in_poll
+handler = function(x) { return x + 1 }
+await invoke_in_poll(handler, 40)
+"#,
+    );
+    assert_eq!(v, "42");
 }
 fn run_ok(interp: &mut Interpreter, src: &str) {
     let stmts = parse(src);

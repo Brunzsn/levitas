@@ -1225,7 +1225,7 @@ struct LaterOp {
     owned: i64,
 }
 impl HostOp for LaterOp {
-    fn poll(&mut self, _context: &HostOpContext) -> Poll<NativeResult> {
+    fn poll(&mut self, _context: &mut HostOpContext) -> Poll<NativeResult> {
         Poll::Ready(Ok(Value::int(self.owned)))
     }
 }
