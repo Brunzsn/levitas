@@ -17,8 +17,9 @@
 //!   clone (refcount bump, no allocation) and validation/build
 //!   re-scans compile-time metadata instead of allocating a
 //!   slot_regs Vec or (name, value) pairs.
-//! - nullary variant evaluation/construction: 1 allocation (the
-//!   Rc box; the empty fields Vec allocates no buffer).
+//! - nullary variant evaluation/construction: 0 allocations after
+//!   the first construction (the declaration's weak-cached nullary
+//!   `Rc<EnumVal>` is reused while a live value exists).
 //! - pattern matching a pre-built value: 0 allocations (field
 //!   access is the declared-index lookup, bindings write directly).
 //!
@@ -165,7 +166,7 @@ fn enum_storage_construction_allocations() {
         2,
     );
 
-    // Nullary variant evaluation (Color.Red): Rc box only.
+    // Nullary variant evaluation (Color.Red): weak-cached, no per-iteration alloc.
     assert_per_iteration_allocations(
         "nullary_evaluation",
         &|n| format!(
@@ -173,10 +174,10 @@ fn enum_storage_construction_allocations() {
              function run() {{ s = 0 for i in range({n}) {{ c = Color.Red s += 1 }} return s }}\n\
              run()"
         ),
-        1,
+        0,
     );
 
-    // Nullary variant braces construction (Color.Red {}): Rc box only.
+    // Nullary variant braces construction (Color.Red {}): same weak cache.
     assert_per_iteration_allocations(
         "nullary_construction",
         &|n| format!(
@@ -184,7 +185,7 @@ fn enum_storage_construction_allocations() {
              function run() {{ s = 0 for i in range({n}) {{ c = Color.Red {{}} s += 1 }} return s }}\n\
              run()"
         ),
-        1,
+        0,
     );
 
     // Pattern matching a pre-built Declared value: zero allocations

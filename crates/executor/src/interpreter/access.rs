@@ -19,13 +19,13 @@ pub(crate) fn get_attribute(base: &Value, name: &str, line: usize) -> IResult<Va
             Some(pos) => Ok(rec.fields[pos].clone()),
             None => Err(err_kind(line, "key", format!("record {} has no field '{}'", rec.typ.name(), name))),
         },
-        Value::Error(payload) if name == "message" => Ok(Value::str(&payload.message)),
-        Value::Error(payload) if name == "kind" => Ok(Value::str(&payload.kind)),
+        Value::Error(payload) if name == "message" => Ok(payload.message_value()),
+        Value::Error(payload) if name == "kind" => Ok(payload.kind_value()),
         Value::EnumType(decl) => match decl.variant_position(name) {
             // #100: index-based storage — no variant name String is
             // allocated for a nullary variant evaluation.
             Some(variant_index) if decl.variants()[variant_index].fields().is_empty() => {
-                Ok(Value::EnumValue(Rc::new(EnumVal::new_declared(decl.clone(), variant_index, Vec::new()))))
+                Ok(decl.nullary_value(variant_index))
             }
             Some(_) => Err(err_kind(line, "type", format!("variant {}.{} has fields; construct it with {}.{} {{ ... }}", decl.name(), name, decl.name(), name))),
             None => Err(err_kind(line, "type", format!("enum {} has no variant '{}'", decl.name(), name))),

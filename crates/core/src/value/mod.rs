@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::fmt;
 use std::ops::{Deref, Index};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 
@@ -118,6 +118,39 @@ fn interned_static_type_name(label: &'static str) -> Value {
             .clone()
     });
     Value::Str(payload)
+}
+
+const ERROR_KIND_CACHE_LIMIT: usize = 64;
+const ERROR_KIND_MAX_LEN: usize = 64;
+
+thread_local! {
+    // Bounded per-thread cache of error-kind text. Error kinds are a
+    // small repeated vocabulary on hot throw/catch paths; caching their
+    // Rc<StrVal> removes a String allocation per raised error and a
+    // fresh Rc per `.kind` attribute read. Capped so arbitrary dynamic
+    // host kinds cannot grow it without bound; entries past the limit
+    // fall back to owned text.
+    static ERROR_KIND_TEXTS: RefCell<HashMap<String, Rc<StrVal>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Shared text for a map key/error kind: returns a cached Rc<StrVal>
+/// for small repeated kinds, or owned text when the cache is full or
+/// the kind is unusually long.
+pub fn error_kind_text(kind: &str) -> ErrorText {
+    ERROR_KIND_TEXTS.with(|cache| {
+        let hit = cache.borrow().get(kind).cloned();
+        if let Some(text) = hit {
+            return ErrorText::Shared(text);
+        }
+        let cache_len = cache.borrow().len();
+        if cache_len >= ERROR_KIND_CACHE_LIMIT || kind.len() > ERROR_KIND_MAX_LEN {
+            return ErrorText::Owned(kind.to_owned());
+        }
+        let text = Rc::new(StrVal::from_borrowed(kind));
+        cache.borrow_mut().insert(kind.to_owned(), text.clone());
+        ErrorText::Shared(text)
+    })
 }
 
 /// Upper bound on the spare slots a COW clone carries (#96).
@@ -266,7 +299,7 @@ impl Value {
     }
     pub fn bytes(data: Vec<u8>) -> Value { Value::Bytes(Rc::new(data)) }
     pub fn error(kind: impl Into<String>, message: impl Into<String>) -> Value {
-        Value::Error(Rc::new(ErrorVal { kind: kind.into(), message: message.into() }))
+        Value::Error(Rc::new(ErrorVal::new(kind, message)))
     }
     pub fn cell(initial: Value) -> Value { Value::Cell(Rc::new(CellVal::new(initial))) }
     /// New task shared handle with the given opaque runtime id (SPEC 6.7).

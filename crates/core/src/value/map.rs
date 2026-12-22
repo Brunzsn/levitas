@@ -298,6 +298,70 @@ pub const NAN_MAP_KEY_MESSAGE: &str = "cannot use NaN as a map key";
 /// rejected here only when the whole value is used as a key. Shared
 /// containers are visited once, so a shared key cannot blow up.
 pub fn contains_nan(value: &Value) -> bool {
+    // Fast path for keys whose descendants are all scalar leaves: no
+    // cycle/dedupe set is needed, so common scalar-only record/enum
+    // and flat list/map keys validate without allocating a HashSet.
+    // Returns None as soon as a nested tracked container appears, in
+    // which case the full seen-set scan below preserves the shared/
+    // cyclic traversal behavior exactly.
+    fn shallow_scalar_has_nan(value: &Value) -> Option<bool> {
+        fn scalar_leaf_has_nan(value: &Value) -> Option<bool> {
+            match value {
+                Value::Number(n) => Some(n.is_nan()),
+                Value::List(_) | Value::Map(_) | Value::EnumValue(_) | Value::Record(_) => None,
+                // Cells are safe map keys by identity; tasks/channels
+                // and all other leaves can never contain a NaN.
+                _ => Some(false),
+            }
+        }
+        match value {
+            Value::Number(n) => Some(n.is_nan()),
+            Value::List(items) => {
+                for item in items.iter() {
+                    match scalar_leaf_has_nan(item) {
+                        Some(true) => return Some(true),
+                        Some(false) => {}
+                        None => return None,
+                    }
+                }
+                Some(false)
+            }
+            Value::Map(pairs) => {
+                for (k, v) in pairs.iter() {
+                    for part in [k, v] {
+                        match scalar_leaf_has_nan(part) {
+                            Some(true) => return Some(true),
+                            Some(false) => {}
+                            None => return None,
+                        }
+                    }
+                }
+                Some(false)
+            }
+            Value::EnumValue(ev) => {
+                for (_, field) in ev.iter_fields() {
+                    match scalar_leaf_has_nan(field) {
+                        Some(true) => return Some(true),
+                        Some(false) => {}
+                        None => return None,
+                    }
+                }
+                Some(false)
+            }
+            Value::Record(rec) => {
+                for field in rec.fields.iter() {
+                    match scalar_leaf_has_nan(field) {
+                        Some(true) => return Some(true),
+                        Some(false) => {}
+                        None => return None,
+                    }
+                }
+                Some(false)
+            }
+            _ => Some(false),
+        }
+    }
+
     fn scan(value: &Value, seen: &mut HashSet<usize>) -> bool {
         match value {
             Value::Number(n) => n.is_nan(),
@@ -324,7 +388,10 @@ pub fn contains_nan(value: &Value) -> bool {
             _ => false,
         }
     }
-    scan(value, &mut HashSet::new())
+    match shallow_scalar_has_nan(value) {
+        Some(has_nan) => has_nan,
+        None => scan(value, &mut HashSet::new()),
+    }
 }
 
 /// Reject a NaN-containing map key with the exact SPEC 4.8 message (kind "value").

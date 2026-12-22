@@ -166,11 +166,137 @@ pub struct RecordVal {
 // re-exported here for the runtime value model.
 pub use crate::number::{float_to_i64, format_number, numbers_cmp, numbers_eq, write_number, Number};
 
+/// Text storage for an error kind or message: either an owned
+/// `String` (formatted messages, dynamic host kinds) or a shared
+/// `Rc<StrVal>` when the text already exists as a string value or an
+/// interned kind, so throwing a string reuses its payload and
+/// attribute reads can clone the same `Rc` instead of re-allocating.
+#[derive(Clone)]
+pub enum ErrorText {
+    Owned(String),
+    Shared(Rc<StrVal>),
+}
+
+impl ErrorText {
+    pub fn owned(text: impl Into<String>) -> Self { ErrorText::Owned(text.into()) }
+    pub fn shared(text: Rc<StrVal>) -> Self { ErrorText::Shared(text) }
+    pub fn as_str(&self) -> &str {
+        match self {
+            ErrorText::Owned(text) => text.as_str(),
+            ErrorText::Shared(text) => text.as_str(),
+        }
+    }
+    pub fn into_string(self) -> String {
+        match self {
+            ErrorText::Owned(text) => text,
+            ErrorText::Shared(text) => text.as_str().to_owned(),
+        }
+    }
+}
+
+impl Deref for ErrorText {
+    type Target = str;
+    fn deref(&self) -> &str { self.as_str() }
+}
+
+impl PartialEq for ErrorText {
+    fn eq(&self, other: &Self) -> bool { self.as_str() == other.as_str() }
+}
+impl Eq for ErrorText {}
+impl PartialEq<str> for ErrorText {
+    fn eq(&self, other: &str) -> bool { self.as_str() == other }
+}
+impl PartialEq<&str> for ErrorText {
+    fn eq(&self, other: &&str) -> bool { self.as_str() == *other }
+}
+
+impl fmt::Display for ErrorText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
+}
+impl fmt::Debug for ErrorText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { fmt::Debug::fmt(self.as_str(), f) }
+}
+
 /// Immutable first-class error payload: a stable kind category plus a message.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `kind_value`/`message_value` lazily cache the `Value::Str` forms for
+/// owned text so repeated `.kind`/`.message` reads allocate once, while
+/// shared text (thrown strings, interned kinds) clones the existing Rc.
 pub struct ErrorVal {
-    pub kind: String,
-    pub message: String,
+    pub kind: ErrorText,
+    pub message: ErrorText,
+    kind_value: RefCell<Option<Value>>,
+    message_value: RefCell<Option<Value>>,
+}
+
+impl ErrorVal {
+    pub fn new(kind: impl Into<String>, message: impl Into<String>) -> Self {
+        let kind = kind.into();
+        let kind_text = error_kind_text(&kind);
+        Self::from_text(kind_text, ErrorText::Owned(message.into()))
+    }
+
+    pub fn from_text(kind: ErrorText, message: ErrorText) -> Self {
+        Self {
+            kind,
+            message,
+            kind_value: RefCell::new(None),
+            message_value: RefCell::new(None),
+        }
+    }
+
+    pub fn kind_value(&self) -> Value {
+        match &self.kind {
+            ErrorText::Shared(text) => Value::Str(text.clone()),
+            ErrorText::Owned(_) => {
+                if let Some(value) = self.kind_value.borrow().as_ref() {
+                    return value.clone();
+                }
+                let value = Value::str(self.kind.as_str());
+                *self.kind_value.borrow_mut() = Some(value.clone());
+                value
+            }
+        }
+    }
+
+    pub fn message_value(&self) -> Value {
+        match &self.message {
+            ErrorText::Shared(text) => Value::Str(text.clone()),
+            ErrorText::Owned(_) => {
+                if let Some(value) = self.message_value.borrow().as_ref() {
+                    return value.clone();
+                }
+                let value = Value::str(self.message.as_str());
+                *self.message_value.borrow_mut() = Some(value.clone());
+                value
+            }
+        }
+    }
+
+    pub(crate) fn into_parts(self) -> (String, String) {
+        (self.kind.into_string(), self.message.into_string())
+    }
+}
+
+impl Clone for ErrorVal {
+    fn clone(&self) -> Self {
+        Self::from_text(self.kind.clone(), self.message.clone())
+    }
+}
+
+impl PartialEq for ErrorVal {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.message == other.message
+    }
+}
+impl Eq for ErrorVal {}
+
+impl fmt::Debug for ErrorVal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ErrorVal")
+            .field("kind", &self.kind)
+            .field("message", &self.message)
+            .finish()
+    }
 }
 
 /// One declared variant of an enum type (name plus declared field names
@@ -225,11 +351,31 @@ impl Hash for EnumVariantVal {
 /// An enum declaration. Identity is the Rc allocation itself: two
 /// declarations are different enum types even with the same name and
 /// variants (Rc::ptr_eq, spec section 4.11).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct EnumTypeVal {
     pub(super) name: String,
     pub(super) variants: Vec<EnumVariantVal>,
     pub(super) variant_positions: HashMap<String, usize>,
+    /// Weak cache of nullary variant values: nullary variants are
+    /// immutable pure values, so repeated access (`Color.Red`) can
+    /// share one `Rc<EnumVal>` while any live value exists. Weak
+    /// slots add no `EnumTypeVal -> EnumVal -> EnumTypeVal` Rc cycle:
+    /// if all callers drop the value the slot expires and the next
+    /// access rebuilds it.
+    pub(super) nullary_values: RefCell<Vec<Option<Weak<EnumVal>>>>,
+}
+
+impl Clone for EnumTypeVal {
+    fn clone(&self) -> Self {
+        let mut nullary_values = Vec::with_capacity(self.variants.len());
+        nullary_values.resize_with(self.variants.len(), || None);
+        Self {
+            name: self.name.clone(),
+            variants: self.variants.clone(),
+            variant_positions: self.variant_positions.clone(),
+            nullary_values: RefCell::new(nullary_values),
+        }
+    }
 }
 
 impl EnumTypeVal {
@@ -238,7 +384,34 @@ impl EnumTypeVal {
         for (index, variant) in variants.iter().enumerate() {
             variant_positions.entry(variant.name.clone()).or_insert(index);
         }
-        Self { name: name.into(), variants, variant_positions }
+        let mut nullary_values = Vec::with_capacity(variants.len());
+        nullary_values.resize_with(variants.len(), || None);
+        Self {
+            name: name.into(),
+            variants,
+            variant_positions,
+            nullary_values: RefCell::new(nullary_values),
+        }
+    }
+
+    /// Nullary variant value, shared through the weak cache while a
+    /// live value exists. `variant_index` must name a declared
+    /// zero-field variant; callers validate that first.
+    pub fn nullary_value(self: &Rc<Self>, variant_index: usize) -> Value {
+        let cached = self
+            .nullary_values
+            .borrow()
+            .get(variant_index)
+            .and_then(|slot| slot.as_ref())
+            .and_then(Weak::upgrade);
+        if let Some(value) = cached {
+            return Value::EnumValue(value);
+        }
+        let value = Rc::new(EnumVal::new_declared(self.clone(), variant_index, Vec::new()));
+        if let Some(slot) = self.nullary_values.borrow_mut().get_mut(variant_index) {
+            *slot = Some(Rc::downgrade(&value));
+        }
+        Value::EnumValue(value)
     }
 
     pub fn name(&self) -> &str {

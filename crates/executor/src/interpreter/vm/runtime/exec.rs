@@ -1361,7 +1361,7 @@ impl Interpreter {
                 let value = self.reg_get_named(fi, proto, a, line)?;
                 return Err(match &value {
                     Value::Error(_) => RuntimeError::from_value(&value, line).expect("error checked"),
-                    Value::Str(s) => err_kind(line, "user", (**s).to_owned()),
+                    Value::Str(s) => RuntimeError::from_thrown_string(line, s),
                     _ => err_kind(line, "type", "can only throw an error or string"),
                 });
             }

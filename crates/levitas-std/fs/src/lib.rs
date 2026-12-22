@@ -716,16 +716,41 @@ fn build_chunks_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
         .build()
 }
 
+thread_local! {
+    // Host descriptors are immutable function-pointer tables. They are
+    // per-thread because the host API wraps them in Rc; building one
+    // per open/file_iter creation dominated file-handle allocation
+    // counts. Each isolate thread builds its own copy once.
+    static FILE_DESCRIPTOR: RefCell<Option<Rc<HostDescriptor>>> = const { RefCell::new(None) };
+    static LINES_DESCRIPTOR: RefCell<Option<Rc<HostDescriptor>>> = const { RefCell::new(None) };
+    static CHUNKS_DESCRIPTOR: RefCell<Option<Rc<HostDescriptor>>> = const { RefCell::new(None) };
+}
+
+fn cached_descriptor(
+    slot: &'static std::thread::LocalKey<RefCell<Option<Rc<HostDescriptor>>>>,
+    build: fn() -> Result<Rc<HostDescriptor>, HostError>,
+) -> Result<Rc<HostDescriptor>, HostError> {
+    slot.with(|slot| {
+        let cached = slot.borrow().clone();
+        if let Some(descriptor) = cached {
+            return Ok(descriptor);
+        }
+        let descriptor = build()?;
+        *slot.borrow_mut() = Some(descriptor.clone());
+        Ok(descriptor)
+    })
+}
+
 fn file_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
-    build_file_descriptor()
+    cached_descriptor(&FILE_DESCRIPTOR, build_file_descriptor)
 }
 
 fn lines_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
-    build_lines_descriptor()
+    cached_descriptor(&LINES_DESCRIPTOR, build_lines_descriptor)
 }
 
 fn chunks_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
-    build_chunks_descriptor()
+    cached_descriptor(&CHUNKS_DESCRIPTOR, build_chunks_descriptor)
 }
 
 // ---- module exports -------------------------------------------------------
@@ -755,10 +780,10 @@ fn chunks_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
 }
 
 pub fn std_fs_module() -> NativeModule {
-    let file_desc = build_file_descriptor().expect("std.fs file host descriptor must be valid");
-    let lines_desc = build_lines_descriptor().expect("std.fs lines host descriptor must be valid");
+    let file_desc = file_descriptor().expect("std.fs file host descriptor must be valid");
+    let lines_desc = lines_descriptor().expect("std.fs lines host descriptor must be valid");
     let chunks_desc =
-        build_chunks_descriptor().expect("std.fs chunks host descriptor must be valid");
+        chunks_descriptor().expect("std.fs chunks host descriptor must be valid");
     NativeModule::new("std.fs")
         .function("join", Arity::Range(1, None), join_fn)
         .function("basename", Arity::Exact(1), basename_fn)

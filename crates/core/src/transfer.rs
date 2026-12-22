@@ -873,8 +873,8 @@ impl<'a> Builder<'a> {
             Value::EnumType(typ) => self.enum_type_node(typ),
             Value::RecordType(typ) => self.record_type_node(typ),
             Value::Error(payload) => Ok(self.alloc(TransferNode::Error {
-                kind: payload.kind.clone(),
-                message: payload.message.clone(),
+                kind: payload.kind.as_str().to_owned(),
+                message: payload.message.as_str().to_owned(),
             })),
             Value::Cell(cell) => {
                 let ptr = Rc::as_ptr(cell) as usize;

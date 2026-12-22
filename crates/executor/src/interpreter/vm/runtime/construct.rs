@@ -275,9 +275,10 @@ impl Interpreter {
         };
         let vdecl = &decl.variants()[variant_idx];
         // #100: no slot_regs Vec and no (name, value) buffer on this
-        // path — the only allocations are the declaration-order
-        // values Vec and the Rc<EnumVal> box (2 total; 1 for a
-        // zero-field variant, whose empty Vec allocates nothing).
+        // path — payload variants allocate only the declaration-order
+        // values Vec and the Rc<EnumVal> box (2 total); a zero-field
+        // variant reuses the declaration's weak-cached nullary value
+        // (no per-evaluation Rc allocation while a value is live).
         // Duplicate/missing checks re-scan the compile-time supplied
         // list instead of tracking filled slots in a heap Vec: a
         // supplied name is a duplicate when its declared slots
@@ -319,6 +320,11 @@ impl Interpreter {
                     format!("missing field '{}' for variant {}.{}", f, decl.name(), variant_name),
                 ));
             }
+        }
+        if vdecl.fields().is_empty() {
+            // Zero-field variant: reuse the declaration's weak-cached
+            // nullary value (no fresh Rc<EnumVal> per evaluation).
+            return Ok(decl.nullary_value(variant_idx));
         }
         let mut values: Vec<Value> = Vec::with_capacity(vdecl.fields().len());
         for slot in 0..vdecl.fields().len() {

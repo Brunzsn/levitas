@@ -1,5 +1,6 @@
-use crate::value::Value;
+use crate::value::{error_kind_text, ErrorText, ErrorVal, StrVal, Value};
 use std::fmt;
+use std::rc::Rc;
 
 /// A runtime failure carrying an error kind, a human-readable
 /// message, and the source line that produced it.
@@ -10,7 +11,10 @@ use std::fmt;
 /// 56-byte sret slot) for every hot helper that returns it, while
 /// the kind/msg/line values -- and their Display rendering -- are
 /// unchanged. Construction happens only on the cold error path;
-/// moving/cloning a success result never touches the box.
+/// moving/cloning a success result never touches the box. The inner
+/// `Rc<ErrorVal>` is shared with the caught `Value::Error` when a
+/// handler catches or rethrows the failure, so catch/rethrow and
+/// kind/message attribute reads do not clone kind/message text.
 #[derive(Clone)]
 pub struct RuntimeError {
     inner: Box<RuntimeErrorInner>,
@@ -18,33 +22,52 @@ pub struct RuntimeError {
 
 #[derive(Clone)]
 struct RuntimeErrorInner {
-    msg: String,
+    error: Rc<ErrorVal>,
     line: usize,
-    kind: String,
 }
 
 impl RuntimeError {
-    pub fn new(line: usize, msg: impl Into<String>) -> Self {
+    fn from_text(line: usize, kind: ErrorText, message: ErrorText) -> Self {
         RuntimeError {
-            inner: Box::new(RuntimeErrorInner { msg: msg.into(), line, kind: "value".to_string() }),
+            inner: Box::new(RuntimeErrorInner {
+                error: Rc::new(ErrorVal::from_text(kind, message)),
+                line,
+            }),
         }
     }
 
+    fn with_kind_str(line: usize, kind: &str, msg: impl Into<String>) -> Self {
+        Self::from_text(line, error_kind_text(kind), ErrorText::Owned(msg.into()))
+    }
+
+    pub fn new(line: usize, msg: impl Into<String>) -> Self {
+        Self::from_text(line, error_kind_text("value"), ErrorText::Owned(msg.into()))
+    }
+
     pub fn with_kind(line: usize, kind: impl Into<String>, msg: impl Into<String>) -> Self {
-        RuntimeError {
-            inner: Box::new(RuntimeErrorInner { msg: msg.into(), line, kind: kind.into() }),
-        }
+        let kind = kind.into();
+        Self::with_kind_str(line, &kind, msg)
+    }
+
+    /// Raise a failed string throw, reusing the thrown string's shared
+    /// payload for the message instead of copying it.
+    pub fn from_thrown_string(line: usize, message: &Rc<StrVal>) -> Self {
+        Self::from_text(
+            line,
+            error_kind_text("user"),
+            ErrorText::Shared(message.clone()),
+        )
     }
 
     /// The error kind (e.g. "type", "arity", "value").
     pub fn kind(&self) -> &str {
-        &self.inner.kind
+        self.inner.error.kind.as_str()
     }
 
     /// The human-readable error message, without the line prefix
     /// that Display adds.
     pub fn msg(&self) -> &str {
-        &self.inner.msg
+        self.inner.error.message.as_str()
     }
 
     /// The 1-based source line that raised the error, or 0 when no
@@ -54,21 +77,34 @@ impl RuntimeError {
     }
 
     /// Consume the error, returning (kind, msg, line) and moving
-    /// the owned strings out instead of cloning them.
+    /// the owned strings out instead of cloning them when possible.
     pub fn into_parts(self) -> (String, String, usize) {
         let inner = *self.inner;
-        (inner.kind, inner.msg, inner.line)
+        let line = inner.line;
+        match Rc::try_unwrap(inner.error) {
+            Ok(error) => {
+                let (kind, msg) = error.into_parts();
+                (kind, msg, line)
+            }
+            Err(error) => (
+                error.kind.as_str().to_owned(),
+                error.message.as_str().to_owned(),
+                line,
+            ),
+        }
     }
 
     /// The first-class error value carried by this failure (kind + message).
     pub fn to_value(&self) -> Value {
-        Value::error(self.inner.kind.clone(), self.inner.msg.clone())
+        Value::Error(self.inner.error.clone())
     }
 
     /// Raise a first-class error value at the given line, unchanged (kind + message).
     pub fn from_value(value: &Value, line: usize) -> Option<RuntimeError> {
         match value {
-            Value::Error(payload) => Some(RuntimeError::with_kind(line, payload.kind.clone(), payload.message.clone())),
+            Value::Error(payload) => Some(RuntimeError {
+                inner: Box::new(RuntimeErrorInner { error: payload.clone(), line }),
+            }),
             _ => None,
         }
     }
@@ -78,9 +114,9 @@ impl fmt::Debug for RuntimeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Preserve the pre-boxing derived-Debug rendering exactly.
         f.debug_struct("RuntimeError")
-            .field("msg", &self.inner.msg)
+            .field("msg", &self.msg())
             .field("line", &self.inner.line)
-            .field("kind", &self.inner.kind)
+            .field("kind", &self.kind())
             .finish()
     }
 }
@@ -88,9 +124,9 @@ impl fmt::Debug for RuntimeError {
 impl fmt::Display for RuntimeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.inner.line > 0 {
-            write!(f, "line {}: {}", self.inner.line, self.inner.msg)
+            write!(f, "line {}: {}", self.inner.line, self.msg())
         } else {
-            write!(f, "{}", self.inner.msg)
+            write!(f, "{}", self.msg())
         }
     }
 }
@@ -104,13 +140,13 @@ pub fn err(line: usize, msg: impl Into<String>) -> RuntimeError {
 }
 
 pub fn err_kind(line: usize, kind: &str, msg: impl Into<String>) -> RuntimeError {
-    RuntimeError::with_kind(line, kind, msg)
+    RuntimeError::with_kind_str(line, kind, msg)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::mem::size_of;
+    use crate::value::Value;
 
     #[test]
     fn iresult_stays_compact() {

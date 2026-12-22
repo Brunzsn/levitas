@@ -55,7 +55,7 @@ impl HostError {
 
     pub fn from_error_value(value: &Value) -> Option<HostError> {
         match value {
-            Value::Error(payload) => Some(HostError::new(payload.kind.clone(), payload.message.clone())),
+            Value::Error(payload) => Some(HostError::new(payload.kind.as_str(), payload.message.as_str())),
             _ => None,
         }
     }
