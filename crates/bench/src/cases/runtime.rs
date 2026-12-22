@@ -75,6 +75,7 @@ pub fn cases() -> Vec<ScriptCase> {
         // ---- host interop ------------------------------------------------
         script_case!("lang_host", "native_fn_call"),
         script_case!("lang_host", "imported_native_fn"),
+        script_case!("lang_host", "host_local_fn_call"),
         script_case!("lang_host", "host_method_get"),
         script_case!("lang_host", "host_method_add"),
         script_case!("lang_host", "host_method_inc"),

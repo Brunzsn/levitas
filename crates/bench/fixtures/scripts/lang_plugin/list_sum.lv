@@ -1,0 +1,10 @@
+import lvtestplugin as p
+xs = [1, 2, 3, 4]
+function run() {
+  s = 0
+  for i in range(5000) {
+    s += p.sum_list(xs)
+  }
+  return s
+}
+run()

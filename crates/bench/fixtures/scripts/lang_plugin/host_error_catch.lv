@@ -1,0 +1,13 @@
+import lvtestplugin as p
+function run() {
+  s = 0
+  for i in range(1000) {
+    try {
+      p.fail()
+    } catch e {
+      s += 1
+    }
+  }
+  return s
+}
+run()

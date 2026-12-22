@@ -1,0 +1,10 @@
+import lvtestplugin as p
+c = p.new_counter(0)
+function run() {
+  s = 0
+  for i in range(10000) {
+    s += c.get()
+  }
+  return s
+}
+run()

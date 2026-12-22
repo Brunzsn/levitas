@@ -1,0 +1,10 @@
+from lvtestplugin import add
+f = add
+function run() {
+  s = 0
+  for i in range(5000) {
+    s = f(s, i)
+  }
+  return s
+}
+run()

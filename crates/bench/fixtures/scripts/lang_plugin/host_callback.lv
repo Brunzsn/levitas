@@ -1,0 +1,12 @@
+import lvtestplugin as p
+function inc(x) {
+  return x + 1
+}
+function run() {
+  s = 0
+  for i in range(3000) {
+    s = p.call_with_script(inc, s)
+  }
+  return s
+}
+run()

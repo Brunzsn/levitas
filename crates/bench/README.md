@@ -32,6 +32,12 @@ Suite layout:
   are embedded with `include_str!` by the case list in `src/cases/`; module
   and isolate module-transfer cases use the fixture project under
   `fixtures/project/`, and filesystem cases read fixtures under `fixtures/fs/`.
+- `lang_plugin`: dynamic native plugin interop (SPEC 10.8), mirroring the
+  `lang_host` cases through the built `crates/plugin-fixture` cdylib
+  (`import lvtestplugin`): namespace/import/local export calls, host-value
+  method/property, iterator, callback, error, and list-transfer crossings.
+  The fixture library is built automatically (when missing/stale) for the
+  active bench profile; run with `cargo bench -p levitas-bench -- lang_plugin`.
 - `startup`: interpreter construction, bundled-module descriptor creation,
   and empty-source run paths.
 - `allocations`: counting-allocator report over direct core operations and

@@ -1,0 +1,9 @@
+import lvtestplugin as p
+function run() {
+  s = 0
+  for i in range(5000) {
+    s = p.add(s, i)
+  }
+  return s
+}
+run()

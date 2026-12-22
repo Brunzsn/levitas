@@ -1,0 +1,10 @@
+import lvtestplugin as p
+items = range(5000)
+function run() {
+  s = 0
+  for x in p.make_seq(items) {
+    s += x
+  }
+  return s
+}
+run()
