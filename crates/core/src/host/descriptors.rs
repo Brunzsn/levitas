@@ -1,6 +1,8 @@
 //! Type-erased host descriptors, HostType, HostValue, shared handles, and method metadata.
 
 use super::*;
+use crate::fast_hash::FastHashMap;
+use std::cell::Cell;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MethodKind {
@@ -135,9 +137,9 @@ pub struct HostDescriptor {
     // (build rejects duplicates, so positions are unique). Behind an
     // Arc so cloning a descriptor (shared-handle bridge) shares the
     // index instead of deep-cloning every key.
-    pub(crate) method_index: Arc<HashMap<String, usize>>,
+    pub(crate) method_index: Arc<FastHashMap<String, usize>>,
     // Name -> position in properties; same discipline as method_index.
-    pub(crate) property_index: Arc<HashMap<String, usize>>,
+    pub(crate) property_index: Arc<FastHashMap<String, usize>>,
     pub(crate) eq: Option<ErasedEqFn>,
     pub(crate) hash: Option<ErasedHashFn>,
     pub(crate) step: Option<ErasedStepFn>,
@@ -348,13 +350,11 @@ impl SharedHostHandle {
     }
 }
 
-struct HostFlags {
-    closed: AtomicBool,
-    exhausted: AtomicBool,
-}
-
 enum HostValueKind {
-    Local { state: Box<dyn Any>, flags: Arc<HostFlags> },
+    // Local host values are Rc-owned isolate-local state (HostValue is not
+    // Send/Sync because the descriptor is Rc), so their flags need no atomic
+    // operations or extra Arc allocation.
+    Local { state: Box<dyn Any>, closed: Cell<bool>, exhausted: Cell<bool> },
     Shared(SharedHostHandle),
 }
 
@@ -375,7 +375,14 @@ impl std::fmt::Debug for HostValue {
 
 impl HostValue {
     pub(crate) fn local(descriptor: Rc<HostDescriptor>, state: Box<dyn Any>) -> Self {
-        HostValue { descriptor, kind: HostValueKind::Local { state, flags: Arc::new(HostFlags { closed: AtomicBool::new(false), exhausted: AtomicBool::new(false) }) } }
+        HostValue {
+            descriptor,
+            kind: HostValueKind::Local {
+                state,
+                closed: Cell::new(false),
+                exhausted: Cell::new(false),
+            },
+        }
     }
     pub(crate) fn from_shared(descriptor: Rc<HostDescriptor>, handle: SharedHostHandle) -> Self {
         HostValue { descriptor, kind: HostValueKind::Shared(handle) }
@@ -388,20 +395,30 @@ impl HostValue {
     pub fn shared_handle(&self) -> Option<SharedHostHandle> {
         match &self.kind { HostValueKind::Shared(h) => Some(h.clone()), HostValueKind::Local { .. } => None }
     }
-    fn closed_flag(&self) -> &AtomicBool {
+    pub fn is_closed(&self) -> bool {
         match &self.kind {
-            HostValueKind::Local { flags, .. } => &flags.closed,
-            HostValueKind::Shared(h) => &h.inner.closed,
+            HostValueKind::Local { closed, .. } => closed.get(),
+            HostValueKind::Shared(h) => h.inner.closed.load(Ordering::SeqCst),
         }
     }
-    fn exhausted_flag(&self) -> &AtomicBool {
+    pub fn is_exhausted(&self) -> bool {
         match &self.kind {
-            HostValueKind::Local { flags, .. } => &flags.exhausted,
-            HostValueKind::Shared(h) => &h.inner.exhausted,
+            HostValueKind::Local { exhausted, .. } => exhausted.get(),
+            HostValueKind::Shared(h) => h.inner.exhausted.load(Ordering::SeqCst),
         }
     }
-    pub fn is_closed(&self) -> bool { self.closed_flag().load(Ordering::SeqCst) }
-    pub fn is_exhausted(&self) -> bool { self.exhausted_flag().load(Ordering::SeqCst) }
+    fn mark_closed(&self) {
+        match &self.kind {
+            HostValueKind::Local { closed, .. } => closed.set(true),
+            HostValueKind::Shared(h) => h.inner.closed.store(true, Ordering::SeqCst),
+        }
+    }
+    fn mark_exhausted(&self) {
+        match &self.kind {
+            HostValueKind::Local { exhausted, .. } => exhausted.set(true),
+            HostValueKind::Shared(h) => h.inner.exhausted.store(true, Ordering::SeqCst),
+        }
+    }
     fn state_any(&self) -> &dyn Any {
         match &self.kind {
             HostValueKind::Local { state, .. } => &**state,
@@ -449,7 +466,7 @@ impl HostValue {
                 Some(f) => f(self.state_any()),
                 None => unreachable!("has_close checked above"),
             };
-            self.closed_flag().store(true, Ordering::SeqCst);
+            self.mark_closed();
             return result.map(|_| Value::None);
         }
         if method == "next" && desc.is_iterator() {
@@ -587,9 +604,80 @@ impl HostValue {
             None => return Err(HostError::type_error("host value is not an iterator")),
         };
         let result = step(self.state_any())?;
-        if result.is_none() { self.exhausted_flag().store(true, Ordering::SeqCst); }
+        if result.is_none() { self.mark_exhausted(); }
         Ok(result)
     }
+    /// Single-lookup synchronous/async host-method dispatch used by the
+    /// executor bridge. Combines the async classification check and the
+    /// synchronous method call so a host method performs one descriptor lookup
+    /// instead of two, while preserving the same validation order and error
+    /// kinds/messages as `check_async_method_call_if_async` followed by
+    /// `call_method`.
+    pub fn dispatch_method(
+        &self,
+        ctx: &mut dyn HostContext,
+        method: &str,
+        args: &[Value],
+    ) -> Result<HostMethodDispatch, HostError> {
+        let desc = &self.descriptor;
+        let entry = desc.method_entry(method);
+        if let Some(m) = entry {
+            if m.kind.is_async() {
+                m.arity.check(method, args.len())?;
+                if self.is_closed() {
+                    return Err(self.closed_error());
+                }
+                return Ok(HostMethodDispatch::Async);
+            }
+        }
+        if method == "close" && desc.has_close() {
+            Arity::Exact(0).check("close", args.len())?;
+            if self.is_closed() { return Ok(HostMethodDispatch::Value(Value::None)); }
+            let result = match &desc.close {
+                Some(f) => f(self.state_any()),
+                None => unreachable!("has_close checked above"),
+            };
+            self.mark_closed();
+            return result.map(|_| HostMethodDispatch::Value(Value::None));
+        }
+        if method == "next" && desc.is_iterator() {
+            Arity::Exact(0).check("next", args.len())?;
+            return match self.step()? {
+                Some(v) => Ok(HostMethodDispatch::Value(Value::list(vec![Value::Bool(true), v]))),
+                None => Ok(HostMethodDispatch::Value(Value::list(vec![Value::Bool(false), Value::None]))),
+            };
+        }
+        let Some(m) = entry else {
+            return Err(HostError::type_error(format!("host has no method '{}'", method)));
+        };
+        m.arity.check(method, args.len())?;
+        if self.is_closed() {
+            return Err(self.closed_error());
+        }
+        if m.kind.is_async() {
+            return Err(HostError::host(format!(
+                "async host method '{}' on '{}' cannot be called synchronously: the executor bridge starts it as a lazy task (use start_async_method)",
+                method, desc.name
+            )));
+        }
+        match &m.func {
+            Some(f) => f(ctx, self.state_any(), args).map(HostMethodDispatch::Value),
+            None => Err(HostError::host(format!(
+                "host method '{}' on '{}' has no synchronous producer",
+                method, desc.name
+            ))),
+        }
+    }
+}
+
+/// Outcome of [`HostValue::dispatch_method`].
+#[derive(Debug)]
+pub enum HostMethodDispatch {
+    /// The method is declared async; call-site validation already ran and the
+    /// executor bridge must create the lazy task.
+    Async,
+    /// The synchronous method returned this value.
+    Value(Value),
 }
 
 type DisplayClosure<T> = Arc<dyn Fn(&T) -> String + Send + Sync>;
@@ -923,14 +1011,14 @@ impl<T: 'static> HostType<T> {
                 f(payload).map(|t| Box::new(t) as Box<dyn Any>)
             }) as ErasedRestoreFn
         });
-        let method_index: Arc<HashMap<String, usize>> = Arc::new(
+        let method_index: Arc<FastHashMap<String, usize>> = Arc::new(
             methods
                 .iter()
                 .enumerate()
                 .map(|(i, m)| (m.name.clone(), i))
                 .collect(),
         );
-        let property_index: Arc<HashMap<String, usize>> = Arc::new(
+        let property_index: Arc<FastHashMap<String, usize>> = Arc::new(
             properties
                 .iter()
                 .enumerate()

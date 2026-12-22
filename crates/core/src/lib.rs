@@ -21,7 +21,7 @@ pub use error::{IResult, RuntimeError};
 pub use host::{
     ready_host_op, Arity, AsyncHostMethodFn, AsyncNativeFn, AsyncNativeStart, BoxedHostOp,
     BoxedStdio, Callback, HostAsyncDriver, HostContext, HostDescriptor, HostError, HostMethodFn,
-    HostMethodInfo, HostOp, HostOpContext, HostPropertyFn, HostRestoreFn, HostTransferFn, HostType,
+    HostMethodDispatch, HostMethodInfo, HostOp, HostOpContext, HostPropertyFn, HostRestoreFn, HostTransferFn, HostType,
     HostValue, HostWaker, LazyTimerDriver, MethodKind, NativeAsyncClosure, NativeClosure, NativeExport, NativeFnVal, NativeModule, NativeResult, Poll,
     ProcessStdio, ReadyHostOp, ScriptStdio, SharedHostHandle, TransferPolicy, WakeHandler,
 };
