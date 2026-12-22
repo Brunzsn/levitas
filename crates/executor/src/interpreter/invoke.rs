@@ -30,7 +30,7 @@ impl Interpreter {
 
     pub(crate) fn call_module_export_value(&mut self, receiver: &Value, name: &str, args: EvaluatedArgs, line: usize) -> IResult<Value> {
         let mv = match receiver {
-            Value::Module(mv) => mv.clone(),
+            Value::Module(mv) => mv,
             _ => unreachable!("call_module_export_value on non-module"),
         };
         if let Some(env) = self.loader.modules.get(mv.id) {
@@ -56,7 +56,7 @@ impl Interpreter {
     /// owned task args inside `call_native_function_slice`.
     pub(crate) fn call_module_export_value_slice(&mut self, receiver: &Value, name: &str, args: &[Value], line: usize) -> IResult<Value> {
         let mv = match receiver {
-            Value::Module(mv) => mv.clone(),
+            Value::Module(mv) => mv,
             _ => unreachable!("call_module_export_value_slice on non-module"),
         };
         if let Some(env) = self.loader.modules.get(mv.id) {
@@ -221,7 +221,6 @@ impl Interpreter {
         args: &[Value],
         line: usize,
     ) -> IResult<Value> {
-        let nf = nf.clone();
         if nf.interpreter_id != 0 && nf.interpreter_id != self.id {
             return Err(err_kind(line, "host", format!("cannot call native function {} from a different interpreter", nf.qualified_name())));
         }
