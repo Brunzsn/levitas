@@ -9,7 +9,7 @@ use levitas_core::host::{
 };
 use levitas_core::{Number, Value};
 use std::any::Any;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::rc::Rc;
@@ -26,9 +26,59 @@ pub(crate) struct ValueBox {
     refs: Cell<usize>,
 }
 
+const VALUE_BOX_POOL_CAP: usize = 256;
+const INLINE_ARG_HANDLES: usize = 8;
+
+thread_local! {
+    // Recycle scalar/short-lived boundary boxes instead of hitting the
+    // allocator for every argument and return value. Handles are isolate-
+    // thread values, so one thread-local pool per host thread preserves the
+    // exact ownership model; a release on an unexpected thread simply parks
+    // the empty box in that thread's bounded pool.
+    static VALUE_BOX_POOL: RefCell<Vec<Box<ValueBox>>> = RefCell::new(Vec::new());
+}
+
+fn recycle_value_box(mut boxed: Box<ValueBox>) {
+    boxed.value = Value::None;
+    boxed.refs.set(0);
+    let _ = VALUE_BOX_POOL.try_with(|pool| {
+        if let Ok(mut pool) = pool.try_borrow_mut() {
+            if pool.len() < VALUE_BOX_POOL_CAP {
+                pool.push(boxed);
+            }
+        }
+    });
+}
+
 pub(crate) fn box_value(value: Value) -> LvHandle {
-    let boxed = Box::new(ValueBox { value, refs: Cell::new(1) });
+    let recycled = VALUE_BOX_POOL
+        .try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut pool| pool.pop()))
+        .ok()
+        .flatten();
+    let boxed = match recycled {
+        Some(mut boxed) => {
+            boxed.value = value;
+            boxed.refs.set(1);
+            boxed
+        }
+        None => Box::new(ValueBox { value, refs: Cell::new(1) }),
+    };
     Box::into_raw(boxed) as LvHandle
+}
+
+/// Box argument values into ABI handles using stack storage for the common
+/// small-arity case (the handles are still recycled ValueBox allocations).
+fn boxed_arg_handles<R>(args: &[Value], call: impl FnOnce(*const LvHandle, usize) -> R) -> R {
+    if args.len() <= INLINE_ARG_HANDLES {
+        let mut handles = [null_mut(); INLINE_ARG_HANDLES];
+        for (index, value) in args.iter().enumerate() {
+            handles[index] = box_value(value.clone());
+        }
+        call(handles.as_ptr(), args.len())
+    } else {
+        let handles: Vec<LvHandle> = args.iter().map(|value| box_value(value.clone())).collect();
+        call(handles.as_ptr(), handles.len())
+    }
 }
 
 #[inline]
@@ -113,23 +163,51 @@ fn lossy_from_raw(ptr: *const u8, len: usize) -> String {
     String::from_utf8_lossy(bytes_from_raw(ptr, len)).into_owned()
 }
 
-fn args_values(args: *const LvHandle, argc: usize) -> Option<Vec<Value>> {
+enum ArgValues {
+    Inline { values: [Value; INLINE_ARG_HANDLES], len: usize },
+    Heap(Vec<Value>),
+}
+
+impl ArgValues {
+    fn as_slice(&self) -> &[Value] {
+        match self {
+            ArgValues::Inline { values, len } => &values[..*len],
+            ArgValues::Heap(values) => values,
+        }
+    }
+}
+
+fn args_values(args: *const LvHandle, argc: usize) -> Option<ArgValues> {
     if argc == 0 {
-        return Some(Vec::new());
+        return Some(ArgValues::Inline {
+            values: std::array::from_fn(|_| Value::None),
+            len: 0,
+        });
     }
     if args.is_null() {
         return None;
     }
     // SAFETY: plugin passes argc valid handles transferred/cloned for this call.
     let handles = unsafe { std::slice::from_raw_parts(args, argc) };
-    let mut out = Vec::with_capacity(argc);
-    for handle in handles {
-        if handle.is_null() {
-            return None;
+    if argc <= INLINE_ARG_HANDLES {
+        let mut values: [Value; INLINE_ARG_HANDLES] = std::array::from_fn(|_| Value::None);
+        for (index, handle) in handles.iter().enumerate() {
+            if handle.is_null() {
+                return None;
+            }
+            values[index] = clone_handle_value(*handle);
         }
-        out.push(clone_handle_value(*handle));
+        Some(ArgValues::Inline { values, len: argc })
+    } else {
+        let mut out = Vec::with_capacity(argc);
+        for handle in handles {
+            if handle.is_null() {
+                return None;
+            }
+            out.push(clone_handle_value(*handle));
+        }
+        Some(ArgValues::Heap(out))
     }
-    Some(out)
 }
 
 fn ctx_handle<'a>(ctx: *mut LvContext) -> Option<&'a mut HostCallContext> {
@@ -293,7 +371,7 @@ extern "C" fn value_release(handle: LvHandle) {
         let raw = handle as *mut ValueBox;
         let remaining = (*raw).refs.get();
         if remaining <= 1 {
-            drop(Box::from_raw(raw));
+            recycle_value_box(Box::from_raw(raw));
         } else {
             (*raw).refs.set(remaining - 1);
         }
@@ -508,7 +586,7 @@ extern "C" fn ctx_call(
     };
     let callee_value = clone_handle_value(callee);
     host_value_call(ctx, out, "host call failed", |host| {
-        host.call(&callee_value, &arg_values)
+        host.call(&callee_value, arg_values.as_slice())
     })
 }
 
@@ -679,7 +757,7 @@ extern "C" fn ctx_task_scope(
     };
     let callable_value = clone_handle_value(callable);
     host_value_call(ctx, out, "task scope failed", |host| {
-        host.task_scope(&callable_value, &arg_values, shielded != 0)
+        host.task_scope(&callable_value, arg_values.as_slice(), shielded != 0)
     })
 }
 extern "C" fn ctx_channel_new(
@@ -706,7 +784,7 @@ extern "C" fn ctx_isolate_spawn(
     };
     let callable_value = clone_handle_value(callable);
     host_value_call(ctx, out, "isolate spawn failed", |host| {
-        host.isolate_spawn(&callable_value, &arg_values)
+        host.isolate_spawn(&callable_value, arg_values.as_slice())
     })
 }
 
@@ -831,7 +909,7 @@ extern "C" fn ctx_invoke(
     // invoked even if the plugin drops its handle reentrantly.
     let callback = unsafe { (*(cb as *const CallbackBox)).callback.clone() };
     host_value_call(ctx, out, "callback invocation failed", |host| {
-        host.invoke(&callback, &arg_values)
+        host.invoke(&callback, arg_values.as_slice())
     })
 }
 
@@ -1129,12 +1207,13 @@ pub(crate) fn invoke_native_export(
     host_ctx: &mut dyn HostContext,
     args: &[Value],
 ) -> NativeResult {
-    let arg_handles: Vec<LvHandle> = args.iter().map(|value| box_value(value.clone())).collect();
     let mut out: LvHandle = null_mut();
     let mut cctx = context_for_export(host_ctx, &module);
     let ctx_ptr = &mut cctx as *mut HostCallContext as *mut LvContext;
     // SAFETY: ctx_ptr is live for the call; args ownership transfers to shim.
-    let status = func(ctx_ptr, arg_handles.as_ptr(), arg_handles.len(), &mut out);
+    let status = boxed_arg_handles(args, |arg_handles, argc| {
+        func(ctx_ptr, arg_handles, argc, &mut out)
+    });
     if status == LV_OK {
         if out.is_null() {
             Err(HostError::host(format!(
@@ -1248,7 +1327,6 @@ pub(crate) fn invoke_async_export(
     host_ctx: &mut dyn HostContext,
     args: &[Value],
 ) -> Result<AsyncNativeStart, HostError> {
-    let arg_handles: Vec<LvHandle> = args.iter().map(|value| box_value(value.clone())).collect();
     let mut out = LvAsyncStartOut {
         kind: 0,
         _reserved: 0,
@@ -1258,7 +1336,9 @@ pub(crate) fn invoke_async_export(
     let mut cctx = context_for_export(host_ctx, &module);
     let ctx_ptr = &mut cctx as *mut HostCallContext as *mut LvContext;
     // SAFETY: ctx_ptr is live for the call; args ownership transfers to shim.
-    let status = func(ctx_ptr, arg_handles.as_ptr(), arg_handles.len(), &mut out);
+    let status = boxed_arg_handles(args, |arg_handles, argc| {
+        func(ctx_ptr, arg_handles, argc, &mut out)
+    });
     async_start_from_out(status, &out, &mut cctx, module, qualified_name)
 }
 
@@ -1535,7 +1615,6 @@ fn dispatch_method(
     let runtime = module
         .host_type(type_id)
         .ok_or_else(|| HostError::host(format!("host type id {} is not available", type_id)))?;
-    let arg_handles: Vec<LvHandle> = args.iter().map(|value| box_value(value.clone())).collect();
     let mut out: LvHandle = null_mut();
     let mut cctx = HostCallContext {
         host: Some(host_raw(host)),
@@ -1546,17 +1625,19 @@ fn dispatch_method(
     };
     let ctx_ptr = &mut cctx as *mut HostCallContext as *mut LvContext;
     // SAFETY: dispatch pointer and state pointer belong to the loaded plugin.
-    let status = (runtime.dispatch)(
-        ctx_ptr,
-        LV_HOST_OP_METHOD,
-        type_id,
-        op_id,
-        state.ptr,
-        null_mut(),
-        arg_handles.as_ptr(),
-        arg_handles.len(),
-        &mut out as *mut LvHandle as *mut c_void,
-    );
+    let status = boxed_arg_handles(args, |arg_handles, argc| {
+        (runtime.dispatch)(
+            ctx_ptr,
+            LV_HOST_OP_METHOD,
+            type_id,
+            op_id,
+            state.ptr,
+            null_mut(),
+            arg_handles,
+            argc,
+            &mut out as *mut LvHandle as *mut c_void,
+        )
+    });
     if status == LV_OK {
         if out.is_null() {
             Err(HostError::host(format!("plugin method '{}' returned no value", qualified)))
@@ -1636,7 +1717,6 @@ fn dispatch_async_method(
     let runtime = module
         .host_type(type_id)
         .ok_or_else(|| HostError::host(format!("host type id {} is not available", type_id)))?;
-    let arg_handles: Vec<LvHandle> = args.iter().map(|value| box_value(value.clone())).collect();
     let mut out = LvAsyncStartOut { kind: 0, _reserved: 0, value: null_mut(), op: null_mut() };
     let mut cctx = HostCallContext {
         host: Some(host_raw(host)),
@@ -1646,17 +1726,19 @@ fn dispatch_async_method(
         last_error: None,
     };
     let ctx_ptr = &mut cctx as *mut HostCallContext as *mut LvContext;
-    let status = (runtime.dispatch)(
-        ctx_ptr,
-        LV_HOST_OP_ASYNC_METHOD,
-        type_id,
-        op_id,
-        state.ptr,
-        null_mut(),
-        arg_handles.as_ptr(),
-        arg_handles.len(),
-        &mut out as *mut LvAsyncStartOut as *mut c_void,
-    );
+    let status = boxed_arg_handles(args, |arg_handles, argc| {
+        (runtime.dispatch)(
+            ctx_ptr,
+            LV_HOST_OP_ASYNC_METHOD,
+            type_id,
+            op_id,
+            state.ptr,
+            null_mut(),
+            arg_handles,
+            argc,
+            &mut out as *mut LvAsyncStartOut as *mut c_void,
+        )
+    });
     async_start_from_out(status, &out, &mut cctx, module, qualified)
 }
 

@@ -212,6 +212,7 @@ fn error_from_ctx(ctx: *mut LvContext, status: LvStatus, fallback: &str) -> Erro
 }
 
 /// Owned, reference-counted Levitas value handle.
+#[repr(transparent)]
 pub struct Value {
     ptr: LvHandle,
 }
@@ -219,12 +220,6 @@ pub struct Value {
 impl Value {
     fn own(ptr: LvHandle) -> Self {
         assert!(!ptr.is_null(), "host returned a null value handle");
-        Value { ptr }
-    }
-
-    /// SAFETY: ptr is a non-null owned handle transferred to the caller.
-    unsafe fn from_raw(ptr: LvHandle) -> Self {
-        assert!(!ptr.is_null(), "null plugin argument value handle");
         Value { ptr }
     }
 
@@ -764,6 +759,49 @@ fn write_async_start(
     }
 }
 
+/// Releases the transferred argument handles when a shim scope ends,
+/// including on panic unwinding; avoids materializing a `Vec<Value>` per call.
+struct ReleasedArgs {
+    ptr: *const LvHandle,
+    len: usize,
+}
+
+impl Drop for ReleasedArgs {
+    fn drop(&mut self) {
+        if self.len == 0 || self.ptr.is_null() {
+            return;
+        }
+        let api = host_api_raw();
+        if api.is_null() {
+            return;
+        }
+        // SAFETY: the host supplied `len` argument handles for this call;
+        // ownership was transferred to the callee (this shim).
+        unsafe {
+            let handles = std::slice::from_raw_parts(self.ptr, self.len);
+            for &handle in handles {
+                if !handle.is_null() {
+                    ((*api).value_release)(handle);
+                }
+            }
+        }
+    }
+}
+
+/// Borrow the transferred host handles directly as `&[Value]`. `Value` is
+/// `#[repr(transparent)]` over `LvHandle`, so this is layout-identical; the
+/// slice is never dropped, and `ReleasedArgs` releases the owning handles
+/// exactly once when the call/panic scope ends.
+fn borrowed_arg_values<'a>(args: *const LvHandle, argc: usize) -> &'a [Value] {
+    if argc == 0 {
+        &[]
+    } else {
+        // SAFETY: caller checked args is non-null, every handle is non-null,
+        // and Value has the identical single-pointer layout.
+        unsafe { std::slice::from_raw_parts(args as *const Value, argc) }
+    }
+}
+
 #[doc(hidden)]
 pub fn __shim_async_call<F>(
     ctx: *mut LvContext,
@@ -784,19 +822,16 @@ where
         (*out).value = null_mut();
         (*out).op = null_mut();
     }
-    let mut values = Vec::with_capacity(argc);
     if argc > 0 {
         let handles = unsafe { std::slice::from_raw_parts(args, argc) };
-        for &handle in handles {
-            if handle.is_null() {
-                drop(values);
-                return LV_ERR_INVALID;
-            }
-            values.push(unsafe { Value::from_raw(handle) });
+        if handles.iter().any(|handle| handle.is_null()) {
+            return LV_ERR_INVALID;
         }
     }
+    let _release = ReleasedArgs { ptr: args, len: argc };
+    let values = borrowed_arg_values(args, argc);
     let mut context = Context { raw: ctx };
-    let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| func(&mut context, &values)));
+    let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| func(&mut context, values)));
     match outcome {
         Ok(Ok(start)) => write_async_start(ctx, out, start),
         Ok(Err(error)) => {
@@ -826,19 +861,16 @@ where
         return LV_ERR_INVALID;
     }
     unsafe { *out = null_mut() };
-    let mut values = Vec::with_capacity(argc);
     if argc > 0 {
         let handles = unsafe { std::slice::from_raw_parts(args, argc) };
-        for &handle in handles {
-            if handle.is_null() {
-                drop(values);
-                return LV_ERR_INVALID;
-            }
-            values.push(unsafe { Value::from_raw(handle) });
+        if handles.iter().any(|handle| handle.is_null()) {
+            return LV_ERR_INVALID;
         }
     }
+    let _release = ReleasedArgs { ptr: args, len: argc };
+    let values = borrowed_arg_values(args, argc);
     let mut context = Context { raw: ctx };
-    let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| func(&mut context, &values)));
+    let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| func(&mut context, values)));
     match outcome {
         Ok(Ok(value)) => {
             let raw = value.into_raw();
@@ -916,9 +948,18 @@ impl Context {
         fallback: &str,
         invoker: impl FnOnce(*mut LvContext, LvHandle, *const LvHandle, usize, *mut LvHandle) -> LvStatus,
     ) -> Result<Value> {
-        let handles: Vec<LvHandle> = args.iter().map(|arg| arg.ptr).collect();
+        const INLINE_ARGS: usize = 8;
         let mut out: LvHandle = null_mut();
-        let status = invoker(self.raw, callee, handles.as_ptr(), handles.len(), &mut out);
+        let status = if args.len() <= INLINE_ARGS {
+            let mut handles = [null_mut(); INLINE_ARGS];
+            for (index, arg) in args.iter().enumerate() {
+                handles[index] = arg.ptr;
+            }
+            invoker(self.raw, callee, handles.as_ptr(), args.len(), &mut out)
+        } else {
+            let handles: Vec<LvHandle> = args.iter().map(|arg| arg.ptr).collect();
+            invoker(self.raw, callee, handles.as_ptr(), handles.len(), &mut out)
+        };
         self.value_result(status, out, fallback)
     }
 
