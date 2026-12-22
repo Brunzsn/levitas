@@ -7,13 +7,100 @@ edition.workspace = true
 name = "lv"
 path = "src/main.rs"
 
+[features]
+# Everything is enabled by default; disable default features to build a
+# minimal `lv` with only the runner and disassembler.
+default = ["all"]
+all = ["tooling", "stdlib"]
+# Tooling crates/subcommands (lint, fmt, test, repl). Individual features
+# below allow selecting a subset.
+tooling = ["fmt", "lint", "repl", "test"]
+fmt = ["dep:levitas-fmt"]
+lint = ["dep:levitas-lint"]
+repl = ["dep:levitas-repl"]
+test = ["dep:levitas-test"]
+# Bundled std.* modules (forwarded through the runtime crates).
+# `stdlib` enables every module; individual features enable one module.
+stdlib = [
+    "cell",
+    "channel",
+    "env",
+    "fs",
+    "isolate",
+    "json",
+    "math",
+    "process",
+    "task",
+    "time",
+]
+cell = [
+    "levitas/cell",
+    "levitas-executor/cell",
+    "levitas-repl?/cell",
+    "levitas-test?/cell",
+]
+channel = [
+    "levitas/channel",
+    "levitas-executor/channel",
+    "levitas-repl?/channel",
+    "levitas-test?/channel",
+]
+env = [
+    "levitas/env",
+    "levitas-executor/env",
+    "levitas-repl?/env",
+    "levitas-test?/env",
+]
+fs = [
+    "levitas/fs",
+    "levitas-executor/fs",
+    "levitas-repl?/fs",
+    "levitas-test?/fs",
+]
+isolate = [
+    "levitas/isolate",
+    "levitas-executor/isolate",
+    "levitas-repl?/isolate",
+    "levitas-test?/isolate",
+]
+json = [
+    "levitas/json",
+    "levitas-executor/json",
+    "levitas-repl?/json",
+    "levitas-test?/json",
+]
+math = [
+    "levitas/math",
+    "levitas-executor/math",
+    "levitas-repl?/math",
+    "levitas-test?/math",
+]
+process = [
+    "levitas/process",
+    "levitas-executor/process",
+    "levitas-repl?/process",
+    "levitas-test?/process",
+]
+task = [
+    "levitas/task",
+    "levitas-executor/task",
+    "levitas-repl?/task",
+    "levitas-test?/task",
+]
+time = [
+    "levitas/time",
+    "levitas-executor/time",
+    "levitas-repl?/time",
+    "levitas-test?/time",
+]
+
 [dependencies]
-levitas.workspace = true
+levitas = { workspace = true, default-features = false }
 levitas-core.workspace = true
 levitas-diagnostics.workspace = true
-levitas-executor.workspace = true
-levitas-lint.workspace = true
+levitas-executor = { workspace = true, default-features = false }
+levitas-lint = { workspace = true, optional = true, default-features = false }
 levitas-syntax.workspace = true
-levitas-fmt.workspace = true
-levitas-test.workspace = true
-levitas-repl.workspace = true
+levitas-fmt = { workspace = true, optional = true }
+levitas-test = { workspace = true, optional = true, default-features = false }
+levitas-repl = { workspace = true, optional = true, default-features = false }

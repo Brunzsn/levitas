@@ -6,7 +6,34 @@ edition.workspace = true
 [lib]
 doctest = false
 
+[features]
+default = ["all"]
+all = ["stdlib"]
+# Bundled std.* modules (forwarded to levitas-executor).
+stdlib = [
+    "cell",
+    "channel",
+    "env",
+    "fs",
+    "isolate",
+    "json",
+    "math",
+    "process",
+    "task",
+    "time",
+]
+cell = ["levitas-executor/cell"]
+channel = ["levitas-executor/channel"]
+env = ["levitas-executor/env"]
+fs = ["levitas-executor/fs"]
+isolate = ["levitas-executor/isolate"]
+json = ["levitas-executor/json"]
+math = ["levitas-executor/math"]
+process = ["levitas-executor/process"]
+task = ["levitas-executor/task"]
+time = ["levitas-executor/time"]
+
 [dependencies]
 levitas-core.workspace = true
 levitas-syntax.workspace = true
-levitas-executor.workspace = true
+levitas-executor = { workspace = true, default-features = false }

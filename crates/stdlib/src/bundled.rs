@@ -1,7 +1,26 @@
 //! Registry of bundled native module descriptors.
 
-use super::*;
 use levitas_core::NativeModule;
+#[cfg(feature = "cell")]
+use super::std_cell_module;
+#[cfg(feature = "channel")]
+use super::std_channel_module;
+#[cfg(feature = "env")]
+use super::std_env_module;
+#[cfg(feature = "fs")]
+use super::std_fs_module;
+#[cfg(feature = "isolate")]
+use super::std_isolate_module;
+#[cfg(feature = "json")]
+use super::json_module;
+#[cfg(feature = "math")]
+use super::math_module;
+#[cfg(feature = "process")]
+use super::std_process_module;
+#[cfg(feature = "task")]
+use super::std_task_module;
+#[cfg(feature = "time")]
+use super::std_time_module;
 
 /// Every bundled native module (SPEC 10.5/10.6), as descriptors only:
 /// building this list allocates no namespaces and runs no module code, so
@@ -11,15 +30,25 @@ use levitas_core::NativeModule;
 /// builder's enable-all/subset selection picks them up.
 pub fn bundled_modules() -> Vec<NativeModule> {
     vec![
+        #[cfg(feature = "math")]
         math_module(),
+        #[cfg(feature = "json")]
         json_module(),
+        #[cfg(feature = "cell")]
         std_cell_module(),
+        #[cfg(feature = "task")]
         std_task_module(),
+        #[cfg(feature = "isolate")]
         std_isolate_module(),
+        #[cfg(feature = "time")]
         std_time_module(),
+        #[cfg(feature = "channel")]
         std_channel_module(),
+        #[cfg(feature = "fs")]
         std_fs_module(),
+        #[cfg(feature = "env")]
         std_env_module(),
+        #[cfg(feature = "process")]
         std_process_module(),
     ]
 }

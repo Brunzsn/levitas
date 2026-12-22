@@ -961,10 +961,13 @@ mod tests {
         // JSON rendering reads the template contents; mutating
         // one result does not change what a fresh result
         // serializes to.
-        let mut xs = range_of(&[Value::int(4)]);
-        assert_eq!(crate::stringify_json(&xs).unwrap(), "[0,1,2,3]");
-        call_method_on_value(&mut xs, "append", &[Value::int(9)], 1).unwrap();
-        assert_eq!(crate::stringify_json(&range_of(&[Value::int(4)])).unwrap(), "[0,1,2,3]");
+        #[cfg(feature = "json")]
+        {
+            let mut xs = range_of(&[Value::int(4)]);
+            assert_eq!(crate::stringify_json(&xs).unwrap(), "[0,1,2,3]");
+            call_method_on_value(&mut xs, "append", &[Value::int(9)], 1).unwrap();
+            assert_eq!(crate::stringify_json(&range_of(&[Value::int(4)])).unwrap(), "[0,1,2,3]");
+        }
 
         // Transfer snapshots read the template and materialize a
         // fresh, independent list on the other side.

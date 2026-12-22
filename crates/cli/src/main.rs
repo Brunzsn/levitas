@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
-use levitas_diagnostics::{Severity, SourceMap};
+#[cfg(feature = "lint")]
+use levitas_diagnostics::Severity;
+#[cfg(any(feature = "fmt", feature = "lint"))]
+use levitas_diagnostics::SourceMap;
 use std::path::{Path, PathBuf};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -12,7 +15,15 @@ fn main() {
 fn run() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        return levitas_repl::run(VERSION);
+        #[cfg(feature = "repl")]
+        {
+            return levitas_repl::run(VERSION);
+        }
+        #[cfg(not(feature = "repl"))]
+        {
+            eprintln!("error: REPL support is not enabled in this build");
+            return 2;
+        }
     }
     match args[0].as_str() {
         "--help" | "-h" => {
@@ -52,10 +63,22 @@ fn run() -> i32 {
             }
         }
         "run" => cmd_run(&args[1..]),
+        #[cfg(feature = "repl")]
         "repl" => cmd_repl(&args[1..]),
+        #[cfg(not(feature = "repl"))]
+        "repl" => unavailable_command("repl"),
+        #[cfg(feature = "lint")]
         "lint" => cmd_lint(&args[1..]),
+        #[cfg(not(feature = "lint"))]
+        "lint" => unavailable_command("lint"),
+        #[cfg(feature = "test")]
         "test" => cmd_test(&args[1..]),
+        #[cfg(not(feature = "test"))]
+        "test" => unavailable_command("test"),
+        #[cfg(feature = "fmt")]
         "fmt" => cmd_fmt(&args[1..]),
+        #[cfg(not(feature = "fmt"))]
+        "fmt" => unavailable_command("fmt"),
         "disasm" => cmd_disasm(&args[1..]),
         "--no-plugins" => {
             if args.len() < 2 {
@@ -76,16 +99,27 @@ fn run() -> i32 {
 fn print_help() {
     println!("lv {} - a small interpreted language (value semantics, copy-on-write)\n", VERSION);
     println!("Usage:");
+    #[cfg(feature = "repl")]
     println!("  lv                                   start the interactive REPL");
     println!("  lv [--no-plugins] <file.lv> [args...] run a Levitas program");
     println!("  lv run [--root DIR] [--no-plugins] [--] <file.lv> [args...]");
+    #[cfg(feature = "repl")]
     println!("  lv repl [--root DIR] [--no-plugins]");
+    #[cfg(feature = "lint")]
     println!("  lv lint [--root DIR] [paths...]");
+    #[cfg(feature = "test")]
     println!("  lv test [--root DIR] [--no-plugins] [paths...] [--filter PATTERN]");
+    #[cfg(feature = "fmt")]
     println!("  lv fmt [--root DIR] [--check] [paths...]");
     println!("  lv disasm [--root DIR] [paths...] (diagnostic bytecode dump)");
     println!("  lv --help | -h");
     println!("  lv --version | -V");
+}
+
+#[cfg(not(all(feature = "fmt", feature = "lint", feature = "repl", feature = "test")))]
+fn unavailable_command(name: &str) -> i32 {
+    eprintln!("error: '{}' is not available in this build", name);
+    2
 }
 
 fn usage_error() {
@@ -186,6 +220,7 @@ fn cmd_run(rest: &[String]) -> i32 {
     run_file(Path::new(&file), script_args, root, plugins_enabled)
 }
 
+#[cfg(feature = "repl")]
 fn cmd_repl(rest: &[String]) -> i32 {
     let mut root: Option<PathBuf> = None;
     let mut plugins_enabled = true;
@@ -378,6 +413,7 @@ fn cmd_disasm(rest: &[String]) -> i32 {
     if failed { 1 } else { 0 }
 }
 
+#[cfg(feature = "lint")]
 fn cmd_lint(rest: &[String]) -> i32 {
     let mut root: Option<PathBuf> = None;
     let mut deny_warnings = false;
@@ -433,6 +469,7 @@ fn cmd_lint(rest: &[String]) -> i32 {
     if failed { 1 } else { 0 }
 }
 
+#[cfg(feature = "test")]
 fn cmd_test(rest: &[String]) -> i32 {
     let mut root: Option<PathBuf> = None;
     let mut filter: Option<String> = None;
@@ -493,6 +530,7 @@ fn cmd_test(rest: &[String]) -> i32 {
     if report.total() == 0 || !report.all_passed() { 1 } else { 0 }
 }
 
+#[cfg(feature = "fmt")]
 fn cmd_fmt(rest: &[String]) -> i32 {
     let mut root: Option<PathBuf> = None;
     let mut check_only = false;

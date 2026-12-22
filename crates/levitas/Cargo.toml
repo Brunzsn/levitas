@@ -6,8 +6,36 @@ edition.workspace = true
 [lib]
 doctest = false
 
+[features]
+default = ["all"]
+all = ["stdlib"]
+# Bundled std.* modules (forwarded to levitas-stdlib).
+# `stdlib` enables every module; individual features enable one module.
+stdlib = [
+    "cell",
+    "channel",
+    "env",
+    "fs",
+    "isolate",
+    "json",
+    "math",
+    "process",
+    "task",
+    "time",
+]
+cell = ["levitas-stdlib/cell"]
+channel = ["levitas-stdlib/channel"]
+env = ["levitas-stdlib/env"]
+fs = ["levitas-stdlib/fs"]
+isolate = ["levitas-stdlib/isolate"]
+json = ["levitas-stdlib/json"]
+math = ["levitas-stdlib/math"]
+process = ["levitas-stdlib/process"]
+task = ["levitas-stdlib/task"]
+time = ["levitas-stdlib/time"]
+
 [dependencies]
 levitas-core.workspace = true
 levitas-syntax.workspace = true
-levitas-executor.workspace = true
-levitas-stdlib.workspace = true
+levitas-executor = { workspace = true, default-features = false }
+levitas-stdlib = { workspace = true, default-features = false }

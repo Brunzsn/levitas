@@ -6,15 +6,42 @@ edition.workspace = true
 [lib]
 doctest = false
 
+[features]
+# Bundled std.* modules (SPEC 10.5). Core builtins and methods are always
+# compiled; each feature enables its corresponding std.* module crate.
+default = ["all"]
+all = [
+    "cell",
+    "channel",
+    "env",
+    "fs",
+    "isolate",
+    "json",
+    "math",
+    "process",
+    "task",
+    "time",
+]
+cell = ["dep:levitas-std-cell"]
+channel = ["dep:levitas-std-channel"]
+env = ["dep:levitas-std-env"]
+fs = ["dep:levitas-std-fs"]
+isolate = ["dep:levitas-std-isolate"]
+json = ["dep:levitas-std-json"]
+math = ["dep:levitas-std-math"]
+process = ["dep:levitas-std-process"]
+task = ["dep:levitas-std-task"]
+time = ["dep:levitas-std-time"]
+
 [dependencies]
 levitas-core.workspace = true
-levitas-std-cell.workspace = true
-levitas-std-channel.workspace = true
-levitas-std-env.workspace = true
-levitas-std-fs.workspace = true
-levitas-std-isolate.workspace = true
-levitas-std-json.workspace = true
-levitas-std-math.workspace = true
-levitas-std-process.workspace = true
-levitas-std-task.workspace = true
-levitas-std-time.workspace = true
+levitas-std-cell = { workspace = true, optional = true }
+levitas-std-channel = { workspace = true, optional = true }
+levitas-std-env = { workspace = true, optional = true }
+levitas-std-fs = { workspace = true, optional = true }
+levitas-std-isolate = { workspace = true, optional = true }
+levitas-std-json = { workspace = true, optional = true }
+levitas-std-math = { workspace = true, optional = true }
+levitas-std-process = { workspace = true, optional = true }
+levitas-std-task = { workspace = true, optional = true }
+levitas-std-time = { workspace = true, optional = true }
