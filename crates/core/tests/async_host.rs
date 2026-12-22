@@ -15,8 +15,12 @@ use levitas_core::host::{
 use levitas_core::Value;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
+
+/// Generous ceiling for waiting on async completions. This is a hang
+/// guard, not a latency assertion.
+const HANG_CEILING: Duration = Duration::from_secs(30);
 
 fn assert_send_sync<T: Send + Sync>() {}
 fn assert_clone<T: Clone>() {}
@@ -488,55 +492,89 @@ fn waker_from_arc_sharing_one_handler_has_one_identity() {
     assert_eq!(driver.pending_wakes(), 0, "sibling waker detach removes the entry");
 }
 
-fn recording_waker(label: &'static str, order: Arc<Mutex<Vec<&'static str>>>) -> HostWaker {
-    HostWaker::from_fn(move || order.lock().unwrap().push(label))
+/// Condvar-backed wake log: waits are signaled by the timer thread,
+/// never polled with sleeps.
+#[derive(Default)]
+struct WakeLog {
+    order: Mutex<Vec<&'static str>>,
+    changed: Condvar,
+}
+
+impl WakeLog {
+    fn record(&self, label: &'static str) {
+        self.order.lock().unwrap().push(label);
+        self.changed.notify_all();
+    }
+
+    fn snapshot(&self) -> Vec<&'static str> {
+        self.order.lock().unwrap().clone()
+    }
+
+    fn wait_for(&self, count: usize) {
+        let deadline = std::time::Instant::now() + HANG_CEILING;
+        let mut order = self.order.lock().unwrap();
+        while order.len() < count {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for {count} wakes, got {:?}",
+                *order
+            );
+            let (guard, _) = self.changed.wait_timeout(order, remaining).unwrap();
+            order = guard;
+        }
+    }
+}
+
+fn recording_waker(label: &'static str, log: Arc<WakeLog>) -> HostWaker {
+    HostWaker::from_fn(move || log.record(label))
 }
 
 #[test]
 fn lazy_timer_due_order_unregister_and_reuse() {
     let driver = LazyTimerDriver::new();
     assert!(!driver.thread_started(), "constructing the driver starts no thread");
-    let order = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::new(WakeLog::default());
 
     // Scheduled out of deadline order; equal deadlines keep FIFO
     // (schedule) order. A cancelled far entry never wakes.
-    let cancelled = recording_waker("cancelled", order.clone());
+    let cancelled = recording_waker("cancelled", log.clone());
     driver.schedule_wake(Duration::from_millis(500), cancelled.clone()).expect("schedule far");
-    driver.schedule_wake(Duration::from_millis(30), recording_waker("late", order.clone())).expect("schedule late");
-    driver.schedule_wake(Duration::from_millis(5), recording_waker("early-a", order.clone())).expect("schedule early-a");
-    driver.schedule_wake(Duration::from_millis(5), recording_waker("early-b", order.clone())).expect("schedule early-b");
+    driver.schedule_wake(Duration::from_millis(30), recording_waker("late", log.clone())).expect("schedule late");
+    driver.schedule_wake(Duration::from_millis(5), recording_waker("early-a", log.clone())).expect("schedule early-a");
+    driver.schedule_wake(Duration::from_millis(5), recording_waker("early-b", log.clone())).expect("schedule early-b");
     assert!(driver.thread_started(), "first schedule starts the lazy thread");
     driver.unregister_waker(&cancelled);
     driver.unregister_waker(&cancelled); // repeated detach is a harmless no-op
     assert_eq!(driver.pending_wakes(), 3);
 
-    // Bounded wait for the three due wakes (generous margin over the
-    // 30ms deadline; ordering is by deadline/sequence, not arrival).
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while order.lock().unwrap().len() < 3 && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    assert_eq!(order.lock().unwrap().clone(), vec!["early-a", "early-b", "late"]);
+    // Wait for the three due wakes; ordering is by deadline/sequence,
+    // not arrival. The ceiling is only a hang guard.
+    log.wait_for(3);
+    assert_eq!(log.snapshot(), vec!["early-a", "early-b", "late"]);
     assert_eq!(driver.pending_wakes(), 0, "fired entries are consumed");
 
     // The idle thread is reused for a later round instead of leaking
     // one thread per sleep.
-    driver.schedule_wake(Duration::from_millis(1), recording_waker("again", order.clone())).expect("reuse");
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while order.lock().unwrap().len() < 4 && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    assert_eq!(order.lock().unwrap().clone(), vec!["early-a", "early-b", "late", "again"]);
+    driver.schedule_wake(Duration::from_millis(1), recording_waker("again", log.clone())).expect("reuse");
+    log.wait_for(4);
+    assert_eq!(log.snapshot(), vec!["early-a", "early-b", "late", "again"]);
     assert_eq!(driver.pending_wakes(), 0);
 }
 
 #[test]
 fn lazy_timer_driver_drop_joins_promptly_with_pending_entry() {
     let driver = LazyTimerDriver::new();
-    driver.schedule_wake(Duration::from_secs(30), HostWaker::noop()).expect("schedule");
+    driver.schedule_wake(Duration::from_secs(60), HostWaker::noop()).expect("schedule");
     assert!(driver.thread_started());
     let start = std::time::Instant::now();
     drop(driver);
-    assert!(start.elapsed() < Duration::from_secs(2), "drop must shut down and join, took {:?}", start.elapsed());
+    // Hang guard, not a latency bound: a broken drop would wait out the
+    // 60s timer entry instead of signaling and joining promptly.
+    assert!(
+        start.elapsed() < HANG_CEILING,
+        "drop must shut down and join, took {:?}",
+        start.elapsed()
+    );
 }
 

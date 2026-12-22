@@ -17,8 +17,12 @@ use levitas_executor::Interpreter;
 use levitas_syntax::{lexer, parser};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+/// Generous ceiling for waiting on async completions. This is a hang
+/// guard, not a latency assertion.
+const HANG_CEILING: Duration = Duration::from_secs(30);
 
 // Tests sharing the static counters serialize on this lock.
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -34,6 +38,7 @@ static NEVER_CANCEL: AtomicUsize = AtomicUsize::new(0);
 static NEVER_DROP: AtomicUsize = AtomicUsize::new(0);
 static NEVER_READY: AtomicBool = AtomicBool::new(false);
 static NEVER_WAKER: Mutex<Option<HostWaker>> = Mutex::new(None);
+static NEVER_WAKER_READY: Condvar = Condvar::new();
 static DRIVEN_PROD: AtomicUsize = AtomicUsize::new(0);
 static MAYBE_PROD: AtomicUsize = AtomicUsize::new(0);
 
@@ -144,6 +149,7 @@ impl HostOp for NeverOp {
             return Poll::Ready(Ok(Value::int(self.owned)));
         }
         *NEVER_WAKER.lock().unwrap() = Some(context.waker().clone());
+        NEVER_WAKER_READY.notify_all();
         Poll::Pending
     }
     fn cancel(&mut self) {
@@ -384,14 +390,18 @@ fn waker_from_another_thread_wakes_and_duplicates_are_ignored() {
     let _guard = SERIAL.lock().unwrap();
     reset_statics();
     let wake_thread = std::thread::spawn(|| {
-        for _ in 0..10000 {
-            if NEVER_WAKER.lock().unwrap().is_some() {
-                break;
+        let waker = {
+            let mut slot = NEVER_WAKER.lock().unwrap();
+            let deadline = Instant::now() + HANG_CEILING;
+            while slot.is_none() {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(!remaining.is_zero(), "timed out waiting for never op to store waker");
+                let (guard, _) = NEVER_WAKER_READY.wait_timeout(slot, remaining).unwrap();
+                slot = guard;
             }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        NEVER_READY.store(true, Ordering::SeqCst);
-        let waker = NEVER_WAKER.lock().unwrap().clone().expect("waker stored");
+            NEVER_READY.store(true, Ordering::SeqCst);
+            slot.clone().expect("waker stored")
+        };
         waker.wake();
         waker.wake();
         waker.wake();
@@ -765,16 +775,16 @@ await main()
 #[test]
 fn external_cancel_reaches_task_pending_on_host_op() {
     let mut interp = interp();
-    interp.set_host_async_driver(Some(Arc::new(LazyTimerDriver::new())));
+    let driver = Arc::new(LazyTimerDriver::new());
+    interp.set_host_async_driver(Some(driver.clone()));
     run_ok(
         &mut interp,
         "from std.isolate import spawn\nfrom std.time import sleep\nfrom std.task import cancel, yield_now\n",
     );
-    let start = Instant::now();
     let v = eval_repr(
         &mut interp,
         r#"
-async function nap() { await sleep(5000); return "slept" }
+async function nap() { await sleep(2000); return "slept" }
 async function main() {
     t = spawn(nap)
     await yield_now()
@@ -788,7 +798,7 @@ await main()
 "#,
     );
     assert_eq!(v, "[\"cancelled|task cancelled\"]");
-    assert!(start.elapsed() < Duration::from_secs(4), "external cancel did not reach the pending host op promptly: {:?}", start.elapsed());
+    assert_eq!(driver.pending_wakes(), 0, "cancelled host op must unregister its timer wakeup");
 }
 
 #[test]

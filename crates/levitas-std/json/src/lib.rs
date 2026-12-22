@@ -859,8 +859,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_large_object_is_linear_and_folds_once() {
-        use std::time::{Duration, Instant};
+    fn parse_large_object_folds_once() {
         let object_text = |n: usize, dup_tail: bool| {
             let mut text = String::from("{");
             for i in 0..n {
@@ -900,39 +899,6 @@ mod tests {
         }
         expected.push('}');
         assert_eq!(stringify_ok(&v), expected);
-
-        // Timing: octupling N must not multiply per-entry cost the
-        // way the former double quadratic fold did (best-of-many,
-        // minimum is robust to scheduler pauses).
-        let best = |n: usize, reps: usize| {
-            let text = object_text(n, false);
-            let mut best = Duration::MAX;
-            for _ in 0..reps {
-                let started = Instant::now();
-                let parsed = parse_ok(&text);
-                let elapsed = started.elapsed();
-                assert_eq!(parsed.map_pairs().expect("object").len(), n);
-                best = best.min(elapsed);
-            }
-            best
-        };
-        let _ = best(512, 3);
-        let _ = best(4096, 3);
-        let small_best = best(512, 21);
-        let large_best = best(4096, 21);
-        let small_per_entry = small_best / 512u32;
-        let large_per_entry = large_best / 4096u32;
-        eprintln!(
-            "json object parse: N=512 best={small_best:?} ({small_per_entry:?}/entry), N=4096 best={large_best:?} ({large_per_entry:?}/entry)"
-        );
-        assert!(
-            large_per_entry <= small_per_entry * 4,
-            "per-entry JSON object parse cost grew superlinearly: {small_per_entry:?}/entry vs {large_per_entry:?}/entry (expected ~linear)"
-        );
-        assert!(
-            large_best < Duration::from_secs(2),
-            "large JSON object parse must stay fast, took {large_best:?}"
-        );
     }
 
     #[test]

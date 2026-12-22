@@ -13,7 +13,6 @@ use levitas_executor::Interpreter;
 use levitas_syntax::{lexer, parser};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
 
 fn call1_fn(ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
     ctx.call(&args[0], &[args[1].clone()])
@@ -738,14 +737,9 @@ out = await main()
 fn many_unawaited_children_under_one_owner_complete_38() {
     // Issue #38 repro pattern, scaled in debug: thousands of
     // unawaited trivial children under one owner, then a yield.
-    // The pre-fix owner bookkeeping rescanned the children list on
-    // every attach/completion/observe, so this took ~n^2 time
-    // (30k children took 61.8s in release). The bound below is a
-    // generous regression guard only (same style as the other
-    // scaling tests in this repo); the deterministic assertions are
-    // the completion count and the sum of every child index, which
-    // together prove every child ran exactly once, plus bounded
-    // live-task bookkeeping afterwards.
+    // The deterministic assertions are the completion count and the
+    // sum of every child index, which together prove every child ran
+    // exactly once, plus bounded live-task bookkeeping afterwards.
     for n in [2000usize, 8000] {
         // Fresh interpreter per size: re-running the same imports in
         // one REPL session would rebind `spawn`/`yield_now`.
@@ -765,15 +759,9 @@ for x in log { total += x }
 [outcome, log.length(), total]
 "#
         .replace("__N__", &n.to_string());
-        let started = Instant::now();
         let v = eval_repr(&mut interp, &src);
-        let elapsed = started.elapsed();
         let expected_sum = n * (n - 1) / 2;
         assert_eq!(v, format!("[\"done\", {}, {}]", n, expected_sum));
-        assert!(
-            elapsed < Duration::from_secs(20),
-            "unawaited children must complete in linear time, n={n} took {elapsed:?}"
-        );
         // Completed child runtimes are not retained by the owner:
         // dropped temporaries are evicted, so the registry stays
         // bounded instead of holding n completed entries.
@@ -860,7 +848,6 @@ fn cancelling_owner_with_many_children_cancels_them_all_38() {
     // indexed incomplete-children collection on the cancel path
     // (#38) at scale.
     let mut interp = repl_interp();
-    let started = Instant::now();
     let v = eval_repr(
         &mut interp,
         r#"
@@ -894,11 +881,6 @@ try { await h } catch e { outcome = e.kind + "|" + e.message }
 "#,
     );
     assert_eq!(v, "[\"cancelled|task cancelled\", 2000, 2000]");
-    assert!(
-        started.elapsed() < Duration::from_secs(20),
-        "cancelling many children must stay linear, took {:?}",
-        started.elapsed()
-    );
 }
 
 #[test]

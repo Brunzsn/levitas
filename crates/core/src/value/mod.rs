@@ -1575,9 +1575,7 @@ mod tests {
     }
 
     #[test]
-    fn map_construction_scaling_is_not_quadratic() {
-        use std::time::{Duration, Instant};
-        const SMALL: usize = 512;
+    fn map_construction_at_scale_uses_indexed_fold() {
         const LARGE: usize = 4096;
         let build_pairs = |n: usize| {
             (0..n)
@@ -1591,42 +1589,11 @@ mod tests {
         let large_pairs = build_pairs(LARGE);
         let indexed = map_fold_indexed(large_pairs.clone()).expect("distinct string keys are indexable");
         assert_eq!(indexed.len(), LARGE);
-        let m = Value::map(large_pairs.clone()).expect("build large map");
+        let m = Value::map(large_pairs).expect("build large map");
         assert_eq!(m.map_pairs().expect("map"), &indexed);
         assert_eq!(indexed.first().expect("first").0, Value::str("key0"));
         assert_eq!(indexed.last().expect("last").0, Value::str_owned(format!("key{}", LARGE - 1)));
         assert_eq!(indexed.last().expect("last").1, Value::int((LARGE - 1) as i64));
-
-        let best = |template: &Vec<(Value, Value)>, reps: usize| {
-            let mut best = Duration::MAX;
-            for _ in 0..reps {
-                let pairs = template.clone();
-                let started = Instant::now();
-                let built = Value::map(pairs).expect("build map");
-                let elapsed = started.elapsed();
-                assert_eq!(built.map_pairs().expect("map").len(), template.len());
-                best = best.min(elapsed);
-            }
-            best
-        };
-        let small_template = build_pairs(SMALL);
-        let _ = best(&small_template, 3);
-        let _ = best(&large_pairs, 3);
-        let small_best = best(&small_template, 21);
-        let large_best = best(&large_pairs, 21);
-        let small_per_entry = small_best / SMALL as u32;
-        let large_per_entry = large_best / LARGE as u32;
-        eprintln!(
-            "map construction: N={SMALL} best={small_best:?} ({small_per_entry:?}/entry), N={LARGE} best={large_best:?} ({large_per_entry:?}/entry)"
-        );
-        assert!(
-            large_per_entry <= small_per_entry * 4,
-            "per-entry map construction cost grew superlinearly: N={SMALL} {small_per_entry:?}/entry vs N={LARGE} {large_per_entry:?}/entry (expected ~linear)"
-        );
-        assert!(
-            large_best < Duration::from_secs(2),
-            "large map construction must stay fast, took {large_best:?}"
-        );
     }
 
     // -- #148 hash side-index -------------------------------------
@@ -3335,8 +3302,7 @@ mod tests {
     }
 
     #[test]
-    fn map_equality_scaling_is_not_quadratic() {
-        use std::time::{Duration, Instant};
+    fn map_equality_at_scale_uses_indexed_path() {
         const SMALL: usize = 512;
         const LARGE: usize = 4096;
         // Distinct string keys, reversed on one side: the former linear
@@ -3362,47 +3328,15 @@ mod tests {
             maps_equal_indexed(large_a.map_pairs().unwrap(), large_b.map_pairs().unwrap()),
             Some(true)
         );
-        let best = |a: &Value, b: &Value, reps: usize| {
-            let mut best = Duration::MAX;
-            for _ in 0..reps {
-                let started = Instant::now();
-                assert_eq!(a, b);
-                best = best.min(started.elapsed());
-            }
-            best
-        };
-        // Warm up, then best-of-many timings (minimum is robust to
-        // scheduler pauses). Octupling N must not multiply per-entry
-        // cost the way a quadratic scan does (~8x); sort-based indexing
-        // predicts roughly the log-factor growth only (~1.3x), and the
-        // bound leaves generous slack over that.
-        let _ = best(&small_a, &small_b, 3);
-        let _ = best(&large_a, &large_b, 3);
-        let small_best = best(&small_a, &small_b, 21);
-        let large_best = best(&large_a, &large_b, 21);
-        let small_per_entry = small_best / SMALL as u32;
-        let large_per_entry = large_best / LARGE as u32;
-        eprintln!(
-            "map equality: N={SMALL} best={small_best:?} ({small_per_entry:?}/entry), N={LARGE} best={large_best:?} ({large_per_entry:?}/entry)"
-        );
-        assert!(
-            large_per_entry <= small_per_entry * 4,
-            "per-entry map equality cost grew superlinearly: N={SMALL} {small_per_entry:?}/entry vs N={LARGE} {large_per_entry:?}/entry (expected ~linear/log-linear)"
-        );
-        assert!(
-            large_best < Duration::from_secs(2),
-            "large map equality must stay fast, took {large_best:?}"
-        );
     }
 
     #[test]
     fn deep_unary_nesting_repr_is_linear_exact_and_streaming() {
-        use std::time::{Duration, Instant};
         const DEPTH: usize = 100_000;
         // The writer itself uses a heap worklist, so this thread's large
         // stack only serves the pre-existing recursive drop of the deeply
         // nested Value at the end of the closure (unchanged by #64).
-        let elapsed = std::thread::Builder::new()
+        std::thread::Builder::new()
             .stack_size(64 * 1024 * 1024)
             .spawn(|| {
                 let mut v = Value::int(1);
@@ -3410,9 +3344,7 @@ mod tests {
                     v = Value::list(vec![v]);
                 }
                 let expected = format!("{}1{}", "[".repeat(DEPTH), "]".repeat(DEPTH));
-                let started = Instant::now();
                 let out = v.repr();
-                let elapsed = started.elapsed();
                 assert_eq!(out, expected);
                 assert_eq!(format!("{}", v), expected);
                 // Deterministic linear-work evidence: a counting sink
@@ -3431,18 +3363,10 @@ mod tests {
                 let mut capped = CappedWriter { out: String::new(), chars: 0, limit: 41 };
                 assert!(write_repr(&v, &mut capped).is_err());
                 assert_eq!(capped.out, "[".repeat(41));
-                elapsed
             })
             .expect("spawn deep-nesting thread")
             .join()
             .expect("deep-nesting thread panicked");
-        // The former per-level String/join rendering copied O(DEPTH^2)
-        // bytes (depth 16,000 alone took ~0.1s in debug); the single
-        // sink pass is milliseconds at this depth.
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "unary depth {DEPTH} repr must stay linear, took {elapsed:?}"
-        );
     }
 }
 

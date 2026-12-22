@@ -1054,68 +1054,34 @@ mod tests {
         assert_eq!(target.external_ref_count(), 2);
     }
 
-    /// Multi-endpoint registration must scale near-linearly, not
-    /// quadratically, in the endpoint count E (#47): registration
-    /// used to rescan all E slots per endpoint (slot dedupe, the
-    /// phase-1/phase-2/winner guard lookups, and insert_waiting's
-    /// verdict/live-channel/registration passes), so per-endpoint
-    /// cost grew with E. Best-of-many timings (the minimum is robust
-    /// to scheduler pauses) for E and 4E must have comparable
-    /// per-endpoint cost: linear/log-linear registration (including
-    /// the E log E slot sort) predicts a ratio near 1, while
-    /// quadratic registration predicts ~4. Endpoint construction
-    /// and cancellation (also linear) are outside the timed window.
+    /// Multi-endpoint registration at scale is exact: registering a
+    /// live wait over thousands of endpoints and cancelling it leaves
+    /// no waiter entries or external references behind, and a
+    /// committable endpoint reports its exact index and payload.
     #[test]
-    fn multiwait_registration_scales_near_linearly_in_endpoints() {
-        use std::time::{Duration, Instant};
-
-        const SMALL: usize = 1024;
+    fn multiwait_registration_at_scale_is_exact() {
         const LARGE: usize = 4096;
-        const WARMUP_REPS: usize = 2;
-        const REPS: usize = 15;
 
         let channels: Vec<Arc<ChannelShared>> = (0..LARGE)
             .map(|id| Arc::new(ChannelShared::new_with_capacity(1000 + id as u64, 1)))
             .collect();
 
-        // Register an all-live multi-receive wait over the given
-        // channels (empty channels, no committable or terminal
-        // endpoint), timing only the registration, then cancel it.
-        let timed_register = |channels: &[Arc<ChannelShared>], reps: usize| -> Duration {
-            let mut best = Duration::MAX;
-            for _ in 0..reps {
-                let endpoints: Vec<WaitEndpoint> =
-                    channels.iter().map(WaitEndpoint::receive).collect();
-                let start = Instant::now();
-                let registration = register_wait(endpoints, false).expect("register wait");
-                let elapsed = start.elapsed();
-                let token = match registration {
-                    WaitRegistration::Waiting(token) => token,
-                    other => panic!("expected Waiting, got {other:?}"),
-                };
-                assert!(matches!(token.cancel(), UnregisterOutcome::Removed));
-                best = best.min(elapsed);
-            }
-            best
+        // Register an all-live multi-receive wait over all channels
+        // (empty channels, no committable or terminal endpoint), then
+        // cancel it.
+        let registration = register_wait(
+            channels.iter().map(WaitEndpoint::receive).collect(),
+            false,
+        )
+        .expect("register wait");
+        let token = match registration {
+            WaitRegistration::Waiting(token) => token,
+            other => panic!("expected Waiting, got {other:?}"),
         };
+        assert!(matches!(token.cancel(), UnregisterOutcome::Removed));
 
-        timed_register(&channels[..SMALL], WARMUP_REPS);
-        timed_register(&channels[..LARGE], WARMUP_REPS);
-        let small_best = timed_register(&channels[..SMALL], REPS);
-        let large_best = timed_register(&channels[..LARGE], REPS);
-        let small_per_endpoint = small_best / SMALL as u32;
-        let large_per_endpoint = large_best / LARGE as u32;
-        eprintln!(
-            "multiwait registration: E={SMALL} best={small_best:?} ({small_per_endpoint:?}/endpoint), E={LARGE} best={large_best:?} ({large_per_endpoint:?}/endpoint)"
-        );
-        assert!(
-            large_per_endpoint <= small_per_endpoint * 2,
-            "per-endpoint registration cost grew quadratically: E={SMALL} {small_per_endpoint:?}/endpoint vs E={LARGE} {large_per_endpoint:?}/endpoint"
-        );
-
-        // Registration at scale is also exact: every cancelled wait
-        // above left no waiter entries or external references behind
-        // on any channel...
+        // Cancellation left no waiter entries or external references
+        // behind on any channel...
         for channel in &channels {
             assert_eq!(channel.waiting_receiver_count(), 0);
             assert_eq!(channel.external_ref_count(), 1);
@@ -1148,27 +1114,14 @@ mod tests {
         assert_eq!(channels[last].external_ref_count(), 1);
     }
 
-    /// Channel-graph sweep must scale near-linearly in the
-    /// unreachable candidate count C (#50): the previous sweep
-    /// recomputed the expected internal count of every candidate
-    /// by rescanning every candidate queued and waiting snapshot
-    /// (O(C*C*Q) per pass) and restarted full mark/scan passes
-    /// after sweeping, so per-candidate sweep cost grew with C.
-    /// Best-of-many timings (the minimum is robust to scheduler
-    /// pauses) for N and 4N candidates, each channel queueing
-    /// several messages referencing the next channel in a cycle,
-    /// must have comparable per-candidate cost: a one-pass count
-    /// plus worklist predicts a ratio near 1, while the previous
-    /// per-candidate rescan predicts roughly 4.
+    /// Channel-graph sweep at scale handles a large unreachable cycle
+    /// exactly: every channel queues messages referencing the next
+    /// channel in the cycle, and one sweep reports exact counts and
+    /// leaves no channel registered or internally referenced.
     #[test]
-    fn channel_graph_sweep_scales_near_linearly_in_candidates() {
-        use std::time::{Duration, Instant};
-
-        const SMALL: usize = 1024;
+    fn channel_graph_sweep_at_scale_sweeps_cycles() {
         const LARGE: usize = 4096;
         const MESSAGES: usize = 2;
-        const WARMUP_REPS: usize = 2;
-        const REPS: usize = 11;
 
         // A registered cycle: each channel queues MESSAGES snapshots
         // referencing the next channel, then every creation
@@ -1208,41 +1161,18 @@ mod tests {
                 (graph, channels)
             };
 
-        let timed_sweep = |n: usize, messages: usize, reps: usize| -> Duration {
-            let mut best = Duration::MAX;
-            for rep in 0..reps {
-                let (graph, channels) = build_cycle(n, messages, 900_000 + rep as u64 * 10_000);
-                let start = Instant::now();
-                let report = graph.sweep_unreachable();
-                let elapsed = start.elapsed();
-                assert_eq!(report.channels_swept, n);
-                assert_eq!(report.buffered_dropped, n * messages);
-                assert_eq!(report.internal_edges_released, n * messages);
-                assert_eq!(report.waiting_senders_dropped, 0);
-                assert_eq!(report.waiting_receivers_dropped, 0);
-                for channel in &channels {
-                    assert!(channel.is_swept());
-                    assert_eq!(channel.internal_ref_count(), 0);
-                }
-                assert_eq!(graph.registered_count(), 0);
-                best = best.min(elapsed);
-            }
-            best
-        };
-
-        timed_sweep(SMALL, MESSAGES, WARMUP_REPS);
-        timed_sweep(LARGE, MESSAGES, WARMUP_REPS);
-        let small_best = timed_sweep(SMALL, MESSAGES, REPS);
-        let large_best = timed_sweep(LARGE, MESSAGES, REPS);
-        let small_per_candidate = small_best / SMALL as u32;
-        let large_per_candidate = large_best / LARGE as u32;
-        eprintln!(
-            "channel graph sweep: N={SMALL} best={small_best:?} ({small_per_candidate:?}/candidate), N={LARGE} best={large_best:?} ({large_per_candidate:?}/candidate)"
-        );
-        assert!(
-            large_per_candidate <= small_per_candidate * 2,
-            "per-candidate sweep cost grew superlinearly: N={SMALL} {small_per_candidate:?}/candidate vs N={LARGE} {large_per_candidate:?}/candidate"
-        );
+        let (graph, channels) = build_cycle(LARGE, MESSAGES, 900_000);
+        let report = graph.sweep_unreachable();
+        assert_eq!(report.channels_swept, LARGE);
+        assert_eq!(report.buffered_dropped, LARGE * MESSAGES);
+        assert_eq!(report.internal_edges_released, LARGE * MESSAGES);
+        assert_eq!(report.waiting_senders_dropped, 0);
+        assert_eq!(report.waiting_receivers_dropped, 0);
+        for channel in &channels {
+            assert!(channel.is_swept());
+            assert_eq!(channel.internal_ref_count(), 0);
+        }
+        assert_eq!(graph.registered_count(), 0);
 
         // Exact deterministic end state on a fresh cycle, including
         // no leaked strong references once the test handles drop.

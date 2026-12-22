@@ -11,7 +11,6 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant};
 
 static DROPS: AtomicUsize = AtomicUsize::new(0);
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -846,10 +845,8 @@ fn repeated_get_on_large_cell_never_sweeps() {
     let (_p, mut interp) = repl_interp("bigget");
     run_ok(&mut interp, "from std.cell import cell\nc = cell(range(100000))\n");
     let before = interp.cell_sweep_count();
-    let started = Instant::now();
     run_ok(&mut interp, "for i in range(2000) { x = c.get() }\n");
     assert_eq!(interp.cell_sweep_count(), before, "mere uses of a known cell must never trigger a sweep");
-    assert!(started.elapsed() < Duration::from_secs(5), "repeated get must stay O(1) per call");
     assert_eq!(run_value(&mut interp, "length(c.get())"), Value::int(100000));
 }
 

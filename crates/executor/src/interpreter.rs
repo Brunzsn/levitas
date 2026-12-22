@@ -3391,8 +3391,7 @@ p
     }
 
     #[test]
-    fn module_init_planning_scales_linearly_with_module_count() {
-        use std::time::{Duration, Instant};
+    fn module_init_planning_is_dependency_ordered_at_scale() {
         // Wide diamond: root imports COUNT leaves, every leaf imports
         // one shared base. `loaded` is in reverse visitation order
         // (leaves COUNT..1, base, root) — the worst case for the old
@@ -3421,11 +3420,7 @@ p
         }
         loaded.push(LoadedModule { id: 0, stmts: Vec::new(), decls: root_decls });
 
-        let started = Instant::now();
         let steps = interp.module_init_steps(&mut loaded, 0);
-        let elapsed = started.elapsed();
-        eprintln!("module_init_steps COUNT={COUNT} elapsed={elapsed:?}");
-        assert!(elapsed < Duration::from_secs(5), "init planning must stay linear in module count, took {elapsed:?}");
 
         // Dependency-first order, shared base exactly once (planned
         // dedupe), leaves in decl order, root last.

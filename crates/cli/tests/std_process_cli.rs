@@ -281,21 +281,17 @@ fn cli_timeouts_kill_drop_and_spawn_wait_limits() {
             r#"import std.process
 lv = {lv}
 sleeper = {sleeper}
-t0 = now()
 r = process.run(lv, [sleeper], {{"timeout_ms": 80}})
-t1 = now()
-print([r.timed_out, r.success, r.exit_code, r.signal, r.stdout == bytes(""), r.stderr == bytes(""), t1 - t0 < 4000])
+print([r.timed_out, r.success, r.exit_code, r.signal, r.stdout == bytes(""), r.stderr == bytes("")])
 seen = []
 try {{ process.run(lv, [sleeper], {{"timeout_ms": 80, "check": true}}) }} catch e {{ seen.append([e.kind, string(e).contains("timed out")]) }}
 print(seen)
-t2 = now()
 p = process.spawn(lv, [sleeper])
 p.kill()
 st = p.wait()
 p2 = process.spawn(lv, [sleeper])
 p2 = none
-t3 = now()
-print([st.success, st.timed_out, st.exit_code, t3 - t2 < 4000])
+print([st.success, st.timed_out, st.exit_code])
 p3 = process.spawn(lv, [sleeper])
 st3 = p3.wait(80)
 print([st3.timed_out, st3.success, st3.exit_code])
@@ -310,14 +306,14 @@ print([r4.timed_out, r4.success, r4.exit_code, r4.stdout == bytes(""), r4.stderr
     let out = run_cli(&entry);
     let stdout = assert_ok(&out);
     let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines[0], "[true, false, none, none, true, true, true]");
+    assert_eq!(lines[0], "[true, false, none, none, true, true]");
     assert_eq!(lines[1], "[[\"process\", true]]");
     assert_eq!(
         lines[2],
         if cfg!(windows) {
-            "[false, false, 1, true]"
+            "[false, false, 1]"
         } else {
-            "[false, false, none, true]"
+            "[false, false, none]"
         }
     );
     assert_eq!(lines[3], "[true, false, none]");

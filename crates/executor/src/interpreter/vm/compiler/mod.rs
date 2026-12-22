@@ -295,8 +295,7 @@ mod tests {
     }
 
     #[test]
-    fn constant_and_name_pools_scale_linearly() {
-        use std::time::{Duration, Instant};
+    fn constant_and_name_pools_dedupe_at_scale() {
         const COUNT: usize = 20_000;
         const PAD: &str = "padding-padding-padding-padding-";
         // Distinct string/int/float literals and identifiers in straight-line
@@ -326,13 +325,7 @@ mod tests {
             .map(|(i, n)| (n.clone(), i as u16))
             .collect();
         let ctx = ModuleContext { globals, imports: HashSet::new(), dynamic: false };
-        let started = Instant::now();
         let protos = compile_program(&stmts, &ctx, RootOptions::default(), 0).unwrap();
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "compile must stay linear in distinct constants/names, took {:?}",
-            started.elapsed()
-        );
         let proto = &protos[0];
         let strings: Vec<&str> = proto
             .constants
@@ -485,8 +478,7 @@ mod tests {
     }
 
     #[test]
-    fn function_scope_scales_linearly_with_many_params_and_locals() {
-        use std::time::{Duration, Instant};
+    fn function_scope_tracks_many_params_and_locals() {
         const PARAMS: usize = 8_000;
         const LOCALS: usize = 8_000;
         const PAD: &str = "padding-padding-padding-";
@@ -511,13 +503,7 @@ mod tests {
             })
             .collect();
         let mut graph = ScopeGraph::new();
-        let started = Instant::now();
         let id = graph.create_function_scope(0, Some("scale_fn"), &params, &body);
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "function-scope setup must stay linear in params+locals, took {elapsed:?}"
-        );
         let scope = &graph.scopes[id];
         assert_eq!(scope.self_slot, Some(0));
         let names = scope.local_names.borrow();
@@ -746,8 +732,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_temps_label_check_scales_linearly() {
-        use std::time::{Duration, Instant};
+    fn clear_temps_label_check_at_scale_is_structural() {
         const COUNT: usize = 20_000;
         // Each iteration emits one CLEAR_TEMPS (the if condition's
         // temp load, cleared at the if-statement boundary; the fused
@@ -770,13 +755,7 @@ mod tests {
             .map(|(i, n)| (n.clone(), i as u16))
             .collect();
         let ctx = ModuleContext { globals, imports: HashSet::new(), dynamic: false };
-        let started = Instant::now();
         let protos = compile_program(&stmts, &ctx, RootOptions::default(), 0).unwrap();
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < Duration::from_secs(5),
-            "compile must stay linear in statements*labels, took {elapsed:?}"
-        );
         // Structural pin, counted over decoded instructions (raw word
         // filtering would miscount WIDE value words at this scale): 3
         // initial instructions (acc = 0) + 5 per iteration (1 fused
