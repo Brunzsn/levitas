@@ -248,6 +248,159 @@ fn computed_index_operands_work_and_preserve_diagnostics() {
 }
 
 #[test]
+fn computed_index_place_errors_keep_kind_message_and_line() {
+    // Arithmetic/type errors in a computed place index report the binary
+    // expression line, not the assignment line.
+    assert_eq!(
+        err_of(
+            "function f() {\n  xs = range(2)\n  i = 1\n  xs[i % 0] = 9\n}\nf()"
+        ),
+        "err:zero_division:division by zero (in '%'):4"
+    );
+    assert_eq!(
+        err_of(
+            "function f() {\n  xs = range(2)\n  i = 1\n  xs[i + 9223372036854775807] = 9\n}\nf()"
+        ),
+        "err:value:integer overflow:4"
+    );
+    assert_eq!(
+        err_of(
+            "function f() {\n  xs = range(2)\n  s = \"x\"\n  xs[s % 2] = 9\n}\nf()"
+        ),
+        "err:type:left operand must be a number, got string:4"
+    );
+    // A float index result is computed successfully; assigning it fails as
+    // a non-integer key at the assignment instruction line.
+    assert_eq!(
+        err_of(
+            "function f() {\n  xs = range(2)\n  i = 1\n  xs[i + 0.5] = 9\n}\nf()"
+        ),
+        "err:value:index must be an integer:4"
+    );
+    // Multiline expression: overflow reports the inner binary line (3).
+    assert_eq!(
+        err_of(
+            "function f(xs, i) {\n  xs[\n    i + 1\n  ] = 9\n}\nf(range(2), 9223372036854775807)"
+        ),
+        "err:value:integer overflow:3"
+    );
+}
+
+#[test]
+fn computed_index_errors_for_global_capture_and_import_sources() {
+    // Global lhs: an unset global reports its source line; arithmetic error
+    // on a set global reports the binary line.
+    assert_eq!(
+        err_of(
+            "if false { bad_g = 0 }\nfunction f() {\n  xs = range(2)\n  xs[bad_g % 2] = 9\n}\nf()"
+        ),
+        "err:undefined:undefined variable 'bad_g':4"
+    );
+    assert_eq!(
+        err_of(
+            "g = 1\nfunction f() {\n  xs = range(2)\n  xs[g % 0] = 9\n}\nf()"
+        ),
+        "err:zero_division:division by zero (in '%'):4"
+    );
+    // Capture lhs: unset capture reports its source line; arithmetic error
+    // on a set capture reports the binary line.
+    assert_eq!(
+        err_of(
+            "function make() {\n  f = function() {\n    xs = range(2)\n    xs[idx % 2] = 9\n  }\n  idx = 1\n  return f\n}\nmake()()"
+        ),
+        "err:undefined:local variable 'idx' is used before assignment:4"
+    );
+    assert_eq!(
+        err_of(
+            "function make() {\n  idx = 1\n  f = function() {\n    xs = range(2)\n    xs[idx % 0] = 9\n  }\n  return f\n}\nmake()()"
+        ),
+        "err:zero_division:division by zero (in '%'):5"
+    );
+    // Import lhs: arithmetic and type errors resolve the imported source and
+    // report the binary expression line.
+    let project = TempProject::new("computed-index-import-zero");
+    project.write("defs.lv", "idx = 1\n");
+    project.write(
+        "main.lv",
+        "from defs import idx\nfunction f() {\n  xs = range(2)\n  xs[idx % 0] = 9\n}\nf()\n",
+    );
+    let mut interp = fresh_interp();
+    let e = interp
+        .run_entry_file(&project.entry())
+        .expect_err("imported computed-index zero division");
+    assert_eq!(
+        format!("err:{}:{}:{}", e.kind(), e.msg(), e.line()),
+        "err:zero_division:division by zero (in '%'):4"
+    );
+    let project = TempProject::new("computed-index-import-type");
+    project.write("defs.lv", "name = \"x\"\n");
+    project.write(
+        "main.lv",
+        "from defs import name\nfunction f() {\n  xs = range(2)\n  xs[name % 2] = 9\n}\nf()\n",
+    );
+    let mut interp = fresh_interp();
+    let e = interp
+        .run_entry_file(&project.entry())
+        .expect_err("imported computed-index type error");
+    assert_eq!(
+        format!("err:{}:{}:{}", e.kind(), e.msg(), e.line()),
+        "err:type:left operand must be a number, got string:4"
+    );
+}
+
+#[test]
+fn computed_index_fast_fallback_errors_do_not_mutate() {
+    // Unique local list (`range`), one IndexComputed segment and a direct
+    // constant RHS makes OP_ASSIGN_PLACE eligible for the fast arm. Each
+    // error forces try_fast_step to return false (arithmetic helper returns
+    // None, non-integer result, or path validation fails) before mutation;
+    // the generic path reports the error and leaves the list intact.
+    assert_eq!(
+        repr_of(
+            "function f() {\n  xs = range(3)\n  i = 1\n  try { xs[i % 0] = 9 } catch e { }\n  return xs\n}\nf()"
+        ),
+        "[0, 1, 2]"
+    );
+    assert_eq!(
+        repr_of(
+            "function f() {\n  xs = range(3)\n  i = 1\n  try { xs[i + 9223372036854775807] = 9 } catch e { }\n  return xs\n}\nf()"
+        ),
+        "[0, 1, 2]"
+    );
+    assert_eq!(
+        repr_of(
+            "function f() {\n  xs = range(3)\n  s = \"x\"\n  try { xs[s % 2] = 9 } catch e { }\n  return xs\n}\nf()"
+        ),
+        "[0, 1, 2]"
+    );
+    assert_eq!(
+        repr_of(
+            "function f() {\n  xs = range(3)\n  i = 1\n  try { xs[i + 0.5] = 9 } catch e { }\n  return xs\n}\nf()"
+        ),
+        "[0, 1, 2]"
+    );
+    assert_eq!(
+        repr_of(
+            "function f() {\n  xs = range(3)\n  i = 1\n  try { xs[i + 10] = 9 } catch e { }\n  return xs\n}\nf()"
+        ),
+        "[0, 1, 2]"
+    );
+    assert_eq!(
+        repr_of(
+            "function f() {\n  xs = range(3)\n  i = 1\n  try { xs[i % 0] += 9 } catch e { }\n  return xs\n}\nf()"
+        ),
+        "[0, 1, 2]"
+    );
+    // Same shape succeeds through the fast arm when the key is valid.
+    assert_eq!(
+        repr_of(
+            "function f() {\n  xs = range(3)\n  i = 1\n  xs[i % 2] = 9\n  return xs\n}\nf()"
+        ),
+        "[0, 9, 2]"
+    );
+}
+
+#[test]
 fn deferred_operand_errors_keep_kind_message_line_and_order() {
     // RHS is resolved before the index operands: the later-line RHS
     // uninitialized local wins even though the index name appears first
