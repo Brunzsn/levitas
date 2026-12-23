@@ -142,10 +142,22 @@ impl Interpreter {
             return Err(levitas_stdlib::builtin_keyword_error(id.name(), line));
         }
         let borrowed_result = {
-            // Split borrows: frame registers/captures stay immutably
-            // borrowed while stdio/script_args are read from other fields.
+            // Split borrows: frame registers/captures and module globals stay
+            // immutably borrowed while stdio/script_args are read from other fields.
             let frame = &self.vm_frames[fi];
-            match fast_arg_refs(&frame.registers, &frame.captures, proto, &meta.args) {
+            let global_slots: &[Option<Value>] = self
+                .loader
+                .modules
+                .get(frame.module_id)
+                .map(|env| env.global_slots.as_slice())
+                .unwrap_or(&[]);
+            match fast_arg_refs(
+                &frame.registers,
+                &frame.captures,
+                global_slots,
+                proto,
+                &meta.args,
+            ) {
                 Some(borrowed) => Some(call_builtin_id_borrowed_on_stdio(
                     &mut self.stdio,
                     id,
@@ -357,7 +369,80 @@ impl Interpreter {
                         proto.capture_names.get(*idx as usize).map(|s| s.as_str()).unwrap_or("<capture>"),
                     )
                 }),
+            ArgSource::Global { slot, line: arg_line } => {
+                let module_id = self.vm_frames[fi].module_id;
+                match self.loader.modules[module_id]
+                    .global_slots
+                    .get(*slot as usize)
+                    .and_then(|v| v.clone())
+                {
+                    Some(v) => Ok(v),
+                    None => {
+                        let name = self.loader.modules[module_id]
+                            .global_names
+                            .get(*slot as usize)
+                            .cloned()
+                            .unwrap_or_else(|| "<global>".to_string());
+                        Err(err_kind(
+                            *arg_line as usize,
+                            "undefined",
+                            format!("undefined variable '{}'", name),
+                        ))
+                    }
+                }
+            }
+            ArgSource::ImportSlot { slot, name, line: arg_line } => {
+                let name = &proto.names[*name as usize];
+                let module_id = self.vm_frames[fi].module_id;
+                self.vm_import_value(module_id, *slot, name, *arg_line as usize)
+            }
         }
+    }
+
+    /// Resolve a place RHS operand into an owned value. A fallback
+    /// temporary register (`ArgSource::Reg`) is the only owner of its
+    /// value, so it is taken instead of cloned; direct constants and
+    /// binding sources clone once with their exact diagnostic line.
+    pub(in crate::interpreter) fn vm_take_place_operand(
+        &mut self,
+        fi: usize,
+        proto: &Proto,
+        src: &ArgSource,
+        line: usize,
+    ) -> IResult<Value> {
+        match src {
+            ArgSource::Reg(reg) if (*reg as usize) >= proto.local_count as usize => {
+                let reg = *reg;
+                self.vm_frames[fi]
+                    .registers
+                    .get_mut(reg as usize)
+                    .and_then(|v| v.take())
+                    .ok_or_else(|| unset_reg_error(proto, reg as u32, line))
+            }
+            _ => self.vm_arg_value(fi, proto, src, line),
+        }
+    }
+
+    /// Consume a fallback place-index temporary register directly,
+    /// preserving `reg_get`'s exact unset-register error when the temp
+    /// was never written. A hand-built index register naming a local
+    /// slot keeps the old cloned `reg_get` behavior.
+    pub(in crate::interpreter) fn vm_take_place_seg_temp(
+        &mut self,
+        fi: usize,
+        proto: &Proto,
+        reg: u16,
+    ) -> IResult<Value> {
+        if (reg as usize) < proto.local_count as usize {
+            return self.reg_get(fi, reg as u32);
+        }
+        self.vm_frames[fi]
+            .registers
+            .get_mut(reg as usize)
+            .and_then(|v| v.take())
+            .ok_or_else(|| {
+                err_kind(0, "value", "internal error: read of unset VM register")
+            })
     }
 
     /// Evaluate positional argument sources in source order into
@@ -468,6 +553,31 @@ impl Interpreter {
                             proto.capture_names.get(*idx as usize).map(|s| s.as_str()).unwrap_or("<capture>"),
                         ));
                     }
+                }
+                ArgSource::Global { slot, line } => {
+                    let module_id = self.vm_frames[fi].module_id;
+                    if self.loader.modules[module_id]
+                        .global_slots
+                        .get(*slot as usize)
+                        .and_then(|v| v.as_ref())
+                        .is_none()
+                    {
+                        let name = self.loader.modules[module_id]
+                            .global_names
+                            .get(*slot as usize)
+                            .cloned()
+                            .unwrap_or_else(|| "<global>".to_string());
+                        return Err(err_kind(
+                            *line as usize,
+                            "undefined",
+                            format!("undefined variable '{}'", name),
+                        ));
+                    }
+                }
+                ArgSource::ImportSlot { slot, name, line } => {
+                    let module_id = self.vm_frames[fi].module_id;
+                    let name = &proto.names[*name as usize];
+                    self.vm_import_value(module_id, *slot, name, *line as usize)?;
                 }
                 ArgSource::Reg(_) | ArgSource::Const(_) => {}
             }

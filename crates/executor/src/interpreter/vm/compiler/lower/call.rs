@@ -177,9 +177,13 @@ impl<'a> FunctionBuilder<'a> {
                 match seg {
                     RawSeg::Key(k) => segments.push(SegmentDesc::Key(k.to_string())),
                     RawSeg::Index(e) => {
-                        let r = self.alloc_temp();
-                        self.compile_expr(shared, e, r)?;
-                        segments.push(SegmentDesc::Index(r));
+                        if let Some(src) = self.simple_assign_source(shared, e) {
+                            segments.push(SegmentDesc::IndexArg(src));
+                        } else {
+                            let r = self.alloc_temp();
+                            self.compile_expr(shared, e, r)?;
+                            segments.push(SegmentDesc::Index(r));
+                        }
                     }
                 }
             }

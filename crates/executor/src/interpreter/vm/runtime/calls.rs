@@ -584,10 +584,12 @@ impl Interpreter {
                 let root = &place.root;
                 let info = self.vm_root_info(fi, proto, root);
                 let root_name = info.name;
+                // Segment sources resolve before any root error so deferred
+                // simple index reads keep the old temp-instruction order.
+                let segments = self.vm_place_seg_views(fi, proto, place, line)?;
                 if info.kind == RootKind::BuiltinOnly {
                     return Err(err_kind(line, "undefined", format!("undefined variable '{}'", root_name)));
                 }
-                let segments = self.vm_place_seg_views(fi, proto, place, line)?;
                 let base = self.vm_read_place(&info, &segments, line)?;
                 if !args.keywords.is_empty() {
                     return Err(err_kind(line, "arity", "sort() does not accept keyword arguments"));
