@@ -353,17 +353,79 @@ pub struct AssignMeta {
     pub op: Option<BinaryOp>,
 }
 
+/// One collection/construction operand source lowered directly in
+/// metadata instead of through a temporary LOAD_* instruction. Simple
+/// bindings carry their source expression line so runtime read errors
+/// keep the exact kind/message/line; complex expressions fall back to
+/// a compiler temporary register (`Reg`).
+#[derive(Debug, Clone, Copy)]
+pub enum OperandSource {
+    Reg(u16),
+    Const(u32),
+    Local { slot: u16, line: u32 },
+    Capture { idx: u16, line: u32 },
+    Global { slot: u16, line: u32 },
+    ImportSlot { slot: Option<u16>, name: u32, line: u32 },
+}
+
+#[derive(Debug, Clone)]
+pub struct ListSrcMeta {
+    pub items: Vec<OperandSource>,
+}
+
+/// One source-lowered map literal entry. `validate_key` keeps the
+/// dynamic-key validation step in source order: the runtime validates
+/// each marked key before resolving its value (compile-time-valid
+/// constant keys skip this exactly as they skip OP_VALIDATE_MAP_KEY).
+#[derive(Debug, Clone, Copy)]
+pub struct MapSrcEntry {
+    pub key: OperandSource,
+    pub key_line: u32,
+    pub validate_key: bool,
+    pub value: OperandSource,
+}
+
+#[derive(Debug, Clone)]
+pub struct MapSrcMeta {
+    pub entries: Vec<MapSrcEntry>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConstructField {
+    pub name: String,
+    pub source: OperandSource,
+}
+
 #[derive(Debug, Clone)]
 pub enum ConstructHead {
+    /// Legacy register prefix form kept for hand-built protos.
     Prefix { reg: u16, last: String },
-    Prepared { reg: u16, variant: String, is_variant_reg: u16, prepare_idx: u32 },
+    /// Dotted head resolved and validated before field evaluation by
+    /// OP_CONSTRUCT_PREPARE; the single head register holds either the
+    /// enum type (variant string is `variant`) or the resolved record
+    /// type, so no separate variant flag register is needed.
+    Prepared { reg: u16, variant: String, prepare_idx: u32 },
+    /// Legacy/hand-built direct register form; compiler fallback for a
+    /// non-dotted head whose fields include complex expressions.
     Value(u16),
+    /// Pure non-dotted head resolved directly from an operand source.
+    Source(OperandSource),
+    /// Pure dotted head resolved from a root operand source through
+    /// intermediate attribute steps, then either an enum variant or a
+    /// record attribute. `prepare_idx` indexes the compile-time
+    /// supplied field names for enum plan caching.
+    Dotted {
+        root: OperandSource,
+        steps: Vec<AttrStep>,
+        last: String,
+        prepare_idx: u32,
+    },
 }
 
 #[derive(Debug, Clone)]
 pub struct ConstructMeta {
     pub head: ConstructHead,
-    pub fields: Vec<(String, u16)>,
+    pub fields: Vec<ConstructField>,
 }
 
 #[derive(Debug, Clone, Copy)]
