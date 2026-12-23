@@ -806,6 +806,64 @@ impl Interpreter {
             .ok_or_else(|| err_kind(0, "value", "internal error: read of unset VM register"))
     }
 
+    /// Borrowed read with the same unset-register error as
+    /// `reg_get` (line 0 internal message), for operands used only by
+    /// reference (pattern heads, scrutinees).
+    #[inline(always)]
+    pub(in crate::interpreter) fn reg_ref(&self, fi: usize, idx: u32) -> IResult<&Value> {
+        self.vm_frames[fi]
+            .registers
+            .get(idx as usize)
+            .and_then(|v| v.as_ref())
+            .ok_or_else(|| err_kind(0, "value", "internal error: read of unset VM register"))
+    }
+
+    /// Move a register value out without cloning so a mutating binding
+    /// pass can borrow the already-taken scrutinee; identical unset
+    /// error to `reg_get`.
+    #[inline]
+    pub(in crate::interpreter) fn reg_take(&mut self, fi: usize, idx: u32) -> IResult<Value> {
+        self.vm_frames[fi]
+            .registers
+            .get_mut(idx as usize)
+            .and_then(|slot| slot.take())
+            .ok_or_else(|| err_kind(0, "value", "internal error: read of unset VM register"))
+    }
+
+    /// Move a direct-local register value out without cloning; identical
+    /// unset error line/kind to `reg_get_named`.
+    #[inline]
+    pub(in crate::interpreter) fn reg_take_named(
+        &mut self,
+        fi: usize,
+        proto: &Proto,
+        idx: u32,
+        line: usize,
+    ) -> IResult<Value> {
+        self.vm_frames[fi]
+            .registers
+            .get_mut(idx as usize)
+            .and_then(|slot| slot.take())
+            .ok_or_else(|| unset_reg_error(proto, idx, line))
+    }
+
+    /// Restore a value moved out by `reg_take`/`reg_take_named` unless
+    /// a binding wrote that slot in the meantime (keeping the binding's
+    /// value matches the previous clone-then-bind semantics).
+    #[inline]
+    pub(in crate::interpreter) fn reg_restore_if_unset(
+        &mut self,
+        fi: usize,
+        idx: u32,
+        value: Value,
+    ) {
+        if let Some(slot) = self.vm_frames[fi].registers.get_mut(idx as usize) {
+            if slot.is_none() {
+                *slot = Some(value);
+            }
+        }
+    }
+
     /// Checked register read for operands that may be direct local slots.
     #[inline]
     pub(in crate::interpreter) fn reg_get_named(&self, fi: usize, proto: &Proto, idx: u32, line: usize) -> IResult<Value> {
@@ -950,7 +1008,17 @@ pub enum LoopState {
         kind: LoopIterKind,
         idx: usize,
     },
+    /// Counted enumerate iteration over the snapshot in base+1. `pos`
+    /// is the snapshot position (a byte offset for strings, element
+    /// index otherwise), while `index` is the 0-based enumerate index
+    /// yielded with each value.
+    Enumerate {
+        kind: LoopIterKind,
+        pos: usize,
+        index: usize,
+    },
 }
+
 
 pub struct Frame {
     pub proto_id: usize,

@@ -257,6 +257,12 @@ pub struct Interpreter {
     /// built once per type allocation and keyed by that allocation
     /// (weakly, so no type is kept alive by the cache).
     construct_index_cache: vm::ConstructIndexCache,
+    /// Resolved enum pattern-head plans (variant index + field positions)
+    /// keyed weakly by enum declaration allocation and proto site.
+    pattern_plan_cache: vm::PatternPlanCache,
+    /// Resolved enum construction validation/index plans keyed weakly by
+    /// enum declaration allocation and prepare site.
+    construct_plan_cache: vm::ConstructPlanCache,
     /// Shared empty captures (always the Empty variant) reused as the
     /// reset value for recycled frames and capture-free frames/
     /// closures, so recycling never allocates a captures box.
@@ -348,6 +354,8 @@ impl Interpreter {
             channel_wakes: OnceLock::new(),
             vm_protos: Vec::new(),
             construct_index_cache: vm::ConstructIndexCache::new(),
+            pattern_plan_cache: vm::PatternPlanCache::new(),
+            construct_plan_cache: vm::ConstructPlanCache::new(),
             empty_captures: Captures::Empty,
             shared_program_cache: None,
             vm_frames: Vec::new(),

@@ -175,7 +175,14 @@ impl<'a> FunctionBuilder<'a> {
 
     pub(crate) fn compile_expr(&mut self, shared: &SharedCtx<'_>, expr: &Expr, dest: u16) -> IResult<()> {
         let line = expr.line;
-        if matches!(&expr.kind, ExprKind::Unary(_, _) | ExprKind::Binary(_, _, _) | ExprKind::Paren(_)) {
+        if matches!(
+            &expr.kind,
+            ExprKind::Unary(_, _)
+                | ExprKind::Binary(_, _, _)
+                | ExprKind::Paren(_)
+                | ExprKind::List(_)
+                | ExprKind::Map(_)
+        ) {
             if let Some(value) = try_const_eval(expr) {
                 self.load_const(dest, value, line);
                 return Ok(());
@@ -556,8 +563,15 @@ impl<'a> FunctionBuilder<'a> {
             let flag_reg = self.alloc_temp();
             let prep_idx = self.prepares.len() as u32;
             self.prepares.push(Rc::from(last));
+            self.prepare_fields
+                .push(fields.iter().map(|(name, _)| name.clone()).collect());
             self.emit(OP_CONSTRUCT_PREPARE, prefix_reg as u32, prep_idx, flag_reg as u32, line);
-            ConstructHead::Prepared { reg: prefix_reg, variant: last.to_string(), is_variant_reg: flag_reg }
+            ConstructHead::Prepared {
+                reg: prefix_reg,
+                variant: last.to_string(),
+                is_variant_reg: flag_reg,
+                prepare_idx: prep_idx,
+            }
         } else {
             let r = self.alloc_temp();
             self.compile_expr(shared, head, r)?;
@@ -631,6 +645,40 @@ impl<'a> FunctionBuilder<'a> {
             return None;
         }
         Some((args.as_slice(), expr.line))
+    }
+
+    /// Detect `enumerate(source)` calls that resolve unambiguously to
+    /// the builtin (unshadowed local/capture/import/global, non-dynamic
+    /// module) with exactly one positional argument and no keywords;
+    /// returns the source expression and call line. Every other shape
+    /// falls back to the ordinary call path so arity/keyword/type
+    /// diagnostics and line numbers stay unchanged.
+    pub(crate) fn builtin_enumerate_call<'b>(
+        &self,
+        shared: &SharedCtx<'_>,
+        iter: &'b Expr,
+    ) -> Option<(&'b Expr, usize)> {
+        let mut expr = iter;
+        while let ExprKind::Paren(inner) = &expr.kind {
+            expr = inner;
+        }
+        let ExprKind::Call(callee, args) = &expr.kind else {
+            return None;
+        };
+        let mut callee_expr = callee.as_ref();
+        while let ExprKind::Paren(inner) = &callee_expr.kind {
+            callee_expr = inner;
+        };
+        let ExprKind::Var(name) = &callee_expr.kind else {
+            return None;
+        };
+        if !self.builtin_unshadowed(shared, name, BuiltinId::Enumerate) {
+            return None;
+        }
+        if args.len() != 1 || args[0].keyword.is_some() {
+            return None;
+        }
+        Some((&args[0].expr, expr.line))
     }
 
     /// True when `name` resolves statically to the given builtin id in this

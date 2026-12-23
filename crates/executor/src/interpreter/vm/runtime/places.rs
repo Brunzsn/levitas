@@ -875,8 +875,8 @@ impl Interpreter {
         }
     }
 
-    /// Test desc against value and, only on a full match, perform
-    /// its bindings.
+    /// Test desc against the scrutinee register and, only on a full
+    /// match, perform its bindings.
     ///
     /// Two passes keep this allocation-free on both paths: the shape
     /// pass (vm_pattern_matches) performs no binding writes and no
@@ -893,18 +893,40 @@ impl Interpreter {
     /// imported target), raised in order after the same preceding
     /// assignments. Assignments happen before any guard is evaluated by
     /// the caller.
-    pub(in crate::interpreter) fn vm_test_pattern(
+    ///
+    /// The shape pass borrows the scrutinee register directly (never
+    /// cloning the value). A matching arm then moves the scrutinee out
+    /// for the mutating binding pass and restores it unless a binding
+    /// wrote that same slot, matching the previous clone-then-bind
+    /// semantics without cloning. `unset_line`: `None` preserves
+    /// `reg_get`'s line-0 error; `Some(line)` preserves
+    /// `reg_get_named`'s direct-local unset error line.
+    pub(in crate::interpreter) fn vm_test_pattern_reg(
         &mut self,
         fi: usize,
         proto: &Proto,
         desc: &PatternDesc,
-        value: &Value,
+        reg: u32,
         line: usize,
+        unset_line: Option<usize>,
     ) -> IResult<bool> {
-        if !self.vm_pattern_matches(fi, proto, desc, value, line)? {
+        let matched = {
+            let value = match unset_line {
+                Some(unset_line) => self.reg_ref_named(fi, proto, reg, unset_line)?,
+                None => self.reg_ref(fi, reg)?,
+            };
+            self.vm_pattern_matches(fi, proto, desc, value, line)?
+        };
+        if !matched {
             return Ok(false);
         }
-        self.vm_bind_pattern(fi, proto, desc, value, line)?;
+        let value = match unset_line {
+            Some(unset_line) => self.reg_take_named(fi, proto, reg, unset_line)?,
+            None => self.reg_take(fi, reg)?,
+        };
+        let result = self.vm_bind_pattern(fi, proto, desc, &value, line);
+        self.reg_restore_if_unset(fi, reg, value);
+        result?;
         Ok(true)
     }
 
@@ -922,15 +944,53 @@ impl Interpreter {
             PatternDesc::Literal(lit) => Ok(lit == value),
             PatternDesc::Invalid | PatternDesc::List(_) => Ok(false),
             PatternDesc::Binding { .. } => Ok(true),
-            PatternDesc::Variant { head_reg, variant, fields } => {
+            PatternDesc::Variant {
+                head_reg,
+                variant,
+                fields,
+                meta_idx,
+                check_idx,
+            } => {
                 let Value::EnumValue(ev) = value else {
                     return Ok(false);
                 };
-                let head = self.reg_get(fi, *head_reg as u32)?;
+                let head = self.reg_ref(fi, *head_reg as u32)?;
                 let Value::EnumType(decl) = head else {
                     return Err(err_kind(line, "type", "internal error: unresolved enum head"));
                 };
-                if !Rc::ptr_eq(ev.enum_type(), &decl) || ev.variant() != *variant {
+                if !Rc::ptr_eq(ev.enum_type(), decl) {
+                    return Ok(false);
+                }
+                let proto_id = self.vm_frames[fi].proto_id;
+                if let Some(check) = self.pattern_plan_cache.check(
+                    proto_id,
+                    *meta_idx as usize,
+                    *check_idx as usize,
+                    ev.enum_type(),
+                ) {
+                    if let Some(variant_index) = ev.variant_index() {
+                        if variant_index == check.variant_index
+                            && check.field_indices.len() == fields.len()
+                        {
+                            for ((_fname, sub), &field_index) in
+                                fields.iter().zip(check.field_indices.iter())
+                            {
+                                let Some(fv) = ev.declared_field_value(field_index) else {
+                                    return Ok(false);
+                                };
+                                if !self.vm_pattern_matches(fi, proto, sub, fv, line)? {
+                                    return Ok(false);
+                                }
+                            }
+                            return Ok(true);
+                        }
+                    }
+                }
+                // Name/field_value fallback for Custom/host-built
+                // values (including duplicate declared variant slots
+                // whose matched name is not the resolved first index),
+                // and for any missing/stale plan.
+                if ev.variant() != variant.as_str() {
                     return Ok(false);
                 }
                 for (fname, sub) in fields {
@@ -965,15 +1025,58 @@ impl Interpreter {
                 Ok(())
             }
             PatternDesc::Binding { target } => self.vm_assign_binding(fi, target, value.clone(), line),
-            PatternDesc::Variant { head_reg, variant, fields } => {
+            PatternDesc::Variant {
+                head_reg,
+                variant,
+                fields,
+                meta_idx,
+                check_idx,
+            } => {
                 let Value::EnumValue(ev) = value else {
                     return Err(err_kind(line, "type", "internal error: pattern binding out of sync with match"));
                 };
-                let head = self.reg_get(fi, *head_reg as u32)?;
-                let Value::EnumType(decl) = head else {
-                    return Err(err_kind(line, "type", "internal error: unresolved enum head"));
+                let head_matches = {
+                    let head = self.reg_ref(fi, *head_reg as u32)?;
+                    let Value::EnumType(decl) = head else {
+                        return Err(err_kind(line, "type", "internal error: unresolved enum head"));
+                    };
+                    Rc::ptr_eq(ev.enum_type(), decl)
                 };
-                if !Rc::ptr_eq(ev.enum_type(), &decl) || ev.variant() != *variant {
+                if !head_matches {
+                    return Err(err_kind(line, "type", "internal error: pattern binding out of sync with match"));
+                }
+                let proto_id = self.vm_frames[fi].proto_id;
+                if let Some(plan) = self.pattern_plan_cache.plan_rc(
+                    proto_id,
+                    *meta_idx as usize,
+                    ev.enum_type(),
+                ) {
+                    if let Some(check) = plan.check(*check_idx as usize) {
+                        if let Some(variant_index) = ev.variant_index() {
+                            if variant_index == check.variant_index
+                                && check.field_indices.len() == fields.len()
+                            {
+                                for ((_fname, sub), &field_index) in
+                                    fields.iter().zip(check.field_indices.iter())
+                                {
+                                    let Some(fv) = ev.declared_field_value(field_index) else {
+                                        return Err(err_kind(
+                                            line,
+                                            "type",
+                                            "internal error: pattern binding out of sync with match",
+                                        ));
+                                    };
+                                    self.vm_bind_pattern(fi, proto, sub, fv, line)?;
+                                }
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                // Name/field_value fallback for Custom/host-built
+                // values, duplicate declared variant slots, and any
+                // missing/stale plan.
+                if ev.variant() != variant.as_str() {
                     return Err(err_kind(line, "type", "internal error: pattern binding out of sync with match"));
                 }
                 for (fname, sub) in fields {
@@ -1024,6 +1127,24 @@ mod tests {
         interp
     }
 
+    fn test_frame(registers: usize) -> Frame {
+        Frame {
+            proto_id: 0,
+            module_id: 0,
+            ip: 0,
+            last_ip: 0,
+            registers: vec![None; registers],
+            loop_states: Vec::new(),
+            captures: Captures::Empty,
+            bound_params: Vec::new(),
+            try_states: Vec::new(),
+            caught_error: None,
+            return_reg: None,
+            call_line: 0,
+            is_external_root: false,
+        }
+    }
+
     #[test]
     fn fallback_temp_unset_errors_keep_exact_kind_message_line() {
         let proto = test_proto();
@@ -1069,5 +1190,70 @@ mod tests {
             Value::int(3)
         );
         assert!(interp.vm_frames[0].registers[temp as usize].is_none());
+    }
+
+    #[test]
+    fn pattern_scrutinee_unset_register_reports_exact_kind_line_and_message() {
+        let stmts = levitas_syntax::parse_source(
+            "function f(x) { return match x { _ => 1 } }\n",
+        )
+        .expect("parse");
+        let (protos, _) =
+            crate::interpreter::vm::disasm::compile_for_disassembly(&stmts).expect("compile");
+        let proto = protos
+            .iter()
+            .find(|p| p.is_function)
+            .expect("function proto");
+        let desc = proto.patterns.first().expect("pattern");
+        let local_slot = 0u32;
+        let mut interp = Interpreter::new();
+        interp
+            .vm_frames
+            .push(test_frame(proto.local_count.max(1) as usize));
+
+        // OP_TEST_PATTERN_JUMP style: a direct-local scrutinee read uses
+        // reg_ref_named, producing the standard uninitialized-local
+        // kind/message at the caller's read line.
+        let err = interp
+            .vm_test_pattern_reg(0, proto, desc, local_slot, 4, Some(7))
+            .expect_err("unset direct-local scrutinee");
+        assert_eq!(err.kind(), "undefined");
+        assert_eq!(
+            err.msg(),
+            format!(
+                "local variable '{}' is used before assignment",
+                proto.local_names[local_slot as usize]
+            )
+        );
+        assert_eq!(err.line(), 7);
+
+        // OP_TEST_PATTERN style (reg_ref): line-0 internal unset-register
+        // diagnostic, including an out-of-range register slot.
+        let absent_slot = proto.local_count as u32 + 1;
+        let err = interp
+            .vm_test_pattern_reg(0, proto, desc, absent_slot, 4, None)
+            .expect_err("unset internal scrutinee");
+        assert_eq!(err.kind(), "value");
+        assert_eq!(err.msg(), "internal error: read of unset VM register");
+        assert_eq!(err.line(), 0);
+
+        // The take-side helpers used by the binding pass keep the same
+        // diagnostics as their borrowed counterparts.
+        let err = interp.reg_take(0, absent_slot).expect_err("unset take");
+        assert_eq!(err.kind(), "value");
+        assert_eq!(err.msg(), "internal error: read of unset VM register");
+        assert_eq!(err.line(), 0);
+        let err = interp
+            .reg_take_named(0, proto, local_slot, 11)
+            .expect_err("unset named take");
+        assert_eq!(err.kind(), "undefined");
+        assert_eq!(
+            err.msg(),
+            format!(
+                "local variable '{}' is used before assignment",
+                proto.local_names[local_slot as usize]
+            )
+        );
+        assert_eq!(err.line(), 11);
     }
 }

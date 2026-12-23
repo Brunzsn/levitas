@@ -1,0 +1,18 @@
+function run() {
+  xs = range(32)
+  items = []
+  for i in range(8) {
+    items.append([i, i * 2])
+  }
+  s = 0
+  for r in range(100) {
+    for [i, x] in enumerate(xs) {
+      s += i + x
+    }
+    for [idx, [a, b]] in enumerate(items) {
+      s += idx + a + b
+    }
+  }
+  return s
+}
+run()

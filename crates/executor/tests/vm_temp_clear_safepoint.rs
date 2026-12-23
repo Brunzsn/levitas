@@ -96,6 +96,21 @@ fn check(name: &str, src: &str, expected: &str) {
     assert_eq!(actual, expected, "case {name}:\nsource:\n{src}");
 }
 
+/// Entry-module runner (non-dynamic compilation) so unshadowed
+/// `enumerate` loops execute the fused VM ops.
+fn run_entry(src: &str) -> (Interpreter, String) {
+    let stmts = parse(src);
+    let mut vm = interp();
+    let out = match vm.run_parsed_source(&stmts, "enumerate-temp-clear") {
+        Ok(()) => match vm.get_global("result") {
+            Some(v) => format!("ok:{}", v.repr()),
+            None => "ok:none".to_string(),
+        },
+        Err(e) => format!("err:{}:{}:{}", e.kind(), e.msg(), e.line()),
+    };
+    (vm, out)
+}
+
 #[test]
 fn statement_boundary_drops_temps_in_high_slots() {
     let _guard = serial_lock();
@@ -387,4 +402,62 @@ fn param_default_temps_drop_at_first_falling_boundary() {
         "function f(a = [1, 2], b = 40 + 2) { return [a, b] }\nf()",
         "ok:[[1, 2], 42]",
     );
+}
+
+#[test]
+fn enumerate_loop_bottom_clear_drops_temps_and_source_snapshot() {
+    let _guard = serial_lock();
+    // Fused direct enumerate loop: the bottom FOR_ENUMERATE_NEXT fuses
+    // the body-end temp clear, dropping each iteration's make_dropbox
+    // before the next iteration's drop_count runs.
+    let direct = "from myapp.tempdrop import make_dropbox, drop_count\nfunction f() {\n counts = []\n for [i, x] in enumerate([10, 20, 30]) {\n  n = drop_count()\n  counts.append(n)\n  make_dropbox()\n }\n return counts\n}\nresult = f()\n";
+    let direct_expr = "from myapp.tempdrop import make_dropbox, drop_count\nfunction f() {\n counts = []\n for [i, x] in enumerate([10, 20, 30]) {\n  n = drop_count()\n  counts.append(n)\n  make_dropbox()\n }\n return counts\n}\nf()";
+    DROPS.store(0, Ordering::SeqCst);
+    let (_vm, out) = run_entry(direct);
+    assert_eq!(out, "ok:[0, 1, 2]");
+    DROPS.store(0, Ordering::SeqCst);
+    check("enumerate_direct_loop_drops", direct_expr, "ok:[0, 1, 2]");
+
+    // Fresh-pair fallback mode (top-level variable pattern) uses the
+    // same fused bottom clear on OP_FOR_ENUMERATE_NEXT.
+    let fallback = "from myapp.tempdrop import make_dropbox, drop_count\nfunction f() {\n counts = []\n for pair in enumerate([10, 20, 30]) {\n  n = drop_count()\n  counts.append(n)\n  make_dropbox()\n }\n return counts\n}\nresult = f()\n";
+    DROPS.store(0, Ordering::SeqCst);
+    let (_vm, out) = run_entry(fallback);
+    assert_eq!(out, "ok:[0, 1, 2]");
+
+    // The source snapshot stays rooted during the loop even when the
+    // source variable is overwritten, and is dropped at the loop-end
+    // statement boundary.
+    let snapshot = "from myapp.tempdrop import make_dropbox, drop_count\nfunction f() {\n counts = []\n xs = [make_dropbox(1), make_dropbox(2)]\n for [i, x] in enumerate(xs) {\n  xs = []\n  counts.append(drop_count())\n  x = none\n }\n c = drop_count()\n return [counts, c]\n}\nresult = f()\n";
+    let snapshot_expr = "from myapp.tempdrop import make_dropbox, drop_count\nfunction f() {\n counts = []\n xs = [make_dropbox(1), make_dropbox(2)]\n for [i, x] in enumerate(xs) {\n  xs = []\n  counts.append(drop_count())\n  x = none\n }\n c = drop_count()\n return [counts, c]\n}\nf()";
+    DROPS.store(0, Ordering::SeqCst);
+    let (_vm, out) = run_entry(snapshot);
+    assert_eq!(out, "ok:[[0, 0], 2]");
+    DROPS.store(0, Ordering::SeqCst);
+    check("enumerate_snapshot_drop", snapshot_expr, "ok:[[0, 0], 2]");
+}
+
+#[test]
+fn enumerate_loop_armed_safepoint_collects_cycles() {
+    let _guard = serial_lock();
+    DROPS.store(0, Ordering::SeqCst);
+    let (mut vm, out) = run_entry(
+        "from std.cell import cell\nfrom myapp.tempdrop import make_dropbox\nfunction make_cycle() {\n c = cell(make_dropbox())\n c.set([c])\n return c\n}\nfunction f() {\n for [i, x] in enumerate(range(40)) {\n  make_cycle()\n }\n return none\n}\nresult = f()\n",
+    );
+    assert_eq!(out, "ok:none");
+    let dropped = DROPS.load(Ordering::SeqCst);
+    assert!(
+        dropped >= 24,
+        "automatic in-loop collection must bound garbage, dropped={dropped}"
+    );
+    let live = vm.live_cell_count();
+    assert!(live <= 16, "uncollected cycles must stay bounded, live={live}");
+    let reclaimed = vm.collect_scoped_cycles();
+    assert_eq!(reclaimed, live);
+    assert_eq!(
+        DROPS.load(Ordering::SeqCst),
+        40,
+        "every cycle dropbox drops exactly once"
+    );
+    assert_eq!(vm.live_cell_count(), 0);
 }

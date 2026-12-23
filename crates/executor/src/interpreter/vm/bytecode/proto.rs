@@ -1,7 +1,7 @@
 //! Immutable compiled prototype objects and shared-program constants.
 
 use levitas_core::Number;
-use levitas_core::value::{EnumTypeVal, EnumVariantVal, RecordTypeVal, Value};
+use levitas_core::value::{EnumTypeVal, EnumVariantVal, MapVal, RecordTypeVal, Value};
 use std::rc::Rc;
 
 use super::*;
@@ -64,9 +64,12 @@ pub struct Proto {
     pub assigns: Vec<AssignMeta>,
     pub constructs: Vec<ConstructMeta>,
     /// Prepared variant names interned at compile time: each
-    /// execution clones the Rc (a refcount bump, no allocation) or
-    /// borrows the name, never a String clone.
+    /// execution borrows the name, never a String clone.
     pub prepares: Vec<Rc<str>>,
+    /// Supplied field names for each prepare site, parallel to
+    /// `prepares`, used to resolve the enum construction validation/
+    /// index plan once per (site, enum type) at OP_CONSTRUCT_PREPARE.
+    pub prepare_fields: Vec<Vec<String>>,
     pub slices: Vec<SliceMeta>,
     pub formats: Vec<FormatMeta>,
     pub attr_paths: Vec<AttrPathMeta>,
@@ -100,10 +103,12 @@ impl Proto {
 }
 
 /// Send representation of a proto constant (SPEC 10.7 program sharing):
-/// compiled constants are only simple literals, builtin references, and
-/// record/enum type declarations, so a child isolate can rebuild its
-/// own local Rc-based Value constants from this plain data on its
-/// thread, preserving proto ids and per-constant type identity.
+/// compiled constants are simple literals, recursively all-literal
+/// list/map containers, builtin references, and record/enum type
+/// declarations, so a child isolate can rebuild its own local Rc-based
+/// Value constants from this plain data on its thread, preserving proto
+/// ids and per-constant type identity. Lists keep element order and maps
+/// keep pair order (insertion order and first-key subtype are observable).
 #[derive(Debug, Clone)]
 pub enum SharedConstant {
     None,
@@ -111,6 +116,8 @@ pub enum SharedConstant {
     Number(Number),
     Str(String),
     Bytes(Vec<u8>),
+    List(Vec<SharedConstant>),
+    Map(Vec<(SharedConstant, SharedConstant)>),
     BuiltinRef(&'static str),
     Builtin(String),
     RecordType { name: String, fields: Vec<String> },
@@ -125,6 +132,15 @@ impl SharedConstant {
             Value::Number(n) => SharedConstant::Number(*n),
             Value::Str(s) => SharedConstant::Str((**s).to_owned()),
             Value::Bytes(b) => SharedConstant::Bytes((**b).clone()),
+            Value::List(items) => {
+                SharedConstant::List(items.iter().map(Self::from_value).collect())
+            }
+            Value::Map(map) => SharedConstant::Map(
+                map.pairs()
+                    .iter()
+                    .map(|(k, v)| (Self::from_value(k), Self::from_value(v)))
+                    .collect(),
+            ),
             Value::BuiltinRef(s) => SharedConstant::BuiltinRef(s),
             Value::Builtin(s) => SharedConstant::Builtin(s.clone()),
             Value::RecordType(t) => SharedConstant::RecordType { name: t.name().to_string(), fields: t.fields().to_vec() },
@@ -142,6 +158,13 @@ impl SharedConstant {
             SharedConstant::Number(n) => Value::Number(*n),
             SharedConstant::Str(s) => Value::str(s),
             SharedConstant::Bytes(b) => Value::Bytes(Rc::new(b.clone())),
+            SharedConstant::List(items) => Value::list(items.iter().map(Self::to_value).collect()),
+            SharedConstant::Map(pairs) => Value::Map(Rc::new(MapVal::new(
+                pairs
+                    .iter()
+                    .map(|(k, v)| (k.to_value(), v.to_value()))
+                    .collect(),
+            ))),
             SharedConstant::BuiltinRef(s) => Value::BuiltinRef(s),
             SharedConstant::Builtin(s) => Value::Builtin(s.clone()),
             SharedConstant::RecordType { name, fields } => {
@@ -165,7 +188,13 @@ pub enum SharedPatternDesc {
     Literal(SharedConstant),
     Invalid,
     List(Vec<SharedPatternDesc>),
-    Variant { head_reg: u16, variant: String, fields: Vec<(String, SharedPatternDesc)> },
+    Variant {
+        head_reg: u16,
+        variant: String,
+        fields: Vec<(String, SharedPatternDesc)>,
+        meta_idx: u32,
+        check_idx: u32,
+    },
 }
 
 impl SharedPatternDesc {
@@ -176,10 +205,12 @@ impl SharedPatternDesc {
             PatternDesc::Literal(v) => SharedPatternDesc::Literal(SharedConstant::from_value(v)),
             PatternDesc::Invalid => SharedPatternDesc::Invalid,
             PatternDesc::List(items) => SharedPatternDesc::List(items.iter().map(Self::from_pattern).collect()),
-            PatternDesc::Variant { head_reg, variant, fields } => SharedPatternDesc::Variant {
+            PatternDesc::Variant { head_reg, variant, fields, meta_idx, check_idx } => SharedPatternDesc::Variant {
                 head_reg: *head_reg,
                 variant: variant.clone(),
                 fields: fields.iter().map(|(n, p)| (n.clone(), Self::from_pattern(p))).collect(),
+                meta_idx: *meta_idx,
+                check_idx: *check_idx,
             },
         }
     }
@@ -190,10 +221,12 @@ impl SharedPatternDesc {
             SharedPatternDesc::Literal(c) => PatternDesc::Literal(c.to_value()),
             SharedPatternDesc::Invalid => PatternDesc::Invalid,
             SharedPatternDesc::List(items) => PatternDesc::List(items.into_iter().map(Self::to_pattern).collect()),
-            SharedPatternDesc::Variant { head_reg, variant, fields } => PatternDesc::Variant {
+            SharedPatternDesc::Variant { head_reg, variant, fields, meta_idx, check_idx } => PatternDesc::Variant {
                 head_reg,
                 variant,
                 fields: fields.into_iter().map(|(n, p)| (n, p.to_pattern())).collect(),
+                meta_idx,
+                check_idx,
             },
         }
     }
@@ -239,6 +272,7 @@ pub struct SharedProto {
     pub assigns: Vec<AssignMeta>,
     pub constructs: Vec<ConstructMeta>,
     pub prepares: Vec<String>,
+    pub prepare_fields: Vec<Vec<String>>,
     pub slices: Vec<SliceMeta>,
     pub formats: Vec<FormatMeta>,
     pub attr_paths: Vec<AttrPathMeta>,
@@ -287,6 +321,7 @@ impl Proto {
             assigns: self.assigns.clone(),
             constructs: self.constructs.clone(),
             prepares: self.prepares.iter().map(|p| (**p).to_string()).collect(),
+            prepare_fields: self.prepare_fields.clone(),
             slices: self.slices.clone(),
             formats: self.formats.clone(),
             attr_paths: self.attr_paths.clone(),
@@ -340,6 +375,7 @@ impl SharedProto {
             assigns: self.assigns,
             constructs: self.constructs,
             prepares: self.prepares.iter().map(|p| Rc::from(p.as_str())).collect(),
+            prepare_fields: self.prepare_fields,
             slices: self.slices,
             formats: self.formats,
             attr_paths: self.attr_paths,

@@ -4,9 +4,10 @@
 use super::*;
 use levitas_core::Number;
 use super::construct::{
-    cannot_construct_record, enum_has_no_variant, enum_type_requires_variant,
-    record_type_has_no_variants, variant_has_no_field,
+    cannot_construct_record, enum_type_requires_variant,
+    record_type_has_no_variants,
 };
+use super::enum_plans::{resolve_construct_plan, resolve_variant_head_plan};
 
 pub(in crate::interpreter) enum Step {
     Continue,
@@ -1142,17 +1143,32 @@ impl Interpreter {
             }
             OP_CONSTRUCT_PREPARE => {
                 let prefix = self.reg_get(fi, a)?;
-                // The prepares table holds interned Rc<str> names, so
-                // this clone is a refcount bump with no String allocation.
-                let variant = proto.prepares[b as usize].clone();
+                let variant: &str = &proto.prepares[b as usize];
                 match prefix {
                     Value::EnumType(decl) => {
-                        // Variant existence for dotted construction
-                        // heads uses the cached per-type index, not a
-                        // linear scan of the variants per construction.
-                        let index = self.construct_index_cache.enum_index(&decl);
-                        if index.variant_index(&variant).is_none() {
-                            return Err(enum_has_no_variant(line, decl.name(), &variant));
+                        // Resolved once per (prepare site, enum type
+                        // allocation): variant + supplied-field slots +
+                        // declaration-slot sources, so steady-state
+                        // prepare/construct validation performs no
+                        // name/hash lookups.
+                        let proto_id = self.vm_frames[fi].proto_id;
+                        let prepare_idx = b as usize;
+                        if !self.construct_plan_cache.is_valid(proto_id, prepare_idx, &decl) {
+                            let index = self.construct_index_cache.enum_index(&decl);
+                            let prepare_fields = proto
+                                .prepare_fields
+                                .get(prepare_idx)
+                                .map(|fields| fields.as_slice())
+                                .unwrap_or(&[]);
+                            let plan = resolve_construct_plan(
+                                &decl,
+                                variant,
+                                prepare_fields.iter().map(|name| name.as_str()),
+                                &index,
+                                line,
+                            )?;
+                            self.construct_plan_cache
+                                .store(proto_id, prepare_idx, &decl, Rc::new(plan));
                         }
                         self.reg_set(fi, c, Value::Bool(true));
                     }
@@ -1163,10 +1179,10 @@ impl Interpreter {
                         let head_value = match &other {
                             Value::Module(mv) => {
                                 let mv = mv.clone();
-                                self.module_export_value(&mv, &variant, line)?
+                                self.module_export_value(&mv, variant, line)?
                             }
-                            Value::Host(_) => self.host_property(&other, &variant, line)?,
-                            _ => get_attribute(&other, &variant, line)?,
+                            Value::Host(_) => self.host_property(&other, variant, line)?,
+                            _ => get_attribute(&other, variant, line)?,
                         };
                         match head_value {
                             Value::RecordType(_) => {
@@ -1196,41 +1212,46 @@ impl Interpreter {
                 }
             }
             OP_RESOLVE_VARIANT_HEAD => {
-                let meta = &proto.variant_heads[b as usize];
-                let value = self.reg_get(fi, a)?;
-                let Value::EnumType(decl) = value else {
-                    return Err(err_kind(
-                        line,
-                        "type",
-                        format!(
-                            "variant pattern requires an enum type value, got {} (type {})",
-                            value.repr(),
-                            value.type_name()
-                        ),
-                    ));
-                };
-                for check in &meta.checks {
-                    let Some(vdecl) = decl.variant(&check.variant) else {
-                        return Err(enum_has_no_variant(line, decl.name(), &check.variant));
+                let meta_idx = b as usize;
+                let meta = &proto.variant_heads[meta_idx];
+                let proto_id = self.vm_frames[fi].proto_id;
+                let resolved = {
+                    let value = self.reg_ref(fi, a)?;
+                    let Value::EnumType(decl) = value else {
+                        return Err(err_kind(
+                            line,
+                            "type",
+                            format!(
+                                "variant pattern requires an enum type value, got {} (type {})",
+                                value.repr(),
+                                value.type_name()
+                            ),
+                        ));
                     };
-                    for fname in &check.fields {
-                        if vdecl.field_position(fname).is_none() {
-                            return Err(variant_has_no_field(line, decl.name(), &check.variant, fname));
-                        }
+                    if self.pattern_plan_cache.is_valid(proto_id, meta_idx, decl) {
+                        None
+                    } else {
+                        let plan = resolve_variant_head_plan(meta, decl, line)?;
+                        // Rc bump only on the cold cache-miss path,
+                        // releasing the register borrow before storing.
+                        Some((decl.clone(), plan))
                     }
+                };
+                if let Some((decl, plan)) = resolved {
+                    self.pattern_plan_cache.store(proto_id, meta_idx, &decl, plan);
                 }
             }
             OP_TEST_PATTERN => {
-                let value = self.reg_get(fi, b)?;
                 let desc = &proto.patterns[a as usize];
-                let matched = self.vm_test_pattern(fi, proto, desc, &value, line)?;
+                let matched = self.vm_test_pattern_reg(fi, proto, desc, b, line, None)?;
                 self.reg_set(fi, c, Value::Bool(matched));
             }
             OP_TEST_PATTERN_JUMP => {
                 let meta = &proto.pattern_branches[c as usize];
-                let value = self.reg_get_named(fi, proto, b, meta.read_line as usize)?;
+                let read_line = meta.read_line as usize;
                 let desc = &proto.patterns[a as usize];
-                let matched = self.vm_test_pattern(fi, proto, desc, &value, line)?;
+                let matched =
+                    self.vm_test_pattern_reg(fi, proto, desc, b, line, Some(read_line))?;
                 if !matched {
                     *ip = meta.target_ip as usize;
                 }
@@ -1458,6 +1479,42 @@ impl Interpreter {
                 }
                 frame.loop_states[base] = Some(LoopState::Iter { kind, idx: 0 });
             }
+            OP_FOR_ENUMERATE_PREPARE => {
+                let base = a as usize;
+                let source = self.reg_get(fi, base as u32)?;
+                let kind = match &source {
+                    Value::List(_) => LoopIterKind::List,
+                    Value::Map(_) => LoopIterKind::Map,
+                    Value::Bytes(_) => LoopIterKind::Bytes,
+                    Value::Str(_) => LoopIterKind::Str,
+                    other => {
+                        return Err(err_kind(
+                            line,
+                            "type",
+                            format!(
+                                "enumerate() expects a list, string, map or bytes, got {}",
+                                other.type_name()
+                            ),
+                        ));
+                    }
+                };
+                let frame = &mut self.vm_frames[fi];
+                // Snapshot the source COW handle in base+1 exactly like
+                // OP_FOR_PREPARE: mutations during iteration clone instead
+                // of changing the snapshot, without materializing a copy.
+                frame.registers[base] = Some(Value::None);
+                frame.registers[base + 1] = Some(source);
+                frame.registers[base + 2] = Some(Value::None);
+                frame.registers[base + 3] = Some(Value::None);
+                if base >= frame.loop_states.len() {
+                    frame.loop_states.resize(base + 1, None);
+                }
+                frame.loop_states[base] = Some(LoopState::Enumerate {
+                    kind,
+                    pos: 0,
+                    index: 0,
+                });
+            }
             OP_FOR_RANGE_PREPARE => {
                 let base = a as usize;
                 let arg_base = b as usize;
@@ -1629,6 +1686,71 @@ impl Interpreter {
                             }
                         } else {
                             *ip = meta.done_ip as usize;
+                        }
+                    }
+                    None => {
+                        *ip = meta.done_ip as usize;
+                    }
+                }
+            }
+            OP_FOR_ENUMERATE_NEXT => {
+                let base = a as usize;
+                let meta = &proto.for_metas[b as usize];
+                if let Some(clear_base) = meta.clear_base {
+                    self.vm_clear_temps_range(fi, clear_base as usize, meta.clear_end as usize);
+                }
+                if meta.backedge_safepoint && self.safepoint_checks_active {
+                    self.vm_check_safepoint(line)?;
+                }
+                let state = match self.vm_frames[fi].loop_states.get(base).copied().flatten() {
+                    Some(LoopState::Enumerate { kind, pos, index }) => Some((kind, pos, index)),
+                    _ => None,
+                };
+                let next = match state {
+                    Some((kind, pos, index)) => {
+                        let snapshot = self.vm_frames[fi]
+                            .registers
+                            .get(base + 1)
+                            .and_then(|v| v.as_ref());
+                        loop_snapshot_next(snapshot, kind, pos)
+                            .map(|(item, next_pos)| (kind, next_pos, index, item))
+                    }
+                    None => None,
+                };
+                match next {
+                    Some((kind, next_pos, index, item)) => {
+                        match meta.enumerate {
+                            Some(EnumerateBinding::Direct { index: index_target, value }) => {
+                                self.vm_write_loop_binding_target(
+                                    fi,
+                                    index_target,
+                                    Value::int(index as i64),
+                                    line,
+                                )?;
+                                match value {
+                                    Some(target) => {
+                                        self.vm_write_loop_binding_target(fi, target, item, line)?;
+                                    }
+                                    None => {
+                                        self.vm_frames[fi].registers[base + 3] = Some(item);
+                                    }
+                                }
+                            }
+                            Some(EnumerateBinding::Pair) | None => {
+                                let pair = Value::list(vec![Value::int(index as i64), item]);
+                                self.vm_write_loop_target(fi, meta, base, pair, line)?;
+                            }
+                        }
+                        let frame = &mut self.vm_frames[fi];
+                        if let Some(slot) = frame.loop_states.get_mut(base) {
+                            *slot = Some(LoopState::Enumerate {
+                                kind,
+                                pos: next_pos,
+                                index: index + 1,
+                            });
+                        }
+                        if let Some(loop_ip) = meta.loop_ip {
+                            *ip = loop_ip as usize;
                         }
                     }
                     None => {

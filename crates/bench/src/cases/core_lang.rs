@@ -60,6 +60,7 @@ pub fn cases() -> Vec<ScriptCase> {
         script_case!("lang_control", "for_string"),
         script_case!("lang_control", "for_bytes"),
         script_case!("lang_control", "for_destructure"),
+        script_case!("lang_control", "enumerate_loops"),
         script_case!("lang_control", "if_chain"),
         script_case!("lang_control", "if_expr"),
         script_case!("lang_control", "break_continue"),
