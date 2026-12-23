@@ -151,6 +151,7 @@ mod tests {
             assigns: Vec::new(),
             constructs: Vec::new(),
             prepares: Vec::new(),
+            prepare_fields: Vec::new(),
             slices: Vec::new(),
             formats: Vec::new(),
             attr_paths: Vec::new(),

@@ -77,9 +77,16 @@ pub(crate) enum MatchSink {
     Return(usize),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ResolvedPatternHead {
+    pub(crate) head_reg: u16,
+    pub(crate) meta_idx: u32,
+    pub(crate) check_idx: u32,
+}
+
 pub(crate) struct MatchHeadState {
     pub(crate) path_regs: HashMap<Vec<String>, u16>,
-    pub(crate) resolved: HashMap<(Vec<String>, String, Vec<String>), u16>,
+    pub(crate) resolved: HashMap<(Vec<String>, String, Vec<String>), ResolvedPatternHead>,
     pub(crate) last_resolve: Option<(Vec<String>, usize)>,
 }
 
@@ -177,6 +184,7 @@ pub(crate) struct FunctionBuilder<'a> {
     pub(crate) assigns: Vec<AssignMeta>,
     pub(crate) constructs: Vec<ConstructMeta>,
     pub(crate) prepares: Vec<Rc<str>>,
+    pub(crate) prepare_fields: Vec<Vec<String>>,
     pub(crate) slices: Vec<SliceMeta>,
     pub(crate) formats: Vec<FormatMeta>,
     pub(crate) attr_paths: Vec<AttrPathMeta>,
@@ -610,6 +618,7 @@ pub(crate) fn compile_proto(
         assigns: Vec::with_capacity((node_est / 32).max(1)),
         constructs: Vec::with_capacity((node_est / 16).max(1)),
         prepares: Vec::with_capacity((node_est / 16).max(1)),
+        prepare_fields: Vec::new(),
         slices: Vec::with_capacity((node_est / 16).max(1)),
         formats: Vec::with_capacity((node_est / 16).max(1)),
         attr_paths: Vec::new(),
@@ -1192,6 +1201,7 @@ impl<'a> FunctionBuilder<'a> {
             assigns: self.assigns,
             constructs: self.constructs,
             prepares: self.prepares,
+            prepare_fields: self.prepare_fields,
             slices: self.slices,
             formats: self.formats,
             attr_paths: self.attr_paths,

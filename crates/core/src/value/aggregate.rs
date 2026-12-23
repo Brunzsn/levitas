@@ -518,6 +518,17 @@ impl EnumVal {
         }
     }
 
+    /// Declared-storage field value at a declaration-order index, with no
+    /// name hash lookup. Returns `None` for `Custom` storage (host-built
+    /// values whose fields are stored verbatim) or an out-of-range index;
+    /// callers must use the by-name `field_value` fallback for those.
+    pub fn declared_field_value(&self, index: usize) -> Option<&Value> {
+        match &self.storage {
+            EnumStorage::Declared { values, .. } => values.get(index),
+            EnumStorage::Custom { .. } => None,
+        }
+    }
+
     /// Display/repr form: Name.Variant for a zero-field variant, else
     /// Name.Variant { field: repr, ... } in declaration order.
     /// Written through write_enum_repr: one sink, no per-field Strings.

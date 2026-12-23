@@ -192,7 +192,7 @@ impl<'a> FunctionBuilder<'a> {
             Pattern::Variant { head, variant, fields } => {
                 let field_names: Vec<String> = fields.iter().map(|(n, _)| n.clone()).collect();
                 let key = (head.clone(), variant.clone(), field_names.clone());
-                let head_reg = if let Some(existing) = head_state.resolved.get(&key) {
+                let resolved = if let Some(existing) = head_state.resolved.get(&key) {
                     *existing
                 } else {
                     let r = if let Some(existing) = head_state.path_regs.get(head) {
@@ -205,24 +205,39 @@ impl<'a> FunctionBuilder<'a> {
                     };
                     let check = VariantCheck { variant: variant.clone(), fields: field_names };
                     let same_path = matches!(&head_state.last_resolve, Some((h, _)) if h == head);
-                    if same_path {
+                    let (meta_idx, check_idx) = if same_path {
                         let (_, meta_idx) = head_state.last_resolve.as_ref().expect("checked");
-                        self.variant_heads[*meta_idx].checks.push(check);
+                        let meta_idx = *meta_idx;
+                        let check_idx = self.variant_heads[meta_idx].checks.len() as u32;
+                        self.variant_heads[meta_idx].checks.push(check);
+                        (meta_idx, check_idx)
                     } else {
                         let meta_idx = self.variant_heads.len();
                         self.variant_heads.push(VariantHeadMeta { checks: vec![check] });
                         self.emit(OP_RESOLVE_VARIANT_HEAD, r as u32, meta_idx as u32, 0, line);
                         head_state.last_resolve = Some((head.clone(), meta_idx));
-                    }
-                    head_state.resolved.insert(key, r);
-                    r
+                        (meta_idx, 0)
+                    };
+                    let entry = ResolvedPatternHead {
+                        head_reg: r,
+                        meta_idx: meta_idx as u32,
+                        check_idx,
+                    };
+                    head_state.resolved.insert(key, entry);
+                    entry
                 };
                 let mut sub = Vec::with_capacity(fields.len());
                 for (fname, subpat) in fields {
                     let d = self.compile_match_pattern(shared, subpat, line, head_state)?;
                     sub.push((fname.clone(), d));
                 }
-                Ok(PatternDesc::Variant { head_reg, variant: variant.clone(), fields: sub })
+                Ok(PatternDesc::Variant {
+                    head_reg: resolved.head_reg,
+                    variant: variant.clone(),
+                    fields: sub,
+                    meta_idx: resolved.meta_idx,
+                    check_idx: resolved.check_idx,
+                })
             }
         }
     }

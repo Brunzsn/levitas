@@ -13,6 +13,7 @@ pub use bytecode::{Proto, SharedProto};
 
 pub use runtime::frames::{Completion, Frame, LoopIterKind, LoopState, TryState};
 pub(crate) use runtime::construct::ConstructIndexCache;
+pub(crate) use runtime::enum_plans::{ConstructPlanCache, PatternPlanCache};
 pub(crate) use runtime::scheduler::{TaskKind, TaskRuntime, TaskState};
 #[cfg(test)]
 use runtime::scheduler::{OwnedChildren, TaskWaiters};

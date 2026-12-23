@@ -2327,10 +2327,14 @@ mod tests {
         let ev = EnumVal::new(enum_type.clone(), "V", fields.iter().enumerate().map(|(i, name)| (name.clone(), Value::int(i as i64))).collect());
         for (index, name) in fields.iter().enumerate() {
             assert_eq!(ev.field_value(name), Some(&Value::int(index as i64)));
+            assert_eq!(ev.declared_field_value(index), Some(&Value::int(index as i64)));
         }
+        assert_eq!(ev.declared_field_value(fields.len()), None);
         assert_eq!(ev.field_value("nope"), None);
         let reversed_pairs: Vec<(String, Value)> = ev.iter_fields().map(|(n, v)| (n.to_string(), v.clone())).collect();
         let reversed = EnumVal::new(enum_type.clone(), "V", reversed_pairs.into_iter().rev().collect());
+        assert!(!reversed.is_declared());
+        assert_eq!(reversed.declared_field_value(0), None);
         assert_eq!(reversed.field_value("f0"), Some(&Value::int(0)));
         assert_eq!(reversed.field_value("f63"), Some(&Value::int(63)));
         assert_eq!(reversed.field_value("nope"), None);
