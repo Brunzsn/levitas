@@ -150,7 +150,7 @@ pub(crate) fn binary_opcode(op: BinaryOp) -> Option<u8> {
     })
 }
 
-impl<'a> FunctionBuilder<'a> {
+impl<'a, 'i> FunctionBuilder<'a, 'i> {
     /// Lower a condition expression directly to conditional branches,
     /// short-circuiting and/or without materializing booleans.
     pub(crate) fn compile_jump_if_false(

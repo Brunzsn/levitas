@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<'a> FunctionBuilder<'a> {
+impl<'a, 'i> FunctionBuilder<'a, 'i> {
     /// Statically resolved callees whose load is pure and always defined:
     /// builtins and already-bound imports. Locals/captures/globals are left
     /// dynamic so their uninitialized/undefined errors keep exact
@@ -107,6 +107,9 @@ impl<'a> FunctionBuilder<'a> {
     }
 
     pub(crate) fn compile_call(&mut self, shared: &SharedCtx<'_>, callee: &Expr, args: &[CallArg], line: usize, dest: u16) -> IResult<()> {
+        if let Some(candidate) = self.inline_candidate(shared, callee, args) {
+            return self.compile_inline_call(shared, candidate, args, line, dest);
+        }
         let mark = self.next_reg;
         let all_pure_args = args.iter().all(|arg| self.arg_pure_read(shared, &arg.expr));
         let callee_src = self.static_callee(shared, callee, all_pure_args);

@@ -13,9 +13,11 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 mod fuse;
+mod inline;
 mod scope;
 mod lower;
 
+use inline::*;
 use lower::*;
 use scope::*;
 
@@ -43,9 +45,12 @@ pub fn compile_program(
 ) -> IResult<Vec<Rc<Proto>>> {
     let mut graph = ScopeGraph::new();
     graph.analyze_block(0, stmts);
+    let inline = InlineAnalysis::analyze(&graph, stmts, module);
     let mut protos: Vec<Option<Proto>> = Vec::new();
     let root_local = compile_proto(
         &graph,
+        Some(&inline),
+        HashSet::new(),
         0,
         None,
         &[],
@@ -91,9 +96,14 @@ mod tests {
         graph: &'a ScopeGraph,
         module: &'a ModuleContext,
         protos: &'a mut Vec<Option<Proto>>,
-    ) -> FunctionBuilder<'a> {
+    ) -> FunctionBuilder<'a, 'a> {
         FunctionBuilder {
             graph,
+            inline: None,
+            inline_ready_globals: HashSet::new(),
+            inline_ready_locals: HashSet::new(),
+            inline_returns: Vec::new(),
+            inline_stack: Vec::new(),
             scope_id: 0,
             direct_call_locals: Vec::new(),
             safe_locals_ready: false,

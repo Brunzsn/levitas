@@ -549,6 +549,13 @@ pub(in crate::interpreter) fn try_fast_step(
             *ip = next;
             true
         }
+        OP_MOVE_REG => {
+            let Some(value) = regs.get_mut(b).and_then(|s| s.take()) else { return false };
+            let Some(slot) = regs.get_mut(a) else { return false };
+            *slot = Some(value);
+            *ip = next;
+            true
+        }
         OP_LOAD_CAPTURE => {
             let Some(value) = captures.get(b).and_then(|s| s.clone()) else { return false };
             let Some(slot) = regs.get_mut(a) else { return false };
@@ -890,6 +897,11 @@ pub(in crate::interpreter) fn try_fast_step(
             if sweep_armed {
                 return false;
             }
+            fast_clear_temps(regs, a, b);
+            *ip = next;
+            true
+        }
+        OP_CLEAR_INLINE_TEMPS => {
             fast_clear_temps(regs, a, b);
             *ip = next;
             true

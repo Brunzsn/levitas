@@ -503,6 +503,21 @@ impl Interpreter {
                 // a=base, b=exclusive end (0 = frame end).
                 self.vm_clear_temps_range(fi, a as usize, b as usize);
             }
+            OP_CLEAR_INLINE_TEMPS => {
+                // Inlined-callee cleanup: plain drops, no collector safepoint.
+                Self::vm_clear_temps_range_raw(&mut self.vm_frames[fi].registers, a as usize, b as usize);
+            }
+            OP_MOVE_REG => {
+                let value = self.vm_frames[fi]
+                    .registers
+                    .get_mut(b as usize)
+                    .and_then(|slot| slot.take());
+                let dest = a as usize;
+                if dest >= self.vm_frames[fi].registers.len() {
+                    self.vm_frames[fi].registers.resize(dest + 1, None);
+                }
+                self.vm_frames[fi].registers[dest] = value;
+            }
             OP_UNARY_NEG | OP_UNARY_NOT | OP_UNARY_BITNOT => {
                 let uop = match op {
                     OP_UNARY_NEG => UnaryOp::Neg,

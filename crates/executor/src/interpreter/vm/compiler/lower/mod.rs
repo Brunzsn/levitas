@@ -9,6 +9,7 @@ mod assign;
 mod call;
 mod control;
 mod expr;
+mod inline;
 mod pattern;
 mod stmt;
 
@@ -129,8 +130,19 @@ pub(crate) struct LoopCtx {
 }
 
 
-pub(crate) struct FunctionBuilder<'a> {
+#[derive(Clone, Copy)]
+pub(crate) struct InlineReturnCtx {
+    pub(crate) result_reg: u16,
+    pub(crate) end_label: usize,
+}
+
+pub(crate) struct FunctionBuilder<'a, 'i> {
     pub(crate) graph: &'a ScopeGraph,
+    pub(crate) inline: Option<&'a InlineAnalysis<'i>>,
+    pub(crate) inline_ready_globals: HashSet<u16>,
+    pub(crate) inline_ready_locals: HashSet<u16>,
+    pub(crate) inline_returns: Vec<InlineReturnCtx>,
+    pub(crate) inline_stack: Vec<usize>,
     pub(crate) scope_id: usize,
     /// Parameter and self slots bound on frame entry; direct calls through
     /// them cannot observe an uninitialized read in function body code.
@@ -460,8 +472,10 @@ pub(crate) fn decompose_place_target(expr: &Expr) -> Option<(String, Vec<RawSeg<
     Some((root, raw))
 }
 
-pub(crate) fn compile_proto(
-    graph: &ScopeGraph,
+pub(crate) fn compile_proto<'a, 'i>(
+    graph: &'a ScopeGraph,
+    inline: Option<&'a InlineAnalysis<'i>>,
+    ready_globals: HashSet<u16>,
     scope_id: usize,
     name: Option<&str>,
     params: &[Param],
@@ -506,6 +520,11 @@ pub(crate) fn compile_proto(
     }
     let mut c = FunctionBuilder {
         graph,
+        inline,
+        inline_ready_globals: ready_globals,
+        inline_ready_locals: HashSet::new(),
+        inline_returns: Vec::new(),
+        inline_stack: Vec::new(),
         scope_id,
         direct_call_locals,
         safe_locals_ready: false,
@@ -575,7 +594,7 @@ pub(crate) fn compile_proto(
     Ok(local_id)
 }
 
-impl<'a> FunctionBuilder<'a> {
+impl<'a, 'i> FunctionBuilder<'a, 'i> {
     #[inline]
     pub(crate) fn add_label(&mut self) -> usize {
         self.labels.push(None);

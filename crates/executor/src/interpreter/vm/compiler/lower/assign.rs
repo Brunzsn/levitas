@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<'a> FunctionBuilder<'a> {
+impl<'a, 'i> FunctionBuilder<'a, 'i> {
     pub(crate) fn compile_assign(
         &mut self,
         shared: &SharedCtx<'_>,
