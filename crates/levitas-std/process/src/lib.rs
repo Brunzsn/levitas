@@ -23,7 +23,8 @@
 use levitas_core::host::{
     Arity, HostContext, HostDescriptor, HostError, HostType, NativeModule, NativeResult,
 };
-use levitas_core::value::{Number, RecordVal, Value};
+use levitas_core::value::{RecordVal, Value};
+use levitas_std_util::cached_descriptor;
 use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -66,8 +67,19 @@ fn build_process_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
         .build()
 }
 
+thread_local! {
+    // Immutable function-pointer descriptor tables are per-thread because
+    // their handles are Rc-based; each isolate thread builds its own copy
+    // once.
+    static PROCESS_DESCRIPTOR: RefCell<Option<Rc<HostDescriptor>>> = const { RefCell::new(None) };
+    static INPUT_DESCRIPTOR: RefCell<Option<Rc<HostDescriptor>>> = const { RefCell::new(None) };
+    static OUTPUT_DESCRIPTOR: RefCell<Option<Rc<HostDescriptor>>> = const { RefCell::new(None) };
+    static LINES_DESCRIPTOR: RefCell<Option<Rc<HostDescriptor>>> = const { RefCell::new(None) };
+    static CHUNKS_DESCRIPTOR: RefCell<Option<Rc<HostDescriptor>>> = const { RefCell::new(None) };
+}
+
 fn process_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
-    build_process_descriptor()
+    cached_descriptor(&PROCESS_DESCRIPTOR, build_process_descriptor)
 }
 
 fn build_input_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
@@ -82,7 +94,7 @@ fn build_input_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
 }
 
 fn input_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
-    build_input_descriptor()
+    cached_descriptor(&INPUT_DESCRIPTOR, build_input_descriptor)
 }
 
 fn build_output_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
@@ -100,7 +112,7 @@ fn build_output_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
 }
 
 fn output_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
-    build_output_descriptor()
+    cached_descriptor(&OUTPUT_DESCRIPTOR, build_output_descriptor)
 }
 
 fn build_lines_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
@@ -111,7 +123,7 @@ fn build_lines_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
 }
 
 fn lines_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
-    build_lines_descriptor()
+    cached_descriptor(&LINES_DESCRIPTOR, build_lines_descriptor)
 }
 
 fn build_chunks_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
@@ -122,7 +134,7 @@ fn build_chunks_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
 }
 
 fn chunks_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
-    build_chunks_descriptor()
+    cached_descriptor(&CHUNKS_DESCRIPTOR, build_chunks_descriptor)
 }
 
 /// Build the `std.process` native module descriptor (SPEC 10.5). Building
@@ -130,15 +142,15 @@ fn chunks_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
 /// no process I/O; materialization is lazy on first import in the engine.
 pub fn std_process_module() -> NativeModule {
     let process_desc =
-        build_process_descriptor().expect("std.process process host descriptor must be valid");
+        process_descriptor().expect("std.process process host descriptor must be valid");
     let input_desc =
-        build_input_descriptor().expect("std.process input host descriptor must be valid");
+        input_descriptor().expect("std.process input host descriptor must be valid");
     let output_desc =
-        build_output_descriptor().expect("std.process output host descriptor must be valid");
+        output_descriptor().expect("std.process output host descriptor must be valid");
     let lines_desc =
-        build_lines_descriptor().expect("std.process lines host descriptor must be valid");
+        lines_descriptor().expect("std.process lines host descriptor must be valid");
     let chunks_desc =
-        build_chunks_descriptor().expect("std.process chunks host descriptor must be valid");
+        chunks_descriptor().expect("std.process chunks host descriptor must be valid");
     NativeModule::new("std.process")
         .function("run", Arity::Range(1, Some(3)), run_fn)
         .function("shell", Arity::Range(1, Some(2)), shell_fn)
@@ -155,6 +167,7 @@ pub fn std_process_module() -> NativeModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use levitas_core::value::Number;
 
     #[test]
     fn descriptor_shape() {
@@ -295,17 +308,80 @@ mod tests {
             value.repr(),
             "ProcessStatus { exit_code: 3, signal: none, success: false, timed_out: false }"
         );
-        let result = process_result_value(&ProcessResultData {
+        let result = process_result_value(ProcessResultData {
             status,
             stdout: b"out".to_vec(),
             stderr: b"err".to_vec(),
         });
-        assert_eq!(value_eq_kind(&result), "ProcessResult");
-        assert_eq!(result.record_field_position("stdout"), Some(4));
+        let Value::Record(rec) = &result else {
+            panic!("process_result_value must build a record");
+        };
+        assert_eq!(rec.typ.name(), "ProcessResult");
+        let names: Vec<&str> = rec.typ.fields().iter().map(String::as_str).collect();
+        assert_eq!(
+            names,
+            ["exit_code", "signal", "success", "timed_out", "stdout", "stderr"]
+        );
+        assert_eq!(field(rec, "exit_code"), &Value::int(3));
+        assert_eq!(field(rec, "signal"), &Value::None);
+        assert_eq!(field(rec, "success"), &Value::Bool(false));
+        assert_eq!(field(rec, "timed_out"), &Value::Bool(false));
+        assert_eq!(field(rec, "stdout"), &Value::bytes(b"out".to_vec()));
+        assert_eq!(field(rec, "stderr"), &Value::bytes(b"err".to_vec()));
     }
 
-    fn value_eq_kind(value: &Value) -> &str {
-        value.type_name()
+    fn field<'a>(rec: &'a RecordVal, name: &str) -> &'a Value {
+        let pos = rec
+            .typ
+            .field_position(name)
+            .unwrap_or_else(|| panic!("missing record field '{name}'"));
+        &rec.fields[pos]
+    }
+
+    struct MinimalHost;
+
+    impl HostContext for MinimalHost {
+        fn call(&mut self, _callee: &Value, _args: &[Value]) -> NativeResult {
+            Err(HostError::host("unused"))
+        }
+        fn callback(&mut self, _callee: &Value) -> levitas_core::Callback {
+            panic!("unused callback")
+        }
+        fn invoke(&mut self, _callback: &levitas_core::Callback, _args: &[Value]) -> NativeResult {
+            Err(HostError::host("unused"))
+        }
+        fn interpreter_id(&self) -> u64 {
+            1
+        }
+    }
+
+    #[test]
+    fn run_captures_stdout_and_stderr() {
+        #[cfg(windows)]
+        let (program, args) = ("cmd.exe", vec!["/C", "echo out& echo err 1>&2"]);
+        #[cfg(not(windows))]
+        let (program, args) = ("/bin/sh", vec!["-c", "printf out; printf err >&2"]);
+        let arg_values = Value::list(args.iter().map(|arg| Value::str(arg)).collect());
+        let mut ctx = MinimalHost;
+        let result =
+            run_fn(&mut ctx, &[Value::str(program), arg_values]).expect("run must succeed");
+        let Value::Record(rec) = &result else {
+            panic!("run must return a ProcessResult record");
+        };
+        assert_eq!(field(rec, "success"), &Value::Bool(true));
+        assert_eq!(field(rec, "exit_code"), &Value::int(0));
+        let Value::Bytes(stdout) = field(rec, "stdout") else {
+            panic!("stdout must be bytes");
+        };
+        let Value::Bytes(stderr) = field(rec, "stderr") else {
+            panic!("stderr must be bytes");
+        };
+        assert!(contains(stdout, b"out"), "stdout was {:?}", stdout.as_slice());
+        assert!(contains(stderr, b"err"), "stderr was {:?}", stderr.as_slice());
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|window| window == needle)
     }
 }
 

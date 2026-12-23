@@ -1,4 +1,4 @@
-//! Allocation regression test for direct-write f-strings (#90).
+//! Allocation regression test for direct-write f-strings.
 //!
 //! This binary is intentionally a counting-allocator test in the
 //! workspace: a single test runs one script at a time on the main
@@ -7,52 +7,21 @@
 //! structures; the measured runs loop an f-string assignment 1,000 vs
 //! 2,000 times. The two runs differ only in the loop-count literal, so
 //! their setup allocations are identical and the difference is exactly
-//! 1,000 iterations of per-iteration allocations. Before the fix
-//! `s = f"value={i}"` allocated ~4 times per iteration (output buffer
-//! growth/realloc, `format!` temp, `format_number` temp, Rc box); after
-//! the direct-write fix it allocates only the result: output String
-//! buffer (pre-sized from the literal parts + per-register estimate) +
+//! 1,000 iterations of per-iteration allocations. Each
+//! `s = f"value={i}"` allocates only the result: output String buffer
+//! (pre-sized from the literal parts + per-register estimate) +
 //! `Rc<str>` box = 2 per iteration, with no growth realloc inside
 //! the measured shapes and no per-interpolation temporaries.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 
 use levitas_core::Value;
 use levitas_executor::Interpreter;
 use levitas_syntax::{lexer, parser};
 
-static COUNTING: AtomicBool = AtomicBool::new(false);
-static ALLOCS: AtomicUsize = AtomicUsize::new(0);
-
-struct CountingAlloc;
-
-#[inline]
-fn bump() {
-    if COUNTING.load(Ordering::SeqCst) {
-        ALLOCS.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-// SAFETY: every method delegates to System with the same layout/pointer
-// arguments and only updates the gated counter alongside.
-unsafe impl GlobalAlloc for CountingAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        bump();
-        unsafe { System.alloc(layout) }
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        bump();
-        unsafe { System.alloc_zeroed(layout) }
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) };
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        bump();
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
+#[path = "common/alloc.rs"]
+mod common_alloc;
+use common_alloc::{CountingAlloc, ALLOCS, COUNTING};
 
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;

@@ -1,62 +1,20 @@
-//! #87 allocation evidence, in its own test binary so the counting
-//! global allocator below only measures this file's calls.
+//! Allocation evidence for method arity checks, in its own test binary so
+//! the counting global allocator below only measures this file's calls.
 //!
-//! A valid arity check used to build `format!("{}()", method)` on every
-//! successful method call. `arity_method` must allocate nothing when the
-//! count is valid, both directly and through the converted method sites.
-//! This binary contains exactly one test, so no sibling test can
-//! allocate between the counter snapshots (the harness runs this single
-//! test thread while its main thread waits).
+//! A valid arity check must allocate nothing, both directly through
+//! `arity_method` and through the converted method sites. This binary
+//! contains exactly one test, so no sibling test can allocate between the
+//! counter snapshots.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+mod common;
 
-use levitas_core::Value;
+use common::CountingAlloc;
 use levitas_core::ops::arity_method;
+use levitas_core::Value;
 use levitas_stdlib::call_method_on_value;
-
-struct CountingAlloc {
-    allocations: AtomicUsize,
-}
-
-impl CountingAlloc {
-    const fn new() -> Self {
-        Self { allocations: AtomicUsize::new(0) }
-    }
-    fn count(&self) {
-        self.allocations.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-// SAFETY: every method delegates to System with the same layout/pointer
-// arguments and only updates the counter alongside a non-null result.
-unsafe impl GlobalAlloc for CountingAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let ptr = unsafe { System.alloc(layout) };
-        if !ptr.is_null() { self.count(); }
-        ptr
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let ptr = unsafe { System.alloc_zeroed(layout) };
-        if !ptr.is_null() { self.count(); }
-        ptr
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) };
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
-        if !new_ptr.is_null() { self.count(); }
-        new_ptr
-    }
-}
 
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc::new();
-
-fn allocations() -> usize {
-    GLOBAL.allocations.load(Ordering::SeqCst)
-}
 
 #[test]
 fn valid_arity_checks_allocate_nothing() {
@@ -107,22 +65,28 @@ fn valid_arity_checks_allocate_nothing() {
 
     // Warm up (any one-off lazy initialization), then measure.
     exercise(&mut list, &mut bytes, &mut map, 10);
-    let before = allocations();
-    exercise(&mut list, &mut bytes, &mut map, 1000);
-    let allocated = allocations() - before;
-    assert_eq!(allocated, 0, "valid arity checks allocated {allocated} time(s) in 1000 iterations of every converted site");
+    let (delta, ()) = GLOBAL.measure(|| exercise(&mut list, &mut bytes, &mut map, 1000));
+    assert_eq!(
+        delta.events(),
+        (0, 0),
+        "valid arity checks allocated {} time(s) and reallocated {} time(s) in 1000 iterations",
+        delta.allocations,
+        delta.reallocations
+    );
 
     // String strip/trim through the method layer return a new owned
     // Value::str(...): exactly one allocation per call remains -- the
     // Rc result cell (the whitespace-only receiver makes the result "",
-    // whose String buffer needs no allocation). The old eager label
-    // added at least a second allocation per call, so exactly one per
-    // call here proves the label is gone while the inherent result
-    // allocation remains.
-    let before = allocations();
-    for _ in 0..1000 {
-        call_method_on_value(&mut text, "strip", &none, 1).unwrap();
-        call_method_on_value(&mut text, "trim", &none, 1).unwrap();
-    }
-    assert_eq!(allocations() - before, 2000, "strip/trim allocated more than the one inherent result allocation per call");
+    // whose String buffer needs no allocation).
+    let (delta, ()) = GLOBAL.measure(|| {
+        for _ in 0..1000 {
+            call_method_on_value(&mut text, "strip", &none, 1).unwrap();
+            call_method_on_value(&mut text, "trim", &none, 1).unwrap();
+        }
+    });
+    assert_eq!(
+        delta.events(),
+        (2000, 0),
+        "strip/trim must allocate only the one inherent result allocation per call"
+    );
 }

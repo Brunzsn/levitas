@@ -7,9 +7,10 @@ use levitas_core::value::{
     RecordTypeVal, RecordVal, Captures, VmFunctionVal, NAN_MAP_KEY_MESSAGE,
 };
 use levitas_core::{
-    register_snapshot_internal_edges, release_snapshot_internal_edges, Arity,
-    DefaultTransferResolver, HostContext, HostError, HostType, NativeFnVal, NativeResult,
-    TransferResolver, TransferSnapshot, Value, VmFunctionIdentity,
+    register_snapshot_internal_edges, release_snapshot_internal_edges, Arity, AsyncNativeStart,
+    Callback, DefaultTransferResolver, HostContext, HostError, HostType, NativeAsyncClosure,
+    NativeClosure, NativeFnVal, NativeResult, TransferResolver, TransferSnapshot, Value,
+    VmFunctionIdentity,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -78,6 +79,23 @@ fn enum_type(name: &str, variants: Vec<(&str, Vec<&str>)>) -> Rc<EnumTypeVal> {
 
 fn enum_value(typ: &Rc<EnumTypeVal>, variant: &str, fields: Vec<(&str, Value)>) -> Value {
     Value::EnumValue(Rc::new(EnumVal::new(typ.clone(), variant, fields.into_iter().map(|(n, v)| (n.to_string(), v)).collect())))
+}
+
+struct NoopCtx;
+
+impl HostContext for NoopCtx {
+    fn call(&mut self, _callee: &Value, _args: &[Value]) -> NativeResult {
+        Err(HostError::host("unused"))
+    }
+    fn callback(&mut self, _callee: &Value) -> Callback {
+        Callback::scope_owned(std::rc::Weak::new(), 1, 0)
+    }
+    fn invoke(&mut self, _callback: &Callback, _args: &[Value]) -> NativeResult {
+        Err(HostError::host("unused"))
+    }
+    fn interpreter_id(&self) -> u64 {
+        1
+    }
 }
 
 fn dummy_native_a(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
@@ -268,12 +286,11 @@ fn distinct_declarations_with_equal_descriptors_stay_distinct() {
 }
 
 #[test]
-fn enum_declared_and_deviating_host_values_transfer_100() {
-    // #100: snapshot format is unchanged (variant name + (name, value)
-    // fields as Strings at the snapshot boundary). Declared-matching
-    // host values round-trip and materialize as Declared storage;
-    // deviating host values are rejected at materialize with the
-    // exact pre-#100 messages.
+fn enum_declared_and_deviating_host_values_transfer() {
+    // Snapshot format stores the variant name and (name, value) fields
+    // as Strings at the snapshot boundary. Declared-matching host values
+    // round-trip and materialize as Declared storage; deviating host
+    // values are rejected at materialize with the exact value errors.
     let et = enum_type("AB", vec![("V", vec!["a", "b"]), ("U", vec![])]);
     let declared = enum_value(&et, "V", vec![("a", Value::int(1)), ("b", Value::int(2))]);
     let nullary = enum_value(&et, "U", vec![]);
@@ -305,7 +322,7 @@ fn enum_declared_and_deviating_host_values_transfer_100() {
 
     // Deviating host values: out-of-order, duplicate stored names,
     // and an undeclared variant all fail materialization exactly as
-    // before the storage change (snapshot builds, decode rejects).
+    // (snapshot builds, decode rejects).
     let deviating: Vec<Value> = vec![
         enum_value(&et, "V", vec![("b", Value::int(2)), ("a", Value::int(1))]),
         enum_value(&et, "V", vec![("b", Value::int(3)), ("b", Value::int(4))]),
@@ -325,7 +342,7 @@ fn enum_declared_and_deviating_host_values_transfer_100() {
         );
     }
     // The duplicate-stored-name value keeps first-match field access
-    // before transfer is even attempted (#48 F1, through #100 Custom).
+    // before transfer is even attempted.
     if let Value::EnumValue(ev) = &deviating[1] {
         assert_eq!(ev.field_value("b"), Some(&Value::int(3)));
     }
@@ -557,6 +574,50 @@ fn builtin_and_native_functions_rebind_by_identity() {
     assert_eq!(seen[0].name, "idiv");
     assert_eq!(seen[0].source_interpreter_id, 111);
     assert_eq!(seen[0].qualified_name(), "std.math.idiv");
+}
+
+#[test]
+fn closure_backed_native_functions_keep_closure_and_async_kind() {
+    let sync_native = Value::NativeFunction(Rc::new(NativeFnVal::new_sync_closure(
+        "myapp.closures",
+        "inc",
+        Arity::exact(1),
+        NativeClosure::new(|_ctx, args| Ok(Value::int(args[0].as_i64()? + 1))),
+        77,
+    )));
+    let dest_sync = roundtrip(&sync_native);
+    let sync_nf = match &dest_sync {
+        Value::NativeFunction(nf) => nf,
+        other => panic!("expected native function, got {}", other.type_name()),
+    };
+    assert!(sync_nf.is_sync());
+    assert_eq!(sync_nf.module, "myapp.closures");
+    assert_eq!(sync_nf.name, "inc");
+    assert_eq!(sync_nf.interpreter_id, 77);
+    let mut ctx = NoopCtx;
+    assert_eq!(sync_nf.call(&mut ctx, &[Value::int(41)]).expect("closure call"), Value::int(42));
+
+    let async_native = Value::NativeFunction(Rc::new(NativeFnVal::new_async_closure(
+        "myapp.closures",
+        "double",
+        Arity::exact(1),
+        NativeAsyncClosure::new(|_ctx, args| {
+            Ok(AsyncNativeStart::ready(Value::int(args[0].as_i64()? * 2)))
+        }),
+        77,
+    )));
+    let dest_async = roundtrip(&async_native);
+    let async_nf = match &dest_async {
+        Value::NativeFunction(nf) => nf,
+        other => panic!("expected native function, got {}", other.type_name()),
+    };
+    assert!(async_nf.is_async(), "closure-backed async kind must survive materialization");
+    match async_nf.start_async(&mut ctx, &[Value::int(21)]).expect("start async closure") {
+        AsyncNativeStart::Ready(result) => {
+            assert_eq!(result.expect("ready value"), Value::int(42));
+        }
+        AsyncNativeStart::Pending(_) => panic!("expected immediate ready result"),
+    }
 }
 
 struct NamedModuleResolver {

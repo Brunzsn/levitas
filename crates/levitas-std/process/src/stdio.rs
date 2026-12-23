@@ -1,6 +1,7 @@
 //! Process stdin/stdout/stderr host handles, shared IO state, readers/iterators, and stream operations.
 
 use super::*;
+use levitas_std_util::MissingReader;
 
 pub(crate) struct InputState {
     pub(crate) writer: Option<ChildStdin>,
@@ -79,100 +80,26 @@ pub(crate) fn close_output_shared(shared: &ProcessOutputShared) {
 
 impl OutputState {
     pub(crate) fn read_up_to(&mut self, label: &str, max: Option<usize>) -> Result<Vec<u8>, HostError> {
-        let mut out = Vec::new();
-        if self.pos < self.buf.len() {
-            let available = self.buf.len() - self.pos;
-            let take = match max {
-                Some(m) => m.min(available),
-                None => available,
-            };
-            out.extend_from_slice(&self.buf[self.pos..self.pos + take]);
-            self.pos += take;
-            if self.pos == self.buf.len() {
-                self.buf.clear();
-                self.pos = 0;
-            }
-        }
-        if let Some(m) = max {
-            if out.len() >= m {
-                return Ok(out);
-            }
-        }
-        let want = max.map(|m| m - out.len());
-        if want == Some(0) {
-            return Ok(out);
-        }
-        let reader = match self.reader.as_mut() {
-            Some(reader) => reader,
-            None => return Ok(out),
-        };
-        match want {
-            None => {
-                reader
-                    .read_to_end(&mut out)
-                    .map_err(|e| io_stream_error("read", label, e))?;
-            }
-            Some(mut left) => {
-                let mut chunk = [0u8; 8192];
-                while left > 0 {
-                    let want_now = left.min(chunk.len());
-                    let n = reader
-                        .read(&mut chunk[..want_now])
-                        .map_err(|e| io_stream_error("read", label, e))?;
-                    if n == 0 {
-                        break;
-                    }
-                    out.extend_from_slice(&chunk[..n]);
-                    left -= n;
-                }
-            }
-        }
-        Ok(out)
+        levitas_std_util::read_up_to(
+            &mut self.reader,
+            &mut self.buf,
+            &mut self.pos,
+            max,
+            MissingReader::Eof,
+            |e| io_stream_error("read", label, e),
+            || output_closed_error(label),
+        )
     }
 
     pub(crate) fn read_line_bytes(&mut self, label: &str) -> Result<Option<Vec<u8>>, HostError> {
-        let mut line = Vec::new();
-        loop {
-            if self.pos >= self.buf.len() {
-                self.buf.clear();
-                self.pos = 0;
-                let mut chunk = [0u8; 8192];
-                let n = match self.reader.as_mut() {
-                    Some(reader) => reader
-                        .read(&mut chunk)
-                        .map_err(|e| io_stream_error("read", label, e))?,
-                    None => {
-                        if line.is_empty() {
-                            return Ok(None);
-                        }
-                        break;
-                    }
-                };
-                if n == 0 {
-                    if line.is_empty() {
-                        return Ok(None);
-                    }
-                    break;
-                }
-                self.buf.extend_from_slice(&chunk[..n]);
-            }
-            let start = self.pos;
-            if let Some(i) = self.buf[start..].iter().position(|&b| b == b'\n') {
-                line.extend_from_slice(&self.buf[start..start + i + 1]);
-                self.pos = start + i + 1;
-                break;
-            } else {
-                line.extend_from_slice(&self.buf[start..]);
-                self.pos = self.buf.len();
-            }
-        }
-        if line.last() == Some(&b'\n') {
-            line.pop();
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-        }
-        Ok(Some(line))
+        levitas_std_util::read_line_bytes(
+            &mut self.reader,
+            &mut self.buf,
+            &mut self.pos,
+            MissingReader::Eof,
+            |e| io_stream_error("read", label, e),
+            || output_closed_error(label),
+        )
     }
 }
 
@@ -211,8 +138,7 @@ pub(crate) struct ProcessChunksIter {
     pub(crate) size: usize,
 }
 
-pub(crate) fn input_display(handle: &ProcessInputHandle) -> String {
-    let _ = handle;
+pub(crate) fn input_display(_handle: &ProcessInputHandle) -> String {
     "<process stdin>".to_string()
 }
 

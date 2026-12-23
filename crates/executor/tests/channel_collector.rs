@@ -15,15 +15,13 @@ use levitas_core::{Arity, ChannelGraph, ChannelShared, TransferSnapshot, Value};
 use levitas_executor::Interpreter;
 use levitas_syntax::{lexer, parser};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex};
+
+pub mod common;
+use common::serial_lock;
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 static CREATED: Mutex<Vec<Arc<ChannelShared>>> = Mutex::new(Vec::new());
-
-fn serial_lock() -> MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
-}
 
 fn make_channel_fn(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
     let id = COUNTER.fetch_add(1, Ordering::SeqCst) as u64 + 1;
@@ -261,7 +259,7 @@ length(chs)
         assert_eq!(created_at(index).external_ref_count(), 1, "retained channel {index} stays externally referenced");
     }
     assert_eq!(interp.live_channel_count(), 1000);
-    // Deterministic #51 scaling bound: nursery sweeps (young
+    // Deterministic scaling bound: nursery sweeps (young
     // wrappers only) carry the frequent trigger; full sweeps stay
     // geometrically spaced instead of scanning every retained
     // channel's wrappers every 16 creations.

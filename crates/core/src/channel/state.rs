@@ -521,5 +521,3 @@ pub(crate) fn clear_locked(
     report
 }
 
-// ----- atomic multi-endpoint registration -----------------------------
-

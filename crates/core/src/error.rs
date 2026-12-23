@@ -8,9 +8,9 @@ use std::rc::Rc;
 /// The payload lives behind a Box so this type is a single
 /// pointer wide. That keeps IResult<T> = Result<T, RuntimeError>
 /// compact on the success path (it fits in registers instead of a
-/// 56-byte sret slot) for every hot helper that returns it, while
-/// the kind/msg/line values -- and their Display rendering -- are
-/// unchanged. Construction happens only on the cold error path;
+/// 56-byte sret slot) for every hot helper that returns it, while the
+/// kind/msg/line values and their Display rendering stay identical.
+/// Construction happens only on the cold error path;
 /// moving/cloning a success result never touches the box. The inner
 /// `Rc<ErrorVal>` is shared with the caught `Value::Error` when a
 /// handler catches or rethrows the failure, so catch/rethrow and
@@ -36,27 +36,26 @@ impl RuntimeError {
         }
     }
 
+    fn from_kind_message(line: usize, kind: &str, message: ErrorText) -> Self {
+        Self::from_text(line, error_kind_text(kind), message)
+    }
+
     fn with_kind_str(line: usize, kind: &str, msg: impl Into<String>) -> Self {
-        Self::from_text(line, error_kind_text(kind), ErrorText::Owned(msg.into()))
+        Self::from_kind_message(line, kind, ErrorText::Owned(msg.into()))
     }
 
     pub fn new(line: usize, msg: impl Into<String>) -> Self {
-        Self::from_text(line, error_kind_text("value"), ErrorText::Owned(msg.into()))
+        Self::with_kind_str(line, "value", msg)
     }
 
-    pub fn with_kind(line: usize, kind: impl Into<String>, msg: impl Into<String>) -> Self {
-        let kind = kind.into();
-        Self::with_kind_str(line, &kind, msg)
+    pub fn with_kind(line: usize, kind: impl AsRef<str>, msg: impl Into<String>) -> Self {
+        Self::with_kind_str(line, kind.as_ref(), msg)
     }
 
     /// Raise a failed string throw, reusing the thrown string's shared
     /// payload for the message instead of copying it.
     pub fn from_thrown_string(line: usize, message: &Rc<StrVal>) -> Self {
-        Self::from_text(
-            line,
-            error_kind_text("user"),
-            ErrorText::Shared(message.clone()),
-        )
+        Self::from_kind_message(line, "user", ErrorText::Shared(message.clone()))
     }
 
     /// The error kind (e.g. "type", "arity", "value").
@@ -112,7 +111,7 @@ impl RuntimeError {
 
 impl fmt::Debug for RuntimeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Preserve the pre-boxing derived-Debug rendering exactly.
+        // Field order matches the derived Debug representation: msg, line, kind.
         f.debug_struct("RuntimeError")
             .field("msg", &self.msg())
             .field("line", &self.inner.line)
@@ -135,10 +134,6 @@ impl std::error::Error for RuntimeError {}
 
 pub type IResult<T> = Result<T, RuntimeError>;
 
-pub fn err(line: usize, msg: impl Into<String>) -> RuntimeError {
-    RuntimeError::new(line, msg)
-}
-
 pub fn err_kind(line: usize, kind: &str, msg: impl Into<String>) -> RuntimeError {
     RuntimeError::with_kind_str(line, kind, msg)
 }
@@ -150,9 +145,9 @@ mod tests {
 
     #[test]
     fn iresult_stays_compact() {
-        // Regression guard for #140: the boxed payload is one pointer,
-        // so success results fit in registers instead of forcing a
-        // 56-byte sret return on every fallible helper.
+        // Layout invariant: the boxed payload is one pointer, so success
+        // results fit in registers instead of forcing a wider sret return
+        // on every fallible helper.
         assert_eq!(size_of::<RuntimeError>(), size_of::<usize>());
         assert_eq!(size_of::<IResult<()>>(), size_of::<usize>());
         assert_eq!(size_of::<IResult<usize>>(), 2 * size_of::<usize>());
@@ -171,8 +166,8 @@ mod tests {
         assert_eq!(format!("{e}"), "line 7: bad thing");
         assert_eq!(format!("{e:?}"), "RuntimeError { msg: \"bad thing\", line: 7, kind: \"type\" }");
 
-        // new/err default the kind to "value", as before.
-        let e = err(0, "oops");
+        // new defaults the kind to "value".
+        let e = RuntimeError::new(0, "oops");
         assert_eq!((e.kind(), e.msg(), e.line()), ("value", "oops", 0));
         assert_eq!(format!("{e}"), "oops");
     }

@@ -95,8 +95,8 @@ impl RecordTypeKey {
 /// RecordTypeKey for how declaration identity is preserved. Derived
 /// equality/hash are the canonical nominal-match rule: the type name
 /// plus the variant list in declaration order, each variant's name
-/// and its field-name list in declaration order (exactly the former
-/// `variants_match` scan: same length, pairwise name and fields).
+/// and its field-name list in declaration order (same length, pairwise
+/// name and fields).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct EnumTypeKey {
     pub name: String,
@@ -149,20 +149,25 @@ impl VmFunctionIdentity {
 }
 
 /// Identity of a native function by module/export (SPEC 10.6/10.7).
-/// `func` is the source code pointer kept only so the default
-/// same-process resolver can rebuild an equivalent value; executor
-/// resolvers rebind by module/name to the destination isolate's fresh
-/// native instance and ignore the source pointer/interpreter.
+/// Static producers and closure-backed plugin exports are kept only so the
+/// default same-process resolver can rebuild an equivalent value, including
+/// async kind and closure behavior; executor resolvers rebind by module/name
+/// to the destination isolate's fresh native instance and ignore the source
+/// producers/interpreter. The closures are thread-safe `Arc` bindings, so
+/// the identity stays `Send + Sync` like the rest of the snapshot.
 #[derive(Debug, Clone)]
 pub struct NativeFunctionIdentity {
     pub module: String,
     pub name: String,
     pub arity: crate::host::Arity,
     pub func: NativeFn,
-    /// Async producer for async native values (SPEC 10.6); `None`
-    /// for synchronous functions. Carried like `func` so the default
-    /// same-process resolver can rebuild an equivalent value.
+    /// Async producer for static async native values (SPEC 10.6);
+    /// `None` for synchronous functions or closure-backed async exports.
     pub async_func: Option<crate::host::AsyncNativeFn>,
+    /// Owned synchronous closure for a dynamically loaded plugin export.
+    pub closure: Option<crate::host::NativeClosure>,
+    /// Owned async closure for a dynamically loaded plugin export.
+    pub async_closure: Option<crate::host::NativeAsyncClosure>,
     pub source_interpreter_id: u64,
 }
 
@@ -187,6 +192,8 @@ impl NativeFunctionIdentity {
             arity: func.arity,
             func: func.func,
             async_func: func.async_func,
+            closure: func.closure.clone(),
+            async_closure: func.async_closure.clone(),
             source_interpreter_id: func.interpreter_id,
         }
     }
@@ -360,7 +367,7 @@ pub trait TransferResolver {
                 Ok(Some(HostTransferSnapshot::Transferred(TransferredHostPayload::new(
                     host.type_name().to_string(),
                     host.descriptor_type_id(),
-                    Arc::new((**host.descriptor()).clone()),
+                    Arc::new(host.descriptor().clone()),
                     payload,
                 ))))
             }
@@ -403,23 +410,31 @@ pub trait TransferResolver {
     }
 
     /// Rebind a native function by module/export to the destination's
-    /// fresh native instance.
+    /// fresh native instance. The default same-process resolver rebuilds
+    /// static and closure-backed values (sync or async) equivalently.
     fn resolve_native_function(&self, identity: &NativeFunctionIdentity) -> Result<Value, HostError> {
-        let val = match identity.async_func {
-            Some(f) => NativeFnVal::new_async(
-                identity.module.clone(),
-                identity.name.clone(),
+        let module = identity.module.clone();
+        let name = identity.name.clone();
+        let val = if let Some(closure) = &identity.closure {
+            NativeFnVal::new_sync_closure(
+                module,
+                name,
                 identity.arity,
-                f,
+                closure.clone(),
                 identity.source_interpreter_id,
-            ),
-            None => NativeFnVal::new_sync(
-                identity.module.clone(),
-                identity.name.clone(),
+            )
+        } else if let Some(async_closure) = &identity.async_closure {
+            NativeFnVal::new_async_closure(
+                module,
+                name,
                 identity.arity,
-                identity.func,
+                async_closure.clone(),
                 identity.source_interpreter_id,
-            ),
+            )
+        } else if let Some(f) = identity.async_func {
+            NativeFnVal::new_async(module, name, identity.arity, f, identity.source_interpreter_id)
+        } else {
+            NativeFnVal::new_sync(module, name, identity.arity, identity.func, identity.source_interpreter_id)
         };
         Ok(Value::NativeFunction(Rc::new(val)))
     }
@@ -479,9 +494,9 @@ pub trait TransferResolver {
 
 /// Same-interpreter resolver: rebuilds equivalent destination values
 /// from snapshot identities (fresh cells/types/functions, rebound
-/// builtins/native functions by their stored pointers). Executors
-/// override the identity/resolve hooks to rebind across isolates,
-/// copied module environments, and fresh native instances.
+/// builtins/native functions from their stored producers/closures).
+/// Executors override the identity/resolve hooks to rebind across
+/// isolates, copied module environments, and fresh native instances.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DefaultTransferResolver;
 
@@ -504,7 +519,7 @@ pub struct TransferSnapshot {
     // (nodes are immutable afterwards): first-encountered node ids
     // per distinct channel / shared host, plus identity-pointer sets
     // for O(1) membership. They hold no `Arc` clones of their own,
-    // so snapshot strong-reference counts are exactly as before.
+    // so snapshot strong-reference counts are determined by `nodes` alone.
     channel_node_ids: Vec<NodeId>,
     channel_ptrs: HashSet<usize>,
     shared_host_node_ids: Vec<NodeId>,
@@ -613,10 +628,6 @@ impl TransferSnapshot {
         self.roots.len()
     }
 
-    pub fn node_count(&self) -> usize {
-        self.nodes.len()
-    }
-
     pub fn is_empty(&self) -> bool {
         self.roots.is_empty()
     }
@@ -631,19 +642,30 @@ impl TransferSnapshot {
     /// snapshot releases it. Handles nested anywhere in the graph
     /// (containers, cells, captures, records, map keys/values) are
     /// included because the arena is a flat enumeration of every node.
-    pub fn channel_handles(&self) -> Vec<Arc<ChannelShared>> {
-        let mut out = Vec::with_capacity(self.channel_node_ids.len());
-        for node_id in &self.channel_node_ids {
-            if let TransferNode::Channel(shared) = &self.nodes[node_id.0] {
-                out.push(shared.clone());
+    fn collect_handles<T: Clone>(
+        &self,
+        node_ids: &[NodeId],
+        extract: impl Fn(&TransferNode) -> Option<&T>,
+    ) -> Vec<T> {
+        let mut out = Vec::with_capacity(node_ids.len());
+        for node_id in node_ids {
+            if let Some(handle) = extract(&self.nodes[node_id.0]) {
+                out.push(handle.clone());
             }
         }
         out
     }
 
+    pub fn channel_handles(&self) -> Vec<Arc<ChannelShared>> {
+        self.collect_handles(&self.channel_node_ids, |node| match node {
+            TransferNode::Channel(shared) => Some(shared),
+            _ => None,
+        })
+    }
+
     /// Iterator form of `channel_handles` (same deduplicated strong refs).
     pub fn channels(&self) -> impl Iterator<Item = Arc<ChannelShared>> + '_ {
-        self.channel_handles().into_iter()
+        self.channel_handle_refs().cloned()
     }
 
     /// Borrowed form of `channel_handles`: references to the same
@@ -675,13 +697,10 @@ impl TransferSnapshot {
     /// alias of the same resource, dropping releases it. Shared host
     /// handles are opaque leaves, never traversed beyond this list.
     pub fn shared_host_handles(&self) -> Vec<SharedHostHandle> {
-        let mut out = Vec::with_capacity(self.shared_host_node_ids.len());
-        for node_id in &self.shared_host_node_ids {
-            if let TransferNode::Host(HostTransferSnapshot::Shared(handle)) = &self.nodes[node_id.0] {
-                out.push(handle.clone());
-            }
-        }
-        out
+        self.collect_handles(&self.shared_host_node_ids, |node| match node {
+            TransferNode::Host(HostTransferSnapshot::Shared(handle)) => Some(handle),
+            _ => None,
+        })
     }
 
     /// Whether this snapshot holds a strong reference to `handle`
@@ -858,9 +877,8 @@ impl<'a> Builder<'a> {
                     return Ok(*id);
                 }
                 let typ_id = self.enum_type_node(ev.enum_type())?;
-                // Snapshot boundary (#100): names are materialized as
-                // Strings here (and only here) from the normalized
-                // iteration; the snapshot format is unchanged.
+                // Snapshot boundary: names are materialized as Strings
+                // here (and only here) from the normalized iteration.
                 let id = self.alloc(TransferNode::Enum { typ: typ_id, variant: String::new(), fields: Vec::new() });
                 self.enums.insert(ptr, id);
                 let mut fields = Vec::with_capacity(ev.field_count());
@@ -951,6 +969,32 @@ impl<'a> Builder<'a> {
     }
 }
 
+fn materialize_type<'n, K: 'n, T>(
+    nodes: &'n [TransferNode],
+    memo: &mut HashMap<NodeId, Rc<T>>,
+    values: &mut HashMap<NodeId, Value>,
+    id: NodeId,
+    extract: impl FnOnce(&'n TransferNode) -> Option<&'n K>,
+    mismatch_message: &'static str,
+    wrap: impl FnOnce(Rc<T>) -> Value,
+    resolve: impl FnOnce(&'n K) -> Result<Rc<T>, HostError>,
+) -> Result<Rc<T>, HostError> {
+    if let Some(typ) = memo.get(&id) {
+        return Ok(typ.clone());
+    }
+    let key = match nodes.get(id.0) {
+        Some(node) => match extract(node) {
+            Some(key) => key,
+            None => return Err(HostError::value(mismatch_message)),
+        },
+        None => return Err(HostError::value(mismatch_message)),
+    };
+    let typ = resolve(key)?;
+    memo.insert(id, typ.clone());
+    values.insert(id, wrap(typ.clone()));
+    Ok(typ)
+}
+
 struct Materializer<'a> {
     resolver: &'a dyn TransferResolver,
     nodes: &'a [TransferNode],
@@ -976,41 +1020,39 @@ impl<'a> Materializer<'a> {
     }
 
     fn record_type(&mut self, id: NodeId) -> Result<Rc<RecordTypeVal>, HostError> {
-        if let Some(typ) = self.record_types.get(&id) {
-            return Ok(typ.clone());
-        }
         let nodes = self.nodes;
-        let key = match nodes.get(id.0) {
-            Some(TransferNode::RecordType(key)) => key,
-            _ => {
-                return Err(HostError::value(
-                    "transfer snapshot record node does not reference a record type node",
-                ))
-            }
-        };
-        let typ = self.resolver.resolve_record_type(key)?;
-        self.record_types.insert(id, typ.clone());
-        self.values.insert(id, Value::RecordType(typ.clone()));
-        Ok(typ)
+        let resolver = self.resolver;
+        materialize_type(
+            nodes,
+            &mut self.record_types,
+            &mut self.values,
+            id,
+            |node| match node {
+                TransferNode::RecordType(key) => Some(key),
+                _ => None,
+            },
+            "transfer snapshot record node does not reference a record type node",
+            Value::RecordType,
+            |key| resolver.resolve_record_type(key),
+        )
     }
 
     fn enum_type(&mut self, id: NodeId) -> Result<Rc<EnumTypeVal>, HostError> {
-        if let Some(typ) = self.enum_types.get(&id) {
-            return Ok(typ.clone());
-        }
         let nodes = self.nodes;
-        let key = match nodes.get(id.0) {
-            Some(TransferNode::EnumType(key)) => key,
-            _ => {
-                return Err(HostError::value(
-                    "transfer snapshot enum node does not reference an enum type node",
-                ))
-            }
-        };
-        let typ = self.resolver.resolve_enum_type(key)?;
-        self.enum_types.insert(id, typ.clone());
-        self.values.insert(id, Value::EnumType(typ.clone()));
-        Ok(typ)
+        let resolver = self.resolver;
+        materialize_type(
+            nodes,
+            &mut self.enum_types,
+            &mut self.values,
+            id,
+            |node| match node {
+                TransferNode::EnumType(key) => Some(key),
+                _ => None,
+            },
+            "transfer snapshot enum node does not reference an enum type node",
+            Value::EnumType,
+            |key| resolver.resolve_enum_type(key),
+        )
     }
 
     fn materialize_node(&mut self, id: NodeId) -> Result<Value, HostError> {
@@ -1035,17 +1077,15 @@ impl<'a> Materializer<'a> {
             TransferNode::Str(s) => Ok(self.remember(id, Value::str(s))),
             TransferNode::Bytes(data) => Ok(self.remember(id, Value::bytes(data.clone()))),
             TransferNode::List(children) => {
-                let children: Vec<NodeId> = children.clone();
                 let mut items = Vec::with_capacity(children.len());
-                for child in children {
+                for &child in children {
                     items.push(self.materialize_node(child)?);
                 }
                 Ok(self.remember(id, Value::list(items)))
             }
             TransferNode::Map(pairs) => {
-                let pairs: Vec<(NodeId, NodeId)> = pairs.clone();
                 let mut built = Vec::with_capacity(pairs.len());
-                for (key_id, val_id) in pairs {
+                for &(key_id, val_id) in pairs {
                     let key = self.materialize_node(key_id)?;
                     let val = self.materialize_node(val_id)?;
                     built.push((key, val));
@@ -1058,46 +1098,54 @@ impl<'a> Materializer<'a> {
             }
             TransferNode::Record { typ, fields } => {
                 let typ_id = *typ;
-                let field_ids: Vec<NodeId> = fields.clone();
                 let rec_type = self.record_type(typ_id)?;
-                if rec_type.fields().len() != field_ids.len() {
+                if rec_type.fields().len() != fields.len() {
                     return Err(HostError::value(format!(
                         "transfer snapshot record '{}' has {} fields but the resolved record type declares {}",
                         rec_type.name(),
-                        field_ids.len(),
+                        fields.len(),
                         rec_type.fields().len()
                     )));
                 }
-                let mut field_values = Vec::with_capacity(field_ids.len());
-                for field_id in field_ids {
+                let mut field_values = Vec::with_capacity(fields.len());
+                for &field_id in fields {
                     field_values.push(self.materialize_node(field_id)?);
                 }
                 Ok(self.remember(id, Value::Record(Rc::new(RecordVal { typ: rec_type, fields: field_values }))))
             }
             TransferNode::Enum { typ, variant, fields } => {
                 let typ_id = *typ;
-                let variant = variant.clone();
-                let field_specs: Vec<(String, NodeId)> = fields.clone();
                 let enum_type = self.enum_type(typ_id)?;
-                let declared = enum_type.variant(&variant).ok_or_else(|| {
+                let variant_name = variant.as_str();
+                let declared = enum_type.variant(variant_name).ok_or_else(|| {
                     HostError::value(format!(
                         "transfer snapshot enum '{}' variant '{}' is not declared by the resolved enum type",
-                        enum_type.name(), variant
+                        enum_type.name(), variant_name
                     ))
                 })?;
-                let declared_names: Vec<String> = declared.fields().to_vec();
-                let snapshot_names: Vec<String> = field_specs.iter().map(|(name, _)| name.clone()).collect();
-                if declared_names != snapshot_names {
+                let declared_fields = declared.fields();
+                if declared_fields.len() != fields.len()
+                    || declared_fields
+                        .iter()
+                        .zip(fields.iter())
+                        .any(|(declared_name, (snapshot_name, _))| declared_name != snapshot_name)
+                {
                     return Err(HostError::value(format!(
                         "transfer snapshot enum '{}.{}' fields do not match the resolved enum type declaration",
-                        enum_type.name(), variant
+                        enum_type.name(), variant_name
                     )));
                 }
-                let mut field_values = Vec::with_capacity(field_specs.len());
-                for (name, field_id) in field_specs {
-                    field_values.push((name, self.materialize_node(field_id)?));
+                let variant_index = enum_type
+                    .variant_position(variant_name)
+                    .expect("declared enum variant has a declaration position");
+                let mut field_values = Vec::with_capacity(fields.len());
+                for (_, field_id) in fields {
+                    field_values.push(self.materialize_node(*field_id)?);
                 }
-                Ok(self.remember(id, Value::EnumValue(Rc::new(EnumVal::new(enum_type, variant, field_values)))))
+                Ok(self.remember(
+                    id,
+                    Value::EnumValue(Rc::new(EnumVal::new_declared(enum_type, variant_index, field_values))),
+                ))
             }
             TransferNode::RecordType(_) => {
                 let typ = self.record_type(id)?;
@@ -1125,21 +1173,19 @@ impl<'a> Materializer<'a> {
                 Ok(dest_value)
             }
             TransferNode::VmFunction { identity, captures } => {
-                let identity = identity.clone();
-                let capture_ids: Vec<Option<NodeId>> = captures.clone();
-                let mut capture_values: Vec<Option<Value>> = Vec::with_capacity(capture_ids.len());
-                for capture_id in capture_ids {
-                    match capture_id {
-                        Some(child) => capture_values.push(Some(self.materialize_node(child)?)),
+                let mut capture_values: Vec<Option<Value>> = Vec::with_capacity(captures.len());
+                for capture in captures {
+                    match capture {
+                        Some(child) => capture_values.push(Some(self.materialize_node(*child)?)),
                         None => capture_values.push(None),
                     }
                 }
                 if identity.name.is_some() {
-                    if let Some(value) = self.resolver.resolve_named_module_function(&identity, &capture_values)? {
+                    if let Some(value) = self.resolver.resolve_named_module_function(identity, &capture_values)? {
                         return Ok(self.remember(id, value));
                     }
                 }
-                let value = self.resolver.resolve_vm_function(&identity, capture_values)?;
+                let value = self.resolver.resolve_vm_function(identity, capture_values)?;
                 Ok(self.remember(id, value))
             }
             TransferNode::NativeFunction(identity) => {

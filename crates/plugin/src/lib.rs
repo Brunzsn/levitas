@@ -235,9 +235,6 @@ impl Value {
     pub fn bool(value: bool) -> Self {
         Self::own((host_api().value_new_bool)(u8::from(value)))
     }
-    pub fn boolean(value: bool) -> Self {
-        Self::bool(value)
-    }
     pub fn int(value: i64) -> Self {
         Self::own((host_api().value_new_int)(value))
     }
@@ -246,9 +243,6 @@ impl Value {
     }
     pub fn str(value: &str) -> Self {
         Self::own((host_api().value_new_str)(value.as_ptr(), value.len()))
-    }
-    pub fn string(value: &str) -> Self {
-        Self::str(value)
     }
     pub fn bytes(data: &[u8]) -> Self {
         Self::own((host_api().value_new_bytes)(data.as_ptr(), data.len()))
@@ -313,12 +307,6 @@ impl Value {
             Err(type_error("number", self.type_name()))
         }
     }
-    pub fn as_i64(&self) -> Result<i64> {
-        self.as_int()
-    }
-    pub fn as_f64(&self) -> Result<f64> {
-        self.as_float()
-    }
     pub fn as_str(&self) -> Result<&str> {
         let mut ptr: *const u8 = std::ptr::null();
         let mut len: usize = 0;
@@ -334,9 +322,6 @@ impl Value {
             Err(type_error("string", self.type_name()))
         }
     }
-    pub fn as_string(&self) -> Result<String> {
-        self.as_str().map(str::to_string)
-    }
     pub fn as_bytes(&self) -> Result<&[u8]> {
         let mut ptr: *const u8 = std::ptr::null();
         let mut len: usize = 0;
@@ -350,9 +335,6 @@ impl Value {
         } else {
             Err(type_error("bytes", self.type_name()))
         }
-    }
-    pub fn as_bytes_vec(&self) -> Result<Vec<u8>> {
-        self.as_bytes().map(<[u8]>::to_vec)
     }
     pub fn as_list(&self) -> Result<Vec<Value>> {
         let mut len: usize = 0;
@@ -501,15 +483,6 @@ pub enum Poll<T> {
     Pending,
 }
 
-impl<T> Poll<T> {
-    pub fn is_ready(&self) -> bool {
-        matches!(self, Poll::Ready(_))
-    }
-    pub fn is_pending(&self) -> bool {
-        matches!(self, Poll::Pending)
-    }
-}
-
 /// Plugin-side async operation trait (mirrors the core HostOp contract).
 /// `poll` runs on the owning isolate thread with a live host context
 /// ([`HostOpContext`] dereferences to [`Context`], exposing `call`,
@@ -540,17 +513,8 @@ impl AsyncNativeStart {
     pub fn ready(value: Value) -> Self {
         AsyncNativeStart::Ready(Ok(value))
     }
-    pub fn ready_result(result: NativeResult) -> Self {
-        AsyncNativeStart::Ready(result)
-    }
     pub fn pending(op: impl HostOp + 'static) -> Self {
         AsyncNativeStart::Pending(Box::new(op))
-    }
-    pub fn is_ready(&self) -> bool {
-        matches!(self, AsyncNativeStart::Ready(_))
-    }
-    pub fn is_pending(&self) -> bool {
-        matches!(self, AsyncNativeStart::Pending(_))
     }
 }
 
@@ -592,9 +556,6 @@ impl HostOpContext {
         }
     }
     pub fn schedule_wake_after(&self, delay: Duration) -> std::result::Result<(), Error> {
-        if delay.subsec_nanos() >= 1_000_000_000 {
-            return Err(Error::host("invalid waker delay"));
-        }
         let status = if self.context.raw.is_null() {
             LV_ERR_INVALID
         } else {

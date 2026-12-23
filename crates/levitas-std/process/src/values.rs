@@ -55,17 +55,18 @@ pub(crate) fn process_status_value(status: &ProcessStatusData) -> Value {
     })
 }
 
-pub(crate) fn process_result_value(result: &ProcessResultData) -> Value {
+pub(crate) fn process_result_value(result: ProcessResultData) -> Value {
+    let status = result.status;
     PROCESS_RESULT_TYPE.with(|typ| {
         Value::Record(Rc::new(RecordVal {
             typ: typ.clone(),
             fields: vec![
-                optional_int_value(result.status.exit_code),
-                optional_int_value(result.status.signal),
-                Value::Bool(result.status.success),
-                Value::Bool(result.status.timed_out),
-                Value::bytes(result.stdout.clone()),
-                Value::bytes(result.stderr.clone()),
+                optional_int_value(status.exit_code),
+                optional_int_value(status.signal),
+                Value::Bool(status.success),
+                Value::Bool(status.timed_out),
+                Value::bytes(result.stdout),
+                Value::bytes(result.stderr),
             ],
         }))
     })

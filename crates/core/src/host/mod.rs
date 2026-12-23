@@ -113,6 +113,125 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_method_returns_sync_values_async_markers_and_exact_errors() {
+        let desc = HostType::<ManyState>::new("dispatch")
+            .read_only_method("m", Arity::exact(0), many_sync)
+            .async_method("a", Arity::exact(0), many_async)
+            .close(many_close)
+            .build()
+            .expect("descriptor");
+        let value = desc.wrap(ManyState { value: 7 }).expect("wrap");
+        let host = match &value {
+            Value::Host(h) => h.clone(),
+            other => panic!("expected host, got {}", other.type_name()),
+        };
+        let mut ctx = MinimalCtx;
+        match host.dispatch_method(&mut ctx, "m", &[]).expect("sync") {
+            HostMethodDispatch::Value(v) => assert_eq!(v, Value::int(7)),
+            other => panic!("expected sync value, got {other:?}"),
+        }
+        assert!(matches!(
+            host.dispatch_method(&mut ctx, "a", &[]).expect("async"),
+            HostMethodDispatch::Async
+        ));
+        let err = host.dispatch_method(&mut ctx, "m", &[Value::int(1)]).unwrap_err();
+        assert_eq!(err.kind(), "arity");
+        let err = host.dispatch_method(&mut ctx, "a", &[Value::int(1)]).unwrap_err();
+        assert_eq!(err.kind(), "arity");
+        let err = host.dispatch_method(&mut ctx, "missing", &[]).unwrap_err();
+        assert_eq!(err.kind(), "type");
+        assert_eq!(err.message(), "host has no method 'missing'");
+        match host.dispatch_method(&mut ctx, "close", &[]).expect("close") {
+            HostMethodDispatch::Value(v) => assert_eq!(v, Value::None),
+            other => panic!("expected close value, got {other:?}"),
+        }
+        let err = host.dispatch_method(&mut ctx, "m", &[]).unwrap_err();
+        assert_eq!(err.message(), "host value of type 'dispatch' is closed");
+        let err = host.dispatch_method(&mut ctx, "a", &[]).unwrap_err();
+        assert_eq!(err.message(), "host value of type 'dispatch' is closed");
+        let err = host.dispatch_method(&mut ctx, "close", &[Value::int(1)]).unwrap_err();
+        assert_eq!(err.kind(), "arity");
+    }
+
+    #[test]
+    fn dispatch_async_declared_close_and_next_win_over_protocol_methods() {
+        let desc = HostType::<ManyState>::new("asyncproto")
+            .async_method(
+                "close",
+                Arity::exact(1),
+                |_ctx: &mut dyn HostContext, s: &ManyState, args: &[Value]| {
+                    Ok(AsyncNativeStart::ready(Value::int(s.value + args[0].as_i64()?)))
+                },
+            )
+            .close(many_close)
+            .async_method("next", Arity::exact(0), many_async)
+            .iterator(|_s: &ManyState| Ok(None))
+            .build()
+            .expect("descriptor");
+        let value = desc.wrap(ManyState { value: 7 }).expect("wrap");
+        let host = match &value {
+            Value::Host(h) => h.clone(),
+            other => panic!("expected host, got {}", other.type_name()),
+        };
+        let mut ctx = MinimalCtx;
+
+        // Declared async "close" is classified before the protocol close
+        // hook, and arity is validated against the declared async method.
+        let err = host.dispatch_method(&mut ctx, "close", &[]).unwrap_err();
+        assert_eq!(err.kind(), "arity");
+        assert_eq!(err.message(), "close() expects 1 argument(s), got 0");
+        assert!(matches!(
+            host.dispatch_method(&mut ctx, "close", &[Value::int(1)]).expect("async close"),
+            HostMethodDispatch::Async
+        ));
+        assert!(!host.is_closed(), "async classification must not invoke the close hook");
+
+        // Declared async "next" is likewise classified before the protocol
+        // iterator step (which would otherwise mark the handle exhausted).
+        assert!(matches!(
+            host.dispatch_method(&mut ctx, "next", &[]).expect("async next"),
+            HostMethodDispatch::Async
+        ));
+        assert!(!host.is_exhausted(), "async classification must not step the iterator");
+        let err = host.dispatch_method(&mut ctx, "next", &[Value::int(1)]).unwrap_err();
+        assert_eq!(err.kind(), "arity");
+
+        // Closed-handle dispatch for both collision cases still runs the
+        // declared arity check first, then reports the exact closed error
+        // without invoking either protocol hook.
+        assert_eq!(
+            host.call_method(&mut ctx, "close", &[]).expect("protocol close"),
+            Value::None
+        );
+        assert!(host.is_closed());
+        let err = host.dispatch_method(&mut ctx, "close", &[]).unwrap_err();
+        assert_eq!(err.kind(), "arity");
+        let err = host.dispatch_method(&mut ctx, "close", &[Value::int(1)]).unwrap_err();
+        assert_eq!(err.kind(), "host");
+        assert_eq!(err.message(), "host value of type 'asyncproto' is closed");
+        let err = host.dispatch_method(&mut ctx, "next", &[Value::int(1)]).unwrap_err();
+        assert_eq!(err.kind(), "arity");
+        let err = host.dispatch_method(&mut ctx, "next", &[]).unwrap_err();
+        assert_eq!(err.kind(), "host");
+        assert_eq!(err.message(), "host value of type 'asyncproto' is closed");
+        assert!(!host.is_exhausted(), "closed dispatch must not step the iterator");
+
+        // call_method retains protocol precedence: close invokes the hook and
+        // next performs the synchronous iterator step.
+        let sync_value = desc.wrap(ManyState { value: 9 }).expect("wrap second");
+        let sync_host = match &sync_value {
+            Value::Host(h) => h.clone(),
+            other => panic!("expected host, got {}", other.type_name()),
+        };
+        assert_eq!(
+            sync_host.call_method(&mut ctx, "next", &[]).expect("protocol next"),
+            Value::list(vec![Value::Bool(false), Value::None])
+        );
+        assert_eq!(sync_host.call_method(&mut ctx, "close", &[]).expect("protocol close"), Value::None);
+        assert!(sync_host.is_closed());
+    }
+
+    #[test]
     fn poll_and_ready_op_unit() {
         assert!(Poll::<i32>::Pending.is_pending());
         assert_eq!(Poll::Ready(1).ready(), Some(1));
@@ -198,7 +317,7 @@ mod tests {
 
     #[test]
     fn host_descriptor_indexed_lookup_scales_and_preserves_order_and_errors() {
-        // Acceptance (#67): lookup cost must be independent of the
+        // Lookup cost must be independent of the
         // total method/property count. Deterministic structural
         // proof: every name maps directly to its vector position in
         // the index built at build() time, including the last of 512

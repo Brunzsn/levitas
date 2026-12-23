@@ -2,17 +2,16 @@
 
 use super::*;
 
-/// Hash side-index state for a map larger than the linear threshold
-/// (#148). Ready maps a key hash (from value_equality_hash, the
-/// same contract map construction/equality already use) to entry
-/// positions in ascending (insertion) order: the first position for
-/// a hash is stored inline and only hashes shared by distinct keys
-/// (true hash collisions, or duplicate keys in a raw pair list) get
-/// an extra side list. Unsupported records that the index was
-/// built and some key is not indexable (value_equality_hash is
-/// None: host values, NaN-bearing or duplicate-key composite keys),
-/// so lookups on this map permanently fall back to the linear
-/// scan until the next mutation invalidates the state.
+/// Hash side-index state for a map larger than the linear threshold.
+/// Ready maps a key hash (from value_equality_hash, the same contract map
+/// construction/equality already use) to entry positions in ascending
+/// (insertion) order: the first position for a hash is stored inline and
+/// only hashes shared by distinct keys (true hash collisions, or duplicate
+/// keys in a raw pair list) get an extra side list. `Unsupported` records
+/// that the index could not be built because at least one key is not
+/// indexable (`value_equality_hash` is `None`: host values, NaN-bearing or
+/// duplicate-key composite keys), so lookups on that map permanently fall
+/// back to the linear scan until the next mutation invalidates the state.
 #[derive(Debug)]
 pub(super) enum MapIndexState {
     Ready(MapIndex),
@@ -48,7 +47,7 @@ pub(super) enum MapCandidates {
     Unsupported,
 }
 
-/// Insertion-ordered map payload (#148): the ordered pair Vec stays
+/// Insertion-ordered map payload: the ordered pair Vec stays
 /// the single source of truth (iteration, keys/values/items,
 /// repr, equality, transfer snapshots and the contiguous
 /// map_pairs/as_map_slice views all read it unchanged), and a
@@ -103,9 +102,8 @@ impl Clone for MapVal {
 }
 
 impl MapVal {
-    /// Raw pair-list constructor with no index and no validation --
-    /// the former Rc::new(pairs) construction. Checked map
-    /// construction (NaN rejection, duplicate folding) is
+    /// Raw pair-list constructor with no index and no validation.
+    /// Checked map construction (NaN rejection, duplicate folding) is
     /// Value::map.
     pub fn new(pairs: Vec<(Value, Value)>) -> Self {
         MapVal {
@@ -168,20 +166,10 @@ impl MapVal {
 
     /// First position whose key satisfies matches, in pair order.
     /// hash is the search key hash (None when the search key is not
-    /// indexable); matches is the exact first-match predicate of
-    /// the linear scan (existing key on the left of ==, as in
-    /// map_position), so hash collisions are skipped by real
-    /// equality and duplicate keys resolve to the first entry
-    /// exactly as before.
-    pub(super) fn position_with(
-        &self,
-        hash: Option<u64>,
-        matches: impl FnMut(&Value) -> bool,
-    ) -> Option<usize> {
-        self.position_with_build(hash, true, matches)
-    }
-
-    /// position_with with an explicit build policy: with
+    /// indexable); matches is the exact first-match predicate of the
+    /// linear scan (existing key on the left of ==, as in map_position),
+    /// so hash collisions are skipped by real equality and duplicate keys
+    /// resolve to the first entry. With
     /// build=false a missing index stays missing (linear scan)
     /// instead of being built -- used when a COW mutation follows
     /// immediately, since the clone would drop a just-built index
@@ -218,7 +206,7 @@ impl MapVal {
     }
 
     /// Insert-or-replace at a position already found by
-    /// position_with (positions are unchanged by the COW copy that
+    /// `position_with_build` (positions are unchanged by the COW copy that
     /// precedes this call). Replacement touches only the value: the
     /// first key object and its position -- and therefore the index
     /// -- stay. A genuine append maintains a Ready index, or
@@ -298,96 +286,105 @@ pub const NAN_MAP_KEY_MESSAGE: &str = "cannot use NaN as a map key";
 /// rejected here only when the whole value is used as a key. Shared
 /// containers are visited once, so a shared key cannot blow up.
 pub fn contains_nan(value: &Value) -> bool {
+    // Cells are safe map keys by identity: their interior (even NaN) is
+    // never scanned (SPEC 4.8/10.5). Tasks/channels are opaque safe leaves:
+    // state/queues are never scanned (SPEC 4.8, 6.7/10.7). All other
+    // non-container values (numbers handled separately) can never contain NaN.
+    fn container_ptr(value: &Value) -> Option<usize> {
+        match value {
+            Value::List(rc) => Some(Rc::as_ptr(rc) as usize),
+            Value::Map(rc) => Some(Rc::as_ptr(rc) as usize),
+            Value::EnumValue(rc) => Some(Rc::as_ptr(rc) as usize),
+            Value::Record(rc) => Some(Rc::as_ptr(rc) as usize),
+            _ => None,
+        }
+    }
+
+    fn for_each_child(
+        value: &Value,
+        mut visit: impl FnMut(&Value) -> Option<bool>,
+    ) -> Option<bool> {
+        match value {
+            Value::List(items) => {
+                for item in items.iter() {
+                    if let Some(result) = visit(item) {
+                        return Some(result);
+                    }
+                }
+            }
+            Value::Map(pairs) => {
+                for (key, value) in pairs.iter() {
+                    if let Some(result) = visit(key) {
+                        return Some(result);
+                    }
+                    if let Some(result) = visit(value) {
+                        return Some(result);
+                    }
+                }
+            }
+            Value::EnumValue(ev) => {
+                for (_, field) in ev.iter_fields() {
+                    if let Some(result) = visit(field) {
+                        return Some(result);
+                    }
+                }
+            }
+            Value::Record(rec) => {
+                for field in rec.fields.iter() {
+                    if let Some(result) = visit(field) {
+                        return Some(result);
+                    }
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
     // Fast path for keys whose descendants are all scalar leaves: no
-    // cycle/dedupe set is needed, so common scalar-only record/enum
-    // and flat list/map keys validate without allocating a HashSet.
-    // Returns None as soon as a nested tracked container appears, in
-    // which case the full seen-set scan below preserves the shared/
-    // cyclic traversal behavior exactly.
+    // cycle/dedupe set is needed, so scalar-only record/enum and flat
+    // list/map keys validate without allocating a HashSet. Returning None
+    // on a nested tracked container falls back to the seen-set scan below,
+    // preserving shared/cyclic traversal behavior.
     fn shallow_scalar_has_nan(value: &Value) -> Option<bool> {
         fn scalar_leaf_has_nan(value: &Value) -> Option<bool> {
             match value {
                 Value::Number(n) => Some(n.is_nan()),
                 Value::List(_) | Value::Map(_) | Value::EnumValue(_) | Value::Record(_) => None,
-                // Cells are safe map keys by identity; tasks/channels
-                // and all other leaves can never contain a NaN.
                 _ => Some(false),
             }
         }
-        match value {
-            Value::Number(n) => Some(n.is_nan()),
-            Value::List(items) => {
-                for item in items.iter() {
-                    match scalar_leaf_has_nan(item) {
-                        Some(true) => return Some(true),
-                        Some(false) => {}
-                        None => return None,
-                    }
-                }
-                Some(false)
-            }
-            Value::Map(pairs) => {
-                for (k, v) in pairs.iter() {
-                    for part in [k, v] {
-                        match scalar_leaf_has_nan(part) {
-                            Some(true) => return Some(true),
-                            Some(false) => {}
-                            None => return None,
-                        }
-                    }
-                }
-                Some(false)
-            }
-            Value::EnumValue(ev) => {
-                for (_, field) in ev.iter_fields() {
-                    match scalar_leaf_has_nan(field) {
-                        Some(true) => return Some(true),
-                        Some(false) => {}
-                        None => return None,
-                    }
-                }
-                Some(false)
-            }
-            Value::Record(rec) => {
-                for field in rec.fields.iter() {
-                    match scalar_leaf_has_nan(field) {
-                        Some(true) => return Some(true),
-                        Some(false) => {}
-                        None => return None,
-                    }
-                }
-                Some(false)
-            }
-            _ => Some(false),
+        if let Value::Number(n) = value {
+            return Some(n.is_nan());
+        }
+        if container_ptr(value).is_none() {
+            return Some(false);
+        }
+        match for_each_child(value, |child| match scalar_leaf_has_nan(child) {
+            Some(true) => Some(true),
+            Some(false) => None,
+            None => Some(false),
+        }) {
+            Some(true) => Some(true),
+            Some(false) => None,
+            None => Some(false),
         }
     }
 
     fn scan(value: &Value, seen: &mut HashSet<usize>) -> bool {
         match value {
             Value::Number(n) => n.is_nan(),
-            Value::List(items) => {
-                if !seen.insert(Rc::as_ptr(items) as usize) { return false; }
-                items.iter().any(|item| scan(item, seen))
+            _ => {
+                let Some(ptr) = container_ptr(value) else { return false };
+                if !seen.insert(ptr) {
+                    return false;
+                }
+                for_each_child(value, |child| scan(child, seen).then_some(true))
+                    .unwrap_or(false)
             }
-            Value::Map(pairs) => {
-                if !seen.insert(Rc::as_ptr(pairs) as usize) { return false; }
-                pairs.iter().any(|(k, v)| scan(k, seen) || scan(v, seen))
-            }
-            Value::EnumValue(ev) => {
-                if !seen.insert(Rc::as_ptr(ev) as usize) { return false; }
-                ev.iter_fields().any(|(_, f)| scan(f, seen))
-            }
-            Value::Record(rec) => {
-                if !seen.insert(Rc::as_ptr(rec) as usize) { return false; }
-                rec.fields.iter().any(|v| scan(v, seen))
-            }
-            // Cells are safe map keys by identity: their interior (even NaN) is never scanned (SPEC 4.8/10.5).
-            Value::Cell(_) => false,
-            // Tasks/channels are opaque safe leaves: state/queues are never scanned (SPEC 4.8, 6.7/10.7).
-            Value::Task(_) | Value::Channel(_) => false,
-            _ => false,
         }
     }
+
     match shallow_scalar_has_nan(value) {
         Some(has_nan) => has_nan,
         None => scan(value, &mut HashSet::new()),
@@ -421,9 +418,9 @@ pub fn map_insert(pairs: &mut Vec<(Value, Value)>, key: Value, value: Value) {
     }
 }
 
-/// Borrowed-string-key lookup (#88): the `&str` analogue of
+/// Borrowed-string-key lookup: the `&str` analogue of
 /// `map_get(pairs, &Value::str(key))` without allocating the temporary
-/// `Rc<str>` key.
+/// string key value.
 ///
 /// Semantics are identical: `Value` equality matches `Str` only against
 /// `Str` (by content — see `PartialEq for Value`); every cross-variant
@@ -446,11 +443,11 @@ pub fn map_position_str(pairs: &[(Value, Value)], key: &str) -> Option<usize> {
         .position(|(k, _)| matches!(k, Value::Str(s) if s.as_str() == key))
 }
 
-/// Insert or replace by borrowed string key (#88): the `&str` analogue
+/// Insert or replace by borrowed string key: the `&str` analogue
 /// of `map_insert(pairs, Value::str(key), value)`. On a hit only the
 /// value is replaced — the existing key `Value` stays in place, exactly
 /// as `map_insert` leaves it (string keys compare by content, so
-/// retaining the old `Rc<str>` is unobservable) — and no key
+/// retaining the existing key payload is unobservable) — and no key
 /// allocation happens. A fresh `Value::str(key)` is allocated only when
 /// appending a genuinely new key, preserving insertion order.
 pub fn map_insert_str(pairs: &mut Vec<(Value, Value)>, key: &str, value: Value) {
@@ -461,13 +458,12 @@ pub fn map_insert_str(pairs: &mut Vec<(Value, Value)>, key: &str, value: Value) 
     }
 }
 
-/// The original checked construction fold (#66 reference semantics),
-/// in place on the owned input buffer (#84): per pair, deep-NaN-check
-/// the key, then fold it into the compacted prefix. Small maps and
-/// every fallback in `Value::map` run exactly this, so their behaviour
-/// — error kind/message and first-bad-key order, duplicate folding,
-/// key retention, ordering — is unchanged by construction, and no
-/// second pair-buffer Vec is allocated.
+/// Checked construction fold, in place on the owned input buffer: per
+/// pair, deep-NaN-check the key, then fold it into the compacted prefix.
+/// Small maps and every fallback in `Value::map` run exactly this, so
+/// their behaviour — error kind/message and first-bad-key order, duplicate
+/// folding, key retention, ordering — is exact, and no second pair-buffer
+/// Vec is allocated.
 ///
 /// In-place mechanics: iteration reads each input pair by index,
 /// taking ownership with `mem::replace` (leaving a `Value::None`
@@ -481,7 +477,7 @@ pub fn map_insert_str(pairs: &mut Vec<(Value, Value)>, key: &str, value: Value) 
 /// placeholders, so the final `truncate(w)` drops no live pair and
 /// nothing leaks or double-drops. The buffer's capacity is retained
 /// as-is (no `shrink_to_fit`, which would realloc): after duplicate
-/// compaction the `Rc` Vec's capacity may exceed its length by the
+/// compaction the map's pair Vec capacity may exceed its length by the
 /// number of folded duplicates — at most the input length, since
 /// callers such as `OP_MAKE_MAP` reserve the exact pair count.
 pub(super) fn map_checked_linear(mut pairs: Vec<(Value, Value)>) -> Result<Value, HostError> {
@@ -506,12 +502,11 @@ pub(super) fn map_checked_linear(mut pairs: Vec<(Value, Value)>) -> Result<Value
     Ok(Value::Map(Rc::new(MapVal::new(pairs))))
 }
 
-/// Indexed construction fold (#66) for large, NaN-free inputs (the
-/// caller, `Value::map`, performs the NaN check in input order first),
-/// in place on the owned input buffer (#84). Indexability is validated
-/// for every key on `&pairs` before any mutation, so the `Err` path
-/// returns the input pairs untouched and the caller's linear fallback
-/// re-reads them exactly as with the former two-buffer fold. Returns
+/// Indexed construction fold for large, NaN-free inputs (the caller,
+/// `Value::map`, performs the NaN check in input order first), in place on
+/// the owned input buffer. Indexability is validated for every key on
+/// `&pairs` before any mutation, so the `Err` path returns the input pairs
+/// untouched and the caller's linear fallback re-reads them. Returns
 /// `Err` when any key is not indexable per `value_equality_hash` —
 /// host values (descriptor equality / shared-resource identity cannot
 /// be hashed provably), maps with duplicate keys (their equality is

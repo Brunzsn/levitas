@@ -9,48 +9,13 @@
 //! the existing module REPL tests.
 
 use levitas_core::NativeModule;
+use levitas_core::Value;
 use levitas_syntax::{lexer, parser};
 use levitas_executor::Interpreter;
 use levitas_stdlib::bundled_modules;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-static COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-struct TempProject {
-    dir: PathBuf,
-}
-
-impl TempProject {
-    fn new(name: &str) -> TempProject {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "levitas-stdmath-{}-{}-{}",
-            std::process::id(),
-            name,
-            n
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp project");
-        TempProject { dir }
-    }
-    fn write(&self, rel: &str, contents: &str) {
-        let path = self.dir.join(rel);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).expect("create parent");
-        }
-        std::fs::write(&path, contents).expect("write file");
-    }
-    fn entry(&self) -> PathBuf {
-        self.dir.join("main.lv")
-    }
-}
-
-impl Drop for TempProject {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
+pub mod common;
+use common::TempProject;
 
 fn parse(src: &str) -> Vec<levitas_syntax::ast::Stmt> {
     let tokens = lexer::lex(src).expect("lex");
@@ -107,21 +72,22 @@ fn entry_result(name: &str, files: &[(&str, &str)]) -> levitas_core::Value {
         .expect("result value")
 }
 
-/// Collect `[kind, message]` pairs from try/catch around each snippet.
-/// The import header runs in its own REPL chunk first (existing REPL
-/// module-test pattern); the error script then runs as one chunk whose
-/// final expression is `seen`.
-fn run_errors(name: &str, header: &str, snippets: &[&str]) -> levitas_core::Value {
+/// Collect caught `(kind, message)` pairs for each snippet after running
+/// the import header in its own REPL chunk.
+fn run_errors(name: &str, header: &str, snippets: &[&str]) -> Vec<(String, String)> {
     let (_p, mut interp) = bundled_interp(name);
-    run_ok(&mut interp, &format!("{header}\n"));
-    let mut src = String::from("seen = []\n");
-    for snippet in snippets {
-        src.push_str(&format!(
-            "try {{ {snippet} }} catch e {{ seen = seen + [[e.kind, e.message]] }}\n"
-        ));
-    }
-    src.push_str("seen\n");
-    run_value(&mut interp, &src)
+    common::run_errors(&mut interp, header, snippets)
+}
+
+/// Render caught pairs in the `[[kind, message], ...]` source repr form.
+fn pairs_repr(pairs: &[(String, String)]) -> String {
+    Value::list(
+        pairs
+            .iter()
+            .map(|(kind, message)| Value::list(vec![Value::str(kind), Value::str(message)]))
+            .collect(),
+    )
+    .repr()
 }
 
 #[test]
@@ -193,7 +159,7 @@ fn idiv_divmod_error_kinds_and_messages() {
         ],
     );
     assert_eq!(
-        v.repr(),
+        pairs_repr(&v),
         "[[\"zero_division\", \"division by zero\"], [\"zero_division\", \"division by zero\"], [\"value\", \"integer overflow\"], [\"value\", \"integer overflow\"], [\"type\", \"idiv() argument must be an integer\"], [\"type\", \"idiv() argument must be an integer\"], [\"type\", \"idiv() argument must be an integer\"], [\"type\", \"idiv() argument must be an integer\"], [\"type\", \"divmod() argument must be an integer\"], [\"type\", \"idiv() argument must be a number, got string\"], [\"type\", \"idiv() argument must be a number, got none\"], [\"type\", \"divmod() argument must be a number, got bool\"], [\"type\", \"divmod() argument must be a number, got list\"]]"
     );
 }
@@ -217,7 +183,7 @@ fn rounding_error_kinds_and_messages() {
         ],
     );
     assert_eq!(
-        v.repr(),
+        pairs_repr(&v),
         "[[\"type\", \"floor() argument must be a number, got string\"], [\"type\", \"ceil() argument must be a number, got list\"], [\"type\", \"round() argument must be a number, got none\"], [\"type\", \"floor() argument must be a number, got bool\"], [\"value\", \"cannot convert number to integer\"], [\"value\", \"cannot convert number to integer\"], [\"value\", \"cannot convert number to integer\"], [\"value\", \"cannot convert number to integer\"], [\"value\", \"cannot convert number to integer\"], [\"value\", \"cannot convert number to integer\"]]"
     );
 }
@@ -246,7 +212,7 @@ fn arity_and_keyword_errors() {
         ],
     );
     assert_eq!(
-        v.repr(),
+        pairs_repr(&v),
         "[[\"arity\", \"idiv() expects 2 argument(s), got 0\"], [\"arity\", \"idiv() expects 2 argument(s), got 1\"], [\"arity\", \"idiv() expects 2 argument(s), got 3\"], [\"arity\", \"divmod() expects 2 argument(s), got 1\"], [\"arity\", \"floor() expects 1 argument(s), got 0\"], [\"arity\", \"floor() expects 1 argument(s), got 2\"], [\"arity\", \"ceil() expects 1 argument(s), got 0\"], [\"arity\", \"ceil() expects 1 argument(s), got 3\"], [\"arity\", \"round() expects 1 argument(s), got 0\"], [\"arity\", \"round() expects 1 argument(s), got 2\"], [\"arity\", \"native function std.math.idiv() does not accept keyword arguments\"], [\"arity\", \"native function std.math.divmod() does not accept keyword arguments\"], [\"arity\", \"native function std.math.floor() does not accept keyword arguments\"], [\"arity\", \"native function std.math.ceil() does not accept keyword arguments\"], [\"arity\", \"native function std.math.round() does not accept keyword arguments\"]]"
     );
 }
@@ -283,7 +249,7 @@ fn no_extra_exports_and_private_names() {
         ],
     );
     assert_eq!(
-        v.repr(),
+        pairs_repr(&v),
         "[[\"key\", \"module 'std.math' has no exported name 'sin'\"], [\"key\", \"module 'std.math' has no exported name 'cos'\"], [\"key\", \"module 'std.math' has no exported name 'sqrt'\"], [\"key\", \"module 'std.math' has no exported name 'log'\"], [\"key\", \"module 'std.math' has no exported name 'is_nan'\"], [\"value\", \"name '_hidden' in module 'std.math' is private\"]]"
     );
 }

@@ -21,16 +21,13 @@ use levitas_executor::{DedicatedThreadIsolateSpawner, Interpreter, IsolateSpawne
 use levitas_syntax::{lexer, parser};
 use std::any::Any;
 use std::cell::RefCell;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-fn serial_lock() -> MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
-}
+pub mod common;
+use common::{serial_lock, TempProject};
 
 // ---- shared counter host type ------------------------------------------------
 
@@ -357,36 +354,6 @@ impl IsolateSpawner for GatedSpawner {
 
 // ---- harness ------------------------------------------------------------------
 
-static COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-struct TempProject {
-    dir: PathBuf,
-}
-impl TempProject {
-    fn new(name: &str) -> TempProject {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("levitas-isolates-{}-{}-{}", std::process::id(), name, n));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp project");
-        TempProject { dir }
-    }
-    fn write(&self, rel: &str, contents: &str) {
-        let path = self.dir.join(rel);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).expect("create parent");
-        }
-        std::fs::write(&path, contents).expect("write file");
-    }
-    fn entry(&self) -> PathBuf {
-        self.dir.join("main.lv")
-    }
-}
-impl Drop for TempProject {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
 fn parse(src: &str) -> Vec<levitas_syntax::ast::Stmt> {
     let tokens = lexer::lex(src).expect("lex");
     parser::parse(tokens).expect("parse")
@@ -647,7 +614,7 @@ await main()
     assert_eq!(v, "[true, \"channel\"]");
 }
 
-/// Regression (handoff race): a channel created in the child and
+/// Handoff race: a channel created in the child and
 /// returned as the spawn result — with no parent wrapper existing
 /// before completion — must survive the child interpreter's Drop
 /// sweep (which runs before the parent materializes the result):
@@ -955,7 +922,7 @@ await main()
     );
     // The second element is only a progress count; equality with the
     // final read proves the child thread was joined before the parent
-    // task completed (counter no longer moves).
+    // task completed (counter stays fixed).
     let parsed: Vec<levitas_core::Value> = Vec::new();
     let _ = parsed;
     assert!(v.starts_with("[[[\"cancelled\", \"task cancelled\"]], "), "got {}", v);
@@ -1389,15 +1356,15 @@ await main()
 #[test]
 fn returned_many_record_and_enum_types_rebind_to_parent_identities() {
     let _serial = serial_lock();
-    // Structural scaling (issue #62): 128 distinct record types and
+    // Structural scaling: 128 distinct record types and
     // 128 distinct enum types (256 total) cross the isolate boundary
     // in one result. Record/enum equality is allocation identity
     // (Rc::ptr_eq on the type), so whole-list equality against
     // parent-constructed values proves every type rebound to its
     // parent allocation through the hash-keyed registry. No timing
-    // assertion (flaky); at this size the former quadratic registry
-    // build and per-node linear resolver scans would each perform
-    // 256*256 key/variant comparisons.
+    // assertion (flaky); a quadratic registry build and per-node linear
+    // resolver scans would each perform 256*256 key/variant comparisons
+    // at this size.
     let mut interp = repl_interp();
     let mut decls = String::new();
     let mut values = String::new();
@@ -1496,7 +1463,7 @@ fn duplicate_record_declarations_dedupe_to_first_destination_identity() {
 fn cancel_child_awaiting_gated_nested_isolate_no_lost_wake() {
     let _serial = serial_lock();
     let mut interp = repl_interp();
-    // Regression (PR #30 review): B (child) root is suspended awaiting
+    // B (child) root is suspended awaiting
     // nested isolate C, so B's scheduler blocks on its insertion
     // queue with an empty ready queue. Cancelling B from the parent
     // must wake B (even though the request can land between B's
@@ -1694,13 +1661,12 @@ await main()
 #[test]
 fn function_sent_over_channel_from_child_rebinds_before_completion() {
     let _serial = serial_lock();
-    // Regression: predicted module aliases recorded at spawn time
-    // must map the child's module ids back to the parent's source
-    // modules. With both directions inserted into one key space a
-    // later source id overwrote an earlier predicted child id and
-    // this closure (defined in the entry module) rebound to the
-    // wrong module, failing with an undefined-variable error when
-    // the parent called it before the completion event landed.
+    // Predicted module aliases recorded at spawn time must map the
+    // child's module ids back to the parent's source modules; the two
+    // directions share one key space without overwriting each other,
+    // so a closure defined in the entry module rebinds to the right
+    // module even when the parent calls it before the completion event
+    // lands.
     let (_project, interp) = run_project(
         "chanfn-child",
         &[

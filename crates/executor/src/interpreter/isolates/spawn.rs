@@ -66,8 +66,8 @@ impl Interpreter {
                         Ok(value) => {
                             // Convert the child's registered internal
                             // edges to parent external references
-                            // (exactly one charge per distinct channel,
-                            // replacing adopt-charge for this handoff),
+                            // (exactly one charge per distinct channel for
+                            // this handoff),
                             // then note the materialized wrappers
                             // without charging again. The conversion
                             // happens before the child thread is joined
@@ -109,7 +109,7 @@ impl Interpreter {
         // equality; EnumTypeKey name + variants/fields equality).
         // entry().or_insert keeps the FIRST destination type
         // encountered in the traversal below for a duplicate key,
-        // exactly the allocation the former linear scan found first,
+        // the first matching allocation,
         // so duplicate aliases from several modules still dedupe to
         // one destination type identity.
         let mut records: HashMap<RecordTypeKey, Rc<RecordTypeVal>> = HashMap::new();
@@ -148,59 +148,10 @@ impl Interpreter {
         snapshot: &TransferSnapshot,
         reverse_modules: &HashMap<usize, usize>,
     ) -> Result<Value, HostError> {
-        // Freshly initialize (once) in this isolate each native module
-        // the result references, then rebind by module/export identity.
-        // The HashSet dedupes in O(1) per node; the Vec keeps
-        // first-encounter order, preserving the initialization and
-        // first-error order of the former linear contains() scan.
-        let mut native_seen: HashSet<String> = HashSet::new();
-        let mut native_names: Vec<String> = Vec::new();
-        let mut env_bound: HashMap<(usize, String, usize), Value> = HashMap::new();
-        for node in snapshot.nodes() {
-            match node {
-                TransferNode::NativeFunction(identity) => {
-                    if native_seen.insert(identity.module.clone()) {
-                        native_names.push(identity.module.clone());
-                    }
-                }
-                TransferNode::VmFunction { identity, captures } => {
-                    // A capture-free named function that is bound in
-                    // the parent module environment (the same proto)
-                    // resolves to that very binding, preserving handle
-                    // identity with the parent's own function — the
-                    // same transfer semantics as channel messages
-                    // (SPEC 10.7 applies one transfer discipline to
-                    // results and channel sends alike).
-                    if captures.is_empty() {
-                        if let Some(name) = &identity.name {
-                            if let Some(dest_module) =
-                                reverse_modules.get(&identity.module_id).copied()
-                            {
-                                if let Some(bound) =
-                                    self.env_bound_function(dest_module, name, identity.proto_id)
-                                {
-                                    env_bound
-                                        .insert((dest_module, name.clone(), identity.proto_id), bound);
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        let mut native_exports: HashMap<String, HashMap<String, Value>> = HashMap::new();
-        for name in &native_names {
-            let id = self.ensure_native_module(name)?;
-            native_exports.insert(
-                name.clone(),
-                self.loader.modules[id]
-                    .exports
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-            );
-        }
+        let env_bound = self.snapshot_env_bound(snapshot, |identity| {
+            reverse_modules.get(&identity.module_id).copied()
+        });
+        let native_exports = self.snapshot_native_exports(snapshot)?;
         let (record_types, enum_types) = self.parent_type_registry();
         let resolver = ReturnResolver {
             dest_interpreter_id: self.id,
@@ -251,7 +202,7 @@ impl Interpreter {
                 built
             }
         };
-        let config = self.build_child_config();
+        let config = self.build_child_config(prepared.native_modules());
         let owner_key = self.current_task;
         let (owner_pending, owner_shielded) = owner_key
             .and_then(|k| self.tasks.get(&k).map(|r| { let t = r.borrow(); (t.pending_cancelled, t.shielded) }))

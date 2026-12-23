@@ -44,13 +44,12 @@ enum ReprTask<'a> {
     Text(&'a str),
 }
 
-/// Bounded inline stack for repr worklists (#90): shallow containers
-/// (the overwhelmingly common case) render with no heap allocation at
-/// all, so `string(container)`/f-string container interpolations cost
-/// only their output buffer. Once more than the inline capacity of
-/// tasks is pending, the inline segment spills into a heap Vec and the
-/// stack continues there, preserving the exact LIFO task order and the
-/// unbounded depth of the former heap-only worklist.
+/// Bounded inline stack for repr worklists: shallow containers (the
+/// overwhelmingly common case) render with no heap allocation at all, so
+/// `string(container)`/f-string container interpolations cost only their
+/// output buffer. Once more than the inline capacity of tasks is pending,
+/// the inline segment spills into a heap Vec and the stack continues
+/// there, preserving the exact LIFO task order and unbounded depth.
 const REPR_INLINE_CAPACITY: usize = 16;
 
 struct ReprWorklist<'a> {
@@ -75,7 +74,7 @@ impl<'a> ReprWorklist<'a> {
         } else {
             // Spill: the whole inline segment becomes the bottom of the
             // heap segment; later pushes/pops operate on the heap while
-            // it is non-empty, which is exactly the former stack order.
+            // it is non-empty, preserving stack order.
             for slot in self.inline[..self.inline_len].iter_mut() {
                 self.heap.push(slot.take().expect("inline slot below len"));
             }
@@ -160,8 +159,8 @@ fn write_repr_tasks<W: fmt::Write>(first: ReprTask<'_>, out: &mut W) -> fmt::Res
                         write!(out, "{} {{ ", rec.typ.name())?;
                         work.push(ReprTask::Text(" }"));
                         // Declaration order over the zip of declared field
-                        // names with stored values, as the former join did:
-                        // zipped length is the shorter of the two.
+                        // names with stored values; the zipped length is the
+                        // shorter of the two.
                         let zipped = rec.typ.fields().len().min(rec.fields.len());
                         for i in (0..zipped).rev() {
                             work.push(ReprTask::Value(&rec.fields[i]));
@@ -186,20 +185,17 @@ fn write_repr_tasks<W: fmt::Write>(first: ReprTask<'_>, out: &mut W) -> fmt::Res
     Ok(())
 }
 
-/// Write the nested (repr) form of a value directly into a sink
-/// (#64): leaf values are formatted in place and containers expand
-/// onto an explicit worklist feeding the same sink, so no per-level
-/// child Strings are built or joined, total work is linear in the
-/// output size, and the call stack does not grow with nesting depth
-/// (dropping a deeply nested `Value` itself remains recursive in the
-/// value representation, unchanged by this rendering). Output is
-/// byte-for-byte the former `Value::repr`: strings quoted and
-/// escaped exactly as `{:?}`, separators ", " / ": ", record and
-/// enum fields in declaration order, error payloads as
+/// Write the nested (repr) form of a value directly into a sink: leaf
+/// values are formatted in place and containers expand onto an explicit
+/// worklist feeding the same sink, so no per-level child Strings are built
+/// or joined, total work is linear in the output size, and the call stack
+/// does not grow with nesting depth (dropping a deeply nested `Value`
+/// itself remains recursive in the value representation). Output format:
+/// strings quoted and escaped exactly as `{:?}`, separators ", " / ": ",
+/// record and enum fields in declaration order, error payloads as
 /// `error(kind, message)` with `{:?}` quoting, and cells, tasks, and
 /// channels atomic (never descended into, SPEC 4.7/10.5). Leaf values
-/// without a container form render through `Display`, exactly as the
-/// former catch-all arm (`other => format!("{}", other)`) did.
+/// without a container form render through `Display`.
 pub fn write_repr<W: fmt::Write>(value: &Value, out: &mut W) -> fmt::Result {
     write_repr_tasks(ReprTask::Value(value), out)
 }
@@ -223,7 +219,7 @@ pub fn write_bytes_repr<W: fmt::Write>(data: &[u8], out: &mut W) -> fmt::Result 
             b'\n' => out.write_str("\\n")?,
             b'\r' => out.write_str("\\r")?,
             b'\t' => out.write_str("\\t")?,
-            92 => out.write_str("\\\\")?,
+            b'\\' => out.write_str("\\\\")?,
             b'"' => out.write_str("\\\"")?,
             0x20..=0x7E => write!(out, "{}", b as char)?,
             _ => write!(out, "\\x{:02x}", b)?,

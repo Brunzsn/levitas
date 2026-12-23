@@ -5,49 +5,13 @@
 //! enabled (the CLI does the same; see the CLI end-to-end tests).
 
 use levitas_core::{
-    Arity, HostContext, HostError, HostType, NativeModule, NativeResult, Value,
+    Arity, HostContext, HostType, NativeModule, NativeResult, Value,
 };
 use levitas_syntax::{lexer, parser};
 use levitas_executor::Interpreter;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-static COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-struct TempProject {
-    dir: PathBuf,
-}
-
-impl TempProject {
-    fn new(name: &str) -> TempProject {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "levitas-std-json-{}-{}-{}",
-            std::process::id(),
-            name,
-            n
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp project");
-        TempProject { dir }
-    }
-    fn write(&self, rel: &str, contents: &str) {
-        let path = self.dir.join(rel);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).expect("create parent");
-        }
-        std::fs::write(&path, contents).expect("write file");
-    }
-    fn entry(&self) -> PathBuf {
-        self.dir.join("main.lv")
-    }
-}
-
-impl Drop for TempProject {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
+pub mod common;
+use common::TempProject;
 
 fn parse(src: &str) -> Vec<levitas_syntax::ast::Stmt> {
     let tokens = lexer::lex(src).expect("lex");
@@ -286,7 +250,6 @@ fn stringify_host_value_is_rejected_without_traversal() {
         .expect("script should run")
         .expect("expected trailing value");
     assert_eq!(v.repr(), "[\"value\", \"cannot serialize host as JSON\"]");
-    let _ = HostError::host("unused in this test");
 }
 
 #[test]

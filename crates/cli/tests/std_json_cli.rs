@@ -3,64 +3,9 @@
 //! End-to-end tests for bundled std.json through the CLI binary
 //! (SPEC 10.5/10.6): the CLI enables all bundled modules in file mode.
 
-use std::io::Write;
-use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+mod common;
 
-static COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-struct TempProject {
-    dir: PathBuf,
-}
-
-impl TempProject {
-    fn new(name: &str) -> TempProject {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "levitas-std-json-cli-{}-{}-{}",
-            std::process::id(),
-            name,
-            n
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp project");
-        TempProject { dir }
-    }
-    fn write(&self, rel: &str, contents: &str) {
-        let path = self.dir.join(rel);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).expect("create parent");
-        }
-        std::fs::write(&path, contents).expect("write file");
-    }
-    fn entry(&self) -> PathBuf {
-        self.dir.join("main.lv")
-    }
-}
-
-impl Drop for TempProject {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-fn run_cli(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_lv"))
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .expect("run lv")
-}
-
-fn stdout(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
-fn stderr(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stderr).into_owned()
-}
+use common::{run_cli, stderr, stdout, TempProject};
 
 #[test]
 fn cli_both_import_forms_spec_example_and_native_precedence() {
@@ -74,7 +19,7 @@ fn cli_both_import_forms_spec_example_and_native_precedence() {
         "main.lv",
         "import std.json\nfrom std.json import parse, stringify\nrecord Point { x, y }\ndata = parse('{\"name\": \"ada\", \"scores\": [1, 2.5, null]}')\nprint(data.name)\nprint(data.scores)\nprint(json.parse(\"true\"))\nprint(stringify(Point { x: 1, y: 2 }))\nprint(string(json))\n",
     );
-    let out = run_cli(&[project.entry().to_str().expect("path")]);
+    let out = run_cli(&[project.entry().to_str().expect("path")], None);
     assert!(out.status.success(), "stderr={}", stderr(&out));
     assert_eq!(
         stdout(&out).lines().collect::<Vec<_>>(),
@@ -95,7 +40,7 @@ fn cli_try_catch_exposes_error_kinds() {
         "main.lv",
         "from std.json import parse, stringify\ntry { parse(\"[1,\") } catch e { print(e.kind); print(e.message) }\ntry { parse(42) } catch e { print(e.kind) }\ntry { stringify(b\"x\") } catch e { print(e.kind) }\ntry { parse() } catch e { print(e.kind + \": \" + e.message) }\ntry { stringify(v = 1) } catch e { print(e.kind + \": \" + e.message) }\nprint(\"done\")\n",
     );
-    let out = run_cli(&[project.entry().to_str().expect("path")]);
+    let out = run_cli(&[project.entry().to_str().expect("path")], None);
     assert!(out.status.success(), "stderr={}", stderr(&out));
     let text = stdout(&out);
     let lines: Vec<&str> = text.lines().collect();
@@ -123,7 +68,7 @@ fn cli_uncaught_parse_error_exits_1_with_position() {
         "main.lv",
         "from std.json import parse\nx = parse(\"{bad\")\nprint(x)\n",
     );
-    let out = run_cli(&[project.entry().to_str().expect("path")]);
+    let out = run_cli(&[project.entry().to_str().expect("path")], None);
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(stdout(&out), "");
     let err = stderr(&out);
@@ -138,7 +83,7 @@ fn cli_deep_nesting_is_catchable_never_a_crash() {
         "main.lv",
         "from std.json import parse, stringify\ns = \"\"\nfor i in range(300) { s = s + \"[\" }\ntry { parse(s) } catch e { print(e.kind + \": \" + e.message) }\nv = 0\nfor i in range(257) { v = [v] }\ntry { stringify(v) } catch e { print(e.kind + \": \" + e.message) }\nprint(\"done\")\n",
     );
-    let out = run_cli(&[project.entry().to_str().expect("path")]);
+    let out = run_cli(&[project.entry().to_str().expect("path")], None);
     assert!(out.status.success(), "stderr={}", stderr(&out));
     let text = stdout(&out);
     assert!(
@@ -161,24 +106,9 @@ fn cli_run_subcommand_enables_bundled_modules() {
         "main.lv",
         "import std.json as js\nprint(js.stringify(js.parse(\"[1,2.0,null]\")))\n",
     );
-    let out = run_cli(&["run", project.entry().to_str().expect("path")]);
+    let out = run_cli(&["run", project.entry().to_str().expect("path")], None);
     assert!(out.status.success(), "stderr={}", stderr(&out));
     assert_eq!(stdout(&out).trim(), "[1,2.0,null]");
-}
-
-fn run_cli_stdin(args: &[&str], stdin_data: &str) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_lv"))
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn lv");
-    {
-        let stdin = child.stdin.as_mut().expect("repl stdin");
-        stdin.write_all(stdin_data.as_bytes()).expect("write stdin");
-    }
-    child.wait_with_output().expect("wait lv")
 }
 
 #[test]
@@ -191,7 +121,7 @@ fn repl_noarg_and_subcommand_import_std_json_both_forms() {
         vec![],
         vec!["repl", "--root", project.dir.to_str().expect("root")],
     ] {
-        let out = run_cli_stdin(&args, input);
+        let out = run_cli(&args, Some(input));
         assert!(
             out.status.success(),
             "args={:?} stderr={}",
@@ -223,9 +153,9 @@ fn repl_noarg_and_subcommand_import_std_json_both_forms() {
 #[test]
 fn repl_also_exposes_std_math() {
     let project = TempProject::new("repl-math");
-    let out = run_cli_stdin(
+    let out = run_cli(
         &["repl", "--root", project.dir.to_str().expect("root")],
-        "from std.math import idiv\nprint(idiv(-7, 2))\nimport std.math\nprint(math.floor(2.7))\nprint(math.divmod(7, -2))\nexit\n",
+        Some("from std.math import idiv\nprint(idiv(-7, 2))\nimport std.math\nprint(math.floor(2.7))\nprint(math.divmod(7, -2))\nexit\n"),
     );
     assert!(out.status.success(), "stderr={}", stderr(&out));
     let text = stdout(&out);

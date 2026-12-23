@@ -1,4 +1,4 @@
-//! Allocation regression test for record literal construction (#150).
+//! Allocation regression test for record literal construction.
 //!
 //! This binary is intentionally a counting-allocator test with a
 //! single test function: measurements run one script at a time, so
@@ -7,69 +7,28 @@
 //! after an uncounted warm-up run, and the per-iteration count is
 //! the slope between the two runs — one-time interpreter setup
 //! (compile, frame/globals, construct-index cache) is identical in
-//! both runs and cancels out. This mirrors enum_storage_alloc.rs
-//! (#100).
+//! both runs and cancels out. This mirrors enum_storage_alloc.rs.
 //!
-//! Expected slopes after #150 (values buffer + Rc<RecordVal> box
-//! only; no per-literal slot_regs Vec in any path, and the common
+//! Expected slopes (values buffer + Rc<RecordVal> box only; no
+//! per-literal slot_regs Vec in any path, and the common
 //! declaration-order form also skips the construct-index cache):
 //! - non-empty record literal (in declaration order, reordered,
-//!   aliased head, wide): 2 allocations per construction (the
-//!   exact-capacity fields buffer + the Rc box).
+//! aliased head, wide): 2 allocations per construction (the
+//! exact-capacity fields buffer + the Rc box).
 //! - nested literals: 2 per literal level (4 for a record wrapping
-//!   a record).
+//! a record).
 //! - empty record literal: 1 allocation (the Rc box; the empty
-//!   fields Vec allocates no buffer).
-//!
-//! Before #150 a non-empty literal allocated 3 per iteration
-//! (slot_regs Vec<Option<u16>> + fields Vec + Rc box) and a nested
-//! literal 6 per iteration; the empty literal was already 1.
-//! Measured against the pre-fix code with this file (slope per
-//! 1,000 iterations): two-field in-order 3000, two-field
-//! reordered 3000, one-field 3000, aliased head 3000, nested
-//! 6000, empty 1000, wide16 in-order 3000, wide16 reversed 3000.
+//! fields Vec allocates no buffer).
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 
 use levitas_core::Value;
 use levitas_executor::Interpreter;
 use levitas_syntax::{lexer, parser};
 
-static COUNTING: AtomicBool = AtomicBool::new(false);
-static ALLOCS: AtomicUsize = AtomicUsize::new(0);
-
-struct CountingAlloc;
-
-#[inline]
-fn bump() {
-    if COUNTING.load(Ordering::SeqCst) {
-        ALLOCS.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-// SAFETY: every method delegates to System with the same layout/pointer
-// arguments and only updates the atomic counter alongside.
-unsafe impl GlobalAlloc for CountingAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        bump();
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        bump();
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        bump();
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
+#[path = "common/alloc.rs"]
+mod common_alloc;
+use common_alloc::{CountingAlloc, ALLOCS, COUNTING};
 
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;

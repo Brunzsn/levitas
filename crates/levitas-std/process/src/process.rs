@@ -25,7 +25,9 @@ impl Drop for ProcessInner {
         match child.try_wait() {
             Ok(Some(_)) => {}
             _ => {
-                let _ = kill_and_wait(&mut child, &self.program);
+                // Best-effort cleanup in Drop: there is no caller to report a
+                // termination failure to, so the error is intentionally ignored.
+                drop(kill_and_wait(&mut child, &self.program));
             }
         }
     }
@@ -130,18 +132,12 @@ pub(crate) fn wait_process(
     inner: &ProcessInner,
     timeout_ms: Option<u64>,
 ) -> Result<ProcessStatusData, HostError> {
-    {
-        let state = inner.state.borrow();
-        if let Some(status) = &state.status {
-            return Ok(status.clone());
-        }
-    }
-    let program = inner.program.clone();
     let outcome = {
         let mut state = inner.state.borrow_mut();
         if let Some(status) = &state.status {
             return Ok(status.clone());
         }
+        let program = inner.program.clone();
         let Some(child) = state.child.as_mut() else {
             return Err(HostError::host("process handle has no child state"));
         };
@@ -189,14 +185,10 @@ pub(crate) fn kill_process(inner: &ProcessInner) -> Result<(), HostError> {
     }
     // kill_and_wait handles the try_wait-vs-kill race when the child exited
     // between the check above and the kill request.
-    match kill_and_wait(child, &program) {
-        Ok(exit_status) => {
-            state.status = Some(status_from_exit(&exit_status, false));
-            state.child = None;
-            Ok(())
-        }
-        Err(e) => Err(e),
-    }
+    let exit_status = kill_and_wait(child, &program)?;
+    state.status = Some(status_from_exit(&exit_status, false));
+    state.child = None;
+    Ok(())
 }
 
 pub(crate) fn process_wait_fn(
@@ -280,7 +272,7 @@ pub(crate) fn process_wait_with_output_fn(
         Some(timeout_arg(&args[0], "wait_with_output")?)
     };
     let result = collect_process_result(ctx, &handle.inner, timeout_ms)?;
-    Ok(process_result_value(&result))
+    Ok(process_result_value(result))
 }
 
 pub(crate) fn run_to_completion(
@@ -310,7 +302,6 @@ pub(crate) fn run_to_completion(
             pipe.write_all(&data)?;
             pipe.flush()
         })),
-        (Some(_), None) => None,
         _ => None,
     };
     let stdout_reader = stdout.map(|mut reader| {
@@ -339,8 +330,12 @@ pub(crate) fn run_to_completion(
             wait_error = Some(cancelled);
         }
         Err(e) => {
-            let _ = kill_and_wait(&mut child, label);
-            wait_error = Some(e);
+            // Propagate a termination failure if cleanup itself fails;
+            // otherwise report the original wait error.
+            wait_error = Some(match kill_and_wait(&mut child, label) {
+                Ok(_) => e,
+                Err(kill_err) => kill_err,
+            });
         }
     }
 
@@ -357,34 +352,8 @@ pub(crate) fn run_to_completion(
             ))),
         },
     };
-    let stdout_result = match stdout_reader {
-        None => Ok(Vec::new()),
-        Some(handle) => match handle.join() {
-            Ok(Ok(bytes)) => Ok(bytes),
-            Ok(Err(e)) => Err(HostError::io(format!(
-                "{}() cannot read {} stdout: {}",
-                func, label, e
-            ))),
-            Err(_) => Err(HostError::host(format!(
-                "{}() stdout reader thread panicked",
-                func
-            ))),
-        },
-    };
-    let stderr_result = match stderr_reader {
-        None => Ok(Vec::new()),
-        Some(handle) => match handle.join() {
-            Ok(Ok(bytes)) => Ok(bytes),
-            Ok(Err(e)) => Err(HostError::io(format!(
-                "{}() cannot read {} stderr: {}",
-                func, label, e
-            ))),
-            Err(_) => Err(HostError::host(format!(
-                "{}() stderr reader thread panicked",
-                func
-            ))),
-        },
-    };
+    let stdout_result = join_output_reader(stdout_reader, func, label, "stdout");
+    let stderr_result = join_output_reader(stderr_reader, func, label, "stderr");
 
     if let Some(error) = wait_error {
         return Err(error);
@@ -402,7 +371,29 @@ pub(crate) fn run_to_completion(
     if opts.check {
         check_failure(&result.status, label, opts.timeout_ms)?;
     }
-    Ok(process_result_value(&result))
+    Ok(process_result_value(result))
+}
+
+fn join_output_reader(
+    handle: Option<thread::JoinHandle<std::io::Result<Vec<u8>>>>,
+    func: &str,
+    label: &str,
+    stream: &str,
+) -> Result<Vec<u8>, HostError> {
+    match handle {
+        None => Ok(Vec::new()),
+        Some(handle) => match handle.join() {
+            Ok(Ok(bytes)) => Ok(bytes),
+            Ok(Err(e)) => Err(HostError::io(format!(
+                "{}() cannot read {} {}: {}",
+                func, label, stream, e
+            ))),
+            Err(_) => Err(HostError::host(format!(
+                "{}() {} reader thread panicked",
+                func, stream
+            ))),
+        },
+    }
 }
 
 pub(crate) fn invocation_parts<'a>(

@@ -6,7 +6,6 @@
 //! search directories are resolved against the project root; absolute ones
 //! are used as supplied.
 
-use super::ModuleEnv;
 use crate::interpreter::Interpreter;
 use levitas_core::host::{HostError, NativeFnVal};
 use levitas_core::Value;
@@ -86,20 +85,7 @@ impl Interpreter {
                 }
             }
         }
-        let export_values: Vec<Value> = exports.values().cloned().collect();
-        for value in &export_values {
-            self.register_cells_deep(value);
-        }
         let identity = format!("native:{}", dotted);
-        let id = self.loader.modules.len();
-        let mut env = ModuleEnv::new(dotted.to_string(), Rc::from(identity.as_str()), None);
-        env.exports = exports
-            .into_iter()
-            .filter(|(name, _)| !name.starts_with('_'))
-            .collect();
-        env.initialized = true;
-        self.loader.modules.push(env);
-        self.loader.module_cache.insert(identity, id);
-        Ok(id)
+        Ok(self.install_native_module_env(dotted, identity, exports))
     }
 }

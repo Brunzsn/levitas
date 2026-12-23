@@ -53,26 +53,11 @@ impl Value {
         }
     }
     pub fn as_map(&self) -> Result<Vec<(Value, Value)>, HostError> { Ok(self.as_map_slice()?.to_vec()) }
+    /// Compatibility alias for [`Value::map`].
     pub fn checked_map(pairs: Vec<(Value, Value)>) -> Result<Value, HostError> {
         Value::map(pairs)
     }
 }
-
-pub fn to_i64(value: &Value) -> Result<i64, HostError> { value.as_i64() }
-
-pub fn to_f64(value: &Value) -> Result<f64, HostError> { value.as_f64() }
-
-pub fn to_bool(value: &Value) -> Result<bool, HostError> { value.as_bool() }
-
-pub fn to_string(value: &Value) -> Result<String, HostError> { value.as_string() }
-
-pub fn to_bytes(value: &Value) -> Result<Vec<u8>, HostError> { value.as_bytes_vec() }
-
-pub fn to_list(value: &Value) -> Result<Vec<Value>, HostError> { value.as_list() }
-
-pub fn to_map(value: &Value) -> Result<Vec<(Value, Value)>, HostError> { value.as_map() }
-
-pub fn map_value(pairs: Vec<(Value, Value)>) -> Result<Value, HostError> { Value::checked_map(pairs) }
 
 const KEYWORDS: &[&str] = &[
     "function", "if", "else", "while", "for", "in", "return", "break", "continue",

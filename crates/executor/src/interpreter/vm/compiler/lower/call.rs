@@ -175,7 +175,7 @@ impl<'a> FunctionBuilder<'a> {
             MethodReceiver::Value(r)
         };
         let meta_idx = self.methods.len() as u32;
-        // #144: intern the method identity/flags once at compile time;
+        // Intern the method identity/flags once at compile time;
         // the original name stays for exact diagnostics and for
         // un-interned (module-export/host) dispatch.
         let id = MethodId::from_name(method);

@@ -86,7 +86,7 @@ impl<'a> FunctionBuilder<'a> {
         };
         let mut pat_indices = Vec::with_capacity(arms.len());
         for arm in arms {
-            let desc = self.compile_match_pattern(shared, &arm.pattern, scrutinee.line, line, &mut head_state)?;
+            let desc = self.compile_match_pattern(shared, &arm.pattern, line, &mut head_state)?;
             pat_indices.push(self.push_pattern(desc));
         }
         let end = self.add_label();
@@ -176,7 +176,6 @@ impl<'a> FunctionBuilder<'a> {
         &mut self,
         shared: &SharedCtx<'_>,
         pat: &Pattern,
-        _scrut_line: usize,
         line: usize,
         head_state: &mut MatchHeadState,
     ) -> IResult<PatternDesc> {
@@ -220,7 +219,7 @@ impl<'a> FunctionBuilder<'a> {
                 };
                 let mut sub = Vec::with_capacity(fields.len());
                 for (fname, subpat) in fields {
-                    let d = self.compile_match_pattern(shared, subpat, _scrut_line, line, head_state)?;
+                    let d = self.compile_match_pattern(shared, subpat, line, head_state)?;
                     sub.push((fname.clone(), d));
                 }
                 Ok(PatternDesc::Variant { head_reg, variant: variant.clone(), fields: sub })

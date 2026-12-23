@@ -169,10 +169,6 @@ fn context_error(cctx: &mut HostCallContext, fallback: String) -> HostError {
     }
 }
 
-fn context_error_take(cctx: &mut HostCallContext, fallback: String) -> HostError {
-    context_error(cctx, fallback)
-}
-
 fn bytes_from_raw<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
     if len == 0 || ptr.is_null() {
         &[]
@@ -258,7 +254,6 @@ fn finish_value_result(
     cctx: &mut HostCallContext,
     out: *mut LvHandle,
     result: NativeResult,
-    fallback: &str,
 ) -> LvStatus {
     if out.is_null() {
         return LV_ERR_INVALID;
@@ -272,7 +267,6 @@ fn finish_value_result(
         }
         Err(error) => {
             store_error(cctx, error.kind(), error.message());
-            let _ = fallback;
             LV_ERR_PLUGIN
         }
     }
@@ -281,7 +275,6 @@ fn finish_value_result(
 fn host_value_call(
     ctx: *mut LvContext,
     out: *mut LvHandle,
-    fallback: &str,
     op: impl FnOnce(&mut dyn HostContext) -> NativeResult,
 ) -> LvStatus {
     if ctx.is_null() || out.is_null() {
@@ -291,7 +284,7 @@ fn host_value_call(
     unsafe { *out = null_mut() };
     let cctx = ctx_handle(ctx).expect("checked ctx non-null");
     let result = call_host(cctx, op);
-    finish_value_result(cctx, out, result, fallback)
+    finish_value_result(cctx, out, result)
 }
 
 // ---------------------------------------------------------------------------
@@ -608,7 +601,7 @@ extern "C" fn ctx_call(
         return LV_ERR_INVALID;
     };
     let callee_value = clone_handle_value(callee);
-    host_value_call(ctx, out, "host call failed", |host| {
+    host_value_call(ctx, out, |host| {
         host.call(&callee_value, arg_values.as_slice())
     })
 }
@@ -748,10 +741,10 @@ extern "C" fn ctx_task_spawn(
         return LV_ERR_INVALID;
     }
     let task_value = clone_handle_value(task);
-    host_value_call(ctx, out, "task spawn failed", |host| host.task_spawn(&task_value))
+    host_value_call(ctx, out, |host| host.task_spawn(&task_value))
 }
 extern "C" fn ctx_task_yield_now(ctx: *mut LvContext, out: *mut LvHandle) -> LvStatus {
-    host_value_call(ctx, out, "yield failed", |host| host.task_yield_now())
+    host_value_call(ctx, out, |host| host.task_yield_now())
 }
 extern "C" fn ctx_task_cancel(
     ctx: *mut LvContext,
@@ -762,7 +755,7 @@ extern "C" fn ctx_task_cancel(
         return LV_ERR_INVALID;
     }
     let task_value = clone_handle_value(task);
-    host_value_call(ctx, out, "task cancel failed", |host| host.task_cancel(&task_value))
+    host_value_call(ctx, out, |host| host.task_cancel(&task_value))
 }
 extern "C" fn ctx_task_scope(
     ctx: *mut LvContext,
@@ -779,7 +772,7 @@ extern "C" fn ctx_task_scope(
         return LV_ERR_INVALID;
     };
     let callable_value = clone_handle_value(callable);
-    host_value_call(ctx, out, "task scope failed", |host| {
+    host_value_call(ctx, out, |host| {
         host.task_scope(&callable_value, arg_values.as_slice(), shielded != 0)
     })
 }
@@ -788,7 +781,7 @@ extern "C" fn ctx_channel_new(
     capacity: usize,
     out: *mut LvHandle,
 ) -> LvStatus {
-    host_value_call(ctx, out, "channel creation failed", |host| {
+    host_value_call(ctx, out, |host| {
         host.channel_new(capacity)
     })
 }
@@ -806,7 +799,7 @@ extern "C" fn ctx_isolate_spawn(
         return LV_ERR_INVALID;
     };
     let callable_value = clone_handle_value(callable);
-    host_value_call(ctx, out, "isolate spawn failed", |host| {
+    host_value_call(ctx, out, |host| {
         host.isolate_spawn(&callable_value, arg_values.as_slice())
     })
 }
@@ -821,7 +814,7 @@ extern "C" fn ctx_new_cell(
     }
     let initial_value = clone_handle_value(initial);
     let cell = Value::cell(initial_value);
-    host_value_call(ctx, out, "cell creation failed", move |host| {
+    host_value_call(ctx, out, move |host| {
         host.register_cell(&cell);
         Ok(cell)
     })
@@ -931,7 +924,7 @@ extern "C" fn ctx_invoke(
     // Clone the callback handle value so the box cannot be released while
     // invoked even if the plugin drops its handle reentrantly.
     let callback = unsafe { (*(cb as *const CallbackBox)).callback.clone() };
-    host_value_call(ctx, out, "callback invocation failed", |host| {
+    host_value_call(ctx, out, |host| {
         host.invoke(&callback, arg_values.as_slice())
     })
 }
@@ -1223,6 +1216,30 @@ fn context_for_export(
     }
 }
 
+/// Convert the status/out-handle pair of a plugin entry point into a host
+/// result, releasing any returned handle on failure and falling back to the
+/// context error captured during the call.
+fn finish_plugin_result(
+    cctx: &mut HostCallContext,
+    out: LvHandle,
+    status: LvStatus,
+    missing_value_message: String,
+    failure_fallback: String,
+) -> NativeResult {
+    if status == LV_OK {
+        if out.is_null() {
+            Err(HostError::host(missing_value_message))
+        } else {
+            Ok(take_handle_value(out))
+        }
+    } else {
+        if !out.is_null() {
+            value_release(out);
+        }
+        Err(context_error(cctx, failure_fallback))
+    }
+}
+
 pub(crate) fn invoke_native_export(
     func: LvNativeFn,
     qualified_name: &str,
@@ -1237,24 +1254,16 @@ pub(crate) fn invoke_native_export(
     let status = boxed_arg_handles(args, |arg_handles, argc| {
         func(ctx_ptr, arg_handles, argc, &mut out)
     });
-    if status == LV_OK {
-        if out.is_null() {
-            Err(HostError::host(format!(
-                "native plugin function '{}' returned no value",
-                qualified_name
-            )))
-        } else {
-            Ok(take_handle_value(out))
-        }
-    } else {
-        if !out.is_null() {
-            value_release(out);
-        }
-        Err(context_error(
-            &mut cctx,
-            format!("native plugin function '{}' failed without reporting an error", qualified_name),
-        ))
-    }
+    finish_plugin_result(
+        &mut cctx,
+        out,
+        status,
+        format!("native plugin function '{}' returned no value", qualified_name),
+        format!(
+            "native plugin function '{}' failed without reporting an error",
+            qualified_name
+        ),
+    )
 }
 
 pub(crate) fn invoke_const_export(
@@ -1268,24 +1277,16 @@ pub(crate) fn invoke_const_export(
     let ctx_ptr = &mut cctx as *mut HostCallContext as *mut LvContext;
     // SAFETY: ctx_ptr is live for the call.
     let status = maker(ctx_ptr, &mut out);
-    if status == LV_OK {
-        if out.is_null() {
-            Err(HostError::host(format!(
-                "native plugin constant '{}' returned no value",
-                qualified_name
-            )))
-        } else {
-            Ok(take_handle_value(out))
-        }
-    } else {
-        if !out.is_null() {
-            value_release(out);
-        }
-        Err(context_error(
-            &mut cctx,
-            format!("native plugin constant '{}' failed without reporting an error", qualified_name),
-        ))
-    }
+    finish_plugin_result(
+        &mut cctx,
+        out,
+        status,
+        format!("native plugin constant '{}' returned no value", qualified_name),
+        format!(
+            "native plugin constant '{}' failed without reporting an error",
+            qualified_name
+        ),
+    )
 }
 
 fn async_start_from_out(
@@ -1604,22 +1605,19 @@ pub(crate) fn build_host_type_template(
 
     let descriptor = builder.build()?;
     let template = Arc::new((*descriptor).clone());
-    Ok(HostTypeRuntime {
-        type_id: def.type_id,
-        name: def.name.clone(),
-        template,
-    })
+    Ok(HostTypeRuntime { type_id: def.type_id, template })
 }
 
-fn dispatch_method(
+fn dispatch_host_value(
     module: ModuleRef,
     dispatch: LvHostTypeDispatchFn,
+    op_kind: u32,
     type_id: u64,
     op_id: u64,
     qualified: &str,
     host: &mut dyn HostContext,
     state: &PluginHostState,
-    args: &[Value],
+    args: Option<&[Value]>,
 ) -> NativeResult {
     let module = module.get();
     let mut out: LvHandle = null_mut();
@@ -1632,34 +1630,63 @@ fn dispatch_method(
     };
     let ctx_ptr = &mut cctx as *mut HostCallContext as *mut LvContext;
     // SAFETY: dispatch pointer and state pointer belong to the loaded plugin.
-    let status = boxed_arg_handles(args, |arg_handles, argc| {
-        dispatch(
+    let status = match args {
+        Some(args) => boxed_arg_handles(args, |arg_handles, argc| {
+            dispatch(
+                ctx_ptr,
+                op_kind,
+                type_id,
+                op_id,
+                state.ptr,
+                null_mut(),
+                arg_handles,
+                argc,
+                &mut out as *mut LvHandle as *mut c_void,
+            )
+        }),
+        None => dispatch(
             ctx_ptr,
-            LV_HOST_OP_METHOD,
+            op_kind,
             type_id,
             op_id,
             state.ptr,
             null_mut(),
-            arg_handles,
-            argc,
+            std::ptr::null(),
+            0,
             &mut out as *mut LvHandle as *mut c_void,
-        )
-    });
-    if status == LV_OK {
-        if out.is_null() {
-            Err(HostError::host(format!("plugin method '{}' returned no value", qualified)))
-        } else {
-            Ok(take_handle_value(out))
-        }
-    } else {
-        if !out.is_null() {
-            value_release(out);
-        }
-        Err(context_error_take(
-            &mut cctx,
-            format!("plugin method '{}' failed", qualified),
-        ))
-    }
+        ),
+    };
+    let label = if op_kind == LV_HOST_OP_METHOD { "method" } else { "property" };
+    finish_plugin_result(
+        &mut cctx,
+        out,
+        status,
+        format!("plugin {} '{}' returned no value", label, qualified),
+        format!("plugin {} '{}' failed", label, qualified),
+    )
+}
+
+fn dispatch_method(
+    module: ModuleRef,
+    dispatch: LvHostTypeDispatchFn,
+    type_id: u64,
+    op_id: u64,
+    qualified: &str,
+    host: &mut dyn HostContext,
+    state: &PluginHostState,
+    args: &[Value],
+) -> NativeResult {
+    dispatch_host_value(
+        module,
+        dispatch,
+        LV_HOST_OP_METHOD,
+        type_id,
+        op_id,
+        qualified,
+        host,
+        state,
+        Some(args),
+    )
 }
 
 fn dispatch_property(
@@ -1671,41 +1698,17 @@ fn dispatch_property(
     host: &mut dyn HostContext,
     state: &PluginHostState,
 ) -> NativeResult {
-    let mut out: LvHandle = null_mut();
-    let mut cctx = HostCallContext {
-        host: Some(host_raw(host)),
-        module: module_raw(module.get()),
-        op_ctx: None,
-        op_waker: None,
-        last_error: None,
-    };
-    let ctx_ptr = &mut cctx as *mut HostCallContext as *mut LvContext;
-    let status = dispatch(
-        ctx_ptr,
+    dispatch_host_value(
+        module,
+        dispatch,
         LV_HOST_OP_PROPERTY,
         type_id,
         op_id,
-        state.ptr,
-        null_mut(),
-        std::ptr::null(),
-        0,
-        &mut out as *mut LvHandle as *mut c_void,
-    );
-    if status == LV_OK {
-        if out.is_null() {
-            Err(HostError::host(format!("plugin property '{}' returned no value", qualified)))
-        } else {
-            Ok(take_handle_value(out))
-        }
-    } else {
-        if !out.is_null() {
-            value_release(out);
-        }
-        Err(context_error_take(
-            &mut cctx,
-            format!("plugin property '{}' failed", qualified),
-        ))
-    }
+        qualified,
+        host,
+        state,
+        None,
+    )
 }
 
 fn dispatch_async_method(
@@ -1900,7 +1903,7 @@ fn dispatch_step(
         if !out.value.is_null() {
             value_release(out.value);
         }
-        return Err(context_error_take(&mut cctx, "plugin iterator step failed".to_string()));
+        return Err(context_error(&mut cctx, "plugin iterator step failed".to_string()));
     }
     match out.kind {
         LV_OPT_NONE => Ok(None),
@@ -1949,7 +1952,7 @@ fn dispatch_close(
     if status == LV_OK {
         Ok(())
     } else {
-        Err(context_error_take(&mut cctx, "plugin close failed".to_string()))
+        Err(context_error(&mut cctx, "plugin close failed".to_string()))
     }
 }
 
@@ -1986,7 +1989,7 @@ fn dispatch_transfer(
                 drop_fn(out.ptr);
             }
         }
-        return Err(context_error_take(&mut cctx, "plugin transfer failed".to_string()));
+        return Err(context_error(&mut cctx, "plugin transfer failed".to_string()));
     }
     let Some(drop_fn) = out.drop else {
         if !out.ptr.is_null() {
@@ -2032,7 +2035,7 @@ fn dispatch_restore(
         &mut out as *mut LvStateOut as *mut c_void,
     );
     if status != LV_OK {
-        return Err(context_error_take(&mut cctx, "plugin restore failed".to_string()));
+        return Err(context_error(&mut cctx, "plugin restore failed".to_string()));
     }
     if out.ptr.is_null() {
         return Err(HostError::host("plugin restore returned a null state"));

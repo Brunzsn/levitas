@@ -11,21 +11,16 @@ use levitas_core::host::{HostContext, HostType, NativeModule, NativeResult};
 use levitas_core::{Arity, ChannelShared, Value};
 use levitas_executor::Interpreter;
 use levitas_syntax::{lexer, parser};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex};
+
+pub mod common;
+use common::{serial_lock, TempProject};
 
 static DROPS: AtomicUsize = AtomicUsize::new(0);
-static COUNTER: AtomicUsize = AtomicUsize::new(0);
 static SHARED_CHANNEL: Mutex<Option<Arc<ChannelShared>>> = Mutex::new(None);
 
-fn serial_lock() -> MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
-}
-
 struct DropBox {
-    #[allow(dead_code)]
     id: i64,
 }
 
@@ -65,36 +60,6 @@ fn tcoll_module() -> NativeModule {
         .function("make_dropbox", Arity::Range(0, Some(1)), make_dropbox_fn)
         .function("drop_count", Arity::Exact(0), drop_count_fn)
         .function("make_shared_channel", Arity::Exact(0), make_shared_channel_fn)
-}
-
-struct TempProject {
-    dir: PathBuf,
-}
-
-impl TempProject {
-    fn new(name: &str) -> TempProject {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("levitas-tcoll-{}-{}-{}", std::process::id(), name, n));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp project");
-        TempProject { dir }
-    }
-    fn write(&self, rel: &str, contents: &str) {
-        let path = self.dir.join(rel);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).expect("create parent");
-        }
-        std::fs::write(&path, contents).expect("write file");
-    }
-    fn entry(&self) -> PathBuf {
-        self.dir.join("main.lv")
-    }
-}
-
-impl Drop for TempProject {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
 }
 
 fn parse(src: &str) -> Vec<levitas_syntax::ast::Stmt> {
@@ -663,7 +628,7 @@ length(tasks)
 "#);
     assert_eq!(v, Value::int(1000));
     assert_eq!(interp.live_task_count(), 1000, "every retained task stays registered");
-    // Deterministic #51 scaling bound: full sweeps are
+    // Deterministic scaling bound: full sweeps are
     // geometrically spaced and total discovered nodes stay
     // linear in the retained count, not quadratic.
     assert!(interp.scoped_sweep_count() <= 24, "full sweeps: {}", interp.scoped_sweep_count());

@@ -104,3 +104,7 @@ levitas-syntax.workspace = true
 levitas-fmt = { workspace = true, optional = true }
 levitas-test = { workspace = true, optional = true, default-features = false }
 levitas-repl = { workspace = true, optional = true, default-features = false }
+
+[dev-dependencies]
+levitas-plugin-loader.workspace = true
+levitas-plugin-test-support.workspace = true

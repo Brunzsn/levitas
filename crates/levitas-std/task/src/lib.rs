@@ -2,15 +2,7 @@
 
 use levitas_core::host::{Arity, HostContext, HostError, NativeModule, NativeResult};
 use levitas_core::Value;
-
-/// Whether `value` is a function value a scope/shield task may invoke
-/// (SPEC 6.7): a user function/closure, a builtin, or a native function.
-fn is_callable(value: &Value) -> bool {
-    matches!(
-        value,
-        Value::VmFunction(_) | Value::NativeFunction(_) | Value::Builtin(_) | Value::BuiltinRef(_)
-    )
-}
+use levitas_std_util::require_callable;
 
 /// `std.task.spawn(task)` (SPEC 6.7): start an unstarted task as an owned
 /// child of the currently executing task, appended to the isolate FIFO
@@ -56,12 +48,7 @@ fn cancel_fn(ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
 /// that invokes `callable(args...)` positionally as its body in a fresh
 /// structured scope when started, adopting a returned task value.
 fn scope_fn(ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
-    if !is_callable(&args[0]) {
-        return Err(HostError::type_error(format!(
-            "std.task.scope() first argument must be callable, got {}",
-            args[0].type_name()
-        )));
-    }
+    require_callable(&args[0], "std.task.scope")?;
     ctx.task_scope(&args[0], &args[1..], false)
 }
 
@@ -69,12 +56,7 @@ fn scope_fn(ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
 /// new task is shielded from cancellation delivery for its lifetime
 /// and its owned descendants inherit that shielded state.
 fn shield_fn(ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
-    if !is_callable(&args[0]) {
-        return Err(HostError::type_error(format!(
-            "std.task.shield() first argument must be callable, got {}",
-            args[0].type_name()
-        )));
-    }
+    require_callable(&args[0], "std.task.shield")?;
     ctx.task_scope(&args[0], &args[1..], true)
 }
 

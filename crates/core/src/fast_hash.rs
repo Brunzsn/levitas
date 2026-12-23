@@ -1,12 +1,13 @@
 //! Small deterministic non-cryptographic hasher for internal identifier maps.
 //!
-//! Module exports/imports, global-name indexes, and host descriptor method/
-//! property indexes are keyed by short identifier strings and looked up on hot
-//! call paths. The standard library's randomized SipHash is needlessly
-//! expensive there; FxHash-style mixing is plenty for trusted interpreter
-//! metadata and keeps lookup cost proportional to a few arithmetic ops.
+//! Module exports/imports, global-name indexes, host descriptor method/
+//! property indexes, and record/enum field/variant indexes are keyed by short
+//! identifier strings and looked up on hot call paths. The standard library's
+//! randomized SipHash is needlessly expensive there; FxHash-style mixing is
+//! plenty for trusted interpreter metadata and keeps lookup cost proportional
+//! to a few arithmetic ops.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
 const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
@@ -79,4 +80,3 @@ impl Hasher for FastHasher {
 }
 
 pub type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
-pub type FastHashSet<T> = HashSet<T, BuildHasherDefault<FastHasher>>;

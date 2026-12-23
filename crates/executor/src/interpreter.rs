@@ -9,7 +9,6 @@ use levitas_core::value::{validate_map_key, write_repr, Captures, ModuleVal, Val
 use levitas_core::transfer::TransferSnapshot;
 use levitas_core::{ChannelGraph, ChannelGraphSweepReport};
 use levitas_stdlib::call_builtin_with_stdio;
-use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -34,7 +33,6 @@ pub mod transfer;
 pub(crate) use transfer::ChannelTransferResolver;
 pub mod isolates;
 
-
 #[cfg(test)]
 use collector::sweep_clear_task_runtime as clear_task_runtime;
 static NEXT_INTERPRETER_ID: AtomicU64 = AtomicU64::new(1);
@@ -47,11 +45,11 @@ fn next_interpreter_id() -> u64 {
 /// (default process stdio, or a `Send` stdio installed with
 /// `set_stdio_send`) so child isolates inherit the same handles
 /// behind a per-call Mutex, or a plain local `Box<dyn ScriptStdio>`
-/// (the original `set_stdio` API, unchanged for embedders whose
-/// handles are not `Send`; such stdio cannot cross to a child
-/// thread; spawning a child isolate with such non-shareable stdio
-/// fails atomically with a catchable host error instead of silently
-/// substituting different handles (SPEC 10.7 configuration inheritance)).
+/// installed with `set_stdio` (for embedders whose handles are not
+/// `Send`; such stdio cannot cross to a child thread; spawning a child
+/// isolate with such non-shareable stdio fails atomically with a
+/// catchable host error instead of silently substituting different
+/// handles (SPEC 10.7 configuration inheritance)).
 pub(crate) enum StdioHandle {
     Shared(Arc<std::sync::Mutex<Box<dyn ScriptStdio + Send>>>),
     Local(Box<dyn ScriptStdio>),
@@ -154,7 +152,7 @@ fn captured_mutation_error(line: usize, name: &str) -> RuntimeError {
     err_kind(line, "immutable", format!("cannot mutate captured binding '{}' (captured by value; use a cell)", name))
 }
 
-/// Borrowed view of a place segment for traversal (#88, #98): key
+/// Borrowed view of a place segment for traversal: key
 /// segments borrow the compiled name (proto `SegmentDesc` metadata)
 /// instead of cloning it into a fresh segment or a temporary
 /// `Value::Str` map key, so map dot access allocates no temporary key
@@ -165,17 +163,6 @@ pub(crate) enum SegRef<'a> {
     Index(&'a Value),
     Key(&'a str),
 }
-
-/// One channel tracked by this isolate (SPEC 10.7): the strong shared
-/// core (kept so the channel's queue and its snapshots' internal-edge
-/// accounting stay coherent until this isolate releases its external
-/// references and the graph sweep clears the queue) plus every local
-/// `Rc<ChannelVal>` wrapper this isolate has adopted for that core,
-/// keyed by wrapper allocation. Each adopted wrapper carries exactly
-/// one external reference (charged by its producer: fresh creation,
-/// core delivery conversion, or `adopt_channel_value`); it is
-/// released exactly once when the wrapper dies — plain drop (prune)
-/// or local-cycle sweep — never per alias or per occurrence.
 
 /// One isolate's interpreter state (SPEC 10.7).
 ///
@@ -225,13 +212,13 @@ pub struct Interpreter {
     next_channel_id: u64,
     channel_wakes: OnceLock<Arc<vm::ChannelWakeQueue>>,
     vm_protos: Vec<Rc<vm::Proto>>,
-    /// Cached per-type field-order indexes for record/enum construction
-    /// (#43); built once per type allocation and keyed by that allocation
+    /// Cached per-type field-order indexes for record/enum construction,
+    /// built once per type allocation and keyed by that allocation
     /// (weakly, so no type is kept alive by the cache).
     construct_index_cache: vm::ConstructIndexCache,
     /// Shared empty captures (always the Empty variant) reused as the
     /// reset value for recycled frames and capture-free frames/
-    /// closures, so recycling never allocates a captures box (#99).
+    /// closures, so recycling never allocates a captures box.
     empty_captures: Captures,
     /// Cached immutable program snapshot shared read-only by every
     /// child isolate spawned from this program (SPEC 10.7). Rebuilt
@@ -242,10 +229,10 @@ pub struct Interpreter {
     vm_frame_pool: Vec<vm::Frame>,
     /// Sum of `registers.capacity()` over the frames currently in
     /// `vm_frame_pool`; maintained on every pool push/pop so retention
-    /// decisions are O(1) (#97).
+    /// decisions are O(1).
     vm_frame_pool_register_slots: usize,
     /// Sum of retained Vec-buffer bytes (registers + bound_params +
-    /// try_states capacities) over the pooled frames (#97).
+    /// try_states capacities) over the pooled frames.
     vm_frame_pool_retained_bytes: usize,
     // Single-isolate task runtime (SPEC 6.7): every task handle this
     // interpreter creates registers one runtime here, keyed by the
@@ -262,16 +249,14 @@ pub struct Interpreter {
     current_task: Option<usize>,
     active_slice_base: Option<usize>,
     driving: bool,
-    /// Fast cancellation safepoint gate (#152, the single combined
+    /// Fast cancellation safepoint gate (the single combined
     /// flag): true iff this isolate has an external cancellation
     /// signal installed (child isolates set it at install time) or any
     /// task has recorded a sticky cancellation request (every site
     /// that flips `pending_cancelled` on a registered task sets this).
     /// While false, no safepoint can deliver: `vm_check_safepoint` and
     /// its loop/call callers skip the task-map check entirely (the
-    /// common no-cancellation path). Monotonic once true, exactly as
-    /// the former `cancel_safepoints_active` + `external_cancel`
-    /// discriminant pair it replaces.
+    /// common no-cancellation path). Monotonic once true.
     safepoint_checks_active: bool,
     next_task_id: u64,
     /// Deterministic VM work counters; only compiled in with `vm-counters`.
@@ -355,8 +340,6 @@ impl Interpreter {
         self.exec_counters.reset();
     }
 
-
-
     /// Install thread-shareable stdio (SPEC 10.7): child isolates
     /// inherit these same handles, serialized per call.
     pub fn set_stdio_send(&mut self, stdio: Box<dyn ScriptStdio + Send>) {
@@ -401,25 +384,11 @@ impl Interpreter {
         self.isolate_spawner.is_some()
     }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
     /// Engine side of std.channel construction (SPEC 10.7): a fresh
     /// shared handle whose creating reference is the core's initial
     /// external reference (1); noted (uncharged) in the tracked
     /// wrapper registry so its death releases that one reference
-    /// exactly once (#32 tracked-wrapper model). The channel graph
+    /// exactly once. The channel graph
     /// initializes lazily here, on first channel adoption.
     pub(crate) fn engine_channel_new(&mut self, capacity: usize) -> Value {
         let id = self.next_channel_id;
@@ -440,64 +409,20 @@ impl Interpreter {
             .clone()
     }
 
-    /// Build the materialize-side channel resolver for one
-    /// received snapshot in this isolate: freshly initialize (once)
-    /// each referenced native module, resolve each snapshot
-    /// function identity's defining module by its stable module
-    /// identity string, and reuse this isolate's existing
-    /// record/enum declarations where they match (the same
-    /// destination-environment discipline as isolate results).
-    pub(crate) fn channel_materialize_resolver(
+    /// Freshly initialize each native module referenced by `snapshot` and
+    /// collect its destination exports, preserving first-encounter node
+    /// order for deterministic initialization and error ordering.
+    pub(crate) fn snapshot_native_exports(
         &mut self,
         snapshot: &TransferSnapshot,
-    ) -> Result<ChannelTransferResolver, HostError> {
-        use levitas_core::transfer::TransferNode;
-        // HashSet dedupe in O(1) per node; the Vec keeps
-        // first-encounter order, preserving initialization and
-        // first-error order of the former linear contains() scan.
+    ) -> Result<HashMap<String, HashMap<String, Value>>, HostError> {
         let mut native_seen: HashSet<String> = HashSet::new();
         let mut native_names: Vec<String> = Vec::new();
-        let mut identity_modules: HashMap<String, usize> = HashMap::new();
-        let mut env_bound: HashMap<(usize, String, usize), Value> = HashMap::new();
         for node in snapshot.nodes() {
-            match node {
-                TransferNode::NativeFunction(identity) => {
-                    if native_seen.insert(identity.module.clone()) {
-                        native_names.push(identity.module.clone());
-                    }
+            if let levitas_core::transfer::TransferNode::NativeFunction(identity) = node {
+                if native_seen.insert(identity.module.clone()) {
+                    native_names.push(identity.module.clone());
                 }
-                TransferNode::VmFunction { identity, captures } => {
-                    let dest_module = if identity.source_interpreter_id == self.id {
-                        Some(identity.module_id)
-                    } else if let Some(module_identity) = &identity.module_identity {
-                        let resolved = self.resolve_module_identity(module_identity);
-                        if let Some(dest_module) = resolved {
-                            identity_modules.insert(module_identity.clone(), dest_module);
-                        }
-                        resolved
-                    } else {
-                        None
-                    };
-                    if let Some(dest_module) = dest_module {
-                        // A capture-free named function that is bound
-                        // in the destination module environment (the
-                        // same proto) resolves to that very binding
-                        // value, preserving handle identity with the
-                        // destination's own function (SPEC 10.7:
-                        // named module functions resolve through the
-                        // destination's copied module environment).
-                        if captures.is_empty() {
-                            if let Some(name) = &identity.name {
-                                if let Some(bound) =
-                                    self.env_bound_function(dest_module, name, identity.proto_id)
-                                {
-                                    env_bound.insert((dest_module, name.clone(), identity.proto_id), bound);
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {}
             }
         }
         let mut native_exports: HashMap<String, HashMap<String, Value>> = HashMap::new();
@@ -512,6 +437,67 @@ impl Interpreter {
                     .collect(),
             );
         }
+        Ok(native_exports)
+    }
+
+    /// Find capture-free named functions in `snapshot` that resolve to an
+    /// existing binding in this isolate's module environments.
+    pub(crate) fn snapshot_env_bound(
+        &self,
+        snapshot: &TransferSnapshot,
+        mut destination_module: impl FnMut(&levitas_core::transfer::VmFunctionIdentity) -> Option<usize>,
+    ) -> HashMap<(usize, String, usize), Value> {
+        let mut env_bound: HashMap<(usize, String, usize), Value> = HashMap::new();
+        for node in snapshot.nodes() {
+            let levitas_core::transfer::TransferNode::VmFunction { identity, captures } = node else {
+                continue;
+            };
+            if !captures.is_empty() {
+                continue;
+            }
+            let Some(name) = &identity.name else { continue };
+            let Some(dest_module) = destination_module(identity) else { continue };
+            if let Some(bound) = self.env_bound_function(dest_module, name, identity.proto_id) {
+                env_bound.insert((dest_module, name.clone(), identity.proto_id), bound);
+            }
+        }
+        env_bound
+    }
+
+    /// Build the materialize-side channel resolver for one
+    /// received snapshot in this isolate: freshly initialize (once)
+    /// each referenced native module, resolve each snapshot
+    /// function identity's defining module by its stable module
+    /// identity string, and reuse this isolate's existing
+    /// record/enum declarations where they match (the same
+    /// destination-environment discipline as isolate results).
+    pub(crate) fn channel_materialize_resolver(
+        &mut self,
+        snapshot: &TransferSnapshot,
+    ) -> Result<ChannelTransferResolver, HostError> {
+        let mut identity_modules: HashMap<String, usize> = HashMap::new();
+        for node in snapshot.nodes() {
+            if let levitas_core::transfer::TransferNode::VmFunction { identity, .. } = node {
+                if identity.source_interpreter_id != self.id {
+                    if let Some(module_identity) = &identity.module_identity {
+                        if let Some(dest_module) = self.resolve_module_identity(module_identity) {
+                            identity_modules.insert(module_identity.clone(), dest_module);
+                        }
+                    }
+                }
+            }
+        }
+        let env_bound = self.snapshot_env_bound(snapshot, |identity| {
+            if identity.source_interpreter_id == self.id {
+                Some(identity.module_id)
+            } else {
+                identity
+                    .module_identity
+                    .as_ref()
+                    .and_then(|module_identity| identity_modules.get(module_identity).copied())
+            }
+        });
+        let native_exports = self.snapshot_native_exports(snapshot)?;
         let (record_types, enum_types) = self.parent_type_registry();
         Ok(ChannelTransferResolver {
             dest_interpreter_id: self.id,
@@ -523,46 +509,18 @@ impl Interpreter {
         })
     }
 
-
-
     /// The wake sink if initialized (scheduler drains must not
     /// initialize it for channel-free scripts).
     pub(crate) fn channel_wakes_if_initialized(&self) -> Option<Arc<vm::ChannelWakeQueue>> {
         self.channel_wakes.get().cloned()
     }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
     fn register_cell_value(&mut self, value: &Value) {
         self.collector.register_cell_value(value);
     }
 
     /// Whether any non-internal (script-visible) task is registered.
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn has_user_tasks(&self) -> bool {
         self.tasks.values().any(|r| !r.try_borrow().map(|t| t.internal).unwrap_or(false))
     }
@@ -604,39 +562,46 @@ impl Interpreter {
         self.collector.collect_channel_graph()
     }
 
-    /// Deep variant used for values crossing the native boundary.
-    fn register_cells_deep(&mut self, value: &Value) {
-        let mut seen: HashSet<usize> = HashSet::new();
-        let mut stack: Vec<Value> = Vec::new();
-        let mut found_tasks: Vec<Value> = Vec::new();
-        self.collector.register_values_deep_inner(value, false, false, &mut seen, &mut stack, &mut found_tasks);
-        for task in &found_tasks {
-            self.ensure_task_registered(task);
-        }
+    /// Run `f` with the collector and the borrowed task/scheduler world.
+    fn with_sweep_world<R>(
+        &mut self,
+        f: impl FnOnce(&mut collector::Collector, &mut collector::SweepWorld<'_>) -> R,
+    ) -> R {
+        let Interpreter { collector, tasks, ready_queue, current_task, host_async_driver, .. } = self;
+        let mut world = collector::SweepWorld {
+            tasks,
+            ready_queue,
+            current_task: *current_task,
+            host_async_driver,
+        };
+        f(collector, &mut world)
     }
 
-    /// Charged deep adoption of every root of one materialization.
-    pub(crate) fn adopt_values_deep_roots(&mut self, roots: &[&Value]) {
+    /// Deep variant used for values crossing the native boundary.
+    fn scan_values_deep(&mut self, roots: &[&Value], adopt: bool, note: bool) {
         let mut seen: HashSet<usize> = HashSet::new();
         let mut stack: Vec<Value> = Vec::new();
         let mut found_tasks: Vec<Value> = Vec::new();
         for root in roots {
-            self.collector.register_values_deep_inner(root, true, true, &mut seen, &mut stack, &mut found_tasks);
+            self.collector.register_values_deep_inner(root, adopt, note, &mut seen, &mut stack, &mut found_tasks);
         }
         for task in &found_tasks {
             self.ensure_task_registered(task);
         }
     }
 
+    fn register_cells_deep(&mut self, value: &Value) {
+        self.scan_values_deep(&[value], false, false);
+    }
+
+    /// Charged deep adoption of every root of one materialization.
+    pub(crate) fn adopt_values_deep_roots(&mut self, roots: &[&Value]) {
+        self.scan_values_deep(roots, true, true);
+    }
+
     /// Forced deep noting for values materialized from a snapshot.
     pub(crate) fn note_values_deep(&mut self, value: &Value) {
-        let mut seen: HashSet<usize> = HashSet::new();
-        let mut stack: Vec<Value> = Vec::new();
-        let mut found_tasks: Vec<Value> = Vec::new();
-        self.collector.register_values_deep_inner(value, false, true, &mut seen, &mut stack, &mut found_tasks);
-        for task in &found_tasks {
-            self.ensure_task_registered(task);
-        }
+        self.scan_values_deep(&[value], false, true);
     }
 
     /// Number of still-live registered cells.
@@ -649,7 +614,7 @@ impl Interpreter {
         self.collector.cell_sweep_count()
     }
 
-    /// How many nursery sweeps have run (#51).
+    /// How many nursery sweeps have run.
     pub fn nursery_sweep_count(&self) -> u64 {
         self.collector.nursery_sweep_count()
     }
@@ -676,14 +641,7 @@ impl Interpreter {
 
     /// Number of tasks whose runtime is still registered.
     pub fn live_task_count(&mut self) -> usize {
-        let Interpreter { collector, tasks, ready_queue, current_task, host_async_driver, .. } = self;
-        let mut world = collector::SweepWorld {
-            tasks,
-            ready_queue,
-            current_task: *current_task,
-            host_async_driver,
-        };
-        collector.live_task_count(&mut world)
+        self.with_sweep_world(|collector, world| collector.live_task_count(world))
     }
 
     /// Alias naming the unified scoped sweep counter (cells + tasks).
@@ -692,76 +650,28 @@ impl Interpreter {
     }
 
     fn maybe_collect_scoped_cycles(&mut self) {
-        let Interpreter { collector, tasks, ready_queue, current_task, host_async_driver, .. } = self;
-        let mut world = collector::SweepWorld {
-            tasks,
-            ready_queue,
-            current_task: *current_task,
-            host_async_driver,
-        };
-        collector.maybe_collect_scoped_cycles(&mut world);
+        self.with_sweep_world(|collector, world| collector.maybe_collect_scoped_cycles(world));
     }
 
     /// Collection safepoint (SPEC 10.7).
     pub(crate) fn scoped_cycle_safepoint(&mut self) {
-        let Interpreter { collector, tasks, ready_queue, current_task, host_async_driver, .. } = self;
-        let mut world = collector::SweepWorld {
-            tasks,
-            ready_queue,
-            current_task: *current_task,
-            host_async_driver,
-        };
-        collector.scoped_cycle_safepoint(&mut world);
+        self.with_sweep_world(|collector, world| collector.scoped_cycle_safepoint(world));
     }
 
     /// Safepoint hook after host/native operation returns.
     pub(crate) fn host_return_safepoint(&mut self) {
-        let Interpreter { collector, tasks, ready_queue, current_task, host_async_driver, .. } = self;
-        let mut world = collector::SweepWorld {
-            tasks,
-            ready_queue,
-            current_task: *current_task,
-            host_async_driver,
-        };
-        collector.host_return_safepoint(&mut world);
+        self.with_sweep_world(|collector, world| collector.host_return_safepoint(world));
     }
 
     /// Run the scoped cycle collector now and return unreachable cells reclaimed.
     pub fn collect_cell_cycles(&mut self) -> usize {
-        let Interpreter { collector, tasks, ready_queue, current_task, host_async_driver, .. } = self;
-        let mut world = collector::SweepWorld {
-            tasks,
-            ready_queue,
-            current_task: *current_task,
-            host_async_driver,
-        };
-        collector.collect_cell_cycles(&mut world)
+        self.with_sweep_world(|collector, world| collector.collect_cell_cycles(world))
     }
 
     /// Unified scoped sweep: returns cells + user tasks reclaimed.
     pub fn collect_scoped_cycles(&mut self) -> usize {
-        let Interpreter { collector, tasks, ready_queue, current_task, host_async_driver, .. } = self;
-        let mut world = collector::SweepWorld {
-            tasks,
-            ready_queue,
-            current_task: *current_task,
-            host_async_driver,
-        };
-        collector.collect_scoped_cycles(&mut world)
+        self.with_sweep_world(|collector, world| collector.collect_scoped_cycles(world))
     }
-
-
-
-
-
-
-
-
-
-
-
-
-
 
     pub fn set_project_root(&mut self, root: PathBuf) {
         self.loader.set_project_root(root)
@@ -853,68 +763,12 @@ impl Interpreter {
         self.loader.evict_uninitialized_from_module_cache(candidate_ids)
     }
 
-
-
-    // Mutating-method classification lives on the interned MethodId
-    // (core ops, #144): id.is_receiver_mutating(receiver) is the
-    // receiver-dependent table and id.flags() carries the
-    // receiver-independent MUTATING_NAME set, so the VM never
-    // re-matches method name strings per call.
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+    // Mutating-method classification lives on the interned MethodId:
+    // id.is_receiver_mutating(receiver) is the receiver-dependent table
+    // and id.flags() carries the receiver-independent MUTATING_NAME
+    // set, so the VM never re-matches method name strings per call.
 
 }
-
-
-
-
-
-
-
-/// Empty a garbage task runtime: drop suspended/unstarted frames, the
-/// unstarted frame in `kind`, cached outcomes and module-init state,
-/// and waiter/child bookkeeping. The registry entry is removed by the
-/// caller, releasing the runtime (and its handle reference) entirely.
-/// A runtime borrowed elsewhere (a running slice) is left alone; such
-/// a task is a forced root and never reaches this path in practice.
-
-
-/// Values held by one VM frame: registers (locals + temporaries), the
-/// bound capture snapshot, pending try values, and the caught error.
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 #[cfg(test)]
 mod tests {
@@ -930,7 +784,6 @@ mod tests {
         let mut interp = Interpreter::new();
         interp.run_repl(&stmts)
     }
-
 
     #[cfg(feature = "vm-counters")]
     #[test]
@@ -1040,7 +893,6 @@ mod tests {
         assert!(matches!(value, Value::Number(Number::Int(3))), "{}", value.repr());
     }
 
-
     #[test]
     fn record_declaration_and_construction() {
         let src = "record Point { x, y, }\np = Point { y: 2, x: 1 }\n";
@@ -1057,7 +909,6 @@ mod tests {
             "Point { x: 1, y: 2 }"
         );
     }
-
 
     #[test]
     fn record_declaration_and_literal_across_lines() {
@@ -1239,7 +1090,6 @@ mod tests {
         err_contains(&format!("{src}r.anything(1)"), "R has no method 'anything'");
     }
 
-
     #[test]
     fn parenthesized_mutating_receivers_discard_mutation() {
         // SPEC 7.1: a mutating COW method whose receiver is a parenthesized
@@ -1257,8 +1107,6 @@ mod tests {
         assert_eq!(repr_of("record Box { items }\nb = Box { items: [1] }; (b.items).pop(); b"), "Box { items: [1] }");
         assert_eq!(repr_of("record Box { items }\nb = Box { items: [1] }; b.items.append(2); b"), "Box { items: [1, 2] }");
     }
-
-
 
     #[test]
     fn records_with_exact_numbers_and_paren_dispatch() {
@@ -2372,7 +2220,7 @@ mod tests {
     #[test]
     fn existing_calls_and_recursion_still_work() {
         assert_eq!(eval_repr("function fib(n) { if n < 2 { return n } return fib(n-1) + fib(n-2) }\nfib(10)"), "55");
-        // Too few arguments for a plain function now uses the §6.3 message.
+        // Too few arguments for a plain function uses the §6.3 message.
         err_contains("function f(a, b) { return a }\nf(1)", "function 'f' missing required argument(s): 'b'");
         err_contains("function f(a, b) { return a }\nf(1, 2, 3)", "function 'f' expects at most 2 argument(s), got 3");
         // Non-callable values keep their existing error shape.
@@ -2444,9 +2292,9 @@ mod tests {
 
     #[test]
     fn newline_before_postfix_starts_a_new_statement() {
-        // '(' on a new line does not call the previous expression.
+        // '(' on a new line does not call the expression on the preceding line.
         assert_eq!(eval_repr("f = (x) => x + 1\nx = f\n(5)\nx"), "<function>");
-        // '[' on a new line does not index the previous expression
+        // '[' on a new line does not index the expression on the preceding line
         // (indexing 5 would be a runtime error).
         assert_eq!(eval_repr("x = 5\n[0]\nx"), "5");
     }
@@ -2817,7 +2665,6 @@ f()
 "#, 2.0);
     }
 
-
     #[test]
     fn binding_and_keyword_errors_are_catchable_with_arity_kind() {
         let prefix = "function f(a, b=2) { return a }\nxs=[]\n";
@@ -3058,7 +2905,6 @@ f()
 g
 "#, "[1, 2, 3]");
     }
-
 
     #[test]
     fn destructuring_binds_nested_locals() {
@@ -3355,7 +3201,6 @@ p
 "#, "<builtin print>");
     }
 
-
     #[test]
     fn retained_cells_scaling_is_linear_in_collector_work() {
         let mut interp = Interpreter::new();
@@ -3366,11 +3211,11 @@ p
         let value = interp.run_repl(&stmts).expect("run").expect("trailing value");
         assert_eq!(value, Value::int(7_998_000));
         assert_eq!(interp.live_cell_count(), 4000, "every retained cell stays reachable");
-        // Deterministic scaling evidence (#51): full sweeps are
+        // Deterministic scaling evidence: full sweeps are
         // geometrically spaced (dozens, not 4000/16=250), nursery
         // sweeps carry the frequent trigger, and total discovered
-        // graph nodes stay linear in N (the old full sweep every
-        // 16 creations visited ~N^2/32 nodes).
+        // graph nodes stay linear in N (a full sweep every 16
+        // creations would visit ~N^2/32 nodes).
         assert!(interp.scoped_sweep_count() <= 20, "full sweeps: {}", interp.scoped_sweep_count());
         assert!(interp.collector.nursery_sweep_count() > 0, "nursery sweeps must engage for large heaps");
         let visited = interp.scoped_collector_nodes_visited();
@@ -3386,7 +3231,7 @@ p
         ];
         let by_id = loaded_module_index(&loaded);
         assert_eq!(by_id.len(), 2);
-        assert_eq!(by_id[&7], 0, "duplicate id keeps the first entry, as the old linear search did");
+        assert_eq!(by_id[&7], 0, "duplicate id keeps the first entry");
         assert_eq!(by_id[&3], 1);
     }
 
@@ -3394,7 +3239,7 @@ p
     fn module_init_planning_is_dependency_ordered_at_scale() {
         // Wide diamond: root imports COUNT leaves, every leaf imports
         // one shared base. `loaded` is in reverse visitation order
-        // (leaves COUNT..1, base, root) — the worst case for the old
+        // (leaves COUNT..1, base, root), the worst case for a
         // per-module linear scan of `loaded` (quadratic in COUNT).
         const COUNT: usize = 50_000;
         const BASE: usize = COUNT + 1;
@@ -3407,7 +3252,7 @@ p
         }
         let mut interp = Interpreter::new();
         for i in 1..=BASE {
-            interp.loader.modules.push(ModuleEnv::new(format!("m{i}"), Rc::from(format!("test:{i}").as_str()), None));
+            interp.loader.modules.push(ModuleEnv::new(format!("m{i}"), Rc::from(format!("test:{i}").as_str())));
         }
         let mut loaded: Vec<LoadedModule> = Vec::with_capacity(COUNT + 2);
         for dep in (1..=COUNT).rev() {
@@ -3456,7 +3301,7 @@ p
     fn evict_uninitialized_from_module_cache_keeps_initialized_and_root() {
         let mut interp = Interpreter::new();
         for i in 1..=3 {
-            interp.loader.modules.push(ModuleEnv::new(format!("m{i}"), Rc::from(format!("test:{i}").as_str()), None));
+            interp.loader.modules.push(ModuleEnv::new(format!("m{i}"), Rc::from(format!("test:{i}").as_str())));
         }
         interp.loader.modules[2].initialized = true;
         interp.loader.module_cache.insert("repl:root".to_string(), 0);
@@ -3530,7 +3375,7 @@ p
 
     #[test]
     fn scoped_sweep_armed_preserves_per_kind_thresholds() {
-        // #152: the single armed bool must reproduce the former
+        // The single armed bool must reproduce the
         // `any single per-kind counter >= 16` trigger exactly. Mixed
         // creations summing past 16 do NOT arm; the 16th creation of
         // one kind does, for each kind independently.
@@ -3588,11 +3433,11 @@ p
 
     #[test]
     fn internal_module_init_task_does_not_open_deep_scan_gate() {
-        // #85: the internal ModuleInit root task lives in `tasks` for
+        // The internal ModuleInit root task lives in `tasks` for
         // the whole script, so gating on `tasks.is_empty()` forced a
         // deep scan (HashSet + Vec growth) of every compound native/
         // host result. With only that internal task present, container
-        // results must not be scanned at all: the #61 pop counter is
+        // results must not be scanned at all: the pop counter is
         // the deterministic witness (the scan loop is the only place
         // the scratch seen set/stack grow).
         let mut interp = Interpreter::new();
@@ -3608,9 +3453,8 @@ p
 
     #[test]
     fn user_task_registration_opens_deep_scan_and_registers_nested_handles() {
-        // #85 correctness: once a user task exists, compound results
-        // are scanned again and nested bare tasks are registered at
-        // the boundary exactly as before the gate fix.
+        // A user task enables deep scanning of compound results and
+        // registers nested bare tasks at the boundary.
         let mut interp = Interpreter::new();
         let _user = interp.vm_make_task(vm::TaskKind::YieldNow, false);
         assert_eq!(interp.collector.user_task_registrations, 1);
@@ -3632,7 +3476,7 @@ p
 
     #[test]
     fn cell_and_channel_nested_in_native_result_register_via_epoch_gate() {
-        // #85 correctness for the epoch path: a first cell/channel
+        // Correctness for the epoch path: a first cell/channel
         // arriving nested inside a native/host container (none ever
         // registered here, no user tasks) still registers, because
         // construction on this thread bumped the creation epoch.
@@ -3656,7 +3500,7 @@ p
 
     #[test]
     fn divmod_loop_script_correct_and_scan_free() {
-        // #85 trigger script: no cells/channels/user tasks, so the
+        // This script creates no cells/channels/user tasks, so the
         // 10,000 compound divmod results must not deep-scan. Warm up
         // first so one-time import/module work is outside the delta.
         let mut interp = Interpreter::new();
@@ -3677,7 +3521,7 @@ p
 
     #[test]
     fn adopt_roots_shares_seen_across_aliased_roots_and_charges_once() {
-        // #61: R roots aliasing one shared graph must be adopted in
+        // R roots aliasing one shared graph must be adopted in
         // O(distinct nodes + roots), with each distinct channel
         // wrapper charged exactly once and every distinct cell
         // registered, however many roots reach it.
@@ -3773,8 +3617,6 @@ function f() {
 f()
 "#, "[1, 2]");
     }
-
-
 
     fn display_of(source: &str) -> String {
         let value = run_source(source).unwrap_or_else(|e| panic!("run failed: {e}")).expect("value");
@@ -4608,7 +4450,7 @@ m.b"), "key not found: \"b\"");
     #[test]
     fn map_dot_access_with_mixed_key_types() {
         // Dot reads/writes match only string keys, by content; numeric,
-        // bool and bytes keys stay reachable only through indexing (#88).
+        // bool and bytes keys stay reachable only through indexing.
         assert_eq!(
             val("m = {1: \"one\", true: \"yes\", b\"k\": \"bytes\", \"x\": 10}\nm.x"),
             num(10.0)
@@ -5039,7 +4881,6 @@ base"),
         assert_eq!(err_msg("\"x\".find(1)"), "find() argument must be a string, got number");
     }
 
-
     #[test]
     fn sort_on_builtin_only_root_is_undefined_variable() {
         assert_eq!(err_msg("print.sort()"), "undefined variable 'print'");
@@ -5085,7 +4926,6 @@ base"),
         assert_eq!(val("function f(x) { return x + 1 }\n(f)(41)"), num(42.0));
         assert!(err_msg("xs = [1]\n(xs) = [9]").contains("invalid assignment target"));
     }
-
 
     #[test]
     fn bytes_methods_use_place_dispatch() {
@@ -5295,7 +5135,7 @@ try { getlist().append(x=mark(1)) } catch e { r = e.message }
         assert_eq!(short(&deep), format!("{}...", "[".repeat(40)));
     }
 
-    // #105: results of the shared `range()` template cache must
+    // Results of the shared `range()` template cache must
     // be indistinguishable from fresh lists under every script
     // mutation path (global place, function-local fast path,
     // nested places, sort, `copy()`). The sibling result and a

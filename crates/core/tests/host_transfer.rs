@@ -294,10 +294,14 @@ fn local_rejection_is_exact_and_source_intact() {
     }
     // Source host value is untouched and still usable.
     match &local {
-        Value::Host(host) => assert_eq!(host.state().downcast_ref::<i64>(), Some(&7)),
+        Value::Host(host) => {
+            assert_eq!(host.state().downcast_ref::<i64>(), Some(&7));
+            assert_eq!(host.type_name(), "thing");
+            assert_eq!(host.display_string(), "<host thing>");
+            assert!(!host.is_closed());
+        }
         _ => panic!("expected host"),
     }
-    assert_eq!(local, local.clone());
 }
 
 #[test]
@@ -411,6 +415,20 @@ fn destination_registry_hooks_resolve_by_type_name() {
     assert_eq!(call_get(&shared_src), 11);
     call_set(&dest[1], 21);
     assert_eq!(call_get(&transfer_src), 20);
+}
+
+#[test]
+fn shared_handle_value_shares_descriptor_without_deep_clone() {
+    let desc = shared_counter_descriptor().expect("desc");
+    let handle = desc.make_shared_handle(SharedCounter { value: Mutex::new(3) }).expect("handle");
+    let value = handle.to_value();
+    let host = host_of(&value);
+    assert!(
+        std::ptr::eq(host.descriptor(), &**handle.descriptor()),
+        "shared value must reference the handle's descriptor allocation"
+    );
+    let mut ctx = NoopCtx::new(1);
+    assert_eq!(host.call_method(&mut ctx, "get", &[]).expect("get"), Value::int(3));
 }
 
 #[test]
@@ -672,7 +690,6 @@ fn shared_reentrancy_via_callback_does_not_deadlock() {
 
 #[test]
 fn callback_origin_is_recorded_and_checked() {
-    fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Callback>();
     let scope: Rc<CallbackScope> = Rc::new(RefCell::new(HashMap::new()));
     // Foreign thread id, obtained from a real spawned thread.
@@ -701,7 +718,7 @@ fn callback_origin_is_recorded_and_checked() {
     assert!(local_cb.check_origin(42).is_ok());
     assert_eq!(local_cb.origin_thread_id(), std::thread::current().id());
 
-    // Dead scope resolves to a catchable host error, as before.
+    // Dead scope resolves to a catchable host error.
     let dead = Callback::scope_owned(Weak::new(), 42, 3);
     let err = dead.resolve().expect_err("dead scope");
     assert_eq!(err.kind(), "host");
@@ -736,8 +753,8 @@ fn shared_fetch_now(_ctx: &mut dyn HostContext, c: &SharedCounter, _args: &[Valu
 
 #[test]
 fn shared_and_transfer_policies_coexist_with_async_methods() {
-    // Shared descriptor with an async method (PR24 ABI): policy rules
-    // and async classification/introspection hold together.
+    // Shared descriptor with an async method: policy rules and async
+    // classification/introspection hold together.
     let desc = HostType::<SharedCounter>::new("sharedasync")
         .shared()
         .read_only_method("get", Arity::Exact(0), shared_get)

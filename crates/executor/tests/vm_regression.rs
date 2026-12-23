@@ -61,7 +61,7 @@ fn wide_operands() {
 
 #[test]
 fn keyword_binding_wide() {
-    // #60: a wide function called with many keyword arguments in
+    // A wide function called with many keyword arguments in
     // reverse order (every name lookup walks far) inside a loop.
     // Exact structural results at this scale are the evidence of
     // linear per-call binding; no wall-clock assertion.
@@ -133,10 +133,10 @@ fn vm_regression_programs() {
         ("catch_binding_uninit_closure_before", "function f(){ g=() => e\n try { throw \"x\" } catch e { }\n return g() }\nf()", "err:undefined:local variable 'e' is used before assignment:1"),
         ("closure_nested_capture_chain", "function f(){ a=1\n function g(){ b=2\n  return () => () => a+b }\n return g() }\nf()()()", "ok:3"),
         ("closure_uninit_outer_nested", "function f(){ g = () => () => x\n x = 5\n return g()() }\nf()", "err:undefined:local variable 'x' is used before assignment:1"),
-        ("closure_loop_fresh", "fs=[]\nfor i in [1,2,3] { fs.append(() => i) }\n[f[0](), f[1](), f[2]()]", "err:undefined:undefined variable 'f':3"),
+        ("closure_loop_fresh", "function make(){ fs=[]\nfor i in [1,2,3] { fs.append(() => i) }\nreturn [fs[0](), fs[1](), fs[2]()] }\nmake()", "ok:[1, 2, 3]"),
         ("method_order_error", "log=[]\nfunction t(v){ log.append(v); return v }\nrecord P { x }\np=P{x:1}\ntry { p.z.copy(t(1)) } catch e { log.append(e.kind) }\nlog", "ok:[1, \"key\"]"),
-        ("place_order_rhs_idx_error", "log=[]\nfunction t(v){ log.append(v); return v }\na=[10]\nrecord P{x}\np=P{x:[1]}\ntry { p.x[t(0)] = t(2) } catch e { log.append(e.kind) }\n[a,p,log]", "ok:[[10], P { x: [2] }, [2, 0]]"),
-        ("place_captured_errors", "function make(){ xs=[1]\n try { xs.append(2) } catch e { return [e.kind,e.message] } }\nmake()", "ok:none"),
+        ("place_rhs_before_idx", "log=[]\nfunction t(v){ log.append(v); return v }\na=[10]\nrecord P{x}\np=P{x:[1]}\ntry { p.x[t(0)] = t(2) } catch e { log.append(e.kind) }\n[a,p,log]", "ok:[[10], P { x: [2] }, [2, 0]]"),
+        ("place_captured_errors", "function make(){ xs=[1]\n try { xs.append(2) } catch e { return [e.kind,e.message] }\n return xs }\nfunction cap(){ xs=[1]\n function inner(){ xs.append(2) }\n try { inner() } catch e { return [e.kind,e.message] }\n return xs }\n[make(), cap()]", "ok:[[1, 2], [\"immutable\", \"cannot mutate captured binding 'xs' (captured by value; use a cell)\"]]"),
         ("compound_local_place", "record P { xs }\np = P { xs: [1,2] }\np.xs[0] += 10\np", "ok:P { xs: [11, 2] }"),
         ("destructure_nested", "[x, [y, z]] = [5, [6, 7]]\n[x, y, z]", "ok:[5, 6, 7]"),
         ("construct_enum_unknown_side_effect", "enum E { A { x } }\nlog=[]\nfunction t(v){ log.append(v); return v }\ntry { E.B { x: t(1) } } catch e { log.append(e.kind) }\nlog", "ok:[\"type\"]"),
@@ -144,31 +144,31 @@ fn vm_regression_programs() {
         ("construct_record_bad_head_side_effect", "record P { x }\nlog=[]\nfunction t(v){ log.append(v); return v }\ntry { n = P.Circle { x: t(1) } } catch e { log.append(e.kind) }\nlog", "ok:[\"type\"]"),
         ("match_block_return", "function f(v){ r = match v { 1 => { mark = 9; return 42 } _ => 7 }; return [r, mark] }\nf(1)", "ok:42"),
         ("match_guard_binding_remains", "function f(v){ r = match v { x if x > 10 => x\n 2 => 20 }\n return r }\nf(2)", "ok:20"),
-        ("match_no_match", "try { match 9 { 1 => 2 } } catch e { [e.kind,e.message] }", "ok:none"),
-        ("match_pattern_head_error_priority", "enum A { X }\nenum B { Y }\ntry { match A.X { A.Y => 1\n Missing.Z => 2 } } catch e { [e.kind,e.message] }", "ok:none"),
+        ("match_no_match", "function f(){ try { match 9 { 1 => 2 } } catch e { return [e.kind, e.message] } }\nf()", "ok:[\"value\", \"no match for value 9\"]"),
+        ("match_pattern_head_error_priority", "enum A { X }\nenum B { Y }\nfunction f(){ try { match A.X { A.Y => 1\n Missing.Z => 2 } } catch e { return [e.kind, e.message] } }\nf()", "ok:[\"type\", \"enum A has no variant 'Y'\"]"),
         ("match_variant_bind", "enum E { Pair { a, b } }\nv=E.Pair { a: 1, b: 2 }\nmatch v { E.Pair { a, b } => a+b }", "ok:3"),
         ("return_inside_default_match", "function f(x = match 1 { _ => { return 5 } }) { return x }\nf()", "ok:5"),
-        ("break_inside_default_match", "function f(x = match 1 { _ => { break } }) { }\ntry { f() } catch e { [e.kind,e.message] }", "ok:none"),
+        ("break_inside_default_match", "function f(x = match 1 { _ => { break } }) { }\nfunction g(){ try { f() } catch e { return [e.kind, e.message] } }\ng()", "ok:[\"value\", \"'break' outside a loop\"]"),
         ("break_toplevel_try", "try { break } finally { x = 5 }", "err:value:'break' outside a loop:1"),
         ("continue_toplevel_try_catch", "try { continue } catch e { x = e.kind }", "err:value:'continue' outside a loop:1"),
         ("return_toplevel_try_catch", "try { return 5 } catch e { x = e.kind }", "err:value:'return' outside a function:1"),
-        ("sort_key_error", "xs=[1,2]\ntry { xs.sort((x) => 1/0) } catch e { [e.kind,e.message,xs] }", "ok:none"),
+        ("sort_key_error", "xs=[1,2]\nr = none\ntry { xs.sort((x) => 1/0) } catch e { r = [e.kind, e.message, xs] }\nr", "ok:[\"zero_division\", \"division by zero\", [1, 2]]"),
         ("sort_nested_place", "record B { items }\nb=B { items: [3,1,2] }\nb.items.sort()\nb", "ok:B { items: [1, 2, 3] }"),
         ("mutating_temp_paren", "record B { items }\nb=B { items: [3,1,2] }\n(b.items).sort()\nb", "ok:B { items: [3, 1, 2] }"),
         ("map_key_validation_order", "log=[]\nfunction t(v){ log.append(v); return v }\ntry { m = { [t(1)]: t(2) } } catch e { log.append(e.kind) }\nlog", "ok:[1, 2]"),
         ("if_expr_truthiness", "r=[]\nfor v in [none,false,0,\"\",[],{}] { r.append(if v { 1 } else { 0 }) }\nr", "ok:[0, 0, 1, 1, 1, 1]"),
         ("and_or_values", "r=[]\nfor v in [none,false,0,\"\",[],{}] { r.append([v and 7, v or 8]) }\nr", "ok:[[false, true], [false, true], [true, true], [true, true], [true, true], [true, true]]"),
-        ("global_static_before_assign", "function f(){ return g }\ntry { f() } catch e { [e.kind,e.message] }\ng = 1", "ok:none"),
-        ("catch_top_level_import_ish", "try { throw \"x\" } catch e { e.message }", "ok:none"),
+        ("global_static_before_assign", "function f(){ return g }\nr = none\ntry { f() } catch e { r = [e.kind, e.message] }\ng = 1\nr", "ok:[\"undefined\", \"undefined variable 'g'\"]"),
+        ("catch_top_level_import_ish", "r = none\ntry { throw \"x\" } catch e { r = e.message }\nr", "ok:\"x\""),
         ("slice_edges", "[[1,2,3,4][::-1], \"abcd\"[::2], b\"abcd\"[::-1], [1,2,3][3:0:-1]]", "ok:[[4, 3, 2, 1], \"ac\", b\"dcba\", [3, 2]]"),
         ("bytes_mutate_cow", "a=b\"abc\"\nb=a\nb[0]=88\n[a,b]", "ok:[b\"abc\", b\"Xbc\"]"),
         ("record_cow_nested", "record I{v}\nrecord O{i,xs}\no=O{i:I{v:1},xs:[1]}\np=o\np.i.v=2\np.xs.append(2)\n[o,p]", "ok:[O { i: I { v: 1 }, xs: [1] }, O { i: I { v: 2 }, xs: [1, 2] }]"),
         ("enum_equality_nullary", "enum C { R, G, B { x } }\n[C.R == C.R, C.R == C.G, C.R == C.B { x: 1 }, C.B{x:1} == C.B{x:2}]", "ok:[true, false, false, false]"),
         ("format_values", "record P{x}\nf\"{P{x:1}} {1.0} {true} {[1,2]}\"", "ok:\"P { x: 1 } 1 true [1, 2]\""),
         ("defaults_keyword_order", "log=[]\nfunction t(v){ log.append(v); return v }\nfunction f(a=t(1), b=t(2)) { return [a,b] }\n[f(), f(b=t(9)), f(t(5)), log]", "ok:[[1, 2], [1, 9], [5, 2], [1, 2, 9, 1, 5, 2]]"),
-        ("defaults_error_precedence", "function f(a, b=2) { return [a,b] }\ntry { f() } catch e { [e.kind,e.message] }\ntry { f(1,2,3) } catch e { [e.kind,e.message] }\ntry { f(1, c=3) } catch e { [e.kind,e.message] }", "ok:none"),
-        ("method_keyword_after_receiver_error", "log=[]\nfunction t(v){ log.append(v); return v }\nrecord P{x}\np=P{x:1}\ntry { p.z.copy(x=t(1)) } catch e { [e.kind,e.message,log] }", "ok:none"),
-        ("mutating_builtin_root", "try { print.append(1) } catch e { [e.kind,e.message] }", "ok:none"),
+        ("defaults_error_precedence", "function f(a, b=2) { return [a,b] }\nr = []\ntry { f() } catch e { r.append([e.kind,e.message]) }\ntry { f(1,2,3) } catch e { r.append([e.kind,e.message]) }\ntry { f(1, c=3) } catch e { r.append([e.kind,e.message]) }\nr", "ok:[[\"arity\", \"function 'f' missing required argument(s): 'a'\"], [\"arity\", \"function 'f' expects at most 2 argument(s), got 3\"], [\"arity\", \"function 'f' got an unexpected keyword argument 'c'\"]]"),
+        ("method_keyword_after_receiver_error", "log=[]\nfunction t(v){ log.append(v); return v }\nrecord P{x}\np=P{x:1}\nr = none\ntry { p.z.copy(x=t(1)) } catch e { r = [e.kind,e.message,log] }\nr", "ok:[\"key\", \"record P has no field 'z'\", [1]]"),
+        ("mutating_builtin_root", "r = none\ntry { print.append(1) } catch e { r = [e.kind,e.message] }\nr", "ok:[\"undefined\", \"undefined variable 'print'\"]"),
         ("bound_builtin_shadow_mutate", "print = [1]\nprint.append(2)\nprint", "ok:[1, 2]"),
         ("nested_named_function_recursion", "function outer(){ function fact(n){ if n<=1 { return 1 }\n return n*fact(n-1) }\n return fact(5) }\nouter()", "ok:120"),
         ("named_function_expr_recursion", "f = function fact(n){ if n<=1 { return 1 }\n return n*fact(n-1) }\nf(5)", "ok:120"),
@@ -181,8 +181,8 @@ fn vm_regression_programs() {
         ("toplevel_break_line_match_block", "x = match 1 {\n _ => {\n   break\n }\n}", "err:value:'break' outside a loop:1"),
         ("toplevel_return_line_if", "if true {\n  x = 1\n  return 5\n}", "err:value:'return' outside a function:1"),
         ("toplevel_return_line_try_finally", "try {\n  return 5\n} finally {\n  x = 1\n}", "err:value:'return' outside a function:1"),
-        ("function_break_line_call", "function f(){\n  break\n}\ntry {\n  f()\n} catch e {\n  [e.kind, e.message, e.line]\n}", "err:type:error has no attribute 'line' (methods must be called):7"),
-        ("default_break_function_line", "function f(a = match 1 {\n _ => {\n  break\n }\n}){}\ntry {\n f()\n} catch e {\n [e.kind, e.message, e.line]\n}", "err:type:error has no attribute 'line' (methods must be called):9"),
+        ("function_break_line_call", "function f(){\n  break\n}\nf()", "err:value:'break' outside a loop:4"),
+        ("default_break_function_line", "function f(a = match 1 {\n _ => {\n  break\n }\n}){}\nf()", "err:value:'break' outside a loop:6"),
     ];
     for (name, src, expected) in cases {
         check(name, src, expected);
@@ -264,8 +264,8 @@ fn iteration_snapshots_and_range_loops() {
 
 #[test]
 fn dispatch_fast_path_regressions_141() {
-    // #141: the tight dispatch loop fast path must be indistinguishable
-    // from the former per-instruction vm_step envelope: identical
+    // The tight dispatch loop fast path must be indistinguishable
+    // from the per-instruction vm_step envelope: identical
     // values, identical error kind/message/line (errors delegate to
     // vm_step, which owns line_for), across control flow, exceptions
     // and finally, wide operands, and async suspension.
@@ -358,8 +358,8 @@ fn dispatch_fast_path_regressions_141() {
 
 #[test]
 fn load_capture_emits_op_load_capture_141() {
-    // Empirical opcode-path evidence for the fast OP_LOAD_CAPTURE arm
-    // (#141 round 3): a standalone capture bind compiles through
+    // Empirical opcode-path evidence for the fast OP_LOAD_CAPTURE arm:
+    // a standalone capture bind compiles through
     // compile_expr(Var) -> emit_load_name -> OP_LOAD_CAPTURE, while a
     // capture used directly as a binary operand compiles to
     // OP_BINARY_SRC with a Capture value source (no load emitted).
@@ -380,10 +380,10 @@ fn load_capture_emits_op_load_capture_141() {
 
 #[test]
 fn deep_recursion_reuses_pooled_frames() {
-    // #97: depth-200 mutual recursion exceeds the old 16-frame pool
-    // cap; repeated chains (both parities), keyword/default binding,
-    // and try/finally recursion on pooled frames must all stay exact
-    // (no stale registers, bound_params, or try_states).
+    // Depth-200 mutual recursion reuses pooled frames across repeated
+    // chains (both parities), keyword/default binding, and try/finally
+    // recursion; all must stay exact (no stale registers, bound_params,
+    // or try_states).
     check(
         "deep_mutual_recursion_pool_reuse",
         "function even(n) { if n == 0 { return true } return odd(n - 1) }\nfunction odd(n) { if n == 0 { return false } return even(n - 1) }\nfunction count(n, acc=100) { if n == 0 { return acc } return count(n - 1, acc=acc + 1) }\nfunction down(n) { try { if n == 0 { return 0 } return down(n - 1) + 1 } finally { } }\ns = 0\nt = 0\nfor i in range(20) { if even(200) { s += 1 } }\nfor i in range(20) { if even(199) { t += 1 } }\n[s, t, count(3), count(3, acc=7), count(0), down(200)]",
@@ -393,7 +393,7 @@ fn deep_recursion_reuses_pooled_frames() {
 
 #[test]
 fn generalized_index_and_branch_opcodes() {
-    // Chained indexing is no longer fixed to obj[i][j]: deeper paths,
+    // Chained indexing supports deeper paths beyond obj[i][j]:
     // negative/constant keys, and string/bytes final rows all use the
     // same OP_GET_INDEX_PATH / ValueSource::Index path metadata.
     check(
@@ -434,8 +434,8 @@ fn generalized_index_and_branch_opcodes() {
         "ok:[true, false, true, false, \"small\", \"big\", \"four\"]",
     );
 
-    // Disassembly exposes the generalized opcodes (and none of the old
-    // pattern-specific names removed by the refactor).
+    // Disassembly exposes the generalized opcodes, not pattern-specific
+    // names.
     use levitas_executor::vm::disasm::{compile_for_disassembly, disassemble_protos};
     let src = "function f(a, i, j, n) {\n  x = a[i][j]\n  if a[i][j] { return 1 }\n  if length(a) == 0 or length(a) < n { return 2 }\n  if i < 0 or i >= n or j < 0 or j >= n { return a[i][j] + 1 }\n  return x\n}\nf([[1]], 0, 0, 1)";
     let stmts = levitas_syntax::parse_source(src).expect("parse");

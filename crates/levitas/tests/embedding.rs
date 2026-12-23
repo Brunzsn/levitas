@@ -10,71 +10,14 @@ use levitas::{
 };
 use std::cell::{Cell, RefCell};
 use std::io::{self, Cursor, Read, Write};
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-static COUNTER: AtomicUsize = AtomicUsize::new(0);
+mod common;
 
-struct TempProject {
-    dir: PathBuf,
-}
-
-impl TempProject {
-    fn new(name: &str) -> TempProject {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "levitas-embed-{}-{}-{}",
-            std::process::id(),
-            name,
-            n
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp project");
-        TempProject { dir }
-    }
-    fn write(&self, rel: &str, contents: &str) {
-        let path = self.dir.join(rel);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).expect("create parent");
-        }
-        std::fs::write(&path, contents).expect("write file");
-    }
-    fn path(&self, rel: &str) -> PathBuf {
-        self.dir.join(rel)
-    }
-}
-
-impl Drop for TempProject {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-#[derive(Clone, Default)]
-struct CaptureWriter {
-    buf: Rc<RefCell<Vec<u8>>>,
-    flushes: Rc<Cell<usize>>,
-}
-
-impl CaptureWriter {
-    fn text(&self) -> String {
-        String::from_utf8(self.buf.borrow().clone()).expect("utf8 output")
-    }
-}
-
-impl Write for CaptureWriter {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.buf.borrow_mut().extend_from_slice(data);
-        Ok(data.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        self.flushes.set(self.flushes.get() + 1);
-        Ok(())
-    }
-}
+use common::{CaptureWriter, TempProject};
 
 struct FailReader;
 impl Read for FailReader {

@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 
-//! #155 regression tests: top-level module-global arithmetic/loops get
+//! Regression tests: top-level module-global arithmetic/loops get
 //! local-style fused fast paths without changing semantics. Plain
 //! self-assignment (`s = s op rhs`) with a pure rhs reads the lhs first
-//! (like the former BINARY_SRC + STORE_GLOBAL pair); compound assignment
-//! (`s op= rhs`) evaluates the rhs first (like the former temp-load +
-//! OP_COMPOUND_GLOBAL pair). Complex rhs expressions are never fused.
+//! (same order as separate load and store); compound assignment
+//! (`s op= rhs`) evaluates the rhs first (same order as a
+//! temp-load plus OP_COMPOUND_GLOBAL). Complex rhs expressions are never fused.
 
 use levitas_core::Value;
 use levitas_executor::Interpreter;
@@ -134,7 +134,7 @@ fn evaluation_order_side_effects_preserved() {
     // The call appends to the global list `s` itself. Plain
     // `s = s + f()` reads the lhs list before the call (snapshot
     // [1] + [10]); compound `s += f()` evaluates the rhs call first,
-    // so its old-value read observes the append ([1, 99] + [10]).
+    // so its prior-value read observes the append ([1, 99] + [10]).
     check(
         "plain_complex_rhs_lhs_first",
         "s = [1]\nfunction f() { s.append(99)\nreturn [10] }\ns = s + f()\ns",

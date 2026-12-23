@@ -10,7 +10,7 @@ use super::*;
 pub struct Proto {
     /// Interned once per proto at compile/program-share time so
     /// every closure created from this proto clones an Rc bump
-    /// instead of a fresh String (#99). The Send mirror
+    /// instead of a fresh String. The Send mirror
     /// SharedProto keeps a plain String.
     pub name: Option<Rc<str>>,
     pub is_function: bool,
@@ -19,12 +19,7 @@ pub struct Proto {
     /// top-level code still may `await` inside the root task.
     pub is_async: bool,
     pub flow_line_zero: bool,
-    #[allow(dead_code)]
-    pub has_repl_result: bool,
     pub code: Vec<u32>,
-    /// Compressed instruction-to-line map: (first instruction word, source line).
-    #[allow(dead_code)]
-    pub line_runs: Vec<(u32, u32)>,
     /// Direct word-to-line lookup table for the dispatch loop.
     pub lines: Vec<u32>,
     pub constants: Vec<Value>,
@@ -34,14 +29,12 @@ pub struct Proto {
     pub capture_sources: Vec<CaptureSource>,
     pub params: Vec<ParamMeta>,
     pub self_slot: Option<u16>,
-    /// Precomputed call metadata (#142), derived from `params` at
+    /// Precomputed call metadata, derived from `params` at
     /// compile/share time so the call path never rescans `params`
     /// to decide bound-parameter bookkeeping. `required_until` is
     /// one past the last required parameter: with no keywords, a
     /// positional count at least this large proves nothing required
     /// is missing.
-    pub has_defaults: bool,
-    pub required_count: u16,
     pub required_until: u16,
     /// True only when the default prologue can consult
     /// `Frame::bound_params` (`OP_JUMP_IF_BOUND` / `OP_DEFAULT_CONST`
@@ -51,7 +44,7 @@ pub struct Proto {
     pub needs_bound_params: bool,
     /// True when compilation proved this proto's own body (or a
     /// nested closure capturing it) reads the self slot; the call
-    /// path skips materializing the self value otherwise (#142).
+    /// path skips materializing the self value otherwise.
     pub reads_self: bool,
     pub local_count: u16,
     pub max_registers: u16,
@@ -69,7 +62,7 @@ pub struct Proto {
     pub methods: Vec<MethodMeta>,
     pub assigns: Vec<AssignMeta>,
     pub constructs: Vec<ConstructMeta>,
-    /// Prepared variant names interned at compile time (#100): each
+    /// Prepared variant names interned at compile time: each
     /// execution clones the Rc (a refcount bump, no allocation) or
     /// borrows the name, never a String clone.
     pub prepares: Vec<Rc<str>>,
@@ -83,29 +76,24 @@ pub struct Proto {
     pub variant_heads: Vec<VariantHeadMeta>,
     pub for_metas: Vec<ForMeta>,
     pub finally_metas: Vec<FinallyMeta>,
-    #[allow(dead_code)]
     pub children: Vec<usize>,
 }
 
 impl Proto {
-    /// Source line for the instruction word at `ip` (compressed run map).
+    /// Source line for the instruction word at `ip` from the direct
+    /// word-to-line lookup table.
     #[inline]
     pub fn line_for(&self, ip: usize) -> usize {
         self.lines.get(ip).copied().unwrap_or(0) as usize
     }
 
-    /// `(has_defaults, required_count, required_until)` for a
-    /// parameter list (#142): computed once when a proto is built
-    /// (compiler finish / share rebuild) and read on every call.
-    pub fn call_metadata(params: &[ParamMeta]) -> (bool, u16, u16) {
+    /// `(needs_bound_params, required_until)` for a parameter list,
+    /// computed once when a proto is built (compiler finish /
+    /// share rebuild) and read on every call.
+    pub fn call_metadata(params: &[ParamMeta]) -> (bool, u16) {
         let has_defaults = params.iter().any(|p| p.has_default);
-        let required_count = params.iter().filter(|p| !p.has_default).count();
         let required_until = params.iter().rposition(|p| !p.has_default).map(|i| i + 1).unwrap_or(0);
-        (
-            has_defaults,
-            required_count.min(u16::MAX as usize) as u16,
-            required_until.min(u16::MAX as usize) as u16,
-        )
+        (has_defaults, required_until.min(u16::MAX as usize) as u16)
     }
 }
 
@@ -142,7 +130,7 @@ impl SharedConstant {
                 name: t.name().to_string(),
                 variants: t.variants().iter().map(|v| EnumVariantVal::new(v.name(), v.fields().to_vec())).collect(),
             },
-            _ => SharedConstant::None,
+            other => panic!("unsupported constant in compiled prototype: {}", other.repr()),
         }
     }
     pub fn to_value(&self) -> Value {
@@ -220,9 +208,7 @@ pub struct SharedProto {
     pub is_function: bool,
     pub is_async: bool,
     pub flow_line_zero: bool,
-    pub has_repl_result: bool,
     pub code: Vec<u32>,
-    pub line_runs: Vec<(u32, u32)>,
     pub lines: Vec<u32>,
     pub constants: Vec<SharedConstant>,
     pub names: Vec<String>,
@@ -231,7 +217,7 @@ pub struct SharedProto {
     pub capture_sources: Vec<CaptureSource>,
     pub params: Vec<ParamMeta>,
     pub self_slot: Option<u16>,
-    /// Call-path metadata input (#142): the remaining precomputed
+    /// Call-path metadata input: the remaining precomputed
     /// call metadata is rederived from `params` in `into_proto`.
     pub reads_self: bool,
     pub local_count: u16,
@@ -271,9 +257,7 @@ impl Proto {
             is_function: self.is_function,
             is_async: self.is_async,
             flow_line_zero: self.flow_line_zero,
-            has_repl_result: self.has_repl_result,
             code: self.code.clone(),
-            line_runs: self.line_runs.clone(),
             lines: self.lines.clone(),
             constants: self.constants.iter().map(SharedConstant::from_value).collect(),
             names: self.names.clone(),
@@ -317,15 +301,13 @@ impl Proto {
 
 impl SharedProto {
     pub fn into_proto(self) -> Proto {
-        let (has_defaults, required_count, required_until) = Proto::call_metadata(&self.params);
+        let (needs_bound_params, required_until) = Proto::call_metadata(&self.params);
         Proto {
             name: self.name.map(|name| Rc::from(name.as_str())),
             is_function: self.is_function,
             is_async: self.is_async,
             flow_line_zero: self.flow_line_zero,
-            has_repl_result: self.has_repl_result,
             code: self.code,
-            line_runs: self.line_runs,
             lines: self.lines,
             constants: self.constants.iter().map(|c| c.to_value()).collect(),
             names: self.names,
@@ -334,10 +316,8 @@ impl SharedProto {
             capture_sources: self.capture_sources,
             params: self.params,
             self_slot: self.self_slot,
-            has_defaults: has_defaults,
-            required_count: required_count,
-            required_until: required_until,
-            needs_bound_params: has_defaults,
+            required_until,
+            needs_bound_params,
             reads_self: self.reads_self,
             local_count: self.local_count,
             max_registers: self.max_registers,

@@ -14,6 +14,7 @@ members = [
     "crates/plugin",
     "crates/plugin-fixture",
     "crates/plugin-loader",
+    "crates/plugin-test-support",
     "crates/repl",
     "crates/stdlib",
     "crates/syntax",
@@ -32,6 +33,7 @@ levitas = { path = "crates/levitas" }
 levitas-abi = { path = "crates/abi" }
 levitas-plugin = { path = "crates/plugin" }
 levitas-plugin-loader = { path = "crates/plugin-loader" }
+levitas-plugin-test-support = { path = "crates/plugin-test-support" }
 levitas-core = { path = "crates/core" }
 levitas-diagnostics = { path = "crates/diagnostics" }
 levitas-syntax = { path = "crates/syntax" }
@@ -46,6 +48,8 @@ levitas-std-process = { path = "crates/levitas-std/process" }
 levitas-std-channel = { path = "crates/levitas-std/channel" }
 levitas-std-isolate = { path = "crates/levitas-std/isolate" }
 levitas-std-task = { path = "crates/levitas-std/task" }
+levitas-std-util = { path = "crates/levitas-std/util" }
+levitas-std-test-support = { path = "crates/levitas-std/test-support" }
 levitas-executor = { path = "crates/executor" }
 levitas-analysis = { path = "crates/analysis" }
 levitas-lint = { path = "crates/lint" }

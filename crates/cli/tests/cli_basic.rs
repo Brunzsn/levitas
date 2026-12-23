@@ -1,0 +1,125 @@
+#![forbid(unsafe_code)]
+
+mod common;
+
+use common::{run_cli, stderr, stdout, TempProject};
+
+#[test]
+fn cli_help_and_version_flags_and_words() {
+    for args in [&["--help"][..], &["-h"][..], &["help"][..]] {
+        let out = run_cli(args, None);
+        assert!(out.status.success(), "args={args:?} stderr={}", stderr(&out));
+        let text = stdout(&out);
+        assert!(text.contains("Usage:"), "args={args:?} stdout={text}");
+        assert!(text.contains("lv lint [--root DIR] [--deny-warnings] [paths...]"), "{text}");
+        assert!(text.contains("lv disasm [--root DIR] <paths...>"), "{text}");
+    }
+    for args in [&["--version"][..], &["-V"][..], &["version"][..]] {
+        let out = run_cli(args, None);
+        assert!(out.status.success(), "args={args:?} stderr={}", stderr(&out));
+        assert_eq!(stdout(&out), format!("lv {}\n", env!("CARGO_PKG_VERSION")));
+    }
+    let out = run_cli(&["--help", "extra"], None);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).starts_with("usage: lv "), "{}", stderr(&out));
+}
+
+#[test]
+fn cli_rejects_unknown_options_and_missing_values() {
+    let out = run_cli(&["--definitely-unknown"], None);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).starts_with("usage: lv "), "{}", stderr(&out));
+
+    let out = run_cli(&["-"], None);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).starts_with("usage: lv "), "{}", stderr(&out));
+
+    let out = run_cli(&["lint", "--definitely-unknown"], None);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).starts_with("error: unknown option '--definitely-unknown'\n"), "{}", stderr(&out));
+
+    let out = run_cli(&["run", "--root"], None);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).starts_with("error: missing value for '--root'\n"), "{}", stderr(&out));
+
+    let out = run_cli(&["test", "--filter"], None);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).starts_with("error: missing value for '--filter'\n"), "{}", stderr(&out));
+
+    let out = run_cli(&["run"], None);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).starts_with("usage: lv "), "{}", stderr(&out));
+}
+
+#[test]
+fn cli_lint_reports_diagnostics_and_deny_warnings() {
+    let project = TempProject::new("lint");
+    let clean = project.write("clean.lv", "print(1)\n");
+    let out = run_cli(&["lint", clean.to_str().expect("path")], None);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(stdout(&out), "");
+    assert_eq!(stderr(&out), "");
+
+    let warned = project.write("warned.lv", "if 1 == 1 {\n}\n");
+    let out = run_cli(&["lint", warned.to_str().expect("path")], None);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(stdout(&out), "");
+    assert!(
+        stderr(&out).contains("warning[empty-block]: empty if branch"),
+        "{}",
+        stderr(&out)
+    );
+
+    let out = run_cli(&["lint", "--deny-warnings", warned.to_str().expect("path")], None);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("warning[empty-block]: empty if branch"), "{}", stderr(&out));
+
+    let broken = project.write("broken.lv", "x = nope\n");
+    let out = run_cli(&["lint", broken.to_str().expect("path")], None);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("undefined variable 'nope'"), "{}", stderr(&out));
+}
+
+#[test]
+fn cli_fmt_check_and_write_modes() {
+    let project = TempProject::new("fmt");
+    let source = "x = 1   \n\n\n\nprint(x)\n";
+    let formatted = "x = 1\n\nprint(x)\n";
+    let file = project.write("main.lv", source);
+    let path = file.to_str().expect("path");
+
+    let out = run_cli(&["fmt", "--check", path], None);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout(&out), format!("{}\n", file.display()));
+    assert_eq!(std::fs::read_to_string(&file).expect("read"), source);
+
+    let out = run_cli(&["fmt", path], None);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(std::fs::read_to_string(&file).expect("read"), formatted);
+
+    let out = run_cli(&["fmt", "--check", path], None);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(stdout(&out), "");
+
+    let broken = project.write("broken.lv", "function {\n");
+    let out = run_cli(&["fmt", broken.to_str().expect("path")], None);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("broken.lv:"), "{}", stderr(&out));
+}
+
+#[test]
+fn cli_disasm_dumps_bytecode_and_validates_arguments() {
+    let project = TempProject::new("disasm");
+    let file = project.write("main.lv", "function add(a, b) { return a + b }\nprint(add(1, 2))\n");
+    let path = file.to_str().expect("path");
+
+    let out = run_cli(&["disasm", path], None);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("proto #0 module"), "{text}");
+    assert!(text.contains("proto #1 fn"), "{text}");
+
+    let out = run_cli(&["disasm"], None);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).starts_with("error: disasm needs at least one file\n"), "{}", stderr(&out));
+}

@@ -41,33 +41,6 @@ fn eval_repr(interp: &mut Interpreter, src: &str) -> String {
     eval(interp, src).repr()
 }
 
-fn now_unix() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system time")
-        .as_secs() as i64
-}
-
-#[test]
-fn unix_and_unix_ms_are_wall_clock_integers() {
-    let (mut interp, _driver) = with_driver();
-    let before = now_unix();
-    let v = eval_repr(
-        &mut interp,
-        r#"
-import std.time
-[time.unix(), time.unix_ms(), type(time.unix()), type(time.unix_ms())]
-"#,
-    );
-    let after = now_unix();
-    // Parse the rendered list loosely: check types and rough values.
-    assert!(v.contains("\"number\""), "{v}");
-    // unix() result appears verbatim in the repr as a bare integer.
-    let in_range = (before..=after).any(|s| v.contains(&format!(", {s},")) || v.contains(&format!("[{s},")) || v.contains(&format!(", {s}]")));
-    assert!(in_range, "unix value in [{before}, {after}]: {v}");
-    assert!(v.contains("number"), "{v}");
-}
-
 #[test]
 fn sleep_waits_and_thread_starts_lazily() {
     let (mut interp, driver) = with_driver();

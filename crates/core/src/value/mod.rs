@@ -88,7 +88,7 @@ thread_local! {
 
 thread_local! {
     // Bounded per-thread cache of single-character string payloads
-    // for ASCII scalars (#146, adapted to Rc<StrVal> under #147):
+    // for ASCII scalars:
     // one lazily built Rc<StrVal> per ASCII byte value 0x00..=0x7F
     // (each a 1-byte inline StrVal built once via
     // StrVal::from_borrowed), so at most 128 payloads are ever
@@ -134,9 +134,9 @@ thread_local! {
         RefCell::new(HashMap::new());
 }
 
-/// Shared text for a map key/error kind: returns a cached Rc<StrVal>
-/// for small repeated kinds, or owned text when the cache is full or
-/// the kind is unusually long.
+/// Shared text for an error kind: returns a cached `Rc<StrVal>` for small
+/// repeated kinds, or owned text when the cache is full or the kind is
+/// unusually long.
 pub fn error_kind_text(kind: &str) -> ErrorText {
     ERROR_KIND_TEXTS.with(|cache| {
         let hit = cache.borrow().get(kind).cloned();
@@ -153,7 +153,7 @@ pub fn error_kind_text(kind: &str) -> ErrorText {
     })
 }
 
-/// Upper bound on the spare slots a COW clone carries (#96).
+/// Upper bound on the spare slots a COW clone carries.
 ///
 /// The bound caps the retained-capacity waste a clone can leave
 /// behind (capacity above length is otherwise unobservable: no
@@ -166,7 +166,7 @@ pub fn error_kind_text(kind: &str) -> ErrorText {
 const COW_SPARE_CAP: usize = 64;
 
 /// Spare slots allocated beyond `len` when a shared container is
-/// cloned for mutation (#96): `clamp(len / 2, 1, COW_SPARE_CAP)` for
+/// cloned for mutation: `clamp(len / 2, 1, COW_SPARE_CAP)` for
 /// non-empty containers, and 0 for an empty one. The `len / 2`
 /// growth amortizes a burst of appends on the copy (the first
 /// appends after the clone need no realloc, and Vec's own doubling
@@ -185,7 +185,7 @@ fn cow_spare_capacity(len: usize) -> usize {
     }
 }
 
-/// Custom `Rc::make_mut` for the growable containers (#96): a
+/// Custom `Rc::make_mut` for the growable containers: a
 /// uniquely owned `Rc` (no other strong or weak pointers, exactly
 /// `Rc::get_mut`'s condition) is returned untouched; otherwise the
 /// elements are cloned into a fresh `Vec` with `spare` extra slots,
@@ -215,7 +215,7 @@ fn cow_make_mut<T: Clone>(rc: &mut Rc<Vec<T>>, spare: usize) -> &mut Vec<T> {
 
 
 /// COW-unique access to a map payload with the same spare-capacity
-/// clone policy as cow_make_mut (#96), except the result is the
+/// clone policy as cow_make_mut, except the result is the
 /// MapVal itself: a shared payload is cloned into a fresh MapVal
 /// (pairs cloned with len+spare capacity, side-index dropped -- the
 /// clone rebuilds lazily), while a uniquely owned payload is
@@ -241,28 +241,54 @@ fn cow_make_map_unique(rc: &mut Rc<MapVal>, spare: usize) -> &mut MapVal {
     Rc::get_mut(rc).expect("a freshly allocated Rc is uniquely owned")
 }
 
+fn map_value_key_hash(map: &MapVal, key: &Value) -> Option<u64> {
+    if map.pairs.len() > MAP_INDEX_THRESHOLD {
+        value_equality_hash(key)
+    } else {
+        None
+    }
+}
+
+fn map_str_key_hash(map: &MapVal, key: &str) -> Option<u64> {
+    if map.pairs.len() > MAP_INDEX_THRESHOLD {
+        Some(str_equality_hash(key))
+    } else {
+        None
+    }
+}
+
+fn cow_insert_at(
+    rc: &mut Rc<MapVal>,
+    pos: Option<usize>,
+    hash: Option<u64>,
+    make_key: impl FnOnce() -> Value,
+    value: Value,
+) {
+    let spare = cow_spare_capacity(rc.pairs.len()).max(1);
+    cow_make_map_unique(rc, spare).insert_at(pos, hash, make_key, value);
+}
+
 impl Value {
-    pub fn number(n: Number) -> Value { Value::Number(n) }
     pub fn int(n: i64) -> Value { Value::Number(Number::Int(n)) }
     pub fn float(n: f64) -> Value { Value::Number(Number::Float(n)) }
-    /// String value from a borrowed slice (#91, #147): short slices
-    /// (<= 16 bytes, the common case) cost exactly one allocation
-    /// (the `Rc<StrVal>` box with its bytes inline, as under
-    /// `Rc<str>`); longer slices cost two (a heap `String` copy plus
-    /// the box) -- the measured trade-off for carrying cached
-    /// `is_ascii`/char-count metadata in the payload. `is_ascii` is
-    /// computed once here so later indexing/length are O(1).
+    /// String value from a borrowed slice: short slices (<= 16 bytes,
+    /// the common case) cost exactly one allocation (the `Rc<StrVal>`
+    /// box with its bytes inline); longer slices cost two (a heap
+    /// `String` copy plus the box) -- the measured trade-off for
+    /// carrying cached `is_ascii`/char-count metadata in the payload.
+    /// `is_ascii` is computed once here so later indexing/length are O(1).
     pub fn str(s: &str) -> Value { Value::Str(Rc::new(StrVal::from_borrowed(s))) }
-    /// String value from an already-owned `String` (#91, #147): the
-    /// caller's buffer (already built, e.g. `format!`/`to_lowercase`)
-    /// plus the `Rc<StrVal>` box -- two allocations in total when the
-    /// buffer is built in the measured window, exactly as under
-    /// `Rc<str>`, with no extra copy for long strings (the buffer
-    /// moves into the payload) and no shrink realloc. Short buffers
-    /// are copied inline into the box and then freed.
+    /// String value from an already-owned `String`: a non-empty caller's
+    /// buffer (already built, e.g. `format!`/`to_lowercase`) plus the
+    /// `Rc<StrVal>` box -- two allocations in total when the buffer is
+    /// built in the measured window, with no extra copy for long
+    /// strings (the buffer moves into the payload) and no shrink
+    /// realloc. Short buffers are copied inline into the box and then
+    /// freed; an empty `String` allocates no buffer, so only the box is
+    /// allocated.
     pub fn str_owned(s: String) -> Value { Value::Str(Rc::new(StrVal::from_owned(s))) }
-    /// Single-character string value for `ch` (#146, on the #147
-    /// payload). ASCII chars (0x00..=0x7F) return a clone of the
+    /// Single-character string value for `ch`. ASCII chars (0x00..=0x7F)
+    /// return a clone of the
     /// bounded thread-local cached Rc<StrVal> for that byte (built
     /// once per thread on first use via the inline
     /// StrVal::from_borrowed path), so repeated indexing/iteration
@@ -331,23 +357,21 @@ impl Value {
     /// Checked map construction (SPEC 4.8/10.6): rejects keys that are or
     /// contain NaN and folds duplicate equal keys (first position, last value;
     /// the first key object is retained, exactly as `map_insert` leaves it).
-    /// The only public map constructor; never panics.
+    /// Checked map constructor; never panics.
     ///
     /// Small inputs, and inputs with any non-indexable key (see
     /// `value_equality_hash`: host values, duplicate-key inner maps, ...),
-    /// use the original linear fold (`map_checked_linear`). Large
-    /// all-indexable inputs use one temporary hash index
-    /// (`map_fold_indexed`), which makes construction expected-linear
-    /// instead of the former O(N^2) scan-per-insert while producing
-    /// byte-identical pair lists.
+    /// use the linear fold (`map_checked_linear`). Large all-indexable
+    /// inputs use one temporary hash index (`map_fold_indexed`), making
+    /// construction expected-linear while producing identical pair lists.
     ///
-    /// Every path folds in place on the owned input Vec (#84): no
-    /// second pair-buffer Vec is allocated on any path (linear,
-    /// indexed, or indexed-to-linear fallback), so construction costs
-    /// the caller's buffer plus, for large inputs, the indexed fold's
-    /// temporary hash index, plus the `Rc` box. The input buffer's
-    /// capacity is retained after duplicate compaction (no
-    /// `shrink_to_fit` realloc); see `map_checked_linear`.
+    /// Every path folds in place on the owned input Vec: no second
+    /// pair-buffer Vec is allocated on any path (linear, indexed, or
+    /// indexed-to-linear fallback), so construction costs the caller's
+    /// buffer plus, for large inputs, the indexed fold's temporary hash
+    /// index, plus the `Rc` box. The input buffer's capacity is retained
+    /// after duplicate compaction (no `shrink_to_fit` realloc); see
+    /// `map_checked_linear`.
     pub fn map(pairs: Vec<(Value, Value)>) -> Result<Value, HostError> {
         if pairs.len() <= MAP_CONSTRUCTION_LINEAR_THRESHOLD {
             return map_checked_linear(pairs);
@@ -391,11 +415,11 @@ impl Value {
         }
     }
 
-    /// Borrowed type name (#89): static labels are &'static str;
-    /// enum/record names borrow the declaration name from the
-    /// descriptor Rc held by self, so no allocation is made.
-    /// Callers that format immediately can use the &str directly;
-    /// callers that store the name must copy it (to_owned()).
+    /// Borrowed type name: static labels are &'static str;
+    /// enum/record names borrow the name from the declaration Rc held by
+    /// self, so no allocation is made. Callers that format immediately can
+    /// use the &str directly; callers that store the name must copy it
+    /// (to_owned()).
     pub fn type_name(&self) -> &str {
         match self.type_name_parts() {
             TypeName::Static(label) => label,
@@ -403,11 +427,12 @@ impl Value {
         }
     }
 
-    /// The type() builtin result for this value (#89): static labels
-    /// return a clone of the interned Value::Str (no allocation after
-    /// the per-label warm-up); dynamic enum/record names allocate only
-    /// the result string (the single Rc<str> box from the borrowed
-    /// name slice), with no temporary type-name String.
+    /// The type() builtin result for this value: static labels return a
+    /// clone of the interned Value::Str (no allocation after the per-label
+    /// warm-up); dynamic enum/record names go through Value::str on the
+    /// borrowed name slice, so short names (<= 16 bytes) allocate only
+    /// the Rc<StrVal> box (1) while longer names allocate a heap String
+    /// copy plus the box (2), with no temporary type-name String.
     pub fn type_name_value(&self) -> Value {
         match self.type_name_parts() {
             TypeName::Static(label) => interned_static_type_name(label),
@@ -448,7 +473,7 @@ impl Value {
         match self { Value::Bytes(v) => Ok(v), other => Err(format!("expected bytes, got {}", other.type_name())) }
     }
 
-    /// Copy-on-write access to a list (#96): when the `Rc` is shared the
+    /// Copy-on-write access to a list: when the `Rc` is shared the
     /// vector is cloned into a buffer with spare capacity (see
     /// `cow_spare_capacity`) instead of `Vec::clone`'s exact-length
     /// capacity, so the append/insert that typically follows the clone
@@ -459,7 +484,7 @@ impl Value {
         self.make_list_mut_reserve(0)
     }
     /// Copy-on-write list access guaranteeing at least `extra` spare
-    /// slots after a shared clone (#96): the clone capacity is
+    /// slots after a shared clone: the clone capacity is
     /// `len + max(cow_spare_capacity(len), extra)`, so growth callers
     /// (append/insert `extra = 1`, extend `extra = source.len()`) never
     /// reallocate on the immediately following growth. A uniquely owned
@@ -470,20 +495,20 @@ impl Value {
             other => Err(format!("expected list, got {}", other.type_name())),
         }
     }
-    /// Copy-on-write access to bytes (#96): spare-capacity clone iff
+    /// Copy-on-write access to bytes: spare-capacity clone iff
     /// shared, untouched buffer iff unique; see `make_list_mut`.
     pub fn make_bytes_mut(&mut self) -> Result<&mut Vec<u8>, String> {
         self.make_bytes_mut_reserve(0)
     }
     /// Copy-on-write bytes access guaranteeing at least `extra` spare
-    /// slots after a shared clone (#96); see `make_list_mut_reserve`.
+    /// slots after a shared clone; see `make_list_mut_reserve`.
     pub fn make_bytes_mut_reserve(&mut self, extra: usize) -> Result<&mut Vec<u8>, String> {
         match self {
             Value::Bytes(rc) => Ok(cow_make_mut(rc, cow_spare_capacity(rc.len()).max(extra))),
             other => Err(format!("expected bytes, got {}", other.type_name())),
         }
     }
-    /// Copy-on-write access to a map (#96): spare-capacity clone iff
+    /// Copy-on-write access to a map: spare-capacity clone iff
     /// shared, untouched buffer iff unique; see `make_list_mut`. The
     /// spare slot makes the common insert-a-new-key-after-COW pattern
     /// realloc-free; replacing an existing key needs none of it.
@@ -491,12 +516,12 @@ impl Value {
         self.make_map_mut_reserve(0)
     }
     /// Copy-on-write map access guaranteeing at least `extra` spare
-    /// slots after a shared clone (#96); see `make_list_mut_reserve`.
+    /// slots after a shared clone; see `make_list_mut_reserve`.
     pub fn make_map_mut_reserve(&mut self, extra: usize) -> Result<&mut Vec<(Value, Value)>, String> {
         match self {
             Value::Map(rc) => {
                 let map = cow_make_map_unique(rc, cow_spare_capacity(rc.pairs.len()).max(extra));
-                // Raw-Vec escape hatch (#148): the caller may push,
+                // Raw-Vec escape hatch: the caller may push,
                 // remove, clear or assign through this slice with no
                 // index bookkeeping, so any side-index is discarded
                 // up front and rebuilt lazily by the next indexed
@@ -510,205 +535,160 @@ impl Value {
     }
 
 
-    /// First-entry map lookup (#148): the indexed analogue of the
-    /// free map_get over map_pairs -- returns the first entry whose
-    /// key equals `key` (existing key on the left of ==), expected
-    /// O(1) for a large indexable map, and the identical linear scan
-    /// for small maps, non-indexable search keys, and maps containing
-    /// a non-indexable key. None for a non-map value, as with
-    /// record_field_position.
+    fn map_position_matching(
+        &self,
+        hash: impl FnOnce(&MapVal) -> Option<u64>,
+        build: bool,
+        matches: impl FnMut(&Value) -> bool,
+    ) -> Option<usize> {
+        let Value::Map(rc) = self else { return None };
+        let hash = hash(rc);
+        rc.position_with_build(hash, build, matches)
+    }
+
+    fn map_rc_mut(&mut self) -> Result<&mut Rc<MapVal>, String> {
+        match self {
+            Value::Map(rc) => Ok(rc),
+            other => Err(format!("expected map, got {}", other.type_name())),
+        }
+    }
+
+    /// First-entry map lookup: the indexed analogue of the free map_get
+    /// over map_pairs -- returns the first entry whose key equals `key`
+    /// (existing key on the left of ==), expected O(1) for a large
+    /// indexable map, and the identical linear scan for small maps,
+    /// non-indexable search keys, and maps containing a non-indexable
+    /// key. None for a non-map value, as with record_field_position.
     pub fn map_get(&self, key: &Value) -> Option<&Value> {
+        let pos = self.map_position_matching(
+            |rc| map_value_key_hash(rc, key),
+            true,
+            |existing| existing == key,
+        )?;
         match self {
-            Value::Map(rc) => {
-                let hash = if rc.pairs.len() > MAP_INDEX_THRESHOLD {
-                    value_equality_hash(key)
-                } else {
-                    None
-                };
-                let pos = rc.position_with(hash, |existing| existing == key)?;
-                Some(&rc.pairs[pos].1)
-            }
+            Value::Map(rc) => Some(&rc.pairs[pos].1),
             _ => None,
         }
     }
 
-    /// First-entry map position: see map_get. Used by place
-    /// descent (descend_mut) to resolve a segment before COW, so the
-    /// position is the indexed one and stays valid across the clone.
+    /// First-entry map position: see map_get. Used by place descent
+    /// (descend_mut) to resolve a segment before COW, so the position is
+    /// the indexed one and stays valid across the clone.
     pub fn map_position(&self, key: &Value) -> Option<usize> {
-        match self {
-            Value::Map(rc) => {
-                let hash = if rc.pairs.len() > MAP_INDEX_THRESHOLD {
-                    value_equality_hash(key)
-                } else {
-                    None
-                };
-                rc.position_with(hash, |existing| existing == key)
-            }
-            _ => None,
-        }
+        self.map_position_matching(
+            |rc| map_value_key_hash(rc, key),
+            true,
+            |existing| existing == key,
+        )
     }
 
-
-    /// Position search preceding a COW mutation (place descent in
-    /// the executor): uses an already-built Ready index if one is
-    /// present, otherwise the linear scan -- it never builds an
-    /// index, because the make_map_mut that follows discards the
-    /// index anyway (building would allocate only to throw away).
-    /// The result is identical to map_position; only the index
-    /// side effect (and its allocation) differs.
+    /// Position search preceding a COW mutation (place descent in the
+    /// executor): uses an already-built Ready index if one is present,
+    /// otherwise the linear scan -- it never builds an index, because
+    /// the make_map_mut that follows discards the index anyway (building
+    /// would allocate only to throw away). The result is identical to
+    /// map_position; only the index side effect (and its allocation)
+    /// differs.
     pub fn map_position_for_mutation(&self, key: &Value) -> Option<usize> {
-        match self {
-            Value::Map(rc) => {
-                let hash = if rc.pairs.len() > MAP_INDEX_THRESHOLD {
-                    value_equality_hash(key)
-                } else {
-                    None
-                };
-                rc.position_with_build(hash, false, |existing| existing == key)
-            }
-            _ => None,
-        }
+        self.map_position_matching(
+            |rc| map_value_key_hash(rc, key),
+            false,
+            |existing| existing == key,
+        )
     }
 
     /// Borrowed-string-key variant of map_position_for_mutation.
     pub fn map_position_str_for_mutation(&self, key: &str) -> Option<usize> {
-        match self {
-            Value::Map(rc) => {
-                let hash = if rc.pairs.len() > MAP_INDEX_THRESHOLD {
-                    Some(str_equality_hash(key))
-                } else {
-                    None
-                };
-                rc.position_with_build(hash, false, |existing| {
-                    matches!(existing, Value::Str(s) if s.eq_str(key))
-                })
-            }
-            _ => None,
-        }
+        self.map_position_matching(
+            |rc| map_str_key_hash(rc, key),
+            false,
+            |existing| matches!(existing, Value::Str(s) if s.eq_str(key)),
+        )
     }
 
     /// Borrowed string-key lookup: see map_get_str (free fn) for the
     /// semantics; the hash is computed from the borrowed slice, so a
     /// large-map dot read allocates no temporary string key.
     pub fn map_get_str(&self, key: &str) -> Option<&Value> {
+        let pos = self.map_position_matching(
+            |rc| map_str_key_hash(rc, key),
+            true,
+            |existing| matches!(existing, Value::Str(s) if s.eq_str(key)),
+        )?;
         match self {
-            Value::Map(rc) => {
-                let hash = if rc.pairs.len() > MAP_INDEX_THRESHOLD {
-                    Some(str_equality_hash(key))
-                } else {
-                    None
-                };
-                let pos = rc.position_with(hash, |existing| {
-                    matches!(existing, Value::Str(s) if s.eq_str(key))
-                })?;
-                Some(&rc.pairs[pos].1)
-            }
+            Value::Map(rc) => Some(&rc.pairs[pos].1),
             _ => None,
         }
     }
 
     /// Borrowed string-key position: see map_get_str.
     pub fn map_position_str(&self, key: &str) -> Option<usize> {
-        match self {
-            Value::Map(rc) => {
-                let hash = if rc.pairs.len() > MAP_INDEX_THRESHOLD {
-                    Some(str_equality_hash(key))
-                } else {
-                    None
-                };
-                rc.position_with(hash, |existing| {
-                    matches!(existing, Value::Str(s) if s.eq_str(key))
-                })
-            }
-            _ => None,
-        }
+        self.map_position_matching(
+            |rc| map_str_key_hash(rc, key),
+            true,
+            |existing| matches!(existing, Value::Str(s) if s.eq_str(key)),
+        )
     }
 
-    /// Maintained insert-or-replace (#148): the Value analogue of the
-    /// free map_insert over map_pairs (first equal key keeps its
-    /// position and key object; only its value is replaced), through
-    /// the COW-unique payload so aliases are isolated. A Ready
-    /// side-index is maintained across an append; after a COW clone
-    /// the fresh payload simply rebuilds lazily. Err (type name)
-    /// when self is not a map, matching make_map_mut*.
+    /// Maintained insert-or-replace: the Value analogue of the free
+    /// map_insert over map_pairs (first equal key keeps its position and
+    /// key object; only its value is replaced), through the COW-unique
+    /// payload so aliases are isolated. A Ready side-index is maintained
+    /// across an append; after a COW clone the fresh payload simply
+    /// rebuilds lazily. Err (type name) when self is not a map, matching
+    /// make_map_mut*.
     pub fn map_insert(&mut self, key: Value, value: Value) -> Result<(), String> {
-        match self {
-            Value::Map(rc) => {
-                let hash = if rc.pairs.len() > MAP_INDEX_THRESHOLD {
-                    value_equality_hash(&key)
-                } else {
-                    None
-                };
-                // Build a missing index only on a uniquely owned
-                // payload (insert_at maintains it); on a shared one
-                // the COW clone would drop it, so search linearly
-                // (or reuse an existing index) instead.
-                let pos = rc.position_with_build(hash, Rc::strong_count(rc) == 1, |existing| {
-                    existing == &key
-                });
-                let spare = cow_spare_capacity(rc.pairs.len()).max(1);
-                cow_make_map_unique(rc, spare).insert_at(pos, hash, || key, value);
-                Ok(())
-            }
-            other => Err(format!("expected map, got {}", other.type_name())),
-        }
+        let rc = self.map_rc_mut()?;
+        let hash = map_value_key_hash(rc, &key);
+        // Build a missing index only on a uniquely owned payload
+        // (insert_at maintains it); on a shared one the COW clone would
+        // drop it, so search linearly (or reuse an existing index)
+        // instead.
+        let pos = rc.position_with_build(hash, Rc::strong_count(rc) == 1, |existing| {
+            existing == &key
+        });
+        cow_insert_at(rc, pos, hash, || key, value);
+        Ok(())
     }
 
     /// Maintained borrowed-string-key insert-or-replace: see
     /// map_insert_str (free fn); allocates a string key only when
     /// appending a genuinely new key.
     pub fn map_insert_str(&mut self, key: &str, value: Value) -> Result<(), String> {
-        match self {
-            Value::Map(rc) => {
-                let hash = if rc.pairs.len() > MAP_INDEX_THRESHOLD {
-                    Some(str_equality_hash(key))
-                } else {
-                    None
-                };
-                let pos = rc.position_with_build(hash, Rc::strong_count(rc) == 1, |existing| {
-                    matches!(existing, Value::Str(s) if s.eq_str(key))
-                });
-                let spare = cow_spare_capacity(rc.pairs.len()).max(1);
-                cow_make_map_unique(rc, spare).insert_at(pos, hash, || Value::str(key), value);
-                Ok(())
-            }
-            other => Err(format!("expected map, got {}", other.type_name())),
-        }
+        let rc = self.map_rc_mut()?;
+        let hash = map_str_key_hash(rc, key);
+        let pos = rc.position_with_build(hash, Rc::strong_count(rc) == 1, |existing| {
+            matches!(existing, Value::Str(s) if s.eq_str(key))
+        });
+        cow_insert_at(rc, pos, hash, || Value::str(key), value);
+        Ok(())
     }
 
-    /// Maintained removal by key (#148; the map pop/remove methods):
-    /// removes the first equal entry and returns its value, COWing a
-    /// shared payload first. The side-index is discarded (later
-    /// positions shift). Ok(None) when the key is absent -- in which
-    /// case no COW clone is made, unlike the former
-    /// make_map_mut-first sequence (unobservable: values are equal).
+    /// Maintained removal by key (the map pop/remove methods): removes
+    /// the first equal entry and returns its value, COWing a shared
+    /// payload first. The side-index is discarded (later positions
+    /// shift). Ok(None) when the key is absent -- in which case no COW
+    /// clone is made.
     pub fn map_remove(&mut self, key: &Value) -> Result<Option<Value>, String> {
         // Removal discards the index, so never build one here.
         let pos = self.map_position_for_mutation(key);
-        match self {
-            Value::Map(rc) => match pos {
-                Some(pos) => {
-                    let spare = cow_spare_capacity(rc.pairs.len());
-                    Ok(Some(cow_make_map_unique(rc, spare).remove_at(pos)))
-                }
-                None => Ok(None),
-            },
-            other => Err(format!("expected map, got {}", other.type_name())),
+        let rc = self.map_rc_mut()?;
+        match pos {
+            Some(pos) => {
+                let spare = cow_spare_capacity(rc.pairs.len());
+                Ok(Some(cow_make_map_unique(rc, spare).remove_at(pos)))
+            }
+            None => Ok(None),
         }
     }
 
-    /// Maintained clear (#148): empties the map through its
-    /// COW-unique payload and discards the side-index.
+    /// Maintained clear: empties the map through its COW-unique payload
+    /// and discards the side-index.
     pub fn map_clear(&mut self) -> Result<(), String> {
-        match self {
-            Value::Map(rc) => {
-                let spare = cow_spare_capacity(rc.pairs.len());
-                cow_make_map_unique(rc, spare).clear();
-                Ok(())
-            }
-            other => Err(format!("expected map, got {}", other.type_name())),
-        }
+        let rc = self.map_rc_mut()?;
+        let spare = cow_spare_capacity(rc.pairs.len());
+        cow_make_map_unique(rc, spare).clear();
+        Ok(())
     }
 
     /// Nested (repr) rendering used inside containers and by the REPL: strings are quoted.
@@ -723,20 +703,20 @@ impl Value {
 }
 
 
-/// Map sizes at or below this keep the original linear `map_get` scan:
-/// at most 256 key comparisons, cheaper than hashing every key on both
-/// sides and sorting an index. Larger maps use `maps_equal_indexed`
-/// (falling back to the same linear scan when a key is not indexable).
+/// Map sizes at or below this use the linear `map_get` scan: at most
+/// 256 key comparisons, cheaper than hashing every key on both sides and
+/// sorting an index. Larger maps use `maps_equal_indexed` (falling back
+/// to the same linear scan when a key is not indexable).
 const MAP_EQ_LINEAR_THRESHOLD: usize = 16;
 
 /// Like `MAP_EQ_LINEAR_THRESHOLD`, but for construction: `Value::map`
-/// keeps the original linear checked fold at or below this many pairs
-/// (cheaper than building a temporary hash index for tiny maps) and
-/// uses the indexed fold above it when every key is indexable.
+/// uses the linear checked fold at or below this many pairs (cheaper than
+/// building a temporary hash index for tiny maps) and uses the indexed
+/// fold above it when every key is indexable.
 const MAP_CONSTRUCTION_LINEAR_THRESHOLD: usize = 16;
 
-/// Like the thresholds above, but for the lookup side-index
-/// (#148): maps with at most this many pairs always use the linear
+/// Like the thresholds above, but for the lookup side-index: maps
+/// with at most this many pairs always use the linear
 /// scan (cheaper than hashing, and no index allocation is retained
 /// for the small maps that dominate most programs); above it, the
 /// first indexed search builds a hash side-index (see MapVal).
@@ -775,7 +755,7 @@ fn eq_hash_bytes(bytes: &[u8]) -> u64 {
 /// String-content equality hash: the Str arm of
 /// value_equality_hash factored out so borrowed-&str map searches
 /// (dot access, map_insert_str) hash identically without allocating
-/// a temporary Rc<str> key.
+/// a temporary string key value.
 fn str_equality_hash(key: &str) -> u64 {
     str_bytes_equality_hash(key.as_bytes())
 }
@@ -996,11 +976,10 @@ fn value_equality_hash(value: &Value) -> Option<u64> {
             Some(eq_hash_finish(seed))
         }
         Value::EnumValue(enum_value) => {
-            // Hash over the normalized sequence (#100): variant name
-            // plus (field name, value) pairs in stored order, so a
-            // Declared and a Custom value with identical normalized
-            // sequences hash equal (and a formerly stored-names value
-            // hashes exactly as before).
+            // Hash over the normalized sequence: variant name plus
+            // (field name, value) pairs in stored order, so a Declared
+            // and a Custom value with identical normalized sequences
+            // hash equal.
             let mut seed = TAG_ENUM_VALUE;
             eq_hash_add(&mut seed, Rc::as_ptr(enum_value.enum_type()) as usize as u64);
             eq_hash_add(&mut seed, eq_hash_bytes(enum_value.variant().as_bytes()));
@@ -1035,11 +1014,11 @@ fn value_equality_hash(value: &Value) -> Option<u64> {
     }
 }
 
-/// The original map equality, kept verbatim for small maps and as the
-/// fallback whenever any key is not indexable. This is the semantic
-/// reference: equal lengths, and every entry of `a` matching the value
-/// of the *first* entry of `b` whose key equals it (`b_key == a_key`,
-/// the direction `map_get` tests).
+/// Linear map equality, used for small maps and as the fallback whenever
+/// any key is not indexable. This is the semantic reference: equal
+/// lengths, and every entry of `a` matching the value of the *first*
+/// entry of `b` whose key equals it (`b_key == a_key`, the direction
+/// `map_get` tests).
 fn maps_equal_linear(a: &[(Value, Value)], b: &[(Value, Value)]) -> bool {
     a.len() == b.len()
         && a.iter()
@@ -1102,7 +1081,7 @@ impl PartialEq for Value {
             (Value::List(a), Value::List(b)) => {
                 a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x == y)
             }
-(Value::Map(a), Value::Map(b)) => {
+            (Value::Map(a), Value::Map(b)) => {
                 if a.len() != b.len() {
                     false
                 } else if a.len() <= MAP_EQ_LINEAR_THRESHOLD {
@@ -1128,11 +1107,10 @@ impl PartialEq for Value {
                     && a.fields.iter().zip(b.fields.iter()).all(|(x, y)| x == y)
             }
             (Value::EnumValue(a), Value::EnumValue(b)) => {
-                // Normalized equality (#100): same declaration, same
-                // variant name, and identical (name, value) sequences
-                // — a Declared and a Custom value with the same
-                // normalized sequence are equal, exactly as their
-                // former stored (name, value) pairs were.
+                // Normalized equality: same declaration, same variant
+                // name, and identical (name, value) sequences — a
+                // Declared and a Custom value with the same normalized
+                // sequence are equal.
                 Rc::ptr_eq(a.enum_type(), b.enum_type())
                     && a.variant() == b.variant()
                     && a.field_count() == b.field_count()
@@ -1148,8 +1126,6 @@ impl PartialEq for Value {
         }
     }
 }
-
-/// Exact error message for a NaN-containing map key (SPEC 4.8).
 
 #[cfg(test)]
 mod tests {
@@ -1190,13 +1166,13 @@ mod tests {
 
     #[test]
     fn number_writers_match_format_number_byte_for_byte() {
-        // #90 equivalence corpus: every entry pins the exact bytes the
-        // former format_number body produced (Rust Display spellings:
-        // integral floats carry no trailing .0, large/small magnitudes
-        // are full decimal digits, never exponent form), and asserts the
-        // direct writers -- Number Display, Value Display, and
-        // write_number into an existing String -- produce the identical
-        // bytes with no intermediate String.
+        // Equivalence corpus: every entry pins the canonical decimal
+        // spelling (Rust Display spellings: integral floats carry no
+        // trailing .0, large/small magnitudes are full decimal digits,
+        // never exponent form), and asserts the direct writers --
+        // Number Display, Value Display, and write_number into an
+        // existing String -- produce identical bytes with no
+        // intermediate String.
         let cases: [(Number, &str); 22] = [
             (Number::Int(i64::MAX), "9223372036854775807"),
             (Number::Int(i64::MIN), "-9223372036854775808"),
@@ -1563,8 +1539,8 @@ mod tests {
         pairs.push((b_host.clone(), Value::str("y")));
         pairs.push((c_host.clone(), Value::str("z")));
         // Deterministic fallback trigger: host keys never index, so
-        // Value::map runs the original linear fold over the untouched
-        // input (descriptor equality still folds a_host/b_host).
+        // Value::map runs the linear fold over the untouched input
+        // (descriptor equality still folds a_host/b_host).
         assert!(matches!(map_fold_indexed(pairs.clone()), Err(_)));
         let m = Value::map(pairs).expect("host keys via linear fold");
         let built = m.map_pairs().expect("map");
@@ -1629,7 +1605,7 @@ mod tests {
         assert_eq!(indexed.last().expect("last").1, Value::int((LARGE - 1) as i64));
     }
 
-    // -- #148 hash side-index -------------------------------------
+    // -- hash side-index ------------------------------------------
     // These tests inspect the private index state directly: the
     // observable contract is that indexed results always equal the
     // linear free-function scans, while the state transitions
@@ -2054,8 +2030,8 @@ mod tests {
 
     #[test]
     fn strval_metadata_inline_heap_cache_and_equality() {
-        // #147: is_ascii is cached at construction and char_len is
-        // cached on first use, across the inline/heap boundary
+        // is_ascii is cached at construction and char_len is cached on
+        // first use, across the inline/heap boundary
         // (16 bytes) and for both storage forms.
         let inline_non_ascii = StrVal::from_borrowed("é".repeat(8).as_str()); // 16 bytes
         assert!(!inline_non_ascii.is_ascii());
@@ -2084,7 +2060,7 @@ mod tests {
         assert_eq!(format!("{}", borrowed), text);
         assert_eq!(borrowed.repr(), format!("{text:?}"));
         #[cfg(target_pointer_width = "64")]
-        assert_eq!(std::mem::size_of::<Value>(), 24, "Value size must stay 24 bytes under Rc<StrVal> (#147)");
+        assert_eq!(std::mem::size_of::<Value>(), 24, "Value size must stay 24 bytes under Rc<StrVal>");
         println!("size_of::<Value>()={} size_of::<StrVal>()={}", std::mem::size_of::<Value>(), std::mem::size_of::<StrVal>());
     }
 
@@ -2164,7 +2140,7 @@ mod tests {
 
         // Static labels share one interned payload per label: two
         // distinct values with the same static type name return the
-        // identical Rc<str> allocation, while a dynamic name equal
+        // identical Rc<StrVal> allocation, while a dynamic name equal
         // to a static label (a record type named "number") is not
         // interned and returns a fresh payload.
         let number_a = Value::int(1).type_name_value();
@@ -2185,7 +2161,7 @@ mod tests {
         // exactly that one-char string, and two calls for the same
         // ASCII char on this thread share the one cached payload
         // (Rc::ptr_eq), which is what makes warmed indexing /
-        // iteration allocation-free per char (#146). This test runs
+        // iteration allocation-free per char. This test runs
         // on a single harness thread, so the thread-local cache it
         // observes is its own.
         for code in 0u8..=0x7f {
@@ -2243,9 +2219,9 @@ mod tests {
     }
 
     #[test]
-    fn record_field_lookup_linear_and_hashed_paths_149() {
+    fn record_field_lookup_linear_and_hashed_paths() {
         // Sizes straddling RECORD_LINEAR_FIELD_LIMIT (4): 0..=4 take
-        // the linear scan, 5+ take the cheap-hash index. Every
+        // the linear scan, 5+ take the fast-hash index. Every
         // declared name resolves to its declaration index and
         // undeclared names (incl. empty and near-miss) miss.
         for n in [0usize, 1, 2, 4, 5, 8, 16, 64] {
@@ -2311,9 +2287,8 @@ mod tests {
     }
 
     #[test]
-    fn descriptor_indexes_first_wins_and_enum_field_fallback_48() {
-        // Record descriptor: first declaration wins for a repeated
-        // name, matching the former position scan (#48).
+    fn descriptor_indexes_first_wins_and_enum_field_fallback() {
+        // Record descriptor: first declaration wins for a repeated name.
         let typ = RecordTypeVal::new("R", vec!["x".to_string(), "x".to_string(), "y".to_string()]);
         assert_eq!(typ.field_position("x"), Some(0));
         assert_eq!(typ.field_position("y"), Some(2));
@@ -2331,8 +2306,7 @@ mod tests {
         assert_eq!(rec.record_field_position("z"), None);
         assert_eq!(Value::int(1).record_field_position("x"), None);
 
-        // Enum descriptors: first variant/field declaration wins,
-        // matching the former find scans.
+        // Enum descriptors: first variant/field declaration wins.
         let decl = EnumTypeVal::new("E", vec![
             EnumVariantVal::new("V", vec!["x".to_string()]),
             EnumVariantVal::new("V", vec!["y".to_string()]),
@@ -2361,9 +2335,8 @@ mod tests {
         let undeclared_pairs: Vec<(String, Value)> = ev.iter_fields().map(|(n, v)| (n.to_string(), v.clone())).collect();
         let undeclared = EnumVal::new(enum_type, "Nope", undeclared_pairs);
         assert_eq!(undeclared.field_value("f1"), Some(&Value::int(1)));
-        // F1 regression (#48 review): deviating duplicate stored names
-        // keep exact first-match semantics; the declared index alone
-        // would pick the second b.
+        // Deviating duplicate stored names keep exact first-match
+        // semantics; the declared index alone would pick the second b.
         let ab_type = Rc::new(EnumTypeVal::new("AB", vec![EnumVariantVal::new("V", vec!["a".to_string(), "b".to_string()])]));
         let dup_stored = EnumVal::new(ab_type.clone(), "V", vec![("b".to_string(), Value::int(3)), ("b".to_string(), Value::int(4))]);
         assert_eq!(dup_stored.field_value("b"), Some(&Value::int(3)));
@@ -2382,9 +2355,11 @@ mod tests {
         // declared sequence, so the indexed path returns the first.
         let dup_decl_type = Rc::new(EnumTypeVal::new("DD", vec![EnumVariantVal::new("V", vec!["x".to_string(), "x".to_string()])]));
         let dup_decl = EnumVal::new(dup_decl_type, "V", vec![("x".to_string(), Value::int(1)), ("x".to_string(), Value::int(2))]);
-        assert_eq!(dup_decl.field_value("x"), Some(&Value::int(1)));    }
+        assert_eq!(dup_decl.field_value("x"), Some(&Value::int(1)));
+    }
+
     #[test]
-    fn enum_cross_representation_eq_hash_repr_and_map_key_100() {
+    fn enum_cross_representation_eq_hash_repr_and_map_key() {
         let enum_type = Rc::new(EnumTypeVal::new("AB", vec![
             EnumVariantVal::new("V", vec!["a".to_string(), "b".to_string()]),
             EnumVariantVal::new("U", vec![]),
@@ -2399,7 +2374,7 @@ mod tests {
         // Custom storage with the identical normalized sequence.
         // Public ::new classifies matching sequences as Declared, so
         // this representation is built directly here; normalization
-        // must still make it equal/hash-equal to Declared (#100).
+        // must still make it equal/hash-equal to Declared.
         let custom = EnumVal {
             enum_type: enum_type.clone(),
             storage: EnumStorage::Custom {
@@ -2456,7 +2431,7 @@ mod tests {
         assert_eq!(null_declared.repr(), "AB.U");
         assert_eq!(null_custom.repr(), "AB.U");
         // Duplicate variant slots with the same name/fields normalize
-        // equal (former variant-string semantics), unlike raw indices.
+        // equal (name-based semantics), unlike raw indices.
         let dup_type = Rc::new(EnumTypeVal::new("D", vec![
             EnumVariantVal::new("V", vec!["x".to_string()]),
             EnumVariantVal::new("V", vec!["x".to_string()]),
@@ -2466,8 +2441,8 @@ mod tests {
         assert_eq!(slot0, slot1);
         assert_eq!(value_equality_hash(&slot0), value_equality_hash(&slot1));
         assert_eq!(slot0.repr(), slot1.repr());
-        // Storage shrank from the pre-#100 64 bytes.
-        assert!(std::mem::size_of::<EnumVal>() < 64, "EnumVal size {} must be < pre-#100 64", std::mem::size_of::<EnumVal>());
+        // EnumVal stays compact (variant index + values, no name Strings).
+        assert!(std::mem::size_of::<EnumVal>() < 64, "EnumVal size {} must be < 64", std::mem::size_of::<EnumVal>());
     }
     struct CountingWriter {
         bytes: usize,
@@ -3338,8 +3313,8 @@ mod tests {
     fn map_equality_at_scale_uses_indexed_path() {
         const SMALL: usize = 512;
         const LARGE: usize = 4096;
-        // Distinct string keys, reversed on one side: the former linear
-        // map_get per entry scanned ~N keys per lookup (O(N^2)).
+        // Distinct string keys, reversed on one side, exercising the
+        // indexed equality path rather than O(N^2) linear lookups.
         let build = |n: usize| {
             let a = raw_map(
                 (0..n)
@@ -3367,8 +3342,8 @@ mod tests {
     fn deep_unary_nesting_repr_is_linear_exact_and_streaming() {
         const DEPTH: usize = 100_000;
         // The writer itself uses a heap worklist, so this thread's large
-        // stack only serves the pre-existing recursive drop of the deeply
-        // nested Value at the end of the closure (unchanged by #64).
+        // stack only serves the recursive drop of the deeply
+        // nested Value at the end of the closure.
         std::thread::Builder::new()
             .stack_size(64 * 1024 * 1024)
             .spawn(|| {

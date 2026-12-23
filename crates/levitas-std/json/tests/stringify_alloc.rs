@@ -1,118 +1,46 @@
-//! Allocation-counting evidence for the std.json stringifier (#102),
-//! in its own test binary so the counting global allocator below only
-//! measures this file's direct stringify_json calls.
+//! Allocation-counting evidence for the std.json stringifier, in its own
+//! test binary so the counting global allocator below only measures this
+//! file's direct stringify_json calls.
 //!
-//! Expected counts (measured on this implementation; the writer is
-//! pre-sized by an allocation-free estimate walk, writes numbers via
-//! fmt::Write straight into the output buffer, and writes strings in
-//! plain segments with direct escape pushes — see lib.rs):
+//! Expected counts (the writer is pre-sized by an allocation-free estimate
+//! walk, writes numbers via fmt::Write straight into the output buffer, and
+//! writes strings in plain segments with direct escape pushes):
 //! - stringify_json on any successfully serialized value: exactly 1
-//!   allocation (the pre-sized output buffer) and 0 reallocations.
-//!   There are no per-number temporary Strings (the numbers-heavy
-//!   shape below serializes 160 ints; formerly 160 string allocs per
-//!   stringify plus output growth reallocs), no per-escape
-//!   temporaries, and no growth reallocs however long the output
-//!   (long plain and escape-heavy strings below).
+//!   allocation (the pre-sized output buffer) and 0 reallocations. There
+//!   are no per-number temporary Strings, no per-escape temporaries, and no
+//!   growth reallocs however long the output.
 //! - Wrapping the result exactly as stringify_native does
 //!   (`Value::str_owned(stringify_json(arg)?)`): 2 allocations (output
-//!   buffer + the Rc<str> box inherent to the current
-//!   representation; #91 tracks reducing it) and 0 reallocations.
-//!   stringify_native itself is private to the crate, so this test
-//!   replicates its exact final step at the public API boundary.
+//!   buffer + the `Rc<StrVal>` payload box; long output moves the buffer
+//!   into the heap variant, short output copies inline and drops it) and
+//!   0 reallocations. stringify_native is private to the crate, so this
+//!   test replicates its exact final step at the public API boundary.
+//!
+//! A successful `alloc`/`alloc_zeroed` counts as one fresh allocation; a
+//! successful `realloc` counts as one reallocation, not a fresh allocation
+//! (see the shared counting rule in `levitas-std-test-support`).
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::hint::black_box;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+mod common;
 
+use common::{medium_text, Counts, CountingAlloc};
 use levitas_core::Value;
 use levitas_std_json::{parse_json, stringify_json};
-
-static COUNTING: AtomicBool = AtomicBool::new(false);
-static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
-static REALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
-static ALLOCATED_BYTES: AtomicUsize = AtomicUsize::new(0);
-
-#[inline]
-fn record_alloc(size: usize) {
-    if COUNTING.load(Ordering::SeqCst) {
-        ALLOCATIONS.fetch_add(1, Ordering::SeqCst);
-        ALLOCATED_BYTES.fetch_add(size, Ordering::SeqCst);
-    }
-}
-
-#[inline]
-fn record_realloc(size: usize) {
-    if COUNTING.load(Ordering::SeqCst) {
-        REALLOCATIONS.fetch_add(1, Ordering::SeqCst);
-        ALLOCATED_BYTES.fetch_add(size, Ordering::SeqCst);
-    }
-}
-
-struct CountingAlloc;
-
-// SAFETY: every method delegates to System with the same layout/pointer
-// arguments and only updates the atomic counters alongside.
-unsafe impl GlobalAlloc for CountingAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        record_alloc(layout.size());
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        record_alloc(layout.size());
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        record_realloc(new_size);
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
+use std::hint::black_box;
 
 #[global_allocator]
-static GLOBAL: CountingAlloc = CountingAlloc;
-
-/// Statistics snapshot for one measured window.
-struct Stats {
-    allocations: usize,
-    reallocations: usize,
-    bytes: usize,
-}
-
-fn start() {
-    ALLOCATIONS.store(0, Ordering::SeqCst);
-    REALLOCATIONS.store(0, Ordering::SeqCst);
-    ALLOCATED_BYTES.store(0, Ordering::SeqCst);
-    COUNTING.store(true, Ordering::SeqCst);
-}
-
-fn stop() -> Stats {
-    COUNTING.store(false, Ordering::SeqCst);
-    Stats {
-        allocations: ALLOCATIONS.load(Ordering::SeqCst),
-        reallocations: REALLOCATIONS.load(Ordering::SeqCst),
-        bytes: ALLOCATED_BYTES.load(Ordering::SeqCst),
-    }
-}
+static GLOBAL: CountingAlloc = CountingAlloc::new();
 
 /// Warm one stringify of `value`, then measure exactly one direct
-/// `stringify_json` call. Returns the output (kept alive past the
-/// window). Asserts the #102 contract: 1 allocation, 0 reallocations.
+/// `stringify_json` call. Returns the output (kept alive past the window)
+/// and asserts the contract: 1 allocation, 0 reallocations.
 fn measure(label: &str, value: &Value) -> String {
     black_box(stringify_json(value).expect("warm-up stringify"));
-    start();
+    let before = GLOBAL.snapshot();
     let out = stringify_json(value).expect("measured stringify");
-    let stats = stop();
+    let stats = GLOBAL.snapshot().since(before);
     println!(
         "{label}: allocs={} reallocs={} bytes={} len={}",
-        stats.allocations,
-        stats.reallocations,
-        stats.bytes,
-        out.len()
+        stats.allocations, stats.reallocations, stats.bytes, out.len()
     );
     assert_eq!(
         stats.allocations, 1,
@@ -134,46 +62,22 @@ fn measure(label: &str, value: &Value) -> String {
     out
 }
 
-/// A medium shape in the parse_medium family: `objects` objects with
-/// id/name/values keys under a root array (built and parsed outside
-/// every measured window when used). Each object serializes 5 ints
-/// (id + 4 values), so 32 objects serialize 160 numbers — formerly
-/// 160 temporary Strings per stringify.
-fn medium_text(objects: usize) -> String {
-    let mut text = String::from("[");
-    for i in 0..objects {
-        if i > 0 {
-            text.push(',');
-        }
-        text.push_str(&format!(
-            "{{\"id\":{i},\"name\":\"item{i}\",\"values\":[{},{},{},{}]}}",
-            i * 4 + 1,
-            i * 4 + 2,
-            i * 4 + 3,
-            i * 4 + 4
-        ));
-    }
-    text.push(']');
-    text
-}
-
 #[test]
 fn json_stringify_allocation_counts() {
     // Single test in this binary: no sibling test can allocate between
     // the counter snapshots.
 
-    // Sanity: the counter really counts — a temporary Value::str is
-    // the single Rc<str> allocation (1 allocation, 0 reallocs, #91).
-    // The exact deltas below are therefore not vacuous.
-    start();
+    // Sanity: the counter really counts — a temporary short Value::str
+    // is the single Rc<StrVal> payload allocation (1 allocation, 0
+    // reallocs). The exact deltas below are therefore not vacuous.
+    let before = GLOBAL.snapshot();
     black_box(Value::str("probe"));
-    let probe = stop();
+    let probe = GLOBAL.snapshot().since(before);
     println!(
         "probe Value::str: allocs={} reallocs={} bytes={}",
         probe.allocations, probe.reallocations, probe.bytes
     );
-    assert_eq!(probe.allocations, 1);
-    assert_eq!(probe.reallocations, 0);
+    assert_eq!(probe.events(), (1, 0));
 
     // stringify_small bench shape: {"a": 1, "b": [true, false, null],
     // "c": "text"} (parsed outside the window).
@@ -210,9 +114,8 @@ fn json_stringify_allocation_counts() {
     assert_eq!(out, expected);
 
     // Medium shape: parse_medium-style text scaled to 32 objects:
-    // 160 serialized ints (id + 4 values per object).
-    // Formerly: 160 i.to_string() temporaries + output growth reallocs
-    // per stringify. Now: 1 buffer allocation, 0 reallocations.
+    // 160 serialized ints (id + 4 values per object), one buffer
+    // allocation and 0 reallocations.
     let medium = parse_json(&medium_text(32)).expect("parse medium shape");
     let out = measure("stringify_medium shape (160 numbers)", &medium);
     assert!(
@@ -255,19 +158,19 @@ fn json_stringify_allocation_counts() {
     let out = measure("empty list", &Value::list(vec![]));
     assert_eq!(out, "[]");
 
-    // The stringify_native step (Value::str(stringify_json(arg)?), see
-    // the module docs): buffer + Rc box = 2 allocations, 0 reallocs.
+    // The stringify_native step (Value::str_owned(stringify_json(arg)?)):
+    // output buffer + Rc<StrVal> payload box = 2 allocations, 0 reallocs.
     black_box(Value::str_owned(stringify_json(&small).expect("warm-up wrap")));
-    start();
+    let before = GLOBAL.snapshot();
     let wrapped = Value::str_owned(stringify_json(&small).expect("measured wrap"));
-    let stats = stop();
+    let stats: Counts = GLOBAL.snapshot().since(before);
     println!(
-        "native step (buffer + Rc box): allocs={} reallocs={} bytes={}",
+        "native step (buffer + payload box): allocs={} reallocs={} bytes={}",
         stats.allocations, stats.reallocations, stats.bytes
     );
     assert_eq!(
         stats.allocations, 2,
-        "native step: expected 2 allocations (output buffer + Rc box), \
+        "native step: expected 2 allocations (output buffer + Rc<StrVal> payload box), \
          got {} ({} bytes)",
         stats.allocations, stats.bytes
     );

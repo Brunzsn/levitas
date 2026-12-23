@@ -10,14 +10,13 @@ pub(in crate::interpreter) enum RootStorage {
     None,
 }
 
-/// Root resolution for one Place access (#98). The name is borrowed
+/// Root resolution for one Place access. The name is borrowed
 /// from the proto metadata (`local_names`/`capture_names`) or from the
 /// `RootRef::Name` itself, so resolving a root allocates no name
 /// String on the success path; the name is only formatted into an
 /// owned String when constructing an error. Resolved once per Place
 /// call and threaded through the read/mutate helpers below instead of
-/// re-deriving it (the former `vm_root_name` + repeated `vm_root_info`
-/// calls cloned the name up to three times per method call).
+/// re-deriving it, avoiding repeated name lookups and clones per method call.
 pub(in crate::interpreter) struct RootInfo<'a> {
     pub(in crate::interpreter) name: &'a str,
     pub(in crate::interpreter) kind: RootKind,
@@ -46,18 +45,16 @@ pub(in crate::interpreter) struct RootMeta<'a> {
     pub(in crate::interpreter) storage: RootStorage,
 }
 
-pub(in crate::interpreter) struct MutableRoot<'a> {
-    pub(in crate::interpreter) name: &'a str,
-    pub(in crate::interpreter) kind: RootKind,
+pub(in crate::interpreter) struct MutableRoot {
     pub(in crate::interpreter) value: Value,
     pub(in crate::interpreter) storage: RootStorage,
 }
 
-/// One resolved place segment (#98): key segments borrow the compiled
+/// One resolved place segment: key segments borrow the compiled
 /// name from proto `SegmentDesc` metadata; index segments hold the
 /// already-read register value (a `Value` clone is an Rc bump or a
-/// scalar copy, never a fresh heap buffer). Unlike the former owned
-/// `Segment` list, building these clones no key String.
+/// scalar copy, never a fresh heap buffer). Building these clones
+/// allocates no key String.
 pub(in crate::interpreter) enum SegView<'a> {
     Key(&'a str),
     Index(Value),
@@ -72,16 +69,15 @@ impl SegView<'_> {
     }
 }
 
-/// Resolved place segments for one Place access (#98, #145): the
+/// Resolved place segments for one Place access: the
 /// dominant empty/one/two-segment shapes (a bare receiver such as
 /// `xs.append`, a single index/key step such as `s[0] = …` or
 /// `m.k = …`) carry only the views they use, so no 8-slot stack
 /// array is initialized for them. Three to eight segments live in a
 /// stack array; longer paths fall back to a heap Vec (still with
 /// borrowed keys). Index registers are read in `SegmentDesc` order
-/// while building, exactly as the former `vm_place_segments`
-/// materialization did, before any root read or segment traversal
-/// runs user/host code.
+/// while building, before any root read or segment traversal runs
+/// user/host code.
 pub(in crate::interpreter) enum SegViews<'a> {
     Empty,
     One(SegView<'a>),
@@ -174,11 +170,11 @@ impl Interpreter {
                 let name: &'a str = name.as_str();
                 let module_id = self.vm_frames[fi].module_id;
                 let env = &self.loader.modules[module_id];
-                // One `global_index` lookup for the global case (#145):
-                // the former code looked the name up again to recover
-                // the slot of the value `global_get` had just found.
+                // One `global_index` lookup for the global case;
+                // re-looking up the name to recover the slot of the value
+                // `global_get` just found is unnecessary.
                 // A declared slot that is still `None` falls through
-                // to imports/builtin/undefined exactly as before.
+                // to imports/builtin/undefined resolution.
                 let global_slot = env.global_index.get(name).copied().filter(|&slot| {
                     env.global_slots.get(slot).and_then(|v| v.as_ref()).is_some()
                 });
@@ -223,8 +219,7 @@ impl Interpreter {
     /// One step of a place read from an already-resolved base value:
     /// index segments use `index_value`, key segments use
     /// module-export lookup on modules and `get_attribute_ctx`
-    /// elsewhere — exactly the per-segment behavior of the former
-    /// `vm_read_place` loop.
+    /// elsewhere.
     pub(in crate::interpreter) fn vm_step_segment(&mut self, base: &Value, seg: &SegView<'_>, line: usize) -> IResult<Value> {
         match seg {
             SegView::Index(v) => index_value(base, v, line),
@@ -238,10 +233,10 @@ impl Interpreter {
         }
     }
 
-    /// Walk resolved segments starting from a borrowed base (#145):
+    /// Walk resolved segments starting from a borrowed base:
     /// the base itself is cloned only for an empty segment list;
     /// otherwise each step produces the owned next value directly, so
-    /// a segmented read no longer clones the whole root first.
+    /// a segmented read does not clone the whole root first.
     pub(in crate::interpreter) fn vm_walk_segments_ref(
         &mut self,
         root: &Value,
@@ -259,7 +254,7 @@ impl Interpreter {
     }
 
     /// Walk resolved segments starting from an already-cloned base
-    /// (#145, module-global compound assignment): the owned base is
+    /// (module-global compound assignment): the owned base is
     /// returned as-is for an empty segment list instead of cloned again.
     pub(in crate::interpreter) fn vm_walk_segments_owned(
         &mut self,
@@ -317,7 +312,7 @@ impl Interpreter {
         desc: &'a PlaceDesc,
         line: usize,
     ) -> IResult<SegViews<'a>> {
-        // Empty/one/two-segment places (#145) carry only the views
+        // Empty/one/two-segment places carry only the views
         // they use — no 8-slot stack array is initialized for the
         // dominant `xs.method()`, `s[0] = …`, and `m.k = …` shapes.
         // Three to eight segments keep the reused stack buffer;
@@ -355,10 +350,9 @@ impl Interpreter {
         segments: &SegViews<'_>,
         line: usize,
     ) -> IResult<Value> {
-        // Root-kind errors are the former `vm_read_root` ones, but a
-        // valid root is borrowed for the walk (#145) instead of
-        // cloned first: segmented reads clone only the values the
-        // steps produce.
+        // Root-kind resolution errors apply, but a valid root is
+        // borrowed for the walk instead of cloned first: segmented
+        // reads clone only the values the steps produce.
         let root = match info.kind {
             RootKind::Local
             | RootKind::Captured
@@ -381,35 +375,35 @@ impl Interpreter {
         self.vm_walk_segments_ref(root, segments, line)
     }
 
-    /// Take the mutable root value for a place mutation (#98). The
+    /// Take the mutable root value for a place mutation. The
     /// name/kind/storage identity comes from the caller-resolved
     /// `RootMeta` (borrowed name, no re-derivation or clone); only the
     /// storage extraction itself re-reads the current slot value, so a
     /// value reassigned by intervening user code (e.g. a sort
-    /// comparator) is the one mutated, exactly as the former fresh
-    /// resolution observed. Local/Global values are still `take()`n
+    /// comparator) is the one mutated, matching fresh resolution.
+    /// Local/Global values are still `take()`n
     /// out of their slot so no alias survives into the mutation.
-    pub(in crate::interpreter) fn vm_take_mutable_root<'a>(
+    pub(in crate::interpreter) fn vm_take_mutable_root(
         &mut self,
         fi: usize,
         root: &RootRef,
-        meta: RootMeta<'a>,
+        meta: RootMeta<'_>,
         line: usize,
-    ) -> IResult<MutableRoot<'a>> {
+    ) -> IResult<MutableRoot> {
         match root {
             RootRef::Local(slot) => {
                 let slot = *slot as usize;
                 let value = self.vm_frames[fi].registers.get_mut(slot)
                     .and_then(|v| v.take())
                     .ok_or_else(|| uninitialized_error(line, meta.name))?;
-                Ok(MutableRoot { name: meta.name, kind: RootKind::Local, value, storage: RootStorage::Local(slot) })
+                Ok(MutableRoot { value, storage: RootStorage::Local(slot) })
             }
             RootRef::Capture(idx) => {
                 let idx = *idx as usize;
                 let value = self.vm_frames[fi].captures.get(idx).and_then(|v| v.clone())
                     .ok_or_else(|| uninitialized_error(line, meta.name))?;
                 if matches!(value, Value::Module(_)) {
-                    Ok(MutableRoot { name: meta.name, kind: RootKind::Captured, value, storage: RootStorage::None })
+                    Ok(MutableRoot { value, storage: RootStorage::None })
                 } else {
                     Err(captured_mutation_error(line, meta.name))
                 }
@@ -419,12 +413,12 @@ impl Interpreter {
                 if let RootStorage::Global(slot) = meta.storage {
                     let value = self.loader.modules[module_id].global_slots[slot].take()
                         .ok_or_else(|| err_kind(line, "undefined", format!("undefined variable '{}'", meta.name)))?;
-                    return Ok(MutableRoot { name: meta.name, kind: RootKind::Global, value, storage: RootStorage::Global(slot) });
+                    return Ok(MutableRoot { value, storage: RootStorage::Global(slot) });
                 }
                 if meta.kind == RootKind::Imported {
                     if let Some(value) = self.loader.modules[module_id].imports.get(name).cloned() {
                         if matches!(value, Value::Module(_)) {
-                            return Ok(MutableRoot { name: meta.name, kind: RootKind::Imported, value, storage: RootStorage::None });
+                            return Ok(MutableRoot { value, storage: RootStorage::None });
                         }
                         return Err(err_kind(line, "immutable", format!("cannot mutate imported binding '{}' (read-only)", meta.name)));
                     }
@@ -463,12 +457,11 @@ impl Interpreter {
         let result = op(self, &mut mutable.value);
         let value = std::mem::replace(&mut mutable.value, Value::None);
         self.vm_put_root(fi, &mutable.storage, value);
-        let _ = (mutable.name, mutable.kind);
         result
     }
 
     pub(in crate::interpreter) fn vm_assign_place(&mut self, fi: usize, proto: &Proto, meta: &AssignMeta, line: usize) -> IResult<()> {
-        // Resolve RHS and index operands in source order (#179), before
+        // Resolve RHS and index operands in source order, before
         // any root resolution/take so lowered simple-source errors keep
         // the original evaluation order and lines.
         let rhs = self.vm_arg_value(fi, proto, &meta.rhs, line)?;
@@ -487,14 +480,14 @@ impl Interpreter {
                 }
             };
             let result = (|| -> IResult<()> {
-                // Compound updates (#145): resolve the segment views
+                // Compound updates: resolve the segment views
                 // once — index registers in order, after the
-                // uninitialized-local check above — walk the old value
+                // uninitialized-local check above — walk the prior value
                 // from the borrowed root, apply, then descend/set
                 // reusing the same views instead of re-reading the
                 // index registers a second time. `old` is scoped to
                 // the computed block so no alias survives into the
-                // mutation. Plain updates keep the former flow below
+                // mutation. Plain updates follow the flow below
                 // (index registers read during descend, once).
                 if let Some(bop) = meta.op {
                     let computed = {
@@ -524,13 +517,13 @@ impl Interpreter {
             self.vm_frames[fi].registers[slot] = Some(root);
             return result;
         }
-        // Fast path for module-global-rooted place updates (#145):
+        // Fast path for module-global-rooted place updates:
         // `name` resolves to an assigned global slot (one lookup via
         // `vm_global_assigned_slot`; an unassigned/missing/imported/
         // builtin name falls through to the generic path below with
         // its exact errors). Segment views are built first (index
         // registers in order), mirroring the generic path. Compound
-        // updates read the old value from a single clone of the
+        // updates read the prior value from a single clone of the
         // current slot, apply, then take the current slot value and
         // mutate it — the same take-after-read flow as
         // `vm_mutate_root`, so a value reassigned by a host getter
@@ -618,18 +611,17 @@ impl Interpreter {
                 return result;
             }
         }
-        // Resolve the root once (#98): `info` serves the compound read,
+        // Resolve the root once: `info` serves the compound read,
         // its borrowed name/kind/storage (`meta_root`) serve the
         // mutation, and the cloned root value is dropped before mutating
         // so no alias survives into a `make_*_mut` call. Segment index
-        // registers are still read (in order) before the read/mutation,
-        // exactly as the former owned-segment materialization did.
+        // registers are still read (in order) before the read/mutation.
         let info = self.vm_root_info(fi, proto, &meta.place.root);
         if let Some(bop) = meta.op {
             // `info.kind` already encodes the builtin-only case from
             // the single root resolution above (`is_builtin` is
-            // exactly `builtin_static(name).is_some()`), so the
-            // former second global/imports lookup is unnecessary (#145).
+            // exactly `builtin_static(name).is_some()`), so a second
+            // global/imports lookup is unnecessary.
             if info.kind == RootKind::BuiltinOnly {
                 return Err(err_kind(line, "undefined", format!("undefined variable '{}'", info.name)));
             }
@@ -700,13 +692,17 @@ impl Interpreter {
                 }
                 Ok(())
             }
-            PatternDesc::Invalid => Err(err_kind(line, "value", "invalid destructuring pattern")),
-            _ => Err(err_kind(line, "value", "invalid destructuring pattern")),
+            PatternDesc::Invalid
+            | PatternDesc::Wildcard
+            | PatternDesc::Literal(_)
+            | PatternDesc::Variant { .. } => {
+                Err(err_kind(line, "value", "invalid destructuring pattern"))
+            }
         }
     }
 
     /// Test desc against value and, only on a full match, perform
-    /// its bindings (#86).
+    /// its bindings.
     ///
     /// Two passes keep this allocation-free on both paths: the shape
     /// pass (vm_pattern_matches) performs no binding writes and no
@@ -715,14 +711,14 @@ impl Interpreter {
     /// every destination untouched (failure atomicity). Only when the
     /// whole pattern matched does the binding pass (vm_bind_pattern)
     /// walk the tree again writing each binding directly, in the same
-    /// depth-first field order the previous collected-bindings
-    /// assignment used. Nothing runs user code between the passes (the
+    /// depth-first field order of the collected-bindings assignment.
+    /// Nothing runs user code between the passes (the
     /// shape pass only reads registers, enum fields, and compares
     /// literals), so the binding pass cannot newly fail on shape; its
     /// only errors are the assignment errors themselves (e.g. an
-    /// imported target), raised in the same order and after the same
-    /// preceding assignments as before. Assignments still happen
-    /// before any guard is evaluated by the caller, exactly as before.
+    /// imported target), raised in order after the same preceding
+    /// assignments. Assignments happen before any guard is evaluated by
+    /// the caller.
     pub(in crate::interpreter) fn vm_test_pattern(
         &mut self,
         fi: usize,
@@ -781,7 +777,7 @@ impl Interpreter {
     /// pattern and value first; the shape re-checks here therefore
     /// cannot fail (no user code runs between the passes), and any
     /// mismatch is an internal error rather than a silent partial
-    /// bind. Traversal order matches the old collected-bindings order.
+    /// bind. Traversal order matches the collected-binding order.
     pub(in crate::interpreter) fn vm_bind_pattern(
         &mut self,
         fi: usize,

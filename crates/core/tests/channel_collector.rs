@@ -9,22 +9,13 @@
 
 use levitas_core::{
     ChannelGraph, ChannelShared, EnumTypeVal, EnumVal, EnumVariantVal, RecordTypeVal, RecordVal,
-    Captures, TransferSnapshot, TryReceive, TrySend, UnregisterOutcome, Value, VmFunctionVal,
+    Captures, TryReceive, TrySend, UnregisterOutcome, Value, VmFunctionVal,
 };
 use std::rc::Rc;
 use std::sync::{Arc, Barrier};
 
-fn chan(id: u64, capacity: usize) -> Arc<ChannelShared> {
-    Arc::new(ChannelShared::new_with_capacity(id, capacity))
-}
-
-fn snap(value: &Value) -> TransferSnapshot {
-    TransferSnapshot::from_value(value).expect("snapshot builds")
-}
-
-fn materialize(snapshot: &TransferSnapshot) -> Value {
-    snapshot.materialize_default().expect("materialize")
-}
+mod common;
+use common::{chan, materialize, snap};
 
 fn chan_value(shared: &Arc<ChannelShared>) -> Value {
     Value::channel_with_shared(shared.clone())

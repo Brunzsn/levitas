@@ -97,8 +97,7 @@ pub const LV_TAG_ERROR: u32 = 11;
 pub const LV_TAG_OTHER: u32 = 255;
 
 /// Arity metadata for a plugin export. `kind` is one of the
-/// `LV_ARITY_*` constants; exact/range/any validation is repeated by the
-/// host loader.
+/// `LV_ARITY_*` constants; the host loader validates the metadata before use.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LvArity {

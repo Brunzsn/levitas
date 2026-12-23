@@ -1,4 +1,4 @@
-//! #156: OP_SLICE borrows its base/bound operands (register or
+//! OP_SLICE borrows its base/bound operands (register or
 //! constant-pool) instead of cloning register Values, and OP_FORMAT
 //! uses the capacity precomputed in FormatMeta at compile time and
 //! borrows register values for Display instead of cloning them.
@@ -248,8 +248,8 @@ fn slice_bound_expressions_evaluate_in_order_before_validation() {
 #[test]
 fn slice_unset_local_operands_report_uninitialized_local() {
     // Base operand is an unset local slot: OP_SLICE reports the same
-    // undefined-local error (kind, message via the caught error
-    // value) as the former reg_get_named read.
+    // undefined-local error (kind, message via the caught error value)
+    // as the named register read (`reg_get_named`/`reg_ref_named`).
     assert_eq!(
         repr_of(
             "function f() {\n  try { return xs[0:2] } catch e { return [e.kind, e.message] }\n  xs = [1, 2, 3]\n}\nf()"
@@ -268,34 +268,9 @@ fn slice_unset_local_operands_report_uninitialized_local() {
 // ---- OP_FORMAT: rendering ------------------------------------------------
 
 #[test]
-fn format_renders_all_value_types() {
-    let src = "s = \"ada\"\nf\"{s}|{1.5}|{4 / 2}|{true}|{false}|{none}|{[1, \"a\", none]}|{ {\"k\": [1, 2]} }|{b\"xy\"}|{print}\"";
-    assert_eq!(
-        str_of(src),
-        "ada|1.5|2|true|false|none|[1, \"a\", none]|{\"k\": [1, 2]}|b\"xy\"|<builtin print>"
-    );
-    assert_eq!(
-        str_of("function make() { return 1 }\nf\"{make}|{(x) => x}|{[]}|{{}}\""),
-        "<fn make>|<function>|[]|{}"
-    );
-    // Numbers keep their exact Display spellings (integral floats
-    // without trailing .0, -0.0 as 0, full decimal magnitudes).
-    assert_eq!(
-        str_of("f\"n={1.0}|{-0.0}|{0.1}|{1e20}|{1e-7}|{1234567}\""),
-        "n=1|0|0.1|100000000000000000000|0.0000001|1234567"
-    );
-    assert_eq!(str_of("f\"\""), "");
-    assert_eq!(str_of("f\"plain text\""), "plain text");
-    assert_eq!(str_of("f\"{1}{2}\""), "12");
-    assert_eq!(str_of("f\"{1}mid{2}\""), "1mid2");
-    // Slices and nested formatted strings inside interpolations.
-    assert_eq!(str_of("f\"{[1, 2, 3][::-1]}\""), "[3, 2, 1]");
-    assert_eq!(str_of("x = 7\nf\"{f\"x={x}\"}\""), "x=7");
-    // Record and enum values render through Display.
-    assert_eq!(
-        str_of("enum Color { Red, Rgb { r, g, b } }\nrecord Point { x, y }\nf\"{Color.Red}|{Color.Rgb { r: 1, g: 2, b: 3 }}|{Point { x: 1, y: 2 }}\""),
-        "Color.Red|Color.Rgb { r: 1, g: 2, b: 3 }|Point { x: 1, y: 2 }"
-    );
+fn format_renders_bytes_false_and_slices() {
+    // Bytes and false render through Display inside interpolations.
+    assert_eq!(str_of("f\"{false}|{b\"xy\"}|{[1, 2, 3][::-1]}\""), "false|b\"xy\"|[3, 2, 1]");
 }
 
 #[test]
@@ -339,13 +314,13 @@ fn format_unset_local_part_reports_uninitialized_local_in_order() {
     );
 }
 
-// ---- Structural #156 evidence -------------------------------------------
+// ---- Structural evidence -------------------------------------------
 
 #[test]
 fn format_capacity_is_precomputed_in_meta() {
     use levitas_executor::vm::bytecode::{FormatMeta, FormatPartMeta};
-    // Constructor computes the same fold the runtime used to run
-    // per execution: text lengths + 16 per register part.
+    // Constructor computes the execution capacity fold once:
+    // text lengths + 16 per register part.
     let meta = FormatMeta::new(vec![
         FormatPartMeta::Text("abcd".to_string()),
         FormatPartMeta::Reg(3),

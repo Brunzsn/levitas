@@ -1,6 +1,6 @@
-//! Allocation-counting evidence for cached single-char strings
-//! (#146), in its own test binary so the counting global allocator
-//! below only measures this file's calls.
+//! Allocation-counting evidence for cached single-char strings, in its
+//! own test binary so the counting global allocator below only measures
+//! this file's calls.
 //!
 //! This binary contains exactly one test. That matters for the
 //! thread-local ASCII char cache under test: the harness runs the
@@ -11,20 +11,16 @@
 //! (sibling tests, if any were added to this binary, would break
 //! both properties, as would parallel measurement windows).
 //!
-//! Before #146 every char produced by string indexing, enumerate
-//! over a string, and string iteration (OP_FOR_NEXT) allocated a
-//! fresh Rc<StrVal> box (inline). After it, ASCII chars clone the bounded
-//! per-thread cached payload in Value::char_str (128 entries max,
-//! built once per thread), so a warmed ASCII index loop /
-//! enumerate / iteration allocates zero per char. Non-ASCII scalars
-//! are deliberately not cached (the cache must stay bounded) and
-//! still allocate exactly their one box per char, which the exact
-//! counts below pin down.
+//! ASCII chars clone the bounded per-thread cached payload in
+//! Value::char_str (128 entries max, built once per thread), so a
+//! warmed ASCII index loop / enumerate / string iteration (OP_FOR_NEXT)
+//! allocates zero per char. Non-ASCII scalars are deliberately not
+//! cached (the cache must stay bounded) and allocate exactly their one
+//! box per char, which the exact counts below pin down.
 
-use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 
 use levitas_core::ops::{index_slice, index_value};
 use levitas_core::Value;
@@ -32,37 +28,9 @@ use levitas_executor::Interpreter;
 use levitas_stdlib::call_builtin;
 use levitas_syntax::{lexer, parser};
 
-static COUNTING: AtomicBool = AtomicBool::new(false);
-static ALLOCS: AtomicUsize = AtomicUsize::new(0);
-
-struct CountingAlloc;
-
-#[inline]
-fn bump() {
-    if COUNTING.load(Ordering::SeqCst) {
-        ALLOCS.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-// SAFETY: every method delegates to System with the same layout/pointer
-// arguments and only updates the gated counter alongside.
-unsafe impl GlobalAlloc for CountingAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        bump();
-        unsafe { System.alloc(layout) }
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        bump();
-        unsafe { System.alloc_zeroed(layout) }
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        bump();
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
+#[path = "common/alloc.rs"]
+mod common_alloc;
+use common_alloc::{CountingAlloc, ALLOCS, COUNTING};
 
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
@@ -114,10 +82,9 @@ fn same_str_payload(a: &Value, b: &Value) -> bool {
 
 #[test]
 fn string_char_cache_sharing_and_allocation_counts() {
-    // ---- Correctness (counting off): semantics are exactly the
-    // pre-cache ones. ASCII and non-ASCII scalars, combining marks,
-    // negative indices, ASCII-prefix fast path inside a non-ASCII
-    // string, and the exact OOB errors. ----
+    // ---- Correctness (counting off): ASCII and non-ASCII scalars,
+    // combining marks, negative indices, ASCII-prefix fast path inside a
+    // non-ASCII string, and the exact OOB errors. ----
     let ascii = Value::str("abcdefghij");
     let unicode = Value::str("a\u{e9}\u{20ac}\u{1f600}b"); // a, e-acute, euro, emoji, b
     assert_eq!(index_value(&unicode, &Value::int(0), 1).unwrap(), Value::str("a"));
@@ -137,7 +104,7 @@ fn string_char_cache_sharing_and_allocation_counts() {
     let err = index_value(&unicode, &Value::int(-6), 1).unwrap_err();
     assert_eq!((err.kind(), err.msg()), ("index", "index out of bounds: -6 (length 5)"));
     // Slicing behavior is untouched by the per-char cache (slices
-    // build their one result string as before).
+    // build their one result string).
     assert_eq!(
         index_slice(&unicode, Some(&Value::int(1)), Some(&Value::int(4)), None, 1).unwrap(),
         Value::str("\u{e9}\u{20ac}\u{1f600}")
@@ -210,8 +177,8 @@ fn string_char_cache_sharing_and_allocation_counts() {
     assert_eq!(close_window(start), 1, "one Value::str must be one allocation");
 
     // ---- String index loop: 2,000 warmed ASCII indexes (forward
-    // and negative, alternating) allocate nothing. Before #146
-    // this was exactly 2,000 (one Rc<StrVal> box per index). ----
+    // and negative, alternating) allocate nothing; a fresh box per
+    // index would allocate 2,000 times. ----
     let start = open_window();
     for i in 0..2_000i64 {
         let idx = if i % 2 == 0 { i % 10 } else { -(i % 10) - 1 };
@@ -256,9 +223,9 @@ fn string_char_cache_sharing_and_allocation_counts() {
     // digit width), so subtracting cancels all per-run setup
     // (lex/parse/compile/frame setup, identical in both). The
     // difference is 1,000 reps x 10 chars = 10,000 iterated chars:
-    // warmed ASCII iteration allocates exactly 0 of them. Before
-    // #146 the difference was 10,000 (one box per char).
-    // Non-ASCII iteration of the single uncached scalar allocates
+    // warmed ASCII iteration allocates exactly 0 of them (a fresh box
+    // per char would add 10,000). Non-ASCII iteration of the single
+    // uncached scalar allocates
     // exactly 1 per char: difference 1,000 for 1,000 extra reps. ----
     let ascii_iter = "last = \"\"\nfor r in range(NNN) {\n  for ch in \"abcdefghij\" { last = ch }\n}\nlast";
     let (ascii_1000, value_1000) = measured_run("string_iter_1000", &ascii_iter.replace("NNN", "1000"));

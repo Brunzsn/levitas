@@ -27,12 +27,12 @@ use levitas_core::transfer::{
     DefaultTransferResolver, EnumTypeKey, HostTransferSnapshot, NativeFunctionIdentity, RecordTypeKey,
     TransferNode, TransferResolver, TransferSnapshot, VmFunctionIdentity,
 };
-use levitas_core::value::{Captures, EnumTypeVal, RecordTypeVal, Value, VmFunctionVal};
+use levitas_core::value::{EnumTypeVal, RecordTypeVal, Value};
 use levitas_core::{
     materialize_snapshot_internal_edges, register_snapshot_internal_edges,
     release_snapshot_internal_edges, ChannelGraph,
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};

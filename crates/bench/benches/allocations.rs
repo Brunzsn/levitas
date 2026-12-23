@@ -1,10 +1,10 @@
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::fmt::Write as _;
-use std::fs;
 use std::hint::black_box;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 
+mod common;
+
+use common::{json_array, json_escape, markdown_table, write_report_files};
 use levitas_bench::{parse_program, quiet_interpreter, script_cases};
 use levitas_core::ops::{apply_binary, index_slice};
 use levitas_core::value::map_insert;
@@ -119,20 +119,6 @@ struct Row {
 struct MemoryShape {
     peak_bytes: u64,
     retained_bytes: i64,
-}
-
-fn report_dir() -> PathBuf {
-    if let Some(path) = std::env::var_os("CRITERION_HOME") {
-        return PathBuf::from(path);
-    }
-    if let Some(path) = std::env::var_os("CARGO_TARGET_DIR") {
-        return PathBuf::from(path).join("criterion");
-    }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("target")
-        .join("criterion")
 }
 
 fn push_report(
@@ -313,48 +299,50 @@ fn core_allocations(rows: &mut Vec<Row>) {
 }
 
 fn write_reports(rows: &[Row]) {
-    let mut markdown = String::new();
-    markdown.push_str(
-        "| benchmark | allocations | bytes | reallocations | deallocations | peak live | retained |\n",
+    let table_rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| {
+            vec![
+                format!("`{}`", row.benchmark),
+                row.allocations.to_string(),
+                row.bytes.to_string(),
+                row.reallocations.to_string(),
+                row.deallocations.to_string(),
+                row.peak_bytes.to_string(),
+                row.retained_bytes.to_string(),
+            ]
+        })
+        .collect();
+    let markdown = markdown_table(
+        &[
+            "benchmark",
+            "allocations",
+            "bytes",
+            "reallocations",
+            "deallocations",
+            "peak live",
+            "retained",
+        ],
+        &["---", "---:", "---:", "---:", "---:", "---:", "---:"],
+        &table_rows,
     );
-    markdown.push_str("| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n");
-    for row in rows {
-        writeln!(
-            markdown,
-            "| `{}` | {} | {} | {} | {} | {} | {} |",
-            row.benchmark,
-            row.allocations,
-            row.bytes,
-            row.reallocations,
-            row.deallocations,
-            row.peak_bytes,
-            row.retained_bytes
-        )
-        .expect("format allocation row");
-    }
-
-    let mut json = String::from("[\n");
-    for (index, row) in rows.iter().enumerate() {
-        let comma = if index + 1 < rows.len() { "," } else { "" };
-        writeln!(
-            json,
-            "  {{\"benchmark\": \"{}\", \"allocations\": {}, \"bytes\": {}, \"reallocations\": {}, \"deallocations\": {}, \"peak_bytes\": {}, \"retained_bytes\": {}}}{comma}",
-            row.benchmark,
-            row.allocations,
-            row.bytes,
-            row.reallocations,
-            row.deallocations,
-            row.peak_bytes,
-            row.retained_bytes
-        )
-        .expect("format allocation json");
-    }
-    json.push_str("]\n");
-
-    let directory = report_dir();
-    fs::create_dir_all(&directory).expect("create report directory");
-    fs::write(directory.join("allocations.md"), &markdown).expect("write allocations.md");
-    fs::write(directory.join("allocations.json"), &json).expect("write allocations.json");
+    let json_rows: Vec<String> = rows
+        .iter()
+        .map(|row| {
+            format!(
+                "{{\"benchmark\": \"{}\", \"allocations\": {}, \"bytes\": {}, \"reallocations\": {}, \"deallocations\": {}, \"peak_bytes\": {}, \"retained_bytes\": {}}}",
+                json_escape(&row.benchmark),
+                row.allocations,
+                row.bytes,
+                row.reallocations,
+                row.deallocations,
+                row.peak_bytes,
+                row.retained_bytes
+            )
+        })
+        .collect();
+    let json = json_array(&json_rows);
+    write_report_files("allocations", &markdown, &json);
 
     println!();
     println!(

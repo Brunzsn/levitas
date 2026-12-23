@@ -20,11 +20,11 @@ impl Interpreter {
         match outcome {
             HostMethodDispatch::Async => {
                 // Async host method (SPEC 10.6): arity/closed checks run
-                // at the call site now; the producer runs only when the
+                // at the call site; the producer runs only when the
                 // returned lazy task starts. Keywords were rejected by
                 // the caller paths before dispatch (positional-only).
                 for arg in args { self.register_cells_deep(arg); }
-                // Owned copy required (#98 audit): the lazy task outlives
+                // Owned copy required: the lazy task outlives
                 // this call and runs the producer only when started, so
                 // the argument slice cannot be borrowed into it.
                 Ok(self.engine_make_async_host_method_task(receiver.clone(), method.to_string(), args.to_vec(), line))

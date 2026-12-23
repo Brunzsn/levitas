@@ -1,60 +1,27 @@
-//! Allocation regression test for the VM frame pool (#97).
+//! Allocation regression test for the VM frame pool.
 //!
-//! This binary is the second counting-allocator test in the workspace;
-//! like `pattern_match_alloc.rs` it contains a single test, so deltas of
-//! the global allocation counter around a run on a reused interpreter are
-//! deterministic. The frame pool lives on the `Interpreter`, so warm-up
+//! This binary is a counting-allocator test: it contains a single test, so
+//! deltas of the global allocation counter around a run on a reused
+//! interpreter are deterministic. The frame pool lives on the `Interpreter`, so warm-up
 //! and measured runs share one interpreter: the warm-up run populates the
 //! pool (deep recursion unwinds ~200 frames), and a measured run after
 //! that must reuse those frames instead of allocating fresh `registers`
-//! and `bound_params` Vecs per recursive call. Before the budgeted-pool
-//! fix only 16 frames were retained, so each measured `even(200)` loop
-//! (20 iterations) allocated ~184 frames x 2 Vecs x 20 = ~7,360 times.
+//! and `bound_params` Vecs per recursive call. A budgeted pool retains
+//! those frames, avoiding ~184 frames x 2 Vecs x 20 = ~7,360 allocations
+//! for a measured `even(200)` loop (20 iterations).
 //! A shallow-call control (same number of calls, depth 1) on the same
 //! interpreter measures the remaining per-run setup baseline (lex /
 //! parse / compile), which the deep run must stay close to.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 
 use levitas_core::Value;
 use levitas_executor::Interpreter;
 use levitas_syntax::{lexer, parser};
 
-static COUNTING: AtomicBool = AtomicBool::new(false);
-static ALLOCS: AtomicUsize = AtomicUsize::new(0);
-
-struct CountingAlloc;
-
-#[inline]
-fn bump() {
-    if COUNTING.load(Ordering::SeqCst) {
-        ALLOCS.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-// SAFETY: every method delegates to System with the same layout/pointer
-// arguments and only updates the atomic counter alongside.
-unsafe impl GlobalAlloc for CountingAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        bump();
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        bump();
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        bump();
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
+#[path = "common/alloc.rs"]
+mod common_alloc;
+use common_alloc::{CountingAlloc, ALLOCS, COUNTING};
 
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
@@ -91,8 +58,8 @@ fn num(value: &Value) -> f64 {
     }
 }
 
-// The exact bench shape from the issue: 20 iterations of depth-200
-// mutual recursion (~4,020 calls).
+// The exact bench shape: 20 iterations of depth-200 mutual recursion
+// (~4,020 calls).
 const DEEP: &str = "function even(n) {\n  if n == 0 { return true }\n  return odd(n - 1)\n}\nfunction odd(n) {\n  if n == 0 { return false }\n  return even(n - 1)\n}\nfunction run() {\n  s = 0\n  for i in range(20) { if even(200) { s += 1 } }\n  return s\n}\nrun()";
 
 // Same call count at depth 1: only run setup (lex/parse/compile and one
@@ -122,8 +89,8 @@ fn frame_pool_deep_recursion_allocations() {
     assert_eq!(run_on(&mut interp, KEYWORD).repr(), "[103, 10, 100, 7]");
 
     // Warm the shallow control's pooled frame, then measure control and
-    // deep runs back to back on the same interpreter. The pool now holds
-    // the deep frames from the correctness runs above.
+    // deep runs back to back on the same interpreter. The pool holds the
+    // deep frames from the correctness runs above.
     assert_eq!(num(&run_on(&mut interp, CONTROL)), 4020.0);
     let (control_allocs, control_value) = measured_allocations(&mut interp, "control", CONTROL);
     assert_eq!(num(&control_value), 4020.0);
@@ -138,9 +105,8 @@ fn frame_pool_deep_recursion_allocations() {
     assert_eq!(num(&deep2_value), 20.0);
 
     // Slack over the shallow control covers the deep script's larger
-    // lex/parse/compile setup; it sits far below the pre-fix mechanism
-    // (~7,360 frame Vec allocations per deep run), proving the pooled
-    // frames are reused.
+    // lex/parse/compile setup; it sits far below ~7,360 frame Vec
+    // allocations per deep run, proving the pooled frames are reused.
     const MAX_DEEP_OVER_CONTROL: usize = 500;
     assert!(
         deep_allocs <= control_allocs + MAX_DEEP_OVER_CONTROL,

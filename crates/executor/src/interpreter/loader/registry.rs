@@ -2,18 +2,15 @@
 
 use levitas_core::fast_hash::FastHashMap;
 use levitas_core::value::Value;
-use std::path::PathBuf;
 use std::rc::Rc;
 
 pub(in crate::interpreter) struct ModuleEnv {
     pub(in crate::interpreter) display: String,
     /// Interned once per module environment so every closure defined
     /// in this module clones an Rc bump for VmFunctionVal.module_identity
-    /// instead of a fresh String (#99). Module cache keys and transfer
+    /// instead of a fresh String. Module cache keys and transfer
     /// snapshots still carry plain String copies.
     pub(in crate::interpreter) identity: Rc<str>,
-    #[allow(dead_code)]
-    pub(in crate::interpreter) canonical: Option<PathBuf>,
     /// Module-owned global storage (SPEC §13.4): each statically known global
     /// has a fixed slot; None means declared but not yet assigned.
     pub(in crate::interpreter) global_names: Vec<String>,
@@ -32,11 +29,10 @@ pub(in crate::interpreter) struct ModuleEnv {
 }
 
 impl ModuleEnv {
-    pub(in crate::interpreter) fn new(display: String, identity: Rc<str>, canonical: Option<PathBuf>) -> Self {
+    pub(in crate::interpreter) fn new(display: String, identity: Rc<str>) -> Self {
         ModuleEnv {
             display,
             identity,
-            canonical,
             global_names: Vec::new(),
             global_index: FastHashMap::default(),
             global_slots: Vec::new(),

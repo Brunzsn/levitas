@@ -1,24 +1,24 @@
 #![forbid(unsafe_code)]
 
-//! #152 regression tests: statement/loop-boundary temp clearing and
-//! the cycle/cancellation safepoint gates.
+//! Statement/loop-boundary temp clearing and the cycle/cancellation
+//! safepoint gates.
 //!
 //! Temp clearing must drop exactly the slots a statement/loop body
 //! could write (never live locals, loop blocks, or enclosing temps),
-//! at the same boundaries as the former clear-to-frame-end code, and
+//! at the documented boundaries, and
 //! the collector/cancellation safepoints fused into those boundaries
 //! must fire exactly when due:
 //! - a discarded temp holding a host value drops it at its statement
-//!   boundary (observed with a drop-counting host type placed in
-//!   *high* element temps, so a later call overwriting the base temp
-//!   slot cannot mask a missed clear),
+//! boundary (observed with a drop-counting host type placed in
+//! *high* element temps, so a later call overwriting the base temp
+//! slot cannot mask a missed clear),
 //! - cell cycles held only by a discarded loop temp are collected
-//!   periodically inside the loop (the armed collector gate),
+//! periodically inside the loop (the armed collector gate),
 //! - cancellation still delivers at while back-edges, direct
-//!   `continue`, and after a `continue` lexically inside `finally`
-//!   (which itself overrides pending cancellation),
+//! `continue`, and after a `continue` lexically inside `finally`
+//! (which itself overrides pending cancellation),
 //! - try/finally and async suspension neither lose nor prematurely
-//!   drop temps that are still live.
+//! drop temps that are still live.
 
 use levitas_core::host::{HostContext, HostDescriptor, HostType, NativeModule, NativeResult};
 use levitas_core::{Arity, RuntimeError, Value};
@@ -26,14 +26,11 @@ use levitas_executor::Interpreter;
 use levitas_syntax::{lexer, parser};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+
+pub mod common;
+use common::serial_lock;
 
 static DROPS: AtomicUsize = AtomicUsize::new(0);
-
-fn serial_lock() -> MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
-}
 
 struct DropBox {
     id: i64,
@@ -301,13 +298,13 @@ fn temps_live_across_await_suspension_drop_after_resume() {
 #[test]
 fn param_default_temps_drop_at_first_falling_boundary() {
     let _guard = serial_lock();
-    // #152 F1: a non-const default (`[db7, db8][1]`) writes the list
+    // A non-const default (`[db7, db8][1]`) writes the list
     // and its element temps above local_count during the prologue,
     // outside any statement. The bound param keeps db8 alive; db7
-    // lives only in those temps. Legacy timing: db7 is still counted
-    // live *during* the first body statements and drops at the first
-    // falling boundary that emits a clear — not at frame teardown
-    // (broken narrowed clear) and not before the body starts. The
+    // lives only in those temps. Timing: db7 is counted live *during*
+    // the first body statements and drops at the first falling boundary
+    // that emits a clear — not at frame teardown (broken narrowed
+    // clear) and not before the body starts. The
     // `0` statement allocates only the base temp slot, below the
     // default list/element temps, so its own narrowed range cannot
     // drop db7 without the pre-body floor; reads around it pin the

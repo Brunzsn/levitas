@@ -1,10 +1,10 @@
-//! Regression tests for the streamlined function call/return path
-//! (#142): zero/one/four-argument fast paths, keyword/default
+//! Regression tests for the streamlined function call/return path:
+//! zero/one/four-argument fast paths, keyword/default
 //! binding, self binding (direct and captured by nested closures),
 //! recursion, mutual recursion, pooled-frame reuse across calls
 //! with and without a read self slot, async lazy binding, and the
-//! exact arity error diagnostics of the former slow path. Also
-//! covers the #153 sized SmallArgs slices for the builtin, native,
+//! exact arity error diagnostics of the call path. Also
+//! covers the sized SmallArgs slices for the builtin, native,
 //! and method fast paths (0-5 arguments, exact arity/keyword
 //! errors, and argument side-effect order).
 
@@ -161,8 +161,8 @@ fn arity_errors_are_exact() {
         "err:arity:function 'f' got multiple values for argument 'a':2",
     );
     // Successful pooled calls first, then a rejected call: the
-    // pushed frame is popped/recycled and the caller stack and
-    // error are exactly as before.
+    // pushed frame is popped/recycled and the caller stack is
+    // restored with the standard arity error.
     check(
         "error_after_pooled_successes",
         "function f(a, b=10) { return a + b }\ns = 0\nfor i in range(5) { s += f(i) }\nf(1, z=2)",
@@ -187,7 +187,7 @@ fn async_lazy_call_binding() {
 
 #[test]
 fn builtin_small_arg_slices() {
-    // #153 OP_CALL builtin arm: 0-5 supplied arguments reach the
+    // OP_CALL builtin arm: 0-5 supplied arguments reach the
     // builtin as exactly that slice (sized storage up to four, the
     // pre-sized Vec fallback beyond).
     check(
@@ -233,13 +233,13 @@ fn builtin_arity_and_keyword_errors_are_exact() {
 
 #[test]
 fn local_and_global_method_small_arg_slices() {
-    // Local receiver fast path (#153): zero, one, and two arguments.
+    // Local receiver fast path: zero, one, and two arguments.
     check(
         "local_method_0_1_2_args",
         "function f() {\n  xs = [3, 1]\n  n = xs.length()\n  xs.append(2)\n  xs.insert(0, 9)\n  g = xs.get(0)\n  s = \"hi\"\n  return [n, g, xs, s.upper(), s.length()]\n}\nf()",
         "ok:[2, 9, [9, 3, 1, 2], \"HI\", 2]",
     );
-    // Bare global receiver fast path (#153): zero, one, and two args.
+    // Bare global receiver fast path: zero, one, and two args.
     check(
         "global_method_0_1_2_args",
         "xs = [1]\nxs.append(2)\nn = xs.length()\nxs.insert(0, 9)\n[n, xs]",
@@ -249,7 +249,7 @@ fn local_and_global_method_small_arg_slices() {
 
 #[test]
 fn temporary_and_captured_receiver_slices() {
-    // Slow stack-args path (#153): temporary-value receivers and
+    // Slow stack-args path: temporary-value receivers and
     // captured receivers dispatch on the same sized slice.
     check(
         "temporary_receiver_methods",
@@ -332,7 +332,7 @@ fn argument_side_effect_order_is_preserved() {
 
 #[test]
 fn range_prepare_small_arg_slices() {
-    // OP_FOR_RANGE_PREPARE (#153 audit site): one- and three-register
+    // OP_FOR_RANGE_PREPARE: one- and three-register
     // prepares reach range_spec as exactly that slice (the two-register
     // prepare is covered by vm_regression's range(3, 1) case).
     check(

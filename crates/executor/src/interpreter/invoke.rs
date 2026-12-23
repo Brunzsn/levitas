@@ -12,7 +12,7 @@ impl Interpreter {
 
     /// REPL execution: returns the value of a trailing expression statement, if any.
     /// Success runs the paced safepoint; an error runs the forced
-    /// full sweep before returning (#51 F2), mirroring run(), so
+    /// full sweep before returning, mirroring run(), so
     /// cycles abandoned by a failing REPL batch are not left for
     /// the next batch to discover.
     pub fn run_repl(&mut self, stmts: &[Stmt]) -> IResult<Option<Value>> {
@@ -29,25 +29,12 @@ impl Interpreter {
     }
 
     pub(crate) fn call_module_export_value(&mut self, receiver: &Value, name: &str, args: EvaluatedArgs, line: usize) -> IResult<Value> {
-        let mv = match receiver {
-            Value::Module(mv) => mv,
-            _ => unreachable!("call_module_export_value on non-module"),
-        };
-        if let Some(env) = self.loader.modules.get(mv.id) {
-            if let Some(v) = env.exports.get(name) {
-                let v = v.clone();
-                return self.call_value_with_args(&v, args, line);
-            }
-        }
-        if name.starts_with('_') {
-            Err(err_kind(line, "value", format!("name '{}' in module '{}' is private", name, mv.display)))
-        } else {
-            Err(err_kind(line, "key", format!("module '{}' has no exported name '{}': module has no method '{}'", mv.display, name, name)))
-        }
+        let v = self.module_export_call_target(receiver, name, line)?;
+        self.call_value_with_args(&v, args, line)
     }
 
-    /// Keywords-free module-export call on a borrowed positional slice
-    /// (#98): the common dispatch shape (no keyword arguments) avoids
+    /// Keywords-free module-export call on a borrowed positional slice.
+    /// The common dispatch shape (no keyword arguments) avoids
     /// materializing an `EvaluatedArgs` Vec at the module boundary. The
     /// slice is caller-owned storage external to the interpreter, so
     /// callee execution (`&mut self`) cannot mutate it; VM callees clone
@@ -55,54 +42,73 @@ impl Interpreter {
     /// the slice directly, and lazy async native callees still copy into
     /// owned task args inside `call_native_function_slice`.
     pub(crate) fn call_module_export_value_slice(&mut self, receiver: &Value, name: &str, args: &[Value], line: usize) -> IResult<Value> {
+        let v = self.module_export_call_target(receiver, name, line)?;
+        self.call_value_slice(&v, args, line)
+    }
+
+    /// Resolve a module namespace's exported callable or raise the standard
+    /// private/missing-export error for `receiver.name`.
+    fn module_export_call_target(&self, receiver: &Value, name: &str, line: usize) -> IResult<Value> {
         let mv = match receiver {
             Value::Module(mv) => mv,
-            _ => unreachable!("call_module_export_value_slice on non-module"),
+            _ => unreachable!("module export call on non-module"),
         };
         if let Some(env) = self.loader.modules.get(mv.id) {
             if let Some(v) = env.exports.get(name) {
-                let v = v.clone();
-                return self.call_value_slice(&v, args, line);
+                return Ok(v.clone());
             }
         }
         if name.starts_with('_') {
             Err(err_kind(line, "value", format!("name '{}' in module '{}' is private", name, mv.display)))
         } else {
-            Err(err_kind(line, "key", format!("module '{}' has no exported name '{}': module has no method '{}'", mv.display, name, name)))
+            Err(err_kind(
+                line,
+                "key",
+                format!(
+                    "module '{}' has no exported name '{}': module has no method '{}'",
+                    mv.display, name, name
+                ),
+            ))
         }
     }
 
     pub(crate) fn sorted_items(&mut self, items: &[Value], args: &[Value], line: usize) -> IResult<Vec<Value>> {
-        let mut keys: Vec<Value> = Vec::with_capacity(items.len());
-        if args.is_empty() {
-            keys.extend(items.iter().cloned());
+        let keys: Option<Vec<Value>> = if args.is_empty() {
+            None
         } else {
+            let mut keys = Vec::with_capacity(items.len());
             for item in items {
-                // Stack temp (#98): the comparator clones the header
+                // Stack temp: the comparator clones the header
                 // into its frame registers; no argument Vec materializes.
                 let arg = [item.clone()];
                 keys.push(self.call_value_slice(&args[0], &arg, line)?);
             }
-        }
+            Some(keys)
+        };
+        let comparable: &[Value] = keys.as_deref().unwrap_or(items);
         // Keys must be mutually comparable in our ordering (all numbers, all
-        // strings, or all bytes); checking up front lets the sort comparator
-        // stay infallible.
-        if !keys.is_empty()
-            && !keys.iter().all(|k| matches!(k, Value::Number(_)))
-            && !keys.iter().all(|k| matches!(k, Value::Str(_)))
-            && !keys.iter().all(|k| matches!(k, Value::Bytes(_)))
+        // strings, or all bytes); checking up front makes the comparator
+        // infallible.
+        if !comparable.is_empty()
+            && !comparable.iter().all(|k| matches!(k, Value::Number(_)))
+            && !comparable.iter().all(|k| matches!(k, Value::Str(_)))
+            && !comparable.iter().all(|k| matches!(k, Value::Bytes(_)))
         {
             return Err(err_kind(line, "type", "sort() keys must be all numbers, all strings, or all bytes"));
         }
-        if keys.iter().any(|k| matches!(k, Value::Number(n) if n.is_nan())) {
+        if comparable.iter().any(|k| matches!(k, Value::Number(n) if n.is_nan())) {
             return Err(err_kind(line, "value", "cannot compare NaN"));
         }
         let mut order: Vec<usize> = (0..items.len()).collect();
         order.sort_by(|a, b| {
-            let ord = compare_values(&keys[*a], &keys[*b], 0).unwrap_or(Ordering::Equal);
+            let (ka, kb) = match &keys {
+                Some(keys) => (&keys[*a], &keys[*b]),
+                None => (&items[*a], &items[*b]),
+            };
+            let ord = compare_values(ka, kb, 0).expect("sort keys were validated as comparable");
             ord.then_with(|| a.cmp(b))
         });
-        Ok(order.iter().map(|i| items[*i].clone()).collect())
+        Ok(order.into_iter().map(|i| items[i].clone()).collect())
     }
 
     /// Call a function value from Rust with positional arguments only
@@ -155,7 +161,7 @@ impl Interpreter {
     }
 
     /// Positional-only internal call on a borrowed argument slice
-    /// (host callbacks, `call_function`, `sort` keys; #98): omitted
+    /// (host callbacks, `call_function`, `sort` keys): omitted
     /// optional parameters take their call-time defaults normally (§6.3).
     ///
     /// Borrow safety: `args` is caller-owned storage external to this
@@ -264,7 +270,7 @@ impl Interpreter {
             find_project_root_from(&entry_dir)
         };
         let identity = canonical_identity(&canonical);
-        self.run_entry_inner(stmts, stem, identity, Some(canonical), root)
+        self.run_entry_inner(stmts, stem, identity, root)
     }
 
     /// Run already-parsed source text as the entry module in the current
@@ -275,17 +281,16 @@ impl Interpreter {
     pub fn run_parsed_source(&mut self, stmts: &[Stmt], display_name: &str) -> IResult<()> {
         let root = self.loader.project_root_override.clone().unwrap_or_else(|| self.loader.project_root.clone());
         let identity = format!("source:{}", display_name);
-        self.run_entry_inner(stmts, display_name.to_string(), identity, None, root)
+        self.run_entry_inner(stmts, display_name.to_string(), identity, root)
     }
 
-    pub(crate) fn run_entry_inner(&mut self, stmts: &[Stmt], stem: String, identity: String, canonical: Option<PathBuf>, root: PathBuf) -> IResult<()> {
+    pub(crate) fn run_entry_inner(&mut self, stmts: &[Stmt], stem: String, identity: String, root: PathBuf) -> IResult<()> {
         let decls = extract_import_decls(stmts);
         self.loader.project_root = root.clone();
         {
             let env = &mut self.loader.modules[0];
             env.display = stem.clone();
             env.identity = Rc::from(identity.as_str());
-            env.canonical = canonical;
             env.globals_clear();
             env.imports.clear();
             env.import_sources.clear();
@@ -294,7 +299,7 @@ impl Interpreter {
         }
         self.loader.module_cache.insert(identity.clone(), 0);
         let mut loaded: Vec<LoadedModule> = vec![LoadedModule { id: 0, stmts: stmts.to_vec(), decls }];
-        let mut stack = LoadStack::with_root(LoadFrame { id: 0, identity: identity.clone(), display: stem.clone() });
+        let mut stack = LoadStack::with_root(LoadFrame { identity: identity.clone(), display: stem.clone() });
         for i in 0..loaded[0].decls.len() {
             let dotted = loaded[0].decls[i].dotted.clone();
             let dep_id = self.load_module_graph(&mut loaded, &mut stack, &dotted, &root)?;
@@ -338,7 +343,7 @@ impl Interpreter {
             self.vm_drive_module_init(to_drive, steps)?;
             Ok(id)
         })();
-        // Forced full sweep on both arms (#51 F2), mirroring
+        // Forced full sweep on both arms, mirroring
         // run_entry_inner: module initialization may have created
         // and abandoned cycles whether it succeeded or failed.
         self.collect_cell_cycles();

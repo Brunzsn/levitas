@@ -49,9 +49,6 @@ pub struct ChannelGraphSweepReport {
     pub internal_edges_released: usize,
 }
 
-// ----- internal state -------------------------------------------------
-
-
 /// Add one internal edge per distinct channel handle in `snapshot`
 /// (its `channel_handles()`), as when a snapshot is enqueued in a
 /// channel queue or a waiting sender entry. Each adjustment is made
@@ -100,9 +97,6 @@ pub fn materialize_snapshot_internal_edges(snapshot: &TransferSnapshot) {
         atomic_inc(&target.inner.external_refs);
     }
 }
-
-// ----- per-channel engine ---------------------------------------------
-
 
 /// Registry of live channels for mark/sweep collection (SPEC 10.7).
 /// A runtime registers each channel on creation/materialization —
@@ -306,8 +300,7 @@ impl ChannelGraph {
             // Counter snapshot for this locked epoch. External,
             // internal, waiter, and swept state can only change
             // under these locks (all held), so only lock-free
-            // in-flight claims can move concurrently, exactly as
-            // with the previous per-candidate loads.
+            // in-flight claims can move concurrently.
             let mut external_refs: Vec<u64> = Vec::with_capacity(candidate_count);
             let mut in_flight: Vec<u64> = Vec::with_capacity(candidate_count);
             let mut internal_refs: Vec<i64> = Vec::with_capacity(candidate_count);

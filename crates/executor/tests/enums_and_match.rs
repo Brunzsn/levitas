@@ -7,6 +7,9 @@ use levitas_core::Value;
 use levitas_syntax::{lexer, parser};
 use levitas_executor::Interpreter;
 
+pub mod common;
+use common::TempProject;
+
 fn run(source: &str) -> Result<Value, String> {
     let tokens = lexer::lex(source).map_err(|e| e.to_string())?;
     let stmts = parser::parse(tokens).map_err(|e| e.to_string())?;
@@ -415,8 +418,8 @@ fn literals_after_operator_in_header_are_allowed() {
     // Only the very start is suppressed: after an operator, map and
     // construction literals are ordinary primaries in header position.
     assert_eq!(string("m = {'a': 1}\nr = if m == {'a': 1} { 'y' } else { 'n' }\nr"), "y");
-    // Construction literals are suppressed anywhere in a header (unified
-    // with records upstream in #12), so parenthesize after an operator too.
+    // Construction literals are suppressed anywhere in a header, like
+    // record literals, so parenthesize after an operator too.
     assert_eq!(string(&format!("{SHAPE}s = Shape.Circle {{ radius: 1 }}\nr = if s == (Shape.Circle {{ radius: 1 }}) {{ 'y' }} else {{ 'n' }}\nr")), "y");
     assert!(err(&format!("{SHAPE}s = Shape.Circle {{ radius: 1 }}\nr = if s == Shape.Circle {{ radius: 1 }} {{ 'y' }} else {{ 'n' }}")).contains("expected"));
     assert_eq!(string("m = {'a': 1}\nmatch m == {'a': 1} { true => 'y' _ => 'n' }"), "y");
@@ -438,7 +441,7 @@ fn match_bindings_are_function_wide_locals() {
 
 #[test]
 fn match_failed_arm_leaves_no_partial_bindings() {
-    // #86: a failed arm must not leak bindings it would have made before
+    // A failed arm must not leak bindings it would have made before
     // the failing subpattern. The sentinel survives into the fallback arm.
     let pre = "enum E { P { a, b }, Wrap { inner } }\n";
     assert_eq!(num(&format!("{pre}function f() {{ x = 111 return match (E.Wrap {{ inner: E.P {{ a: 5, b: 7 }} }}) {{ E.Wrap {{ inner: E.P {{ a: x, b: 0 }} }} => 1 _ => x }} }}\nf()")), 111.0);
@@ -450,8 +453,8 @@ fn match_failed_arm_leaves_no_partial_bindings() {
     // Nested literal mismatch falls through to the correct nested arm.
     let src = "enum Expr { Num { value }, Add { left, right } }\nfunction f() { return match (Expr.Add { left: Expr.Num { value: 5 }, right: Expr.Num { value: 9 } }) { Expr.Add { left: Expr.Num { value: 0 }, right } => -1 Expr.Add { left: Expr.Num { value: v }, right: Expr.Num { value: w } } => v + w _ => -2 } }\n";
     assert_eq!(num(&format!("{src}f()")), 14.0);
-    // The recursive-eval shape from the allocation report still evaluates
-    // correctly with fallthrough across variant arms.
+    // The recursive-eval shape evaluates correctly with fallthrough
+    // across variant arms.
     let src = "enum Expr { Num { value }, Add { left, right }, Neg { operand } }\nfunction eval(e) { return match e { Expr.Num { value } => value Expr.Add { left, right } => eval(left) + eval(right) Expr.Neg { operand } => -eval(operand) } }\n";
     assert_eq!(num(&format!("{src}eval(Expr.Add {{ left: Expr.Num {{ value: 2 }}, right: Expr.Neg {{ operand: Expr.Num {{ value: 5 }} }} }})")), -3.0);
 }
@@ -529,7 +532,7 @@ fn numeric_literal_patterns_exact() {
 }
 #[test]
 fn records_and_enums_mixed() {
-    // Record-type prefix in a construction head: exact spec error, now
+    // Record-type prefix in a construction head: exact spec error,
     // reachable end-to-end with real record declarations.
     assert!(err("record Point { x, y }\nPoint.Circle { radius: 1 }").contains("record type Point has no variants"));
     // Records holding enum values; the enum is extracted by match.
@@ -548,30 +551,6 @@ fn records_and_enums_mixed() {
     // Enum equality never crosses into records with the same fields.
     assert!(!boolean("record R { x }\nenum E { V { x } }\nR { x: 1 } == E.V { x: 1 }"));
 }
-struct TempProject { dir: std::path::PathBuf }
-
-impl TempProject {
-    fn new(name: &str) -> TempProject {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static COUNTER: AtomicUsize = AtomicUsize::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("levitas-enum-modules-{}-{}-{}", std::process::id(), name, n));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp project");
-        TempProject { dir }
-    }
-    fn write(&self, rel: &str, contents: &str) {
-        let path = self.dir.join(rel);
-        if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).expect("create parent"); }
-        std::fs::write(&path, contents).expect("write file");
-    }
-    fn entry(&self) -> std::path::PathBuf { self.dir.join("main.lv") }
-}
-
-impl Drop for TempProject {
-    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.dir); }
-}
-
 fn entry_result(name: &str, files: &[(&str, &str)]) -> Value {
     let project = TempProject::new(name);
     for (rel, contents) in files { project.write(rel, contents); }
@@ -632,7 +611,7 @@ fn module_enum_identity_and_privacy() {
 
 #[test]
 fn record_construction_error_precedence_and_ordering_43() {
-    // #43: duplicate/unknown/missing errors and storage ordering for
+    // Duplicate/unknown/missing errors and storage ordering for
     // records, including the interleaved precedence between them.
     let pre = "record Point { x, y }\n";
     assert_eq!(ok(&format!("{pre}Point {{ y: 2, x: 1 }}")).repr(), "Point { x: 1, y: 2 }");
@@ -661,6 +640,30 @@ fn record_construction_error_precedence_and_ordering_43() {
     assert_eq!(kind_msg("{ z: 1, x: 2, x: 3 }"), "key:record Point has no field 'z'");
     // A repeated unknown name reports unknown (first occurrence).
     assert_eq!(kind_msg("{ z: 1, z: 2 }"), "key:record Point has no field 'z'");
+    // Exact error line for every record validation error (construct
+    // expression on line 3).
+    let err_line = |body: &str| -> usize {
+        let src = format!("record Point {{ x, y }}\n\nPoint {body}");
+        let tokens = lexer::lex(&src).expect("lex");
+        let stmts = parser::parse(tokens).expect("parse");
+        let mut interp = Interpreter::new();
+        match interp.run_repl(&stmts) {
+            Err(e) => e.into_parts().2,
+            Ok(v) => panic!("expected error, got {v:?} for {body}"),
+        }
+    };
+    for body in [
+        "{ x: 1, x: 2 }",
+        "{ y: 1, x: 2, y: 3 }",
+        "{ x: 1, z: 2 }",
+        "{ z: 1, x: 2, x: 3 }",
+        "{ x: 1, x: 2, z: 3 }",
+        "{ y: 2 }",
+        "{ x: 1 }",
+        "{}",
+    ] {
+        assert_eq!(err_line(body), 3, "record validation line for {body}");
+    }
     // Dynamic heads (alias / holder map) keep the declared type name
     // in errors and declaration order in stored values.
     assert_eq!(
@@ -677,13 +680,11 @@ fn record_construction_error_precedence_and_ordering_43() {
 
 #[test]
 fn record_construction_fast_and_general_paths_150() {
-    // #150: the declaration-order fast path and the re-scanning
+    // The declaration-order fast path and the re-scanning
     // general path (neither allocates a slot_regs Vec) must store
     // declaration order, read fields by declared slot, and keep
     // nested/empty records, COW aliasing, and field evaluation
-    // side effects identical to the former slot_regs path. Exact
-    // kind/message/line for every validation error is pinned here
-    // as well as in the #43 precedence test above.
+    // side effects identical.
     // Storage order and field reads, both paths, distinct values.
     assert_eq!(
         ok("record Point { x, y, z }\np = Point { x: 1, y: 2, z: 3 }\nq = Point { z: 30, x: 10, y: 20 }\n[p, q, p.x + p.y * 10 + p.z * 100, q.x + q.y * 10 + q.z * 100]").repr(),
@@ -699,53 +700,6 @@ fn record_construction_fast_and_general_paths_150() {
     assert_eq!(
         ok("record Inner { v }\nrecord Outer { inner, n }\no = Outer { n: 2, inner: Inner { v: 1 } }\na = o\na.inner.v = 5\n[o, a]").repr(),
         "[Outer { inner: Inner { v: 1 }, n: 2 }, Outer { inner: Inner { v: 5 }, n: 2 }]"
-    );
-    // Exact kind/message/line per validation error. The construct
-    // expression is on line 3 of each source.
-    let err_parts = |body: &str| -> (String, String, usize) {
-        let src = format!("record Point {{ x, y }}\n\nPoint {body}");
-        let tokens = lexer::lex(&src).expect("lex");
-        let stmts = parser::parse(tokens).expect("parse");
-        let mut interp = Interpreter::new();
-        match interp.run_repl(&stmts) {
-            Err(e) => e.into_parts(),
-            Ok(v) => panic!("expected error, got {v:?} for {body}"),
-        }
-    };
-    assert_eq!(
-        err_parts("{ x: 1, x: 2 }"),
-        ("value".to_string(), "duplicate field 'x' in record Point".to_string(), 3)
-    );
-    assert_eq!(
-        err_parts("{ y: 1, x: 2, y: 3 }"),
-        ("value".to_string(), "duplicate field 'y' in record Point".to_string(), 3)
-    );
-    assert_eq!(
-        err_parts("{ x: 1, z: 2 }"),
-        ("key".to_string(), "record Point has no field 'z'".to_string(), 3)
-    );
-    // Earlier unknown beats a later duplicate; earlier duplicate
-    // beats a later unknown.
-    assert_eq!(
-        err_parts("{ z: 1, x: 2, x: 3 }"),
-        ("key".to_string(), "record Point has no field 'z'".to_string(), 3)
-    );
-    assert_eq!(
-        err_parts("{ x: 1, x: 2, z: 3 }"),
-        ("value".to_string(), "duplicate field 'x' in record Point".to_string(), 3)
-    );
-    // Missing is the first missing field in declaration order.
-    assert_eq!(
-        err_parts("{ y: 2 }"),
-        ("value".to_string(), "missing field 'x' for record Point".to_string(), 3)
-    );
-    assert_eq!(
-        err_parts("{ x: 1 }"),
-        ("value".to_string(), "missing field 'y' for record Point".to_string(), 3)
-    );
-    assert_eq!(
-        err_parts("{}"),
-        ("value".to_string(), "missing field 'x' for record Point".to_string(), 3)
     );
     // Field expressions evaluate in supplied order, all of them
     // before construction validation raises.
@@ -765,7 +719,7 @@ fn record_construction_fast_and_general_paths_150() {
 
 #[test]
 fn enum_construction_error_precedence_and_ordering_43() {
-    // #43: duplicate/unknown/missing errors and storage ordering for
+    // Duplicate/unknown/missing errors and storage ordering for
     // enum variants, including precedence and dynamic heads.
     assert_eq!(
         ok(&format!("{SHAPE}Shape.Rect {{ height: 3, width: 2 }}")).repr(),
@@ -838,11 +792,11 @@ fn enum_construction_error_precedence_and_ordering_43() {
 
 #[test]
 fn wide_record_construction_in_loop_43() {
-    // #43 scaling, deterministic (no wall-clock assertion): a 160-field
+    // Structural scaling (no wall-clock assertion): a 160-field
     // record supplied in reverse declaration order, constructed 2000
     // times in a loop. Indexed slot filling costs one hash lookup per
-    // supplied field; the previous validation/reordering rescanned the
-    // supplied and declared fields per field (O(F^2) per construction).
+    // supplied field; indexed lookup avoids rescanning supplied and
+    // declared fields per field (O(F^2) per construction).
     const F: usize = 160;
     const ITERS: usize = 2000;
     let fields: Vec<String> = (0..F).map(|i| format!("f{i}")).collect();
@@ -870,7 +824,7 @@ fn wide_record_construction_in_loop_43() {
 
 #[test]
 fn wide_enum_construction_in_loop_43() {
-    // #43 scaling, deterministic (no wall-clock assertion): the wide
+    // Structural scaling (no wall-clock assertion): the wide
     // variant sits behind 200 dummy variants, so the per-construction
     // variant lookup plus the 120-field validation/reordering run
     // 2000 times; both must stay indexed/linear instead of rescanning
@@ -900,11 +854,11 @@ fn wide_enum_construction_in_loop_43() {
 }
 #[test]
 fn wide_record_field_access_in_loop_48() {
-    // #48 scaling, deterministic (no wall-clock assertion): a
+    // Structural scaling (no wall-clock assertion): a
     // 160-field record is read and written through every field on
     // each of 200 iterations, flat and through a nested record.
-    // Indexed access costs one hash lookup per access; the former
-    // declaration scan made a full pass over all fields quadratic.
+    // Indexed access costs one hash lookup per access; a linear
+    // declaration scan would make field access quadratic.
     // COW aliasing is pinned: writes through one alias never disturb
     // the other.
     const F: usize = 160;
@@ -962,7 +916,7 @@ fn wide_record_field_access_in_loop_48() {
 
 #[test]
 fn wide_enum_variant_access_and_match_48() {
-    // #48 scaling, deterministic (no wall-clock assertion): the wide
+    // Structural scaling (no wall-clock assertion): the wide
     // variant sits behind 200 dummy variants and carries 120 fields.
     // Type-attribute variant lookup, pattern-head resolution, and
     // per-field pattern extraction each run 200 times in a loop;

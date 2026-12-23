@@ -1,58 +1,22 @@
-//! Allocation regression test for pattern-match bindings (#86).
+//! Allocation regression test for pattern-match bindings.
 //!
-//! This binary is intentionally the only counting-allocator test in the
-//! workspace: a single test runs one script at a time on the main thread,
-//! so deltas of the global allocation counter around a run are
-//! deterministic. Warm-up runs (counter disabled) settle interpreter
+//! This binary is a counting-allocator test: a single test runs one script
+//! at a time on the main thread, so deltas of the global allocation counter
+//! around a run are deterministic. Warm-up runs (counter disabled) settle interpreter
 //! structures; the measured run then loops a pattern match 5,000 times.
-//! Before the two-pass fix each successful variant arm allocated two
-//! temporary binding Vecs (outer + nested collected), and a failed arm
-//! allocated for every binding pushed before the mismatch -- tens of
-//! thousands of allocations per measured run. After the fix the shape
-//! pass performs no binding writes at all and the binding pass writes
-//! directly, so only the one-time per-run interpreter setup remains.
+//! The binding pass writes directly (no temporary binding Vecs) and a
+//! failed arm performs no binding writes, so measured loops allocate
+//! only one-time per-run interpreter setup.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 
 use levitas_core::Value;
 use levitas_executor::Interpreter;
 use levitas_syntax::{lexer, parser};
 
-static COUNTING: AtomicBool = AtomicBool::new(false);
-static ALLOCS: AtomicUsize = AtomicUsize::new(0);
-
-struct CountingAlloc;
-
-#[inline]
-fn bump() {
-    if COUNTING.load(Ordering::SeqCst) {
-        ALLOCS.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-// SAFETY: every method delegates to System with the same layout/pointer
-// arguments and only updates the atomic counter alongside.
-unsafe impl GlobalAlloc for CountingAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        bump();
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        bump();
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        bump();
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
+#[path = "common/alloc.rs"]
+mod common_alloc;
+use common_alloc::{CountingAlloc, ALLOCS, COUNTING};
 
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
@@ -96,10 +60,10 @@ fn num(value: &Value) -> f64 {
 }
 
 // One-time per-run interpreter setup (compile + frame/globals) measured
-// on the pinned platform is in the low hundreds; the pre-fix binding
-// Vecs added ~6 allocations per loop iteration (30,000 for 5,000). The
-// bound below sits far above setup noise and far below the pre-fix
-// mechanism, proving the per-arm temporary Vecs are gone.
+// on the pinned platform is in the low hundreds. Temporary binding Vecs
+// would add ~6 allocations per loop iteration (30,000 for 5,000); the
+// bound below sits above setup noise and far below that mechanism,
+// proving the per-arm temporary Vecs are absent.
 const MAX_PATTERN_ALLOCS: usize = 2_000;
 
 #[test]
@@ -131,8 +95,8 @@ fn pattern_match_binding_allocations() {
     );
 
     // Failure path: arm 1 binds v from the left field, then fails on the
-    // right field's literal 0 (value is 9) -- the pushes-before-mismatch
-    // case that allocated before the fix. Arm 2 then matches.
+    // right field's literal 0 (value is 9); a failed arm performs no
+    // binding allocation. Arm 2 then matches.
     let failure = "enum Expr { Num { value }, Add { left, right } }\n\
         tree = Expr.Add { left: Expr.Num { value: 5 }, right: Expr.Num { value: 9 } }\n\
         s = 0\n\
@@ -151,8 +115,8 @@ fn pattern_match_binding_allocations() {
         "failed-then-matching pattern allocated {failure_allocs} times in one 5000-iteration run (control {control_allocs})"
     );
 
-    // The enum_recursive_eval shape from the issue: recursive calls whose
-    // only per-match allocations used to be the binding Vecs.
+    // The enum_recursive_eval shape: recursive calls with matches whose
+    // bindings are written directly.
     let recursive = "enum Expr { Num { value }, Add { left, right }, Neg { operand } }\n\
         function eval_expr(e) {\n\
           return match e {\n\

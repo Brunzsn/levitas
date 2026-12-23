@@ -133,7 +133,7 @@ pub trait HostAsyncDriver: Send + Sync {
     fn schedule_wake(&self, _delay: Duration, _waker: HostWaker) -> Result<(), HostError> {
         Err(HostError::host("host async driver does not schedule wakeups"))
     }
-    /// Best-effort detach of a previously registered waker (on
+    /// Best-effort detach of a waker registered on this driver (on
     /// completion, cancellation, or drop). Default: no-op.
     fn unregister_waker(&self, _waker: &HostWaker) {}
 }

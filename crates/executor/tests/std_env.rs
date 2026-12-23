@@ -8,45 +8,12 @@
 use levitas_core::Value;
 use levitas_executor::Interpreter;
 use levitas_syntax::{lexer, parser};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+pub mod common;
+use common::TempProject;
+
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-struct TempProject {
-    dir: PathBuf,
-}
-
-impl TempProject {
-    fn new(name: &str) -> TempProject {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "levitas-stdenv-{}-{}-{}",
-            std::process::id(),
-            name,
-            n
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp project");
-        TempProject { dir }
-    }
-    fn write(&self, rel: &str, contents: &str) {
-        let path = self.dir.join(rel);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).expect("create parent");
-        }
-        std::fs::write(&path, contents).expect("write file");
-    }
-    fn entry(&self) -> PathBuf {
-        self.dir.join("main.lv")
-    }
-}
-
-impl Drop for TempProject {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
 
 fn parse(src: &str) -> Vec<levitas_syntax::ast::Stmt> {
     let tokens = lexer::lex(src).expect("lex");
@@ -65,11 +32,6 @@ fn eval(interp: &mut Interpreter, src: &str) -> Value {
         .run_repl(&stmts)
         .expect("script should run")
         .expect("expected trailing value")
-}
-
-fn run_ok(interp: &mut Interpreter, src: &str) {
-    let stmts = parse(src);
-    interp.run_repl(&stmts).expect("script should run");
 }
 
 fn lv_string(text: &str) -> String {
@@ -118,38 +80,11 @@ fn missing_key() -> String {
 }
 
 fn run_errors(header: &str, snippets: &[&str]) -> Vec<(String, String)> {
-    let mut interp = interp();
-    run_ok(&mut interp, header);
-    let mut src = String::from("seen = []\n");
-    for snippet in snippets {
-        src.push_str(&format!(
-            "try {{ {snippet} }} catch e {{ seen.append([e.kind, e.message]) }}\n"
-        ));
-    }
-    src.push_str("seen\n");
-    let value = eval(&mut interp, &src);
-    match value {
-        Value::List(items) => items
-            .iter()
-            .map(|item| match item {
-                Value::List(pair) => match (pair.first(), pair.get(1)) {
-                    (Some(Value::Str(k)), Some(Value::Str(m))) => {
-                        ((**k).to_owned(), (**m).to_owned())
-                    }
-                    _ => panic!("expected [kind, message], got {}", item.repr()),
-                },
-                _ => panic!("expected pair, got {}", item.repr()),
-            })
-            .collect(),
-        other => panic!("expected list, got {}", other.repr()),
-    }
+    common::run_errors(&mut interp(), header, snippets)
 }
 
 fn kinds_and_messages(pairs: &[(String, String)]) -> Vec<(&str, &str)> {
-    pairs
-        .iter()
-        .map(|(k, m)| (k.as_str(), m.as_str()))
-        .collect()
+    common::kinds_and_messages(pairs)
 }
 
 #[test]

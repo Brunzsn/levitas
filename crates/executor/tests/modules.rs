@@ -3,40 +3,9 @@
 use levitas_core::{NativeModule, Number, Value};
 use levitas_syntax::{lexer, parser};
 use levitas_executor::Interpreter;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-static COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-struct TempProject {
-    dir: PathBuf,
-}
-
-impl TempProject {
-    fn new(name: &str) -> TempProject {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("levitas-modules-{}-{}-{}", std::process::id(), name, n));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp project");
-        TempProject { dir }
-    }
-    fn write(&self, rel: &str, contents: &str) {
-        let path = self.dir.join(rel);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).expect("create parent");
-        }
-        std::fs::write(&path, contents).expect("write file");
-    }
-    fn entry(&self) -> PathBuf {
-        self.dir.join("main.lv")
-    }
-}
-
-impl Drop for TempProject {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
+pub mod common;
+use common::TempProject;
 
 fn run_project(name: &str, files: &[(&str, &str)]) -> (TempProject, Interpreter) {
     let project = TempProject::new(name);
@@ -466,7 +435,7 @@ fn exports_are_a_frozen_snapshot() {
 
 #[test]
 fn module_export_wide_keyword_binding() {
-    // #60: a module-export method call routes through vm_collect_args
+    // A module-export method call routes through vm_collect_args
     // (position -> keyword-name) and vm_build_callee_frame
     // (name -> parameter), the EvaluatedArgs-side cited sites. Wide
     // reversed keywords in a loop must still bind exactly.
@@ -1151,4 +1120,41 @@ fn record_decl_collides_with_import_binding_and_construction_errors() {
     );
     assert!(err3.contains("a.lv"), "{}", err3);
     assert!(err3.contains("record declarations are only allowed at the top level"), "{}", err3);
+}
+
+#[test]
+fn set_project_root_override_some_then_none_restores_base_root() {
+    let base = TempProject::new("root-base");
+    base.write("m.lv", "x = 1\n");
+    let override_project = TempProject::new("root-override");
+    override_project.write("m.lv", "x = 2\n");
+
+    let mut interp = Interpreter::new();
+    interp.set_project_root(base.dir.clone());
+    let base_root = interp.project_root().to_path_buf();
+
+    interp.set_project_root_override(Some(override_project.dir.clone()));
+    let ns = interp.load_module_by_name("m").expect("override module");
+    assert_eq!(interp.module_export(&ns, "x").expect("override x"), Value::int(2));
+
+    interp.set_project_root_override(None);
+    assert_eq!(interp.project_root(), base_root.as_path());
+    let ns = interp.load_module_by_name("m").expect("base module");
+    assert_eq!(interp.module_export(&ns, "x").expect("base x"), Value::int(1));
+}
+
+#[test]
+fn set_project_root_override_none_without_override_preserves_entry_root() {
+    let project = TempProject::new("root-entry-none");
+    project.write("util.lv", "v = 9\n");
+    project.write("main.lv", "from util import v\nresult = v\n");
+
+    let mut interp = Interpreter::new();
+    interp.run_entry_file(&project.entry()).expect("run entry");
+    let entry_root = interp.project_root().to_path_buf();
+
+    interp.set_project_root_override(None);
+    assert_eq!(interp.project_root(), entry_root.as_path());
+    let ns = interp.load_module_by_name("util").expect("util module");
+    assert_eq!(interp.module_export(&ns, "v").expect("util v"), Value::int(9));
 }

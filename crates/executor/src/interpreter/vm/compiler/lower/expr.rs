@@ -21,8 +21,8 @@ impl<'a> FunctionBuilder<'a> {
         Ok(r)
     }
 
-    /// Classify a simple place-assignment operand into an ArgSource
-    /// (#179): constants, locals, and captures carry their source line
+    /// Classify a simple place-assignment operand into an ArgSource.
+    /// Constants, locals, and captures carry their source line
     /// so runtime resolution preserves exact error line/precedence.
     pub(crate) fn simple_assign_source(&mut self, shared: &SharedCtx<'_>, expr: &Expr) -> Option<ArgSource> {
         if let Some(value) = try_const_eval(expr) {
@@ -429,7 +429,7 @@ impl<'a> FunctionBuilder<'a> {
                     match e {
                         Some(e) => {
                             // Constant-foldable bounds (literals and pure
-                            // literal arithmetic, #156) go straight into
+                            // literal arithmetic) go straight into
                             // the constant pool: no temp-register load at
                             // execution and no operand clone. Folding is
                             // exact: try_const_eval only succeeds for
@@ -595,21 +595,24 @@ impl<'a> FunctionBuilder<'a> {
         let ExprKind::Var(name) = &callee_expr.kind else {
             return None;
         };
-        if name != "range" || shared.module.dynamic {
-            return None;
-        }
-        if shared.scope.local_slot("range").is_some()
-            || shared.scope.capture_map.contains_key("range")
-            || shared.module.imports.contains("range")
-            || shared.module.globals.contains_key("range")
-            || builtin_static("range") != Some("range")
-        {
+        if !self.builtin_unshadowed(shared, name, "range") {
             return None;
         }
         if args.is_empty() || args.len() > 3 || args.iter().any(|a| a.keyword.is_some()) {
             return None;
         }
         Some((args.as_slice(), expr.line))
+    }
+
+    /// True when `name` resolves statically to the named builtin in this
+    /// module/scope context rather than a local, capture, import, or global.
+    fn builtin_unshadowed(&self, shared: &SharedCtx<'_>, name: &str, builtin: &str) -> bool {
+        !shared.module.dynamic
+            && builtin_static(name) == Some(builtin)
+            && shared.scope.local_slot(name).is_none()
+            && !shared.scope.capture_map.contains_key(name)
+            && !shared.module.imports.contains(name)
+            && !shared.module.globals.contains_key(name)
     }
 
     /// Recognize an unshadowed builtin `length(arg)` call with one
@@ -633,15 +636,7 @@ impl<'a> FunctionBuilder<'a> {
         let ExprKind::Var(name) = &callee_expr.kind else {
             return None;
         };
-        if name != "length" || shared.module.dynamic {
-            return None;
-        }
-        if shared.scope.local_slot("length").is_some()
-            || shared.scope.capture_map.contains_key("length")
-            || shared.module.imports.contains("length")
-            || shared.module.globals.contains_key("length")
-            || builtin_static("length") != Some("length")
-        {
+        if !self.builtin_unshadowed(shared, name, "length") {
             return None;
         }
         if args.len() != 1 || args[0].keyword.is_some() {

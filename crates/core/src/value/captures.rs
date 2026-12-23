@@ -7,7 +7,7 @@ use super::*;
 /// uninitialized-capture markers (reading them raises the uninitialized-local
 /// error). `proto_id` indexes the owning interpreter's immutable proto table;
 /// the defining-interpreter identity enforces host-boundary ownership.
-/// Inline capture storage for a VM function value (#99).
+/// Inline capture storage for a VM function value:
 ///
 /// Zero captures are Empty and a single capture is One, so creating
 /// a capture-free or one-capture closure allocates only the
@@ -17,8 +17,7 @@ use super::*;
 /// One clones the single Option<Value> handle (refcount bump or
 /// scalar copy, never a heap allocation), Many bumps the Rc.
 ///
-/// Slice-like access preserves the former Rc<[Option<Value>]> read
-/// semantics exactly: get/iter/len/is_empty delegate to the slot
+/// Slice-like access: get/iter/len/is_empty delegate to the slot
 /// slice (One is a one-element slice, Empty an empty slice), and
 /// Index panics out of range exactly like slice indexing. Note
 /// is_empty is slot-count based: One(None) (an uninitialized
@@ -84,12 +83,12 @@ impl Index<usize> for Captures {
 pub struct VmFunctionVal {
     /// Function name shared with the defining proto (Rc<str> interned
     /// once per proto at compile time): cloning a closure bumps this
-    /// refcount instead of allocating a fresh String per closure
-    /// (#99). Transfer snapshots still carry plain String copies.
+    /// refcount instead of allocating a fresh String per closure.
+    /// Transfer snapshots carry plain String copies.
     pub name: Option<Rc<str>>,
     pub proto_id: usize,
     /// Capture slots in proto capture-source order (plus any
-    /// host-compat appends), inline for zero/one captures (#99).
+    /// host-compat appends), inline for zero/one captures.
     pub captures: Captures,
     pub module_id: usize,
     /// Stable identity of the defining module environment (for example
@@ -100,7 +99,7 @@ pub struct VmFunctionVal {
     /// transfer / symbolic import rebinding).
     /// Shared with the defining ModuleEnv (Rc<str> interned once per
     /// module environment): cloning a closure bumps this refcount
-    /// instead of allocating a fresh String per closure (#99).
+    /// instead of allocating a fresh String per closure.
     pub module_identity: Option<Rc<str>>,
     pub interpreter_id: u64,
 }

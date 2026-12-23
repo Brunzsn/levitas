@@ -267,6 +267,8 @@ version = "0.1.0"
 dependencies = [
  "levitas-core",
  "levitas-executor",
+ "levitas-plugin-loader",
+ "levitas-plugin-test-support",
  "levitas-stdlib",
  "levitas-syntax",
 ]
@@ -291,6 +293,7 @@ dependencies = [
  "levitas-analysis",
  "levitas-core",
  "levitas-executor",
+ "levitas-plugin-test-support",
  "levitas-stdlib",
  "levitas-syntax",
  "stats_alloc",
@@ -306,6 +309,8 @@ dependencies = [
  "levitas-executor",
  "levitas-fmt",
  "levitas-lint",
+ "levitas-plugin-loader",
+ "levitas-plugin-test-support",
  "levitas-repl",
  "levitas-syntax",
  "levitas-test",
@@ -371,6 +376,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "levitas-plugin-test-support"
+version = "0.1.0"
+dependencies = [
+ "levitas-plugin-loader",
+]
+
+[[package]]
 name = "levitas-repl"
 version = "0.1.0"
 dependencies = [
@@ -398,6 +410,7 @@ name = "levitas-std-env"
 version = "0.1.0"
 dependencies = [
  "levitas-core",
+ "levitas-std-util",
 ]
 
 [[package]]
@@ -405,6 +418,8 @@ name = "levitas-std-fs"
 version = "0.1.0"
 dependencies = [
  "levitas-core",
+ "levitas-std-test-support",
+ "levitas-std-util",
 ]
 
 [[package]]
@@ -412,6 +427,7 @@ name = "levitas-std-isolate"
 version = "0.1.0"
 dependencies = [
  "levitas-core",
+ "levitas-std-util",
 ]
 
 [[package]]
@@ -419,6 +435,7 @@ name = "levitas-std-json"
 version = "0.1.0"
 dependencies = [
  "levitas-core",
+ "levitas-std-test-support",
 ]
 
 [[package]]
@@ -433,6 +450,7 @@ name = "levitas-std-process"
 version = "0.1.0"
 dependencies = [
  "levitas-core",
+ "levitas-std-util",
 ]
 
 [[package]]
@@ -440,10 +458,22 @@ name = "levitas-std-task"
 version = "0.1.0"
 dependencies = [
  "levitas-core",
+ "levitas-std-util",
 ]
 
 [[package]]
+name = "levitas-std-test-support"
+version = "0.1.0"
+
+[[package]]
 name = "levitas-std-time"
+version = "0.1.0"
+dependencies = [
+ "levitas-core",
+]
+
+[[package]]
+name = "levitas-std-util"
 version = "0.1.0"
 dependencies = [
  "levitas-core",
@@ -463,6 +493,7 @@ dependencies = [
  "levitas-std-math",
  "levitas-std-process",
  "levitas-std-task",
+ "levitas-std-test-support",
  "levitas-std-time",
 ]
 

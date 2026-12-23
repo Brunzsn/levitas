@@ -13,9 +13,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 
-/// Non-collector state needed by a sweep. The task registry remains owned by
-/// the interpreter/VM until the scheduler extraction; the collector receives
-/// an explicit borrow instead of reaching back into `Interpreter`.
+/// Non-collector state needed by a sweep. The collector receives an explicit
+/// borrow of task/scheduler state instead of reaching back into `Interpreter`.
 pub(crate) struct SweepWorld<'a> {
     pub tasks: &'a mut HashMap<usize, Rc<RefCell<vm::TaskRuntime>>>,
     pub ready_queue: &'a mut VecDeque<usize>,
@@ -25,6 +24,41 @@ pub(crate) struct SweepWorld<'a> {
 
 pub(super) fn has_user_tasks(tasks: &HashMap<usize, Rc<RefCell<vm::TaskRuntime>>>) -> bool {
     tasks.values().any(|r| !r.try_borrow().map(|t| t.internal).unwrap_or(false))
+}
+
+/// Child node pointers reachable from `node` through both value edges and
+/// task key edges, restricted to nodes present in the sweep set.
+fn cycle_child_ptrs(node: &CycleNode, nodes: &HashMap<usize, CycleNode>) -> Vec<usize> {
+    let mut found = Vec::new();
+    node.for_each_child(&mut |value| {
+        if let Some(child_ptr) = CycleNode::ptr_of(value) {
+            if nodes.contains_key(&child_ptr) {
+                found.push(child_ptr);
+            }
+        }
+    });
+    node.for_each_task_child_key(&mut |key| {
+        if nodes.contains_key(&key) {
+            found.push(key);
+        }
+    });
+    found
+}
+
+/// Propagate liveness from `queue` roots through value and task-key edges.
+fn propagate_live_children(
+    nodes: &HashMap<usize, CycleNode>,
+    queue: &mut Vec<usize>,
+    live: &mut HashSet<usize>,
+) {
+    while let Some(ptr) = queue.pop() {
+        let Some(node) = nodes.get(&ptr) else { continue };
+        for child_ptr in cycle_child_ptrs(node, nodes) {
+            if live.insert(child_ptr) {
+                queue.push(child_ptr);
+            }
+        }
+    }
 }
 
 impl Collector {
@@ -38,10 +72,9 @@ impl Collector {
                 continue;
             }
             let Ok(t) = runtime.try_borrow() else { continue };
-            // Ready-queue membership is the runtime's own flag (#157):
-            // a queued task is never evicted, exactly as the former
-            // parallel queued set guaranteed. (A borrow failure above
-            // likewise skips, as before.)
+            // Ready-queue membership is the runtime's own flag:
+            // a queued task is never evicted. (A borrow failure above
+            // likewise skips.)
             if t.queued || !matches!(t.state, vm::TaskState::Completed) {
                 continue;
             }
@@ -63,7 +96,7 @@ impl Collector {
                 clear_task_runtime(&runtime, &driver);
             }
         }
-        self.prune_task_bookkeeping(&evict, world);
+        self.prune_task_bookkeeping(world);
     }
 
     /// Drop owner/waiter bookkeeping that references evicted tasks and
@@ -74,27 +107,27 @@ impl Collector {
     /// has been evicted: the entry carries the plain kind/message
     /// RuntimeError, so the owner still fails with the earliest such
     /// error at scope close when no child handle remains anywhere.
-    /// Runs only at full sweeps (#51): nursery sweeps never evict a
+    /// Runs only at full sweeps: nursery sweeps never evict a
     /// task with a registered incomplete owner or waiter, and any
     /// stale key entries left by nursery evictions are removed
     /// here at the next (geometrically spaced) full sweep.
-    pub(in crate::interpreter) fn prune_task_bookkeeping(&mut self, _evicted: &[usize], world: &mut SweepWorld<'_>) {
+    pub(in crate::interpreter) fn prune_task_bookkeeping(&mut self, world: &mut SweepWorld<'_>) {
         let tasks_keys: HashSet<usize> = world.tasks.keys().copied().collect();
         for (key, runtime) in world.tasks.iter() {
             if let Ok(mut t) = runtime.try_borrow_mut() {
-                // Indexed prune (#38): walks only the owner's present
+                // Indexed prune: walks only the owner's present
                 // entries (incomplete children plus retained
                 // unobserved errors — successful/cancelled entries
                 // were released at completion), drops stale ones in
                 // O(1) each, and reports dropped incomplete keys.
                 // This runs only at full sweeps, whose collector
                 // traversal is already O(registered nodes + edges)
-                // and which #51 spaces geometrically, so visiting
-                // present bookkeeping here adds no asymptotic work
-                // beyond the sweep itself.
+                // and whose full sweeps are geometrically spaced, so
+                // visiting present bookkeeping here adds no asymptotic
+                // work beyond the sweep itself.
                 let dropped_incomplete = t.children.prune_bookkeeping(&tasks_keys);
                 t.waiters.retain_alive(&tasks_keys);
-                // Keep this owner's incomplete-child set (#51 F1) in
+                // Keep this owner's incomplete-child set in
                 // step incrementally: kept incomplete entries are
                 // already in the set (maintained at attach /
                 // completion / mark-observed), so only dropped
@@ -118,13 +151,13 @@ impl Collector {
             }
         }
         *world.ready_queue = queue;
-        // No parallel queued set to retain (#157): surviving queue
+        // No parallel queued set to retain: surviving queue
         // entries belong to runtimes still in `tasks`, whose `queued`
         // flag is already true; dropped entries' runtimes are gone
         // with them, so flag and queue stay in step by construction.
     }
 
-    /// Reset the full-sweep pacer after a full sweep (#51): the next
+    /// Reset the full-sweep pacer after a full sweep: the next
     /// full sweep is due after at least as many new creations as
     /// there are registered handles (minimum 16), so full-heap work
     /// is geometrically spaced and amortizes to O(1) per creation.
@@ -145,13 +178,13 @@ impl Collector {
 
     /// Whether a garbage task found by a nursery sweep may be
     /// evicted without stranding a key-edge dependent the nursery
-    /// did not discover (#51): not current/queued/running, no
+    /// did not discover: not current/queued/running, no
     /// registered waiter still awaits it, and its registered owner
-    /// (if any) no longer tracks it as an incomplete child (a
+    /// (if any) does not track it as an incomplete child (a
     /// completed entry keeps only its standalone error value, which
     /// the owner retains independently of this runtime).
     ///
-    /// Cost is O(1) in the owner children count (#51 F1): completed
+    /// Cost is O(1) in the owner children count: completed
     /// tasks skip the owner check entirely (vm_complete_task made
     /// the owner entry completed-or-removed before any safepoint),
     /// and incomplete tasks consult the maintained per-owner
@@ -162,9 +195,9 @@ impl Collector {
             return false;
         }
         let Ok(t) = runtime.try_borrow() else { return false };
-        // Queued (ready-queue member, #157 flag) or running tasks are
-        // never nursery-evictable; a borrow failure above also
-        // refuses, exactly as the former queued-set check did.
+        // Queued (ready-queue member, `queued` flag) or running tasks
+        // are never nursery-evictable; a borrow failure above also
+        // refuses.
         if t.queued || matches!(t.state, vm::TaskState::Running) {
             return false;
         }
@@ -202,28 +235,27 @@ impl Collector {
 
     #[inline]
     pub(in crate::interpreter) fn maybe_collect_scoped_cycles(&mut self, world: &mut SweepWorld<'_>) {
-        // Fast path (#152): one bool. `scoped_sweep_armed` is set only
+        // Fast path: one bool. `scoped_sweep_armed` is set only
         // when a single per-kind creation counter reaches 16 (see the
         // three registration chokepoints) and cleared with the counters
-        // at sweep entry, so this is exactly the former
-        // `cell < 16 && task < 16 && channel < 16` early return.
+        // at sweep entry, equivalent to `cell < 16 && task < 16 &&
+        // channel < 16` early return.
         if !self.scoped_sweep_armed {
             return;
         }
-        // Two-tier pacing (#51): small heaps keep the exact legacy
-        // full-sweep timing (a full sweep costs O(registered), a
+        // Two-tier pacing: small heaps run a full sweep every 16
+        // creations (a full sweep costs O(registered), a
         // bounded constant there). Large heaps run nursery sweeps
         // seeded only from handles created since the last full
         // sweep, with full sweeps geometrically respaced by
-        // finish_full_sweep_pacing, so retained handles appended
-        // to a list no longer cost a full-heap sweep every 16
-        // creations. Forced collection always runs the full sweep.
+        // finish_full_sweep_pacing, so retained handles appended to a
+        // list do not cost a full-heap sweep every 16 creations. Forced
+        // collection always runs the full sweep.
         let registered = self.live_cells.len() + world.tasks.len() + self.live_channels.len();
         if registered <= 128 || self.creations_since_full_sweep >= self.next_full_sweep_threshold {
             self.collect_scoped_cycles(world);
         } else {
-            let (cells, tasks) = self.collect_scoped_cycles_inner_impl(false, world);
-            let _ = (cells, tasks);
+            self.collect_scoped_cycles_inner_impl(false, world);
         }
     }
 
@@ -240,9 +272,9 @@ impl Collector {
         self.maybe_collect_scoped_cycles(world);
     }
 
-    /// Safepoint hook for the future async host bridge: call after a
-    /// host/native operation returns so abandoned cycles are reclaimed
-    /// promptly without waiting for the next statement boundary.
+    /// Safepoint hook: call after a host/native operation returns so
+    /// abandoned cycles are reclaimed promptly without waiting for the
+    /// next statement boundary.
     pub(in crate::interpreter) fn host_return_safepoint(&mut self, world: &mut SweepWorld<'_>) {
         self.maybe_collect_scoped_cycles(world);
     }
@@ -276,11 +308,11 @@ impl Collector {
     /// exists, so shared-handle-free scripts pay zero collector cost
     /// (no sweep, no registry work, no GC headers on ordinary values).
     ///
-    /// Pacing (#51): this method always runs the full sweep below.
+    /// Pacing: this method always runs the full sweep below.
     /// Automatic safepoints run full sweeps for small heaps and, for
     /// large heaps, nursery sweeps seeded only from handles created
-    /// since the last full sweep (stopping at previously-live
-    /// promoted nodes), with full sweeps geometrically respaced.
+    /// since the last full sweep (stopping at promoted nodes proven
+    /// live), with full sweeps geometrically respaced.
     /// Nursery sweeps are conservative: holders outside the
     /// discovered graph count as external references, and garbage
     /// tasks with a registered incomplete owner or waiter act as
@@ -326,7 +358,7 @@ impl Collector {
         // Plainly-dead channel wrappers exit here (SPEC 10.7): their
         // counted external references are released exactly once;
         // a channel reaching zero is graph-swept below/after. Nursery
-        // sweeps (#51) inspect only wrappers created since the last
+        // sweeps inspect only wrappers created since the last
         // full sweep; the full prune remains at full sweeps.
         let nursery_had_channels = !full && !self.nursery_channels.is_empty();
         let mut channel_zero = if full {
@@ -357,7 +389,7 @@ impl Collector {
             }
             self.cell_sweep_count += 1;
         } else {
-            // Nursery sweep (#51): nothing to discover when no handle
+            // Nursery sweep: nothing to discover when no handle
             // was created since the last full sweep. Channel-only
             // nursery work was already pruned above.
             if self.nursery_cells.is_empty() && self.nursery_tasks.is_empty() && !nursery_had_channels {
@@ -381,7 +413,7 @@ impl Collector {
             }
         }
         // Nursery sweeps check current/queued/running per discovered
-        // node instead of scanning every task for running ones (#51).
+        // node instead of scanning every task for running ones.
         let mut nodes: HashMap<usize, CycleNode> = HashMap::new();
         let mut work: Vec<usize> = Vec::new();
         {
@@ -398,7 +430,7 @@ impl Collector {
                     }
                 }
             } else {
-                // Nursery seeds (#51): only handles created since the
+                // Nursery seeds: only handles created since the
                 // last full sweep. Membership is consumed here, so
                 // surviving young handles promote out of the nursery;
                 // plainly-dead young cells leave the registry now.
@@ -449,8 +481,8 @@ impl Collector {
             };
             for child in children {
                 let child_ptr = child.ptr();
-                // Nursery boundary (#51): promoted (previously live)
-                // nodes are not expanded. Holders outside the
+                // Nursery boundary: promoted (already-live) nodes are
+                // not expanded. Holders outside the
                 // discovered graph still count in strong counts, so
                 // stopping here is conservative: it can only delay
                 // collection of a cycle through a promoted node to
@@ -505,9 +537,9 @@ impl Collector {
             let forced_live = if full {
                 forced.contains(ptr)
             } else {
-                // Current, queued (#157 runtime flag), or running:
+                // Current, queued, or running:
                 // a task node whose runtime cannot be borrowed right
-                // now is treated as forced live (conservative: it
+                // is treated as forced live (conservative: it
                 // can only delay collection to a later sweep).
                 world.current_task == Some(*ptr)
                     || matches!(node, CycleNode::Task { runtime, .. } if match runtime.try_borrow() {
@@ -520,31 +552,8 @@ impl Collector {
             }
         }
         let mut stack: Vec<usize> = live.iter().copied().collect();
-        while let Some(ptr) = stack.pop() {
-            let child_ptrs: Vec<usize> = {
-                let Some(node) = nodes.get(&ptr) else { continue };
-                let mut found = Vec::new();
-                node.for_each_child(&mut |value| {
-                    if let Some(child_ptr) = CycleNode::ptr_of(value) {
-                        if nodes.contains_key(&child_ptr) {
-                            found.push(child_ptr);
-                        }
-                    }
-                });
-                node.for_each_task_child_key(&mut |key| {
-                    if nodes.contains_key(&key) {
-                        found.push(key);
-                    }
-                });
-                found
-            };
-            for child_ptr in child_ptrs {
-                if live.insert(child_ptr) {
-                    stack.push(child_ptr);
-                }
-            }
-        }
-        // Nursery barrier (#51): a garbage task that is not safely
+        propagate_live_children(&nodes, &mut stack, &mut live);
+        // Nursery barrier: a garbage task that is not safely
         // evictable (a registered owner still tracks it as an
         // incomplete child, or a registered waiter still awaits it)
         // may be reachable through key edges from roots this nursery
@@ -567,30 +576,7 @@ impl Collector {
                     }
                 }
             }
-            while let Some(ptr) = barrier.pop() {
-                let child_ptrs: Vec<usize> = {
-                    let Some(node) = nodes.get(&ptr) else { continue };
-                    let mut found = Vec::new();
-                    node.for_each_child(&mut |value| {
-                        if let Some(child_ptr) = CycleNode::ptr_of(value) {
-                            if nodes.contains_key(&child_ptr) {
-                                found.push(child_ptr);
-                            }
-                        }
-                    });
-                    node.for_each_task_child_key(&mut |key| {
-                        if nodes.contains_key(&key) {
-                            found.push(key);
-                        }
-                    });
-                    found
-                };
-                for child_ptr in child_ptrs {
-                    if live.insert(child_ptr) {
-                        barrier.push(child_ptr);
-                    }
-                }
-            }
+            propagate_live_children(&nodes, &mut barrier, &mut live);
         }
         // Channel leaves in garbage (SPEC 10.7 hook): tally every
         // wrapper occurrence reachable from garbage nodes BEFORE
@@ -611,7 +597,7 @@ impl Collector {
             if live.contains(ptr) {
                 continue;
             }
-            // Nursery tally (#51): only holders this sweep actually
+            // Nursery tally: only holders this sweep actually
             // clears (cells, plus evictable tasks) may release a
             // channel wrapper; a retained task still holding the
             // wrapper keeps its strong count above the release bar.
@@ -668,7 +654,7 @@ impl Collector {
         if full {
             self.live_cells.retain(|ptr, _| nodes.contains_key(ptr) && live.contains(ptr));
         } else {
-            // Nursery post-processing (#51): touch only discovered
+            // Nursery post-processing: touch only discovered
             // garbage (registry entries for cleared cells, runtimes
             // for evicted tasks); never scan the full registries.
             // Stale owner/waiter key entries for evicted tasks are
@@ -699,13 +685,13 @@ impl Collector {
         }
         if full {
             world.tasks.retain(|key, _| live.contains(key));
-            self.prune_task_bookkeeping(&evicted_tasks, world);
+            self.prune_task_bookkeeping(world);
             self.promoted_nodes.clear();
         }
-        // Promotion (#51): every node proven live by this sweep is
-        // an old-generation boundary for later nursery sweeps.
-        // Full sweeps rebuilt the set above; a reused address can
-        // only delay collection to the next full sweep.
+        // Promotion: every node proven live by this sweep is marked
+        // promoted for later nursery sweeps. Full sweeps rebuilt the
+        // set above; a reused address can only delay collection to the
+        // next full sweep.
         for ptr in &live {
             if nodes.contains_key(ptr) {
                 self.promoted_nodes.insert(*ptr);
@@ -767,7 +753,7 @@ impl Collector {
     }
 
     /// Number of tasks whose runtime is still registered. Completed
-    /// tasks whose handle is no longer referenced by any value (the
+    /// tasks whose handle is unreferenced by any other value (the
     /// registry runtime's own handle is the only remaining strong
     /// reference to the handle allocation) are evicted first, so this
     /// also serves as the Weak-style eviction point for the registry:
@@ -932,6 +918,12 @@ impl CycleNode {
     }
 }
 
+/// Empty a garbage task runtime: drop suspended/unstarted frames, the
+/// unstarted frame in `kind`, cached outcomes and module-init state,
+/// and waiter/child bookkeeping. The registry entry is removed by the
+/// caller, releasing the runtime (and its handle reference) entirely.
+/// A runtime borrowed elsewhere (a running slice) is left alone; such
+/// a task is a forced root and never reaches this path in practice.
 pub(in crate::interpreter) fn clear_task_runtime(
     runtime: &Rc<RefCell<vm::TaskRuntime>>,
     driver: &Option<Arc<dyn HostAsyncDriver>>,
@@ -963,10 +955,9 @@ pub(in crate::interpreter) fn clear_task_runtime(
         t.children.clear();
         t.external = None;
         // The runtime is being evicted (or cleared in tests): no
-        // ready-queue entry may claim it afterwards (#157). Any
+        // ready-queue entry may claim it afterwards. Any
         // stale key still sitting in the queue is filtered by the
-        // scheduler's missing-runtime pop and by
-        // prune_task_bookkeeping, exactly as before.
+        // scheduler's missing-runtime pop and by prune_task_bookkeeping.
         t.queued = false;
         t.state = vm::TaskState::Completed;
     }

@@ -1,14 +1,14 @@
 #![forbid(unsafe_code)]
 
-//! #143 regression tests for the raw loop-step state: FOR_RANGE_NEXT and
+//! Regression tests for the raw loop-step state: FOR_RANGE_NEXT and
 //! FOR_NEXT keep plain-integer counters and a prepare-cached iterator
 //! kind in the frame instead of round-tripping Value::Number registers.
-//! Every semantic the old encode/decode round-trip had must survive:
-//! negative/empty/extreme ranges, count caps, nested and sequential
-//! re-preparation, break/continue/finally/throw/return, snapshot
-//! iteration under mutation, async suspension/resumption inside loops,
-//! the loop back-edge cancellation safepoint, host iterators, and
-//! collector roots for a suspended loop snapshot.
+//! Every required semantic must hold: negative/empty/extreme ranges,
+//! count caps, nested and sequential re-preparation,
+//! break/continue/finally/throw/return, snapshot iteration under
+//! mutation, async suspension/resumption inside loops, the loop
+//! back-edge cancellation safepoint, host iterators, and collector
+//! roots for a suspended loop snapshot.
 
 use levitas_core::host::{HostContext, HostDescriptor, HostError, HostType, NativeModule, NativeResult};
 use levitas_core::{Arity, Value};
@@ -289,8 +289,7 @@ fn async_suspension_inside_loops_resumes_state() {
 #[test]
 fn loop_backedge_safepoint_still_delivers_at_for_next() {
     // A pending cancellation recorded before the loop is delivered at
-    // the first bottom-of-loop FOR_RANGE_NEXT (after one body run),
-    // exactly as the old blended clear+safepoint+step did.
+    // the first bottom-of-loop FOR_RANGE_NEXT (after one body run).
     check(
         "range_backedge_safepoint",
         "from std.task import cancel\nfrom std.cell import cell\nholder = cell(none)\nfunction loophelper() {\n cancel(holder.get())\n seen=[]\n try { for i in range(100) { seen.append(i) } } catch e { return [e.kind, seen, i] }\n return \"no-cancel\"\n}\nasync function victim() { return loophelper() }\nasync function main() {\n v = victim()\n holder.set(v)\n return await v\n}\nawait main()",

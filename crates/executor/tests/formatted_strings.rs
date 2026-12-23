@@ -488,7 +488,7 @@ fn parse_nested_unterminated_interpolation_at_eof_reports_innermost() {
 
 #[test]
 fn elif_and_nonassociative_comparisons_inside_interpolation() {
-    // Upstream dev features work inside interpolations (merged in).
+    // Upstream dev features work inside interpolations.
     assert_eq!(
         eval_str("f\"{ if false { 1 } elif true { 2 } else { 3 } }\""),
         "2"

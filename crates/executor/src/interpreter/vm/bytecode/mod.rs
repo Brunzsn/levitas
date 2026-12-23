@@ -126,7 +126,7 @@ pub const OP_JUMP_IF_CMP: u8 = 98;      // a=cmp_branch_idx (fused compare + bra
 pub const OP_CALL_STATIC: u8 = 99;     // a=dest b=call_meta_idx (statically resolved builtin/import callee)
 pub const OP_TEST_PATTERN_JUMP: u8 = 100; // a=pattern_idx b=value_reg c=pattern_branch_idx (branch on mismatch)
 pub const OP_DEFAULT_CONST: u8 = 101;   // a=param_idx b=const_idx (bind constant default only if omitted)
-pub const OP_COMPOUND_GLOBAL: u8 = 102; // a=compound_global_meta_idx (fused global self-arithmetic in one dispatch, #155)
+pub const OP_COMPOUND_GLOBAL: u8 = 102; // a=compound_global_meta_idx (fused global self-arithmetic in one dispatch)
 pub const OP_GET_INDEX_CONST: u8 = 103; // a=dest b=obj c=const_idx
 pub const OP_GET_ATTR_PATH: u8 = 104;   // a=dest b=obj c=attr_path_meta_idx
 pub const OP_RETURN_CONST: u8 = 105;    // a=const_idx (return a constant literal value)

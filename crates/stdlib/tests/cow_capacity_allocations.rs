@@ -1,90 +1,39 @@
-// #96 allocation evidence, in its own test binary so the counting
-// global allocator below only measures this file's calls.
+// Allocation evidence for copy-on-write container mutation, in its own
+// test binary so the counting global allocator below only measures this
+// file's calls.
 //
-// COW mutation of a shared list/map/bytes clones the inner Vec once
-// (one fresh buffer allocation) plus the new Rc box (one allocation)
-// = 2 fresh allocations. Before #96 the clone had capacity exactly
-// len, so the immediately following push/insert reallocated to
-// double capacity: 2 fresh allocations PLUS 1 reallocation, and the
-// reallocating copy moved every element a second time. After #96
-// the clone carries spare capacity (clamp(len/2, 1, 64), at least
-// any caller-requested reserve), so the following growth fits and
-// performs zero reallocations. A uniquely owned receiver clones
-// nothing: zero allocations (and zero reallocations here because
-// the fixture is built with spare capacity).
+// COW mutation of a shared list/map/bytes clones the inner Vec once (one
+// fresh buffer allocation) plus the new Rc box (one allocation) = 2 fresh
+// allocations. The clone carries spare capacity
+// (clamp(len/2, 1, 64), at least any caller-requested reserve), so the
+// immediately following push/insert fits and performs zero reallocations.
+// A uniquely owned receiver clones nothing: zero allocations and zero
+// reallocations when the fixture already has spare capacity.
 //
-// The cell loop mirrors lang_cell/container_state's shape
-// (get -> append -> set): the full clone per iteration is inherent
-// to value semantics and remains (2 allocations/iteration), but the
-// per-iteration realloc is gone.
+// The cell loop mirrors a container-update shape (get -> append -> set):
+// the full clone per iteration is inherent to value semantics and remains
+// (2 allocations/iteration), but each iteration fits its spare capacity so
+// no iteration reallocates.
 //
-// This binary contains exactly one test, so no sibling test can
-// allocate between the counter snapshots.
+// This binary contains exactly one test, so no sibling test can allocate
+// between the counter snapshots.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+mod common;
 
+use common::CountingAlloc;
 use levitas_core::Value;
+use levitas_std_test_support::Counts;
 use levitas_stdlib::call_method_on_value;
-
-struct CountingAlloc {
-    allocations: AtomicUsize,
-    reallocations: AtomicUsize,
-}
-
-impl CountingAlloc {
-    const fn new() -> Self {
-        Self {
-            allocations: AtomicUsize::new(0),
-            reallocations: AtomicUsize::new(0),
-        }
-    }
-    fn count_alloc(&self) {
-        self.allocations.fetch_add(1, Ordering::SeqCst);
-    }
-    fn count_realloc(&self) {
-        self.reallocations.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-// SAFETY: every method delegates to System with the same layout/pointer
-// arguments and only updates the counters alongside a non-null result.
-// realloc is counted separately from fresh allocations so the test can
-// prove the spare-capacity clones never immediately regrow.
-unsafe impl GlobalAlloc for CountingAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let ptr = unsafe { System.alloc(layout) };
-        if !ptr.is_null() { self.count_alloc(); }
-        ptr
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let ptr = unsafe { System.alloc_zeroed(layout) };
-        if !ptr.is_null() { self.count_alloc(); }
-        ptr
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) };
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
-        if !new_ptr.is_null() { self.count_realloc(); }
-        new_ptr
-    }
-}
 
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc::new();
 
-fn counts() -> (usize, usize) {
-    (
-        GLOBAL.allocations.load(Ordering::SeqCst),
-        GLOBAL.reallocations.load(Ordering::SeqCst),
-    )
+fn counts() -> Counts {
+    GLOBAL.snapshot()
 }
 
-fn delta(before: (usize, usize)) -> (usize, usize) {
-    let after = counts();
-    (after.0 - before.0, after.1 - before.1)
+fn delta(before: Counts) -> Counts {
+    GLOBAL.snapshot().since(before)
 }
 
 fn ints(range: std::ops::Range<i64>) -> Vec<Value> {
@@ -108,7 +57,7 @@ fn cow_spare_capacity_allocation_counts() {
     // receivers are fresh clones of a kept-alive base so the COW
     // clone must happen. Integer/byte elements clone without
     // allocating, so counted allocations are the COW buffer, the
-    // Rc box, and any regrowth realloc.
+    // Rc box, and any regrowth reallocation.
     //
     // Warm up every exercised shape once so any one-off lazy
     // initialization lands outside the measured windows.
@@ -134,7 +83,7 @@ fn cow_spare_capacity_allocation_counts() {
         let mut xs = base.clone();
         let before = counts();
         call_method_on_value(&mut xs, "append", &[Value::int(999)], 1).unwrap();
-        assert_eq!(delta(before), (2, 0), "shared append must clone once with spare capacity and never realloc");
+        assert_eq!(delta(before).events(), (2, 0), "shared append must clone once with spare capacity and never realloc");
         let items = xs.list_items().unwrap();
         assert_eq!(items.len(), 65);
         assert_eq!(items.capacity(), 96, "len 64 shared clone carries clamp(64/2, 1, 64) = 32 spare slots");
@@ -148,7 +97,7 @@ fn cow_spare_capacity_allocation_counts() {
         let mut xs = base.clone();
         let before = counts();
         call_method_on_value(&mut xs, "set", &[Value::int(999), Value::int(1)], 1).unwrap();
-        assert_eq!(delta(before), (2, 0), "shared map set-new-key must clone once with spare capacity");
+        assert_eq!(delta(before).events(), (2, 0), "shared map set-new-key must clone once with spare capacity");
         let pairs = xs.map_pairs().unwrap();
         assert_eq!(pairs.len(), 65);
         assert_eq!(pairs.capacity(), 96);
@@ -162,7 +111,7 @@ fn cow_spare_capacity_allocation_counts() {
         let mut xs = base.clone();
         let before = counts();
         call_method_on_value(&mut xs, "append", &[Value::int(200)], 1).unwrap();
-        assert_eq!(delta(before), (2, 0), "shared bytes append must clone once with spare capacity");
+        assert_eq!(delta(before).events(), (2, 0), "shared bytes append must clone once with spare capacity");
         let data = xs.bytes_items().unwrap();
         assert_eq!(data.len(), 65);
         assert_eq!(data.capacity(), 96);
@@ -181,7 +130,7 @@ fn cow_spare_capacity_allocation_counts() {
         let ptr_before = xs.list_items().unwrap().as_ptr();
         let before = counts();
         call_method_on_value(&mut xs, "append", &[Value::int(999)], 1).unwrap();
-        assert_eq!(delta(before), (0, 0), "unique append must not clone or realloc");
+        assert_eq!(delta(before).events(), (0, 0), "unique append must not clone or realloc");
         assert_eq!(xs.list_items().unwrap().as_ptr(), ptr_before, "unique append must reuse the same buffer");
         assert_eq!(xs.list_items().unwrap().len(), 65);
     }
@@ -194,7 +143,7 @@ fn cow_spare_capacity_allocation_counts() {
         let mut xs = base.clone();
         let before = counts();
         let popped = call_method_on_value(&mut xs, "pop", &[], 1).unwrap();
-        assert_eq!(delta(before), (2, 0), "shared pop must clone once, no realloc");
+        assert_eq!(delta(before).events(), (2, 0), "shared pop must clone once, no realloc");
         assert_eq!(popped, Value::int(63));
         assert_eq!(xs.list_items().unwrap().len(), 63);
         assert_eq!(base, Value::list(ints(0..64)));
@@ -204,7 +153,7 @@ fn cow_spare_capacity_allocation_counts() {
         let mut xs = base.clone();
         let before = counts();
         call_method_on_value(&mut xs, "remove", &[Value::int(0)], 1).unwrap();
-        assert_eq!(delta(before), (2, 0), "shared remove must clone once, no realloc");
+        assert_eq!(delta(before).events(), (2, 0), "shared remove must clone once, no realloc");
         let items = xs.list_items().unwrap();
         assert_eq!(items.len(), 63);
         assert_eq!(items[0], Value::int(1));
@@ -215,7 +164,7 @@ fn cow_spare_capacity_allocation_counts() {
         let mut xs = base.clone();
         let before = counts();
         call_method_on_value(&mut xs, "set", &[Value::int(5), Value::int(555)], 1).unwrap();
-        assert_eq!(delta(before), (2, 0), "shared set-existing must clone once, no realloc");
+        assert_eq!(delta(before).events(), (2, 0), "shared set-existing must clone once, no realloc");
         let pairs = xs.map_pairs().unwrap();
         assert_eq!(pairs.len(), 64, "replacing an existing key adds no entry");
         assert_eq!(pairs.capacity(), 96, "the COW clone still carries the policy spare");
@@ -229,7 +178,7 @@ fn cow_spare_capacity_allocation_counts() {
         let mut xs = base.clone();
         let before = counts();
         call_method_on_value(&mut xs, "insert", &[Value::int(0), Value::int(999)], 1).unwrap();
-        assert_eq!(delta(before), (2, 0), "shared insert must clone once with spare capacity");
+        assert_eq!(delta(before).events(), (2, 0), "shared insert must clone once with spare capacity");
         assert_eq!(xs.list_items().unwrap()[0], Value::int(999));
         assert_eq!(xs.list_items().unwrap().len(), 65);
         assert_eq!(base, Value::list(ints(0..64)));
@@ -242,7 +191,7 @@ fn cow_spare_capacity_allocation_counts() {
         let empty = Value::list(vec![]);
         let before = counts();
         call_method_on_value(&mut xs, "extend", &[empty.clone()], 1).unwrap();
-        assert_eq!(delta(before), (2, 0), "extend-empty on shared must clone once, no realloc");
+        assert_eq!(delta(before).events(), (2, 0), "extend-empty on shared must clone once, no realloc");
         assert_eq!(xs, Value::list(ints(0..64)));
         assert_eq!(base, Value::list(ints(0..64)));
     }
@@ -256,7 +205,7 @@ fn cow_spare_capacity_allocation_counts() {
         let extra = Value::list(ints(100..200));
         let before = counts();
         call_method_on_value(&mut xs, "extend", &[extra.clone()], 1).unwrap();
-        assert_eq!(delta(before), (2, 0), "shared extend must reserve the full source length");
+        assert_eq!(delta(before).events(), (2, 0), "shared extend must reserve the full source length");
         let items = xs.list_items().unwrap();
         assert_eq!(items.len(), 164);
         assert_eq!(items.capacity(), 164);
@@ -272,7 +221,7 @@ fn cow_spare_capacity_allocation_counts() {
         let mut xs = base.clone();
         let before = counts();
         call_method_on_value(&mut xs, "append", &[Value::int(7)], 1).unwrap();
-        assert_eq!(delta(before), (2, 0), "append to shared empty must fit its reserve");
+        assert_eq!(delta(before).events(), (2, 0), "append to shared empty must fit its reserve");
         assert_eq!(xs.list_items().unwrap().capacity(), 1);
         assert_eq!(xs, Value::list(vec![Value::int(7)]));
         assert_eq!(base, Value::list(vec![]));
@@ -280,26 +229,25 @@ fn cow_spare_capacity_allocation_counts() {
 
     // The default make_list_mut on a shared EMPTY list keeps the
     // documented exact clone (no buffer allocation, capacity 0);
-    // a direct push then grows by Vec's normal policy (1 realloc).
+    // a direct push then grows by Vec's normal policy.
     {
         let base = Value::list(vec![]);
         let mut xs = base.clone();
         let before = counts();
         xs.make_list_mut().unwrap().push(Value::int(7));
-        // Rc box + the push's first (fresh, counted-as-alloc) buffer;
-        // an exact clone allocated no buffer, and growth from empty
-        // has no old buffer to realloc.
-        assert_eq!(delta(before), (2, 0), "empty default clone allocates no buffer; only Rc box + push buffer");
+        // Rc box + the push's first fresh buffer; an exact clone of an
+        // empty Vec allocated no buffer.
+        assert_eq!(delta(before).events(), (2, 0), "empty default clone allocates no buffer; only Rc box + push buffer");
         assert_eq!(xs, Value::list(vec![Value::int(7)]));
         assert_eq!(base, Value::list(vec![]));
     }
 
     // container_state shape: cell get -> append -> set, 50 rounds.
     // The full-list clone per iteration is inherent (2 allocations:
-    // buffer + Rc box), but no iteration reallocates now. Only the
-    // realloc count and exact final contents are asserted; the
-    // allocation total is the inherent 2/iteration, not linear
-    // growth toward a persistent-container design.
+    // buffer + Rc box), but no iteration reallocates. Only the realloc
+    // count and exact final contents are asserted; the allocation total
+    // is the inherent 2/iteration, not linear growth toward a
+    // persistent-container design.
     {
         let cell_val = Value::cell(Value::list(ints(0..3)));
         let cell = match &cell_val { Value::Cell(c) => c, _ => unreachable!() };
@@ -309,9 +257,9 @@ fn cow_spare_capacity_allocation_counts() {
             xs.make_list_mut_reserve(1).unwrap().push(Value::int(100 + i));
             cell.set(xs);
         }
-        let (allocs, reallocs) = delta(before);
-        assert_eq!(reallocs, 0, "no cell-loop iteration may realloc after its COW clone");
-        assert_eq!(allocs, 100, "each iteration still clones buffer + Rc box (inherent O(n) copy)");
+        let counts = delta(before);
+        assert_eq!(counts.reallocations, 0, "no cell-loop iteration may realloc after its COW clone");
+        assert_eq!(counts.allocations, 100, "each iteration still clones buffer + Rc box (inherent O(n) copy)");
         let mut expected = ints(0..3);
         expected.extend(ints(100..150));
         assert_eq!(cell.get(), Value::list(expected));

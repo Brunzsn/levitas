@@ -14,7 +14,8 @@ cargo bench -p levitas-bench -- --test        # quick correctness pass
 
 Suite layout:
 
-- `frontend_*`: lexer (runtime/tool/trivia), parser, static analysis, and
+- `frontend_*`: lexer (`lex/*`, `lex_with_trivia/*`), parser
+  (`parse_tokens/*`, `parse_source/*`, `parse_tool/*`), static analysis, and
   bytecode compilation over generated small/medium/large sources, including
   async functions, async arrows, and top-level `await`.
 - `core_*`: direct `levitas-core` value clone/equality/repr, operator,
@@ -36,7 +37,8 @@ Suite layout:
   `lang_host` cases through the built `crates/plugin-fixture` cdylib
   (`import lvtestplugin`): namespace/import/local export calls, host-value
   method/property, iterator, callback, error, and list-transfer crossings.
-  The fixture library is built automatically (when missing/stale) for the
+  The fixture library is checked with an incremental
+  `cargo build -p levitas-plugin-fixture` on first use per process for the
   active bench profile; run with `cargo bench -p levitas-bench -- lang_plugin`.
 - `startup`: interpreter construction, bundled-module descriptor creation,
   and empty-source run paths.
@@ -73,48 +75,24 @@ defaulting to the current ref). Results are written to the job summary and
 uploaded as an artifact: a delta comparison in compare mode, or a single-ref
 timing and allocation report in single mode.
 
-## Persistent/chunked container evaluation (#104)
+## Persistent/chunked container evaluation
 
-Decision: keep the `Rc<Vec<...>>` list/map representation. Per the issue's
-acceptance criteria ("If rejected, document rationale and close with #96
-capacity fix accepted as the pragmatic limit"), the #96 spare-capacity COW
-clone is the accepted limit for these shapes; no persistent/chunked
-representation is adopted, and no code behavior changes. Tracker #82 is
-updated from the closing PR.
+The list/map representation stays a single spare-capacity copy-on-write
+`Vec` per container: `Rc<Vec<...>>`. Under the counting-allocator
+`allocations` harness, shared-container mutation pays the inherent
+full-container copy (`lang_cell/container_state` copies all 502,500
+elements across the measured loop; `lang_maps/cow_set` and
+`lang_lists/cow_append` copy 64 entries/elements per mutation, with bounded
+spare capacity up to 64 slots). Unique-state appends are amortized O(1)
+and perform zero allocations while existing spare capacity suffices; appends
+that exhaust capacity allocate/reallocate like a normal `Vec` (for example,
+growing an empty list in `lang_lists/append`).
 
-Measured with the release `allocations` harness (counting allocator,
-per script run) on dev `4b2186e` (post-#96), with the pre-#96 report at
-`a86532f` from #104. Peak/retained are the harness region values (three
-interpreters co-resident), comparable like-for-like with `a86532f`:
+The counting test in `crates/stdlib/tests/cow_capacity_allocations.rs`
+verifies COW clones do not reallocate (0 reallocs and 2 allocations per
+cell-loop iteration). Records are unaffected by any list/map redesign.
 
-| shape | allocations | bytes | reallocs | peak live | retained | at `a86532f` bytes/reallocs | logical copy floor |
-| --- | ---: | ---: | ---: | ---: | ---: | --- | ---: |
-| `lang_cell/container_state` | 2,212 | 13,564,252 | 8 | 83,481 | 27,084 | 24,189,415 / 1,009 | 502,500 elems × 24 B = 12,060,000 |
-| `lang_maps/cow_set` | 1,154 | 2,347,083 | 12 | 33,373 | 20,988 | 3,112,615 / 512 | 500 × 64 pairs × 48 B = 1,536,000 |
-| `lang_lists/cow_append` | 1,143 | 1,192,139 | 5 | 28,120 | 20,163 | 1,577,818 / 505 | 500 × 64 × 24 B = 768,000 |
-| `lang_records/write_shared_cow` | 3,176 | 120,584 | 5 | 28,065 | 21,168 | 118,376 / — | 1,000 × 2 fields × 24 B = 48,000 |
-| `lang_records/nested_write` | 10,221 | 66,343 | 5 | 31,341 | 24,429 | 72,264 / — | record path-copy, O(fields) |
-
-#96 is verified landed: COW-clone reallocations are gone (residual
-single-digit reallocs are interpreter machinery; the counting test in
-`crates/stdlib/tests/cow_capacity_allocations.rs` asserts 0 reallocs and
-2 allocations per cell-loop iteration). What remains is the inherent
-full-container copy: `container_state`'s 12.06 MB logical floor is 89% of
-the measured bytes (the rest is bounded spare capacity, at most 64 slots
-per clone, plus Rc boxes); `cow_set`/`cow_append` floors are 64–65%
-(the rest is the same bounded spare). Records are unaffected by any
-list/map redesign.
-
-Chunked projection (arithmetic, not a measured prototype; flat chunks of
-32 behind an `Rc`, so `size_of::<Value>()` stays 24): `container_state`
-element copies would fall 502,500 → ~15,400 last-chunk copies
-(32.6×) plus 16,190 pointer copies (129,520 B), roughly 0.95 MB
-allocated vs 13.56 MB measured. At the benchmarks' sizes the map/list
-gains are only ~3× (`cow_set` ~1,552 B/iteration vs
-(64+32)×48 B buffer + box; ~29× only at 1,024 entries),
-and chunked-by-entry leaves map lookup an O(M) scan.
-
-Why rejected despite the projection:
+Why chunking was rejected:
 
 - Common-case tax (SPEC §13.1 cold start / lowest peak memory,
   §13.3 "cheap values"): every `Value::list(Vec)` producer (range,
@@ -122,10 +100,13 @@ Why rejected despite the projection:
   materialize) would chunk (extra pointer-vector and per-chunk
   allocations, plus copying out of the caller's Vec) or be rewritten
   chunk-direct; appends to a unique chunk still reallocate/re-copy the
-  last chunk (≤31 elements) where a unique `Vec` push is amortized
-  O(1) with zero allocations (counting-test verified). Small lists go
-  from 2 allocations to ≥3. The contrived shared-mutation shapes are
-  not the large-suite realistic workloads (SPEC §13.2/§13.5).
+  last chunk (≤31 elements) where a unique `Vec` push reallocates only
+  when capacity is exhausted (amortized O(1), and zero allocations while
+  spare capacity remains; the counting test verifies COW mutation of a
+  pre-sized list whose spare capacity covers the follow-up push, not a
+  list growing from empty). Small lists go from 2 allocations to ≥3. The
+  shared-mutation shapes are not the large-suite realistic workloads
+  (SPEC §13.2/§13.5).
 - Ripple: production-path files contain 60 `Value::List(` and 38
   `Value::Map(` occurrences (plus 19 in test files), 56
   `list_items(`/`map_pairs(` uses returning contiguous slices, and 33

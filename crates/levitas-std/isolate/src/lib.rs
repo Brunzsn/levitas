@@ -1,17 +1,8 @@
 #![forbid(unsafe_code)]
 
-use levitas_core::host::{Arity, HostContext, HostError, NativeModule, NativeResult};
+use levitas_core::host::{Arity, HostContext, NativeModule, NativeResult};
 use levitas_core::Value;
-
-/// Whether `value` is a function value `std.isolate.spawn` may invoke
-/// (SPEC 10.7): a user function/closure, a builtin, or a native
-/// function.
-fn is_callable(value: &Value) -> bool {
-    matches!(
-        value,
-        Value::VmFunction(_) | Value::NativeFunction(_) | Value::Builtin(_) | Value::BuiltinRef(_)
-    )
-}
+use levitas_std_util::require_callable;
 
 /// `std.isolate.spawn(callable, args...)` (SPEC 10.7): create a new
 /// isolate on its own OS thread, transfer the callable and arguments
@@ -23,12 +14,7 @@ fn is_callable(value: &Value) -> bool {
 /// engine performs the atomic transfer and thread creation through
 /// `HostContext::isolate_spawn`.
 fn spawn_fn(ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
-    if !is_callable(&args[0]) {
-        return Err(HostError::type_error(format!(
-            "std.isolate.spawn() first argument must be callable, got {}",
-            args[0].type_name()
-        )));
-    }
+    require_callable(&args[0], "std.isolate.spawn")?;
     ctx.isolate_spawn(&args[0], &args[1..])
 }
 

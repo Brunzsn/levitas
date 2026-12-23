@@ -60,42 +60,6 @@ impl ExecCounters {
     }
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,7 +103,7 @@ mod tests {
         let second = cache.record_index(&typ);
         assert!(Rc::ptr_eq(&first, &second));
         // Degenerate repeated declared name maps to every slot, matching
-        // the previous per-declared-field find when filling slots.
+        // the per-declared-field lookup when filling slots.
         assert_eq!(first.declared_slots("x"), Some([0, 1].as_slice()));
         assert_eq!(first.declared_slots("y"), Some([2].as_slice()));
         assert_eq!(first.declared_slots("z"), None);
@@ -174,10 +138,10 @@ mod tests {
 
     #[test]
     fn task_waiters_duplicate_remove_and_reregister_order_53() {
-        // #53: duplicate registration is suppressed, cancellation
+        // Duplicate registration is suppressed, cancellation
         // unlinks without disturbing the remaining registration
         // (wake) order, and re-registering a removed key appends it
-        // at the tail rather than reviving its old position.
+        // at the tail rather than reviving a prior position.
         fn ordered(waiters: &TaskWaiters) -> Vec<usize> {
             let mut out = Vec::new();
             waiters.for_each(&mut |key| out.push(key));
@@ -222,11 +186,11 @@ mod tests {
 
     #[test]
     fn task_waiters_many_registrations_retain_alive_and_clear_53() {
-        // #53 scaling, structural (no wall-clock assertion): 5000
+        // Structural scaling (no wall-clock assertion): 5000
         // registrations on one target each take the hash-membership
         // path and append at the tail, and the completion drain
-        // replays exactly that order. The previous Vec::contains
-        // guard rescanned the whole list per registration.
+        // replays exactly that order. A Vec::contains guard would
+        // rescan the whole list per registration.
         const W: usize = 5000;
         fn ordered(waiters: &TaskWaiters) -> Vec<usize> {
             let mut out = Vec::new();
@@ -257,7 +221,7 @@ mod tests {
 
     #[test]
     fn owned_children_order_and_first_unobserved_error_38() {
-        // #38: attachment order (not completion order) selects the
+        // Attachment order (not completion order) selects the
         // first unobserved error at scope close; duplicate attach is
         // suppressed; observing a completed error releases its entry
         // and advances the selection to the next attached error.
@@ -313,7 +277,7 @@ mod tests {
 
     #[test]
     fn owned_children_many_reverse_completion_and_prune_38() {
-        // #38 scaling, structural (no wall-clock assertion): 8000
+        // Structural scaling (no wall-clock assertion): 8000
         // attaches take the hash-index path, out-of-order (reverse)
         // completions unlink in O(1) each, and the present-entry
         // count stays exactly the not-yet-completed children —
@@ -349,7 +313,7 @@ mod tests {
         assert_eq!(dropped_incomplete, Vec::<usize>::new());
         assert_eq!(children.present_count(), 8);
         // Fresh incomplete entries for evicted children are dropped
-        // and reported so the #51 incomplete set can follow.
+        // and reported so the incomplete set can follow.
         let mut children2 = OwnedChildren::new();
         assert!(children2.attach(5));
         assert!(children2.attach(6));

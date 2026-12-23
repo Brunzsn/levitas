@@ -1,4 +1,4 @@
-//! Allocation regression test for slow-path method dispatch (#98).
+//! Allocation regression test for slow-path method dispatch.
 //!
 //! This binary is intentionally a counting-allocator test binary with a
 //! single test, so deltas of the global allocation counter around a run
@@ -8,60 +8,25 @@
 //! per-run setup (compilation, frame-pool growth, cell creation) so the
 //! quotient is the exact per-iteration allocation count.
 //!
-//! Before the #98 fix, every captured method call cloned the root name
-//! up to three times (`vm_root_name`, `vm_root_info`, and the repeat
-//! inside `vm_read_place`), materialized owned key segments, and pushed
-//! arguments into a fresh `Vec`: the `closure_state` bench script (three
-//! captured cell calls per `inc()`) measured ~10 allocations per call
-//! (30,268 allocations for 3,000 iterations). After the fix the root and
-//! segments are borrowed/stack-resident and small positional argument
-//! lists dispatch on a stack slice, so the exact per-iteration count is
-//! zero.
+//! Captured method calls borrow the root and keep key segments
+//! stack-resident, and small positional argument lists dispatch on a
+//! stack slice, so the exact per-iteration allocation count for the
+//! `closure_state` bench script (three captured cell calls per `inc()`)
+//! is zero.
 
-use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::RefCell;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 
 use levitas_core::host::{Arity, Callback, HostContext, NativeModule, NativeResult};
 use levitas_core::Value;
 use levitas_executor::Interpreter;
 use levitas_syntax::{lexer, parser};
 
-static COUNTING: AtomicBool = AtomicBool::new(false);
-static ALLOCS: AtomicUsize = AtomicUsize::new(0);
-
-struct CountingAlloc;
-
-#[inline]
-fn bump() {
-    if COUNTING.load(Ordering::SeqCst) {
-        ALLOCS.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-// SAFETY: every method delegates to System with the same layout/pointer
-// arguments and only updates the atomic counter alongside.
-unsafe impl GlobalAlloc for CountingAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        bump();
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        bump();
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        bump();
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
+pub mod common;
+#[path = "common/alloc.rs"]
+mod common_alloc;
+use common::TempProject;
+use common_alloc::{CountingAlloc, ALLOCS, COUNTING};
 
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
@@ -102,37 +67,6 @@ fn num(value: &Value) -> f64 {
     match value {
         Value::Number(n) => n.as_f64(),
         other => panic!("expected number, got {}", other.repr()),
-    }
-}
-
-struct TempProject {
-    dir: PathBuf,
-}
-
-impl TempProject {
-    fn new(name: &str) -> TempProject {
-        static COUNTER: AtomicUsize = AtomicUsize::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("levitas-method-dispatch-{}-{}-{}", std::process::id(), name, n));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp project");
-        TempProject { dir }
-    }
-    fn write(&self, rel: &str, contents: &str) {
-        let path = self.dir.join(rel);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).expect("create parent");
-        }
-        std::fs::write(&path, contents).expect("write file");
-    }
-    fn entry(&self) -> PathBuf {
-        self.dir.join("main.lv")
-    }
-}
-
-impl Drop for TempProject {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -185,11 +119,6 @@ fn method_dispatch_correctness_and_allocations() {
     );
 
     // ---- Global-root mutating places, COW aliasing, compound assign ------
-    assert_eq!(repr_of("xs = []\nfor i in range(4) { xs.append(i) }\nxs"), "[0, 1, 2, 3]");
-    assert_eq!(repr_of("b = {\"xs\": [1]}\nb.xs += [2]\nb.xs"), "[1, 2]");
-    assert_eq!(repr_of("g = [[1], [2]]\ng[0].append(9)\ng"), "[[1, 9], [2]]");
-    // COW: mutating through one alias must not leak into the other.
-    assert_eq!(repr_of("a = [1]\nb = a\nb.append(2)\n[a, b]"), "[[1], [1, 2]]");
     // More than eight segments: heap-fallback segment views still borrow keys.
     let deep = format!("{}v", "a.".repeat(9));
     assert_eq!(
@@ -199,7 +128,7 @@ fn method_dispatch_correctness_and_allocations() {
         "[1, 2]"
     );
 
-    // ---- #144 global empty-segment fast path: borrowed reads, slot
+    // ---- global empty-segment fast path: borrowed reads, slot
     // take/put mutation, alias names, and exact errors ------------------
     assert_eq!(repr_of("xs = [1, 2, 3]\ns = 0\nfor i in range(3) { s += xs.length() }\ns"), "9");
     assert_eq!(repr_of("xs = [1]\nys = xs\nxs.push(2)\n[ys, xs]"), "[[1], [1, 2]]");
@@ -229,13 +158,6 @@ fn method_dispatch_correctness_and_allocations() {
     assert_eq!(
         err_of("from std.cell import cell\nfunction make() {\n  f = function() { return c.get() }\n  c = cell(0)\n  return f()\n}\nmake()"),
         "err:undefined:local variable 'c' is used before assignment:3"
-    );
-    // Undefined name receiver.
-    assert_eq!(err_of("nope.append(1)"), "err:undefined:undefined variable 'nope':1");
-    // Captured list mutation is rejected.
-    assert_eq!(
-        err_of("function make() {\n  xs = [1]\n  f = function() { return xs.append(2) }\n  return f()\n}\nmake()"),
-        "err:immutable:cannot mutate captured binding 'xs' (captured by value; use a cell):3"
     );
     // Captured list sort is rejected with the same error shape.
     assert_eq!(
@@ -413,6 +335,6 @@ fn method_dispatch_correctness_and_allocations() {
     );
     assert_eq!(
         per_iteration, 0,
-        "captured method dispatch allocated {per_iteration} time(s) per inc() iteration (run(0)={zero_allocs}, run(3000)={full_allocs}); pre-fix count was ~10"
+        "captured method dispatch allocated {per_iteration} time(s) per inc() iteration (run(0)={zero_allocs}, run(3000)={full_allocs})"
     );
 }

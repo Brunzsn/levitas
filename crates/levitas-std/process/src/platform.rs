@@ -19,15 +19,11 @@ pub(crate) fn configure_command(command: &mut Command, common: &CommonOptions) {
 /// Put a Unix child in its own process group so a timeout or kill can take
 /// down the whole process tree (including grandchildren such as the
 /// `sleep` spawned by `sh -c`). No-op on Windows.
-pub(crate) fn isolate_process_group(command: &mut Command) {
+pub(crate) fn isolate_process_group(_command: &mut Command) {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = command;
+        _command.process_group(0);
     }
 }
 
@@ -131,7 +127,6 @@ pub(crate) fn candidate_is_executable(path: &Path) -> bool {
     }
     #[cfg(not(unix))]
     {
-        let _ = metadata;
         true
     }
 }
@@ -151,10 +146,13 @@ pub(crate) fn path_has_separator(program: &str) -> bool {
 }
 
 #[cfg(windows)]
+const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
+
+#[cfg(windows)]
 pub(crate) fn windows_extensions() -> Vec<String> {
     let raw = std::env::var_os("PATHEXT")
         .and_then(|value| value.into_string().ok())
-        .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_string());
+        .unwrap_or_else(|| DEFAULT_PATHEXT.to_string());
     let mut extensions: Vec<String> = raw
         .split(';')
         .map(|part| part.trim())
@@ -168,12 +166,7 @@ pub(crate) fn windows_extensions() -> Vec<String> {
         })
         .collect();
     if extensions.is_empty() {
-        extensions = vec![
-            ".COM".to_string(),
-            ".EXE".to_string(),
-            ".BAT".to_string(),
-            ".CMD".to_string(),
-        ];
+        extensions = DEFAULT_PATHEXT.split(';').map(str::to_string).collect();
     }
     extensions
 }

@@ -1,4 +1,4 @@
-//! Allocation regression test for record path writes (#151).
+//! Allocation regression test for record path writes.
 //!
 //! This binary is intentionally a counting-allocator test binary with a
 //! single test, so deltas of the global allocation counter around a run
@@ -8,62 +8,26 @@
 //! per-run setup (compilation, frame pools, record construction) so the
 //! quotient is the exact per-iteration allocation count.
 //!
-//! Before the #151 fix, 'descend_mut' (interpreter.rs Record arm) and
-//! 'set_final' (Record arm) each computed
-//! 'rec.typ.name().to_string()' unconditionally before the field lookup,
-//! allocating a String on every successful record field write even
-//! though the name is only used in the missing-field error branch:
-//! 1 allocation per shallow write ('p.x = i', 'set_final' only) and
-//! 2 per nested write ('l.a.x = i', 'descend_mut' for 'a' plus
-//! 'set_final' for 'x'). After the fix the type name is borrowed as
-//! '&str' only inside the missing-field error branch, so successful
-//! uniquely-owned writes allocate zero per iteration. The shared-alias
-//! shape ('p = base; p.x = i') still allocates exactly its legitimate
-//! COW copy per iteration (the cloned 'RecordVal' fields Vec plus the
-//! Rc box: 2), with no typ_name allocation on top; it is measured
-//! separately so COW allocations are not conflated with the removed
-//! error-name allocation. Probes named for before/after reports:
+//! Direct record field writes borrow the type name as '&str' only
+//! inside the missing-field error branch, so successful uniquely-owned
+//! writes allocate zero per iteration. 'set_final' handles shallow
+//! writes ('p.x = i') and 'descend_mut' + 'set_final' handle nested
+//! writes ('l.a.x = i'). The shared-alias shape ('p = base; p.x = i')
+//! allocates exactly its legitimate COW copy per iteration (the cloned
+//! 'RecordVal' fields Vec plus the Rc box: 2); it is measured separately
+//! so COW allocations are not conflated with error-path work. Probes
 //! 'lang_records/write', 'lang_records/nested_write', and
-//! 'lang_records/write_shared_cow' bench scripts have the same shapes.
+//! 'lang_records/write_shared_cow' have the same shapes.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 
 use levitas_core::Value;
 use levitas_executor::Interpreter;
 use levitas_syntax::{lexer, parser};
 
-static COUNTING: AtomicBool = AtomicBool::new(false);
-static ALLOCS: AtomicUsize = AtomicUsize::new(0);
-
-struct CountingAlloc;
-
-#[inline]
-fn bump() {
-    if COUNTING.load(Ordering::SeqCst) {
-        ALLOCS.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-// SAFETY: every method delegates to System with the same layout/pointer
-// arguments and only updates the gated counter alongside.
-unsafe impl GlobalAlloc for CountingAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        bump();
-        unsafe { System.alloc(layout) }
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        bump();
-        unsafe { System.alloc_zeroed(layout) }
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        bump();
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
+#[path = "common/alloc.rs"]
+mod common_alloc;
+use common_alloc::{CountingAlloc, ALLOCS, COUNTING};
 
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
@@ -158,7 +122,7 @@ fn record_path_write_allocations_and_error_semantics() {
         err_of("record Point { x, y }\np = Point { x: 1, y: 2 }\np.z = 3"),
         "err:key:record Point has no field 'z':3"
     );
-    // Compound shallow missing field (old-value read precedes set_final;
+    // Compound shallow missing field (prior-value read precedes set_final;
     // same kind/message/line).
     assert_eq!(
         err_of("record Point { x, y }\np = Point { x: 1, y: 2 }\np.z += 3"),
@@ -174,13 +138,13 @@ fn record_path_write_allocations_and_error_semantics() {
         err_of("record Point { x, y }\nrecord Line { a, b }\nl = Line { a: Point { x: 1, y: 2 }, b: Point { x: 3, y: 4 } }\nl.a.z = 5"),
         "err:key:record Point has no field 'z':4"
     );
-    // Read path unchanged (get_attribute already formatted lazily).
+    // Read path (get_attribute formats lazily).
     assert_eq!(
         err_of("record Point { x, y }\np = Point { x: 1, y: 2 }\np.z"),
         "err:key:record Point has no field 'z':3"
     );
 
-    // ---- Exact enum / module / immutable errors (unchanged arms) -----
+    // ---- Exact enum / module / immutable errors -----
     // Enum read-only, set_final arm.
     assert_eq!(
         err_of("enum Shape { Circle { radius } }\ns = Shape.Circle { radius: 2 }\ns.radius = 3"),
@@ -299,11 +263,10 @@ fn record_path_write_allocations_and_error_semantics() {
             "{label}: run(0)={zero_allocs} allocs, run(3000)={full_allocs} allocs: per-iteration allocation count is not exact"
         );
         // Shallow (set_final) and nested (descend_mut + set_final) writes
-        // on a uniquely-owned record allocate nothing per iteration:
-        // pre-fix these were 1 and 2 respectively (the unconditional
-        // typ_name String in each arm). The shared-alias shape allocates
-        // exactly its COW RecordVal clone (fields Vec + Rc box = 2) per
-        // iteration, with no typ_name allocation; pre-fix it was 3.
+        // on a uniquely-owned record allocate nothing per iteration. The
+        // shared-alias shape allocates exactly its COW RecordVal clone
+        // (fields Vec + Rc box = 2) per iteration, with no typ_name
+        // allocation.
         let expected_per_iteration = match label {
             "shallow" | "nested" => 0,
             "shared_cow" => 2,

@@ -5,53 +5,9 @@
 //! mutate the child process environment. Mutations run in the child `lv`
 //! process so the test runner's own environment is never modified.
 
-use std::path::PathBuf;
-use std::process::{Command, Output};
-use std::sync::atomic::{AtomicUsize, Ordering};
+mod common;
 
-static COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-struct TempProject {
-    dir: PathBuf,
-}
-
-impl TempProject {
-    fn new(name: &str) -> TempProject {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "levitas-stdenv-cli-{}-{}-{}",
-            std::process::id(),
-            name,
-            n
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp project");
-        TempProject { dir }
-    }
-    fn write(&self, rel: &str, contents: &str) -> PathBuf {
-        let path = self.dir.join(rel);
-        std::fs::write(&path, contents).expect("write file");
-        path
-    }
-}
-
-impl Drop for TempProject {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-fn run_cli_with_env(file: &PathBuf, envs: &[(&str, &str)], removed: &[&str]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_lv"));
-    command.arg(file);
-    for (key, value) in envs {
-        command.env(key, value);
-    }
-    for key in removed {
-        command.env_remove(key);
-    }
-    command.output().expect("run lv")
-}
+use common::{run_cli_with_env, stderr, stdout, TempProject};
 
 #[test]
 fn cli_std_env_get_has_set_remove_and_vars_roundtrip() {
@@ -95,7 +51,7 @@ print(env.has("LEVITAS_ENV_SEED"))
 "#,
     );
     let out = run_cli_with_env(
-        &entry,
+        &[entry.to_str().expect("path")],
         &[
             ("LEVITAS_ENV_SEED", "seeded"),
             ("LEVITAS_ENV_EMPTY", ""),
@@ -107,12 +63,8 @@ print(env.has("LEVITAS_ENV_SEED"))
             "LEVITAS_ENV_LOCAL_ONLY",
         ],
     );
-    assert!(
-        out.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    let stdout = stdout(&out);
     let expected = [
         "seeded",
         "seeded",
@@ -160,13 +112,9 @@ print(seen)
 print(env.has("LEVITAS_ENV_ERR"))
 "#,
     );
-    let out = run_cli_with_env(&entry, &[], &["LEVITAS_ENV_ERR"]);
-    assert!(
-        out.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let out = run_cli_with_env(&[entry.to_str().expect("path")], &[], &["LEVITAS_ENV_ERR"]);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    let stdout = stdout(&out);
     assert_eq!(
         stdout.lines().collect::<Vec<_>>(),
         ["[\"value\", \"value\", \"type\", \"value\", \"type\"]", "false"]

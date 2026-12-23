@@ -9,11 +9,9 @@ use levitas_core::host::{HostAsyncDriver, LazyTimerDriver, ScriptStdio};
 use levitas_executor::Interpreter;
 use levitas_syntax::ast::Stmt;
 use std::io;
-use std::path::PathBuf;
-use std::process::Command;
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
 
-pub use cases::{script_cases, ScriptCase};
+pub use cases::{plugin_script_cases, script_cases, ScriptCase};
 
 /// Generated source samples used by the front-end (lexer/parser/analysis/
 /// compiler) benchmarks.
@@ -173,108 +171,10 @@ pub fn quiet_interpreter(root: Option<&str>) -> Interpreter {
     interp
 }
 
-fn plugin_filename(module: &str) -> String {
-    if cfg!(windows) {
-        format!("{module}.dll")
-    } else if cfg!(target_os = "macos") {
-        format!("lib{module}.dylib")
-    } else {
-        format!("lib{module}.so")
-    }
-}
-
-fn fixture_build_profile_dir() -> (PathBuf, PathBuf, &'static str) {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let workspace_root = manifest_dir
-        .parent()
-        .expect("crates")
-        .parent()
-        .expect("workspace")
-        .to_path_buf();
-    let exe = std::env::current_exe().expect("current benchmark exe");
-    let profile_dir = exe
-        .ancestors()
-        .skip(1)
-        .find(|ancestor| {
-            matches!(
-                ancestor.file_name().and_then(|name| name.to_str()),
-                Some("debug") | Some("release")
-            )
-        })
-        .map(|path| path.to_path_buf())
-        .unwrap_or_else(|| {
-            let fallback = if cfg!(debug_assertions) { "debug" } else { "release" };
-            let base = std::env::var_os("CARGO_TARGET_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| workspace_root.join("target"));
-            base.join(fallback)
-        });
-    let target_root = profile_dir.parent().expect("target root").to_path_buf();
-    let profile = profile_dir
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("debug")
-        .to_string();
-    // Keep the &'static str for cargo flags; both profile names are static.
-    let profile_static: &'static str = if profile == "release" { "release" } else { "debug" };
-    (workspace_root, target_root, profile_static)
-}
-
-fn fixture_is_stale(artifact: &std::path::Path, workspace_root: &std::path::Path) -> bool {
-    let Ok(artifact_time) = std::fs::metadata(artifact).and_then(|meta| meta.modified()) else {
-        return true;
-    };
-    [
-        "crates/abi/src/lib.rs",
-        "crates/plugin/src/lib.rs",
-        "crates/plugin-fixture/src/lib.rs",
-    ]
-    .iter()
-    .any(|relative| {
-        std::fs::metadata(workspace_root.join(relative))
-            .and_then(|meta| meta.modified())
-            .map(|source_time| source_time > artifact_time)
-            .unwrap_or(true)
-    })
-}
-
-/// Build (when missing/stale) and return the dynamic plugin fixture library
-/// used by the `lang_plugin` criterion group.
-pub fn plugin_fixture_library() -> PathBuf {
-    static ARTIFACT: OnceLock<PathBuf> = OnceLock::new();
-    ARTIFACT
-        .get_or_init(|| {
-            let (workspace_root, target_root, profile) = fixture_build_profile_dir();
-            let profile_dir = target_root.join(profile);
-            let artifact = profile_dir.join(plugin_filename("lvtestplugin"));
-            if fixture_is_stale(&artifact, &workspace_root) {
-                let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-                let mut cmd = Command::new(cargo);
-                cmd.arg("build")
-                    .arg("-p")
-                    .arg("levitas-plugin-fixture")
-                    .current_dir(&workspace_root)
-                    .env("CARGO_TARGET_DIR", &target_root);
-                if profile == "release" {
-                    cmd.arg("--release");
-                }
-                let status = cmd.status().expect("run cargo build for fixture plugin");
-                assert!(status.success(), "fixture plugin build failed");
-            }
-            assert!(
-                artifact.is_file(),
-                "fixture plugin artifact missing: {}",
-                artifact.display()
-            );
-            artifact
-        })
-        .clone()
-}
-
 /// Fresh interpreter configured like `quiet_interpreter`, additionally
-/// enabling dynamic plugin loading from the built `lvtestplugin` fixture.
-pub fn quiet_plugin_interpreter() -> Interpreter {
-    let artifact = plugin_fixture_library();
+/// enabling dynamic plugin loading from the directory containing the built
+/// `lvtestplugin` fixture at `artifact`.
+pub fn quiet_plugin_interpreter(artifact: &Path) -> Interpreter {
     let plugin_dir = artifact.parent().expect("plugin artifact directory").to_path_buf();
     let mut interp = quiet_interpreter(None);
     interp.set_dynamic_plugin_loading(true);
@@ -292,13 +192,4 @@ pub fn parse_program(source: &str) -> Vec<Stmt> {
     levitas_syntax::parse_source(source).unwrap_or_else(|e| {
         panic!("benchmark source failed to parse at {}:{}: {}\n--- source ---\n{}", e.line, e.col, e.message, source)
     })
-}
-
-/// Run one script case once in a fresh interpreter.
-pub fn run_case(case: &ScriptCase) {
-    let stmts = parse_program(case.source);
-    let mut interp = quiet_interpreter(case.root);
-    interp
-        .run_parsed_source(&stmts, case.name)
-        .unwrap_or_else(|e| panic!("benchmark '{}' failed: {}\n--- source ---\n{}", case.name, e.msg(), case.source));
 }

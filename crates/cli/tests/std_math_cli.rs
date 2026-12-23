@@ -5,74 +5,9 @@
 //! both work, the `std` segment never resolves to a file, and unknown
 //! `std.*` modules stay not found.
 
-use std::io::Write;
-use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+mod common;
 
-static COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-struct TempProject {
-    dir: PathBuf,
-}
-
-impl TempProject {
-    fn new(name: &str) -> TempProject {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "levitas-stdmath-cli-{}-{}-{}",
-            std::process::id(),
-            name,
-            n
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp project");
-        TempProject { dir }
-    }
-    fn write(&self, rel: &str, contents: &str) {
-        let path = self.dir.join(rel);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).expect("create parent");
-        }
-        std::fs::write(&path, contents).expect("write file");
-    }
-    fn entry(&self) -> PathBuf {
-        self.dir.join("main.lv")
-    }
-}
-
-impl Drop for TempProject {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-fn run_cli(args: &[&str], stdin_data: Option<&str>) -> Output {
-    let exe = env!("CARGO_BIN_EXE_lv");
-    let mut command = Command::new(exe);
-    command
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn().expect("spawn lv");
-    if let Some(data) = stdin_data {
-        child
-            .stdin
-            .as_mut()
-            .expect("stdin")
-            .write_all(data.as_bytes())
-            .expect("write stdin");
-    }
-    child.wait_with_output().expect("wait lv")
-}
-
-fn stdout(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
-fn stderr(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stderr).into_owned()
-}
+use common::{run_cli, stderr, stdout, TempProject};
 
 #[test]
 fn cli_run_import_and_from_import_std_math_over_std_file() {
@@ -145,7 +80,6 @@ fn cli_unknown_std_module_and_missing_export_are_load_errors() {
     );
 
     let project3 = TempProject::new("noextra");
-    project3.write("main.lv", "import std.math\nprint(std.math.sqrt(4))\n");
     // `std` alone is not a binding; use the namespace binding instead.
     project3.write("main.lv", "import std.math\nprint(math.sqrt(4))\n");
     let entry3 = project3.entry();

@@ -55,7 +55,7 @@ impl Collector {
     /// Share an existing channel graph with this isolate (SPEC 10.7
     /// integration contract). Channels already adopted by this
     /// isolate are registered in the new graph; adopt channels only
-    /// after this call where possible. The previous graph keeps only
+    /// after this call where possible. The superseded graph keeps only
     /// weak registrations, pruned on its next use.
     pub(in crate::interpreter) fn set_channel_graph(&mut self, graph: Arc<ChannelGraph>) {
         for tracked in self.live_channels.values() {
@@ -182,7 +182,7 @@ impl Collector {
         any_zero
     }
 
-    /// Nursery variant of the plain-death channel prune (#51): only
+    /// Nursery variant of the plain-death channel prune: only
     /// wrappers created since the last full sweep are inspected, so
     /// retained channels cost O(young), not O(live channels), per
     /// sweep. Older wrappers that die plainly are released by the

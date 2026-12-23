@@ -2,6 +2,24 @@
 
 use super::*;
 
+enum BoundMethodReceiver<'a> {
+    Local(usize),
+    Global { module_id: usize, slot: usize, name: &'a str },
+}
+
+fn classify_method_receiver(
+    receiver: &Value,
+    id: levitas_core::ops::MethodId,
+) -> (bool, bool, bool, bool, bool) {
+    (
+        matches!(receiver, Value::Module(_)),
+        matches!(receiver, Value::Host(_)),
+        matches!(receiver, Value::Channel(_)),
+        matches!(receiver, Value::Cell(_)),
+        id.is_receiver_mutating(receiver),
+    )
+}
+
 impl Interpreter {
     pub(in crate::interpreter) fn vm_method_call(
         &mut self,
@@ -12,7 +30,7 @@ impl Interpreter {
         line: usize,
     ) -> IResult<()> {
         let flags = meta.flags;
-        // Fast paths (#144): bare local and module-global bindings
+        // Fast paths: bare local and module-global bindings
         // with no place segments and only positional arguments,
         // dispatched on the compile-time interned id/flags. Receiver
         // values are borrowed for read-only methods; module/host/
@@ -36,7 +54,7 @@ impl Interpreter {
             let args = self.vm_collect_args(fi, proto, &meta.args, &meta.keywords, line)?;
             return self.vm_sort_call(fi, proto, &meta.receiver, args, dest, line);
         }
-        // Stack-args slow path (#98, #153): keywords-free calls with at most
+        // Stack-args slow path: keywords-free calls with at most
         // four arguments (the captured/imported/segmented and
         // value-receiver shapes the fast paths above cannot take) evaluate into
         // sized stack storage — the same pattern as that fast path and the
@@ -53,8 +71,8 @@ impl Interpreter {
         self.vm_method_call_inner(fi, proto, meta, dest, line, &args.positional, &args.keywords)
     }
 
-    /// Bare-local empty-segment fast path (#144): arguments are
-    /// evaluated first (as before), then the receiver register is
+    /// Bare-local empty-segment fast path: arguments are
+    /// evaluated first, then the receiver register is
     /// classified by borrowing it -- no receiver clone on the
     /// read-only path. Module/host/channel headers are cloned only
     /// for their own dispatch (which can re-enter the interpreter).
@@ -67,60 +85,7 @@ impl Interpreter {
         dest: u16,
         line: usize,
     ) -> IResult<()> {
-        let slot = slot as usize;
-        let method = &meta.method;
-        let id = meta.id;
-        let is_copy = meta.flags.contains(MethodFlags::COPY);
-        let small_args = self.vm_small_args(fi, proto, &meta.args, line)?;
-        let args_slice = small_args.as_slice();
-        let (is_module, is_host, is_channel, is_cell, mutating) = {
-            let Some(receiver) = self.vm_frames[fi].registers.get(slot).and_then(|v| v.as_ref()) else {
-                let name = proto.local_names.get(slot).map(|s| s.as_str()).unwrap_or("<local>");
-                return Err(uninitialized_error(line, name));
-            };
-            (
-                matches!(receiver, Value::Module(_)),
-                matches!(receiver, Value::Host(_)),
-                matches!(receiver, Value::Channel(_)),
-                matches!(receiver, Value::Cell(_)),
-                id.is_receiver_mutating(receiver),
-            )
-        };
-        if !is_copy && is_module {
-            let probe = self.vm_frames[fi].registers[slot].as_ref().expect("checked local").clone();
-            let out = self.vm_call_module_export_slice(&probe, method, args_slice, line)?;
-            self.vm_store_dest(fi, dest, out);
-            return Ok(());
-        }
-        if !is_copy && is_host {
-            let probe = self.vm_frames[fi].registers[slot].as_ref().expect("checked local").clone();
-            let out = self.dispatch_host_method(&probe, method, args_slice, line)?;
-            self.vm_store_dest(fi, dest, out);
-            return Ok(());
-        }
-        if !is_copy && is_channel {
-            let probe = self.vm_frames[fi].registers[slot].as_ref().expect("checked local").clone();
-            let out = self.vm_channel_method(&probe, id, method, args_slice, line)?;
-            self.vm_store_dest(fi, dest, out);
-            return Ok(());
-        }
-        if mutating {
-            let target = self.vm_frames[fi].registers[slot].as_mut().expect("checked local");
-            let out = call_method_on_value_id(target, id, method, args_slice, line)?;
-            self.vm_store_dest(fi, dest, out);
-            return Ok(());
-        }
-        if is_cell {
-            let cell_handle = match self.vm_frames[fi].registers.get(slot).and_then(|v| v.as_ref()) {
-                Some(Value::Cell(cell)) => cell.clone(),
-                _ => unreachable!("checked cell local"),
-            };
-            self.register_cell_value(&Value::Cell(cell_handle));
-        }
-        let receiver = self.vm_frames[fi].registers[slot].as_ref().expect("checked local");
-        let out = call_method_on_value_readonly(receiver, id, method, args_slice, line)?;
-        self.vm_store_dest(fi, dest, out);
-        Ok(())
+        self.vm_method_call_bound(fi, proto, meta, BoundMethodReceiver::Local(slot as usize), dest, line)
     }
 
     /// Bare imported-binding empty-segment fast path: namespace imports
@@ -173,7 +138,7 @@ impl Interpreter {
         self.vm_method_call_inner(fi, proto, meta, dest, line, args_slice, &[])
     }
 
-    /// Bare module-global empty-segment fast path (#144): takes or
+    /// Bare module-global empty-segment fast path: takes or
     /// borrows the global slot directly, without root-info clones,
     /// segment-view construction, or a place re-read. Arguments are
     /// evaluated in source order before the receiver is re-read,
@@ -189,9 +154,6 @@ impl Interpreter {
         dest: u16,
         line: usize,
     ) -> IResult<()> {
-        let method = &meta.method;
-        let id = meta.id;
-        let is_copy = meta.flags.contains(MethodFlags::COPY);
         let name = match &meta.receiver {
             MethodReceiver::Place(place) => match &place.root {
                 RootRef::Name(name) => name.as_str(),
@@ -200,64 +162,115 @@ impl Interpreter {
             _ => unreachable!("global fast path requires a place receiver"),
         };
         let module_id = self.vm_frames[fi].module_id;
+        self.vm_method_call_bound(
+            fi,
+            proto,
+            meta,
+            BoundMethodReceiver::Global { module_id, slot, name },
+            dest,
+            line,
+        )
+    }
+
+    /// Shared bare-receiver fast path for local and module-global roots.
+    fn vm_method_call_bound(
+        &mut self,
+        fi: usize,
+        proto: &Proto,
+        meta: &MethodMeta,
+        target: BoundMethodReceiver<'_>,
+        dest: u16,
+        line: usize,
+    ) -> IResult<()> {
+        let method = &meta.method;
+        let id = meta.id;
+        let is_copy = meta.flags.contains(MethodFlags::COPY);
         let small_args = self.vm_small_args(fi, proto, &meta.args, line)?;
         let args_slice = small_args.as_slice();
-        let (is_module, is_host, is_channel, is_cell, mutating) = {
-            // Post-argument recheck (#145 nuance, kept): the slot
-            // mapping is stable, but if the name no longer maps to
-            // this assigned slot (module reset during a nested
-            // call), hand the already-evaluated arguments to the
-            // generic place path instead of re-evaluating them.
-            let still_global = self.loader.modules[module_id].global_index.get(name).copied() == Some(slot)
-                && self.loader.modules[module_id].global_slots.get(slot).and_then(|v| v.as_ref()).is_some();
-            if !still_global {
-                return self.vm_method_call_inner(fi, proto, meta, dest, line, args_slice, &[]);
+        let (is_module, is_host, is_channel, is_cell, mutating) = match target {
+            BoundMethodReceiver::Local(slot) => {
+                let Some(receiver) = self.vm_frames[fi].registers.get(slot).and_then(|v| v.as_ref()) else {
+                    let name = proto.local_names.get(slot).map(|s| s.as_str()).unwrap_or("<local>");
+                    return Err(uninitialized_error(line, name));
+                };
+                classify_method_receiver(receiver, id)
             }
-            let receiver = self.loader.modules[module_id].global_slots[slot].as_ref().expect("checked global");
-            (
-                matches!(receiver, Value::Module(_)),
-                matches!(receiver, Value::Host(_)),
-                matches!(receiver, Value::Channel(_)),
-                matches!(receiver, Value::Cell(_)),
-                id.is_receiver_mutating(receiver),
-            )
+            BoundMethodReceiver::Global { module_id, slot, name } => {
+                // Post-argument recheck: the slot mapping is stable, but
+                // if the name does not map to this assigned slot (module
+                // reset during a nested call), hand the already-evaluated
+                // arguments to the generic place path instead of
+                // re-evaluating them.
+                let still_global = self.loader.modules[module_id].global_index.get(name).copied() == Some(slot)
+                    && self.loader.modules[module_id].global_slots.get(slot).and_then(|v| v.as_ref()).is_some();
+                if !still_global {
+                    return self.vm_method_call_inner(fi, proto, meta, dest, line, args_slice, &[]);
+                }
+                let receiver = self.loader.modules[module_id].global_slots[slot].as_ref().expect("checked global");
+                classify_method_receiver(receiver, id)
+            }
         };
-        if !is_copy && is_module {
-            let probe = self.loader.modules[module_id].global_slots[slot].as_ref().expect("checked global").clone();
-            let out = self.vm_call_module_export_slice(&probe, method, args_slice, line)?;
-            self.vm_store_dest(fi, dest, out);
-            return Ok(());
-        }
-        if !is_copy && is_host {
-            let probe = self.loader.modules[module_id].global_slots[slot].as_ref().expect("checked global").clone();
-            let out = self.dispatch_host_method(&probe, method, args_slice, line)?;
-            self.vm_store_dest(fi, dest, out);
-            return Ok(());
-        }
-        if !is_copy && is_channel {
-            let probe = self.loader.modules[module_id].global_slots[slot].as_ref().expect("checked global").clone();
-            let out = self.vm_channel_method(&probe, id, method, args_slice, line)?;
+        if !is_copy && (is_module || is_host || is_channel) {
+            let probe = match target {
+                BoundMethodReceiver::Local(slot) => {
+                    self.vm_frames[fi].registers[slot].as_ref().expect("checked local").clone()
+                }
+                BoundMethodReceiver::Global { module_id, slot, .. } => {
+                    self.loader.modules[module_id].global_slots[slot].as_ref().expect("checked global").clone()
+                }
+            };
+            let out = if is_module {
+                self.vm_call_module_export_slice(&probe, method, args_slice, line)?
+            } else if is_host {
+                self.dispatch_host_method(&probe, method, args_slice, line)?
+            } else {
+                self.vm_channel_method(&probe, id, method, args_slice, line)?
+            };
             self.vm_store_dest(fi, dest, out);
             return Ok(());
         }
         if mutating {
-            let mut value = self.loader.modules[module_id].global_slots[slot].take()
-                .ok_or_else(|| err_kind(line, "undefined", format!("undefined variable '{}'", name)))?;
-            let out = call_method_on_value_id(&mut value, id, method, args_slice, line);
-            self.loader.modules[module_id].global_slots[slot] = Some(value);
-            let out = out?;
+            let out = match target {
+                BoundMethodReceiver::Local(slot) => {
+                    let receiver = self.vm_frames[fi].registers[slot].as_mut().expect("checked local");
+                    call_method_on_value_id(receiver, id, method, args_slice, line)?
+                }
+                BoundMethodReceiver::Global { module_id, slot, name } => {
+                    let mut value = self.loader.modules[module_id].global_slots[slot].take()
+                        .ok_or_else(|| err_kind(line, "undefined", format!("undefined variable '{}'", name)))?;
+                    let out = call_method_on_value_id(&mut value, id, method, args_slice, line);
+                    self.loader.modules[module_id].global_slots[slot] = Some(value);
+                    out?
+                }
+            };
             self.vm_store_dest(fi, dest, out);
             return Ok(());
         }
         if is_cell {
-            let cell_handle = match self.loader.modules[module_id].global_slots.get(slot).and_then(|v| v.as_ref()) {
-                Some(Value::Cell(cell)) => cell.clone(),
-                _ => unreachable!("checked cell global"),
+            let cell_handle = match target {
+                BoundMethodReceiver::Local(slot) => match self.vm_frames[fi].registers.get(slot).and_then(|v| v.as_ref()) {
+                    Some(Value::Cell(cell)) => cell.clone(),
+                    _ => unreachable!("checked cell local"),
+                },
+                BoundMethodReceiver::Global { module_id, slot, .. } => {
+                    match self.loader.modules[module_id].global_slots.get(slot).and_then(|v| v.as_ref()) {
+                        Some(Value::Cell(cell)) => cell.clone(),
+                        _ => unreachable!("checked cell global"),
+                    }
+                }
             };
             self.register_cell_value(&Value::Cell(cell_handle));
         }
-        let receiver = self.loader.modules[module_id].global_slots[slot].as_ref().expect("checked global");
-        let out = call_method_on_value_readonly(receiver, id, method, args_slice, line)?;
+        let out = match target {
+            BoundMethodReceiver::Local(slot) => {
+                let receiver = self.vm_frames[fi].registers[slot].as_ref().expect("checked local");
+                call_method_on_value_readonly(receiver, id, method, args_slice, line)?
+            }
+            BoundMethodReceiver::Global { module_id, slot, .. } => {
+                let receiver = self.loader.modules[module_id].global_slots[slot].as_ref().expect("checked global");
+                call_method_on_value_readonly(receiver, id, method, args_slice, line)?
+            }
+        };
         self.vm_store_dest(fi, dest, out);
         Ok(())
     }
@@ -279,7 +292,7 @@ impl Interpreter {
             MethodReceiver::Value(reg) => {
                 let reg = *reg;
                 let is_copy = flags.contains(MethodFlags::COPY);
-                // Classify by borrowing the register (#144): only
+                // Classify by borrowing the register: only
                 // module/host/channel/mutating dispatches clone the
                 // receiver header (or a throwaway owned copy).
                 let (is_module, is_host, is_channel, is_cell, mutating) = {
@@ -334,7 +347,7 @@ impl Interpreter {
             }
             MethodReceiver::Place(place) => {
                 let root = &place.root;
-                // Resolve the root once (#98): the borrowed name and the
+                // Resolve the root once: the borrowed name and the
                 // cloned value in `info` serve every check and the place
                 // read below; no name String is cloned on the success path.
                 let info = self.vm_root_info(fi, proto, root);
@@ -394,7 +407,7 @@ impl Interpreter {
                 // `info.value` is the root itself (the receiver read
                 // above already succeeded, so it is present): borrow it
                 // for the module check instead of cloning the root a
-                // third time (#145).
+                // third time.
                 if let Some(Value::Module(mv)) = &info.value {
                     if let Some(SegView::Key(k)) = segments.first() {
                         return Err(err_kind(
@@ -420,12 +433,11 @@ impl Interpreter {
                         ));
                     }
                     RootKind::Local | RootKind::Global => {
-                        let out = self.vm_mutate_root(fi, root, meta_root, line, |interp, root_value| {
+                        let out = self.vm_mutate_root(fi, root, meta_root, line, |_, root_value| {
                             let mut target: &mut Value = root_value;
                             for i in 0..segments.len() {
                                 target = descend_mut(target, segments.get(i).seg_ref(), line)?;
                             }
-                            let _ = interp;
                             call_method_on_value_id(target, id, method, positional, line)
                         })?;
                         self.vm_store_dest(fi, dest, out);
@@ -450,7 +462,7 @@ impl Interpreter {
         self.call_module_export_value_slice(receiver, name, args, line)
     }
 
-    /// Module-export call from evaluated slices (#98): keywords-free
+    /// Module-export call from evaluated slices: keywords-free
     /// calls (the overwhelmingly common shape, including every stack-args
     /// dispatch) borrow the positional slice end to end; only a call
     /// carrying keywords materializes an owned `EvaluatedArgs` for the
@@ -467,6 +479,40 @@ impl Interpreter {
                 EvaluatedArgs { positional: positional.to_vec(), keywords: keywords.to_vec() },
                 line,
             )
+        }
+    }
+
+    /// Handle `sort()` receivers that dispatch as native/module special calls
+    /// instead of sorting a script list.
+    fn vm_sort_special_dispatch(
+        &mut self,
+        base: &Value,
+        positional: &[Value],
+        line: usize,
+    ) -> IResult<Option<Value>> {
+        if matches!(base, Value::Module(_)) {
+            let out = self.vm_call_module_export(
+                base,
+                "sort",
+                EvaluatedArgs { positional: positional.to_vec(), keywords: Vec::new() },
+                line,
+            )?;
+            return Ok(Some(out));
+        }
+        if matches!(base, Value::Host(_)) {
+            return Ok(Some(self.dispatch_host_method(base, "sort", positional, line)?));
+        }
+        Ok(None)
+    }
+
+    fn vm_sort_list_items(base: &Value, line: usize) -> IResult<Vec<Value>> {
+        match base {
+            Value::List(items) => Ok((**items).clone()),
+            other => Err(err_kind(
+                line,
+                "type",
+                format!("sort() must be called on a list, got {}", other.type_name()),
+            )),
         }
     }
 
@@ -492,36 +538,16 @@ impl Interpreter {
                 if !args.keywords.is_empty() {
                     return Err(err_kind(line, "arity", "sort() does not accept keyword arguments"));
                 }
-                if matches!(base, Value::Module(_)) {
-                    let out = self.vm_call_module_export(
-                        &base,
-                        "sort",
-                        EvaluatedArgs { positional: args.positional, keywords: Vec::new() },
-                        line,
-                    )?;
-                    self.vm_store_dest(fi, dest, out);
-                    return Ok(());
-                }
-                if matches!(base, Value::Host(_)) {
-                    let out = self.dispatch_host_method(&base, "sort", &args.positional, line)?;
+                if let Some(out) = self.vm_sort_special_dispatch(&base, &args.positional, line)? {
                     self.vm_store_dest(fi, dest, out);
                     return Ok(());
                 }
                 arity("sort()", &args.positional, &[0, 1], line)?;
-                let items: Vec<Value> = match &base {
-                    Value::List(items) => (**items).clone(),
-                    other => {
-                        return Err(err_kind(
-                            line,
-                            "type",
-                            format!("sort() must be called on a list, got {}", other.type_name()),
-                        ));
-                    }
-                };
+                let items = Self::vm_sort_list_items(&base, line)?;
                 // `info.value` is the root itself (the receiver read
                 // above already succeeded, so it is present): borrow it
                 // for the module check instead of cloning the root a
-                // third time (#145).
+                // third time.
                 if let Some(Value::Module(mv)) = &info.value {
                     if let Some(SegView::Key(k)) = segments.first() {
                         return Err(err_kind(
@@ -557,10 +583,10 @@ impl Interpreter {
                     for i in 0..segments.len() {
                         target = descend_mut(target, segments.get(i).seg_ref(), line)?;
                     }
-                    // #96: replace the whole list value instead of
+                    // replace the whole list value instead of
                     // `make_list_mut`-then-overwrite, which cloned a
                     // shared buffer only to discard it immediately.
-                    // Aliases keep the old `Rc` either way, so the
+                    // Aliases keep the existing `Rc` either way, so the
                     // COW isolation is identical.
                     if matches!(target, Value::List(_)) {
                         *target = Value::List(Rc::new(sorted));
@@ -577,39 +603,19 @@ impl Interpreter {
                 if !args.keywords.is_empty() {
                     return Err(err_kind(line, "arity", "sort() does not accept keyword arguments"));
                 }
-                if matches!(base, Value::Module(_)) {
-                    let out = self.vm_call_module_export(
-                        &base,
-                        "sort",
-                        EvaluatedArgs { positional: args.positional, keywords: Vec::new() },
-                        line,
-                    )?;
-                    self.vm_store_dest(fi, dest, out);
-                    return Ok(());
-                }
-                if matches!(base, Value::Host(_)) {
-                    let out = self.dispatch_host_method(&base, "sort", &args.positional, line)?;
+                if let Some(out) = self.vm_sort_special_dispatch(&base, &args.positional, line)? {
                     self.vm_store_dest(fi, dest, out);
                     return Ok(());
                 }
                 arity("sort()", &args.positional, &[0, 1], line)?;
-                let items: Vec<Value> = match &base {
-                    Value::List(items) => (**items).clone(),
-                    other => {
-                        return Err(err_kind(
-                            line,
-                            "type",
-                            format!("sort() must be called on a list, got {}", other.type_name()),
-                        ));
-                    }
-                };
+                let items = Self::vm_sort_list_items(&base, line)?;
                 let sorted = self.sorted_items(&items, &args.positional, line)?;
                 // `base` was matched as a list above. This
                 // value-receiver path sorts a clone and discards it
                 // (the register slot keeps its own `Rc`; only the
                 // root path persists a mutation), so there is nothing
                 // to store `sorted` into -- and no COW clone of
-                // `base` to discard either (#96). `sorted` and
+                // `base` to discard either. `sorted` and
                 // `base` drop at the end of this arm, exactly as
                 // the overwritten clone did before.
                 drop(sorted);

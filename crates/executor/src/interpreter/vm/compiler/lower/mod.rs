@@ -4,7 +4,6 @@
 use super::fuse::*;
 use super::scope::*;
 use super::*;
-use super::fuse::strip_parens;
 
 mod assign;
 mod call;
@@ -194,7 +193,7 @@ pub(crate) struct FunctionBuilder<'a> {
     pub(crate) max_regs: u32,
     pub(crate) stmt_used_temp: bool,
     /// Highest temp register (exclusive, i.e. peak `next_reg`) allocated
-    /// since the innermost enclosing `compile_stmt` started (#152).
+    /// since the innermost enclosing `compile_stmt` started.
     /// Saved/restored around nested statements exactly like
     /// `stmt_used_temp`, and merged upward on exit, so at a statement
     /// boundary it is the precise exclusive end of the range that
@@ -209,11 +208,11 @@ pub(crate) struct FunctionBuilder<'a> {
     /// enclosing statement's header writes as its clear floor.
     pub(crate) stmt_nesting: u32,
     /// Allocator peak reached by parameter-default expressions in
-    /// `compile_function`, evaluated outside any `compile_stmt` (#152
-    /// F1). Those internal temps are real writes above `local_count`
+    /// `compile_function`, evaluated outside any `compile_stmt`. Those
+    /// internal temps are real writes above `local_count`
     /// that no statement boundary inside the defaults clears, so the
     /// first body statement(s) floor their clears at this peak —
-    /// exactly the slots the legacy clear-to-frame-end dropped at the
+    /// exactly the slots a clear-to-frame-end drops at the
     /// first falling boundary. Consumed when a root-level statement's
     /// own wrapper clear emits (the only boundary guaranteed on every
     /// fallthrough path); `None` when defaults wrote no temp (all
@@ -235,7 +234,7 @@ pub(crate) struct FunctionBuilder<'a> {
     pub(crate) finally_body_loop_depths: Vec<usize>,
 }
 
-/// Canonical hash key for the constant pool (#56): two values share a key
+/// Canonical hash key for the constant pool: two values share a key
 /// iff `same_constant` considers them the same constant, for every value
 /// shape the compiler can emit (scalars, builtin references, and
 /// record/enum type declarations) and, recursively, for containers under
@@ -396,7 +395,7 @@ pub(crate) fn simple_binding_name(expr: &Expr) -> Option<&str> {
     }
 }
 
-/// Conservative AST node count for an expression, used to keep the scope
+/// Conservative AST node count for an expression, keeping the scope
 /// graph's per-scope node estimate conservative for assignment targets/loop
 /// patterns that name resolution does not otherwise walk.
 pub(crate) fn expr_node_count(e: &Expr) -> usize {
@@ -587,7 +586,7 @@ impl<'a> FunctionBuilder<'a> {
     pub(crate) fn place_label(&mut self, label: usize) {
         let pos = self.code.len() as u32;
         if let Some(old) = self.labels[label].replace(pos) {
-            // Re-placing replaces the old entry in `labels`; drop that
+            // Re-placing moves the entry in `labels`; drop the vacated
             // position unless another label is placed there too.
             let stale = match self.placed_label_positions.get_mut(&old) {
                 Some(count) => {
@@ -619,10 +618,10 @@ impl<'a> FunctionBuilder<'a> {
         if op == OP_CLEAR_TEMPS && a <= 0xFF && b <= 0xFF && c == 0 {
             let len = self.code.len();
             if len > 0 {
-                // Fold only when the previous instruction is a trailing
+                // Fold only when the preceding instruction is a trailing
                 // compact clear. `trailing_clear` is the exact record
                 // of that (every other push path clears it, and WIDE
-                // clears — possible now that the end can exceed a byte
+                // clears — possible because the end can exceed a byte
                 // — never set it), so no word-pattern guessing is
                 // needed to tell a compact clear from the tail of a
                 // WIDE instruction.
@@ -670,8 +669,8 @@ impl<'a> FunctionBuilder<'a> {
     /// Remove a trailing compact CLEAR_TEMPS and return its
     /// `(base, exclusive end)` range so the loop bottom op can perform
     /// the same clear + statement-boundary safepoint in the same
-    /// dispatch. Any label pinned to that word now targets the
-    /// replacement instruction (which clears identically).
+    /// dispatch. Any label pinned to that word targets the replacement
+    /// instruction (which clears identically).
     pub(crate) fn take_trailing_clear(&mut self) -> Option<(u16, u16)> {
         let (pos, base, end) = self.trailing_clear?;
         if pos + 1 != self.code.len() {
@@ -709,11 +708,9 @@ impl<'a> FunctionBuilder<'a> {
     pub(crate) fn emit_jump_if_false(&mut self, reg: u16, label: usize, line: usize) {
         self.emit_wide_a_prefix(reg as u32, line);
         if self.long_jumps {
-            let op_pos = self.code.len();
             self.push_word((OP_JUMP_IF_FALSE_ABS as u32) | ((reg as u32 & 0xFF) << 8), line);
             let pos = self.code.len();
             self.push_word(0, line);
-            let _ = op_pos;
             self.fixups.push(JumpFixup { pos, label, kind: JumpKind::AbsFalse });
         } else {
             let pos = self.code.len();
@@ -888,7 +885,7 @@ impl<'a> FunctionBuilder<'a> {
         // Temp base for the defaults prologue (== local_count):
         // default-internal temps live at/above here and are tracked
         // in `stmt_temp_high` by the allocators, even though no
-        // `compile_stmt` wraps this loop (#152 F1).
+        // `compile_stmt` wraps this loop.
         let temp_base = self.next_reg;
         for (idx, param) in params.iter().enumerate() {
             if let Some(default) = &param.default {
@@ -906,8 +903,8 @@ impl<'a> FunctionBuilder<'a> {
         }
         // Defaults evaluated above wrote temps up to `stmt_temp_high`
         // that no boundary has cleared yet. Floor the body's first
-        // emitted root-level clear at that peak (legacy dropped those
-        // slots at the first falling statement boundary); const-only
+        // emitted root-level clear at that peak (those slots must be
+        // dropped at the first falling statement boundary); const-only
         // defaults never raise the peak, so no floor is recorded.
         if self.stmt_temp_high > temp_base {
             self.pre_body_clear_floor = Some(self.stmt_temp_high);
@@ -1059,18 +1056,11 @@ impl<'a> FunctionBuilder<'a> {
                 read_line: m.read_line,
             });
         }
-        // Compress the raw line-per-word track into runs.
-        let mut line_runs: Vec<(u32, u32)> = Vec::new();
-        for (i, line) in self.raw_lines.iter().enumerate() {
-            if line_runs.last().map(|(_, l)| l != line).unwrap_or(true) {
-                line_runs.push((i as u32, *line));
-            }
-        }
         let lines = std::mem::take(&mut self.raw_lines);
-        let (has_defaults, required_count, required_until) = Proto::call_metadata(&params);
+        let (needs_bound_params, required_until) = Proto::call_metadata(&params);
         // Conservative: a parameter occupying the self slot makes
         // the slot's initial value unprovable at finish time, so
-        // keep materializing self there (#142).
+        // keep materializing self there.
         let reads_self = scope.self_used.get()
             || params.iter().any(|p| Some(p.slot) == scope.self_slot);
         Ok(Proto {
@@ -1078,9 +1068,7 @@ impl<'a> FunctionBuilder<'a> {
             is_function: self.is_function,
             is_async: self.is_async,
             flow_line_zero: self.flow_line_zero,
-            has_repl_result: self.has_repl_result,
             code: self.code,
-            line_runs,
             lines,
             constants: self.constants,
             names: self.names,
@@ -1089,10 +1077,8 @@ impl<'a> FunctionBuilder<'a> {
             capture_sources: scope.capture_sources.clone(),
             params,
             self_slot: scope.self_slot,
-            has_defaults,
-            required_count,
             required_until,
-            needs_bound_params: has_defaults,
+            needs_bound_params,
             reads_self,
             local_count,
             max_registers: self.max_regs as u16,

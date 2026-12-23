@@ -15,7 +15,7 @@ pub(crate) enum HostOpStart {
 }
 
 /// A pending host operation attached to a suspended task (SPEC 10.6):
-/// the owned operation plus the waker/generation used to wake its task
+/// the owned operation plus the waker/generation for waking its task
 /// exactly once per generation. Stale wakes (generation mismatch, op
 /// already gone) are ignored by the scheduler.
 pub(crate) struct PendingHostOp {
@@ -42,7 +42,7 @@ impl Interpreter {
     /// An unmasked pending cancellation is delivered here: cancel,
     /// unregister, drop, resume cancelled. Shielded tasks poll normally.
     pub(in crate::interpreter) fn vm_poll_host_op(&mut self, runtime: &Rc<RefCell<TaskRuntime>>) -> SliceResult {
-        // The caller fetched this task's handle once (#157); the
+        // The caller fetched this task's handle once; the
         // operation is still taken out before any poll so no borrow
         // is held across it.
         let pending = runtime.borrow_mut().host_op.take();
@@ -155,7 +155,7 @@ impl Interpreter {
     /// ignored, and each task is enqueued at most once.
     pub(in crate::interpreter) fn vm_drain_host_wakes(&mut self) {
         for (key, generation) in self.host_wakes.take_all() {
-            // One fetch per wake (#157): the generation/state check
+            // One fetch per wake: the generation/state check
             // and the requeue share the woken task's handle.
             let Some(runtime) = self.vm_task_runtime_opt(key) else { continue };
             let valid = {

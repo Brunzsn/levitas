@@ -39,8 +39,8 @@ pub(crate) struct Collector {
     // Task creations since the last scoped sweep (same bounded trigger
     // policy as cells, SPEC 10.5/10.7): mere handle uses never count.
     pub(in crate::interpreter) task_creations_since_sweep: usize,
-    // Non-internal task registrations ever performed by this isolate
-    // (#85): bumped only at the single registration chokepoint
+    // Non-internal task registrations ever performed by this isolate:
+    // bumped only at the single registration chokepoint
     // (`vm_register_task`) for `!internal` tasks, so internal
     // root/wrapper tasks (the ModuleInit root, await wrappers, child
     // roots, external-sync entry scopes) never count. The deep-scan
@@ -56,16 +56,16 @@ pub(crate) struct Collector {
     pub(in crate::interpreter) channels_ever_existed: bool,
     pub(in crate::interpreter) channel_creation_epoch_seen: u64,
     pub(in crate::interpreter) channel_creations_since_sweep: usize,
-    // Single-bool collector gate (#152): set at the three creation
+    // Single-bool collector gate: set at the three creation
     // chokepoints (cell/task/channel registration) the moment any one
-    // per-kind counter reaches the legacy threshold of 16, and cleared
-    // when the sweep resets those counters. The per-kind counters are
-    // retained so the trigger semantics are bit-for-bit the old
-    // `any counter >= 16` (a mixed 15+15+15 heap does not arm); the hot
-    // safepoint path now costs one bool load instead of three counter
-    // loads/compares on every statement/loop boundary.
+    // per-kind counter reaches the threshold of 16, and cleared when
+    // the sweep resets those counters. The per-kind counters are
+    // retained so the trigger condition is exactly `any counter >= 16`
+    // (a mixed 15+15+15 heap does not arm); the hot safepoint path
+    // costs one bool load instead of three counter loads/compares on
+    // every statement/loop boundary.
     pub(in crate::interpreter) scoped_sweep_armed: bool,
-    // Generational nursery (#51): handles created since the last
+    // Generational nursery: handles created since the last
     // FULL sweep. Nursery sweeps seed discovery only from these
     // handles, so retained handles appended to a list cost O(young)
     // per sweep instead of O(live heap) every 16 creations. Empty
@@ -76,22 +76,22 @@ pub(crate) struct Collector {
     pub(in crate::interpreter) creations_since_full_sweep: usize,
     pub(in crate::interpreter) next_full_sweep_threshold: usize,
     // Nodes proven live by a recent sweep. Nursery discovery stops
-    // at these (conservative old-generation boundary): edges out of
+    // at these (conservative prior-generation boundary): edges out of
     // them count as external references, never as garbage. Cleared
     // and rebuilt by every full sweep; a stale entry (address
     // reuse) can only delay collection to the next full sweep.
     pub(in crate::interpreter) promoted_nodes: HashSet<usize>,
     pub(in crate::interpreter) nursery_sweep_count: u64,
     pub(in crate::interpreter) collector_nodes_visited: u64,
-    // Deep boundary-scan node visits (#61 scaling diagnostic): one
+    // Deep boundary-scan node visits: one
     // per value popped by `register_values_deep_inner`'s scan loop.
     // Roots-batch adoption shares one seen set, so aliased roots
     // cost O(1) root pops instead of rescanning the shared graph.
     pub(in crate::interpreter) deep_registration_nodes_visited: u64,
-    // Per-owner incomplete-child key sets (#51 F1): owner -> keys
+    // Per-owner incomplete-child key sets: owner -> keys
     // whose owned-child entry is still incomplete. Maintained at
     // attach, completion, mark-observed, and bookkeeping pruning
-    // (#38: pruning removes dropped incomplete keys from the set
+    // (pruning removes dropped incomplete keys from the set
     // instead of rebuilding it by rescanning) so the nursery
     // evictable check is an O(1) lookup, never a scan of the owner
     // children list (which grows with retained children).
@@ -140,7 +140,7 @@ impl Collector {
     }
 
     /// Record a non-internal (script-visible) task registration at the
-    /// single task chokepoint (#85).
+    /// single task chokepoint.
     pub(in crate::interpreter) fn note_task_registered(&mut self, key: usize) {
         self.task_creations_since_sweep += 1;
         if self.task_creations_since_sweep >= 16 {
@@ -148,7 +148,7 @@ impl Collector {
         }
         self.creations_since_full_sweep += 1;
         self.nursery_tasks.insert(key);
-        // #85: the sole user-task registration chokepoint (every
+        // The sole user-task registration chokepoint (every
         // spawn/adopt/root path funnels through here via
         // `vm_make_task`/`vm_ensure_task`); internal tasks never
         // bump this, keeping the deep-scan gate closed for
@@ -156,7 +156,7 @@ impl Collector {
         self.user_task_registrations += 1;
     }
 
-    /// Maintain the per-owner incomplete-child set (#51 F1) when an owned
+    /// Maintain the per-owner incomplete-child set when an owned
     /// child is attached.
     pub(in crate::interpreter) fn mark_incomplete_child(&mut self, owner: usize, child: usize) {
         self.incomplete_owned_children
@@ -235,7 +235,7 @@ impl Collector {
                 // allocation-free. Internal root/wrapper tasks (the
                 // ModuleInit root present for every script, await
                 // wrappers, child roots) deliberately do not open this
-                // gate (#85); they are tracked by `user_task_registrations`,
+                // gate; they are tracked by `user_task_registrations`,
                 // bumped only for `!internal` registrations at
                 // `vm_register_task`. (Bare task handles nested in a
                 // container are registered on await/spawn if this gate
@@ -348,7 +348,7 @@ impl Collector {
         self.cell_sweep_count
     }
 
-    /// How many nursery (young-generation) sweeps have run (#51).
+    /// How many nursery (young-generation) sweeps have run.
     /// Nursery sweeps only seed discovery from handles created
     /// since the last full sweep; full sweeps are counted by
     /// cell_sweep_count / scoped_sweep_count.
@@ -358,37 +358,36 @@ impl Collector {
 
     /// Deterministic total of graph nodes ever inserted into the
     /// scoped collector's working map, across nursery and full
-    /// sweeps (#51 scaling diagnostic; the old every-16-creations
-    /// full sweep made this quadratic for retained handles).
+    /// sweeps (a scaling diagnostic).
     pub(in crate::interpreter) fn scoped_collector_nodes_visited(&self) -> u64 {
         self.collector_nodes_visited
     }
 
     /// Deterministic total of values popped by deep boundary scans
-    /// (register_values_deep_inner, #61 scaling diagnostic). Batch
-    /// adoption via adopt_values_deep_roots shares one seen set
+    /// (register_values_deep_inner). Batch adoption via
+    /// adopt_values_deep_roots shares one seen set
     /// across all roots of a materialization, so R aliased roots over
     /// an N-node shared graph visit O(N + R) nodes, not O(R x N).
     pub(in crate::interpreter) fn deep_registration_nodes_visited(&self) -> u64 {
         self.deep_registration_nodes_visited
     }
 
-    /// How many garbage-task evictable checks nursery sweeps ran (#51 F1).
+    /// How many garbage-task evictable checks nursery sweeps ran.
     pub(in crate::interpreter) fn nursery_evictable_evaluations(&self) -> u64 {
         self.nursery_evictable_evaluations
     }
 
     /// Deterministic work units spent inside nursery_task_evictable
-    /// owner/waiter checks (#51 F1): waiter entries examined plus one
+    /// owner/waiter checks: waiter entries examined plus one
     /// per O(1) incomplete-set lookup. Must stay O(1) per evaluation;
-    /// the pre-fix owner-children list scan made it O(owner children).
+    /// scanning the owner's children list would make it O(owner children).
     pub(in crate::interpreter) fn nursery_evictable_owner_steps(&self) -> u64 {
         self.nursery_evictable_owner_steps
     }
 
     /// Alias naming the unified scoped sweep counter (cells + tasks).
     /// Counts full sweeps only; nursery sweeps are counted
-    /// separately by nursery_sweep_count (#51).
+    /// separately by nursery_sweep_count.
     pub(in crate::interpreter) fn scoped_sweep_count(&self) -> u64 {
         self.cell_sweep_count
     }

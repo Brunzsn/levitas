@@ -48,8 +48,8 @@ pub(crate) fn strip_parens(mut expr: &Expr) -> &Expr {
 }
 
 /// Value sources that can be deferred inside fused branch metadata
-/// without changing codegen for bindings that historically loaded via an
-/// explicit instruction (globals, imports, captures).
+/// without changing codegen for bindings read via an explicit
+/// instruction (globals, imports, captures).
 pub(crate) fn branch_source_fusable(src: &ValueSource) -> bool {
     matches!(
         src,
@@ -166,7 +166,7 @@ impl<'a> FunctionBuilder<'a> {
             }
             return Ok(());
         }
-        if self.try_compile_cmp_chain(shared, expr, target, line, false)? {
+        if self.try_compile_cmp_chain(shared, expr, target, false)? {
             return Ok(());
         }
         if self.try_compile_value_jump(shared, expr, target, false)? {
@@ -213,7 +213,7 @@ impl<'a> FunctionBuilder<'a> {
             }
             return Ok(());
         }
-        if self.try_compile_cmp_chain(shared, expr, target, line, true)? {
+        if self.try_compile_cmp_chain(shared, expr, target, true)? {
             return Ok(());
         }
         if self.try_compile_value_jump(shared, expr, target, true)? {
@@ -282,7 +282,6 @@ impl<'a> FunctionBuilder<'a> {
         shared: &SharedCtx<'_>,
         expr: &Expr,
         target: usize,
-        line: usize,
         jump_if_true: bool,
     ) -> IResult<bool> {
         let root = strip_parens(expr);
@@ -392,13 +391,11 @@ impl<'a> FunctionBuilder<'a> {
                         second_line,
                         chain: chain_idx,
                     });
-                    let _ = line;
                     return Ok(true);
                 }
             }
         }
         self.emit(OP_JUMP_IF_CMP_CHAIN, chain_idx, 0, 0, expr.line);
-        let _ = line;
         Ok(true)
     }
 

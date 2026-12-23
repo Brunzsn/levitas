@@ -21,12 +21,11 @@ fn run() -> i32 {
         }
         #[cfg(not(feature = "repl"))]
         {
-            eprintln!("error: REPL support is not enabled in this build");
-            return 2;
+            return unavailable_command("repl");
         }
     }
     match args[0].as_str() {
-        "--help" | "-h" => {
+        "--help" | "-h" | "help" => {
             if args.len() > 1 {
                 usage_error();
                 2
@@ -35,25 +34,7 @@ fn run() -> i32 {
                 0
             }
         }
-        "--version" | "-V" => {
-            if args.len() > 1 {
-                usage_error();
-                2
-            } else {
-                println!("lv {}", VERSION);
-                0
-            }
-        }
-        "help" => {
-            if args.len() > 1 {
-                usage_error();
-                2
-            } else {
-                print_help();
-                0
-            }
-        }
-        "version" => {
+        "--version" | "-V" | "version" => {
             if args.len() > 1 {
                 usage_error();
                 2
@@ -88,7 +69,7 @@ fn run() -> i32 {
                 run_file(Path::new(&args[1]), args[2..].to_vec(), None, false)
             }
         }
-        first if first.starts_with('-') && first != "-" => {
+        first if first.starts_with('-') => {
             usage_error();
             2
         }
@@ -106,12 +87,12 @@ fn print_help() {
     #[cfg(feature = "repl")]
     println!("  lv repl [--root DIR] [--no-plugins]");
     #[cfg(feature = "lint")]
-    println!("  lv lint [--root DIR] [paths...]");
+    println!("  lv lint [--root DIR] [--deny-warnings] [paths...]");
     #[cfg(feature = "test")]
     println!("  lv test [--root DIR] [--no-plugins] [paths...] [--filter PATTERN]");
     #[cfg(feature = "fmt")]
     println!("  lv fmt [--root DIR] [--check] [paths...]");
-    println!("  lv disasm [--root DIR] [paths...] (diagnostic bytecode dump)");
+    println!("  lv disasm [--root DIR] <paths...> (diagnostic bytecode dump)");
     println!("  lv --help | -h");
     println!("  lv --version | -V");
 }
@@ -165,7 +146,7 @@ fn run_file(path: &Path, script_args: Vec<String>, root_override: Option<PathBuf
     let mut interp = match builder.build() {
         Ok(interp) => interp,
         Err(e) => {
-            eprintln!("Error: {}", e);
+            eprintln!("error: {}", e);
             return 1;
         }
     };
@@ -178,68 +159,115 @@ fn run_file(path: &Path, script_args: Vec<String>, root_override: Option<PathBuf
     }
 }
 
-fn cmd_run(rest: &[String]) -> i32 {
-    let mut file: Option<String> = None;
-    let mut script_args: Vec<String> = Vec::new();
-    let mut root: Option<PathBuf> = None;
-    let mut plugins_enabled = true;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Command {
+    Run,
+    Repl,
+    Disasm,
+    Lint,
+    Test,
+    Fmt,
+}
+
+struct ParsedCommand {
+    root: Option<PathBuf>,
+    plugins_enabled: bool,
+    deny_warnings: bool,
+    filter: Option<String>,
+    check_only: bool,
+    paths: Vec<String>,
+    file: Option<String>,
+    script_args: Vec<String>,
+}
+
+impl Default for ParsedCommand {
+    fn default() -> Self {
+        ParsedCommand {
+            root: None,
+            plugins_enabled: true,
+            deny_warnings: false,
+            filter: None,
+            check_only: false,
+            paths: Vec::new(),
+            file: None,
+            script_args: Vec::new(),
+        }
+    }
+}
+
+fn parse_command_args(command: Command, rest: &[String]) -> Result<ParsedCommand, i32> {
+    let mut parsed = ParsedCommand::default();
+    let takes_paths = matches!(command, Command::Disasm | Command::Lint | Command::Test | Command::Fmt);
     let mut i = 0;
     while i < rest.len() {
-        match rest[i].as_str() {
+        let arg = rest[i].as_str();
+        match arg {
             "--root" => {
                 i += 1;
-                if i >= rest.len() {
-                    return missing_value("--root");
-                }
-                root = Some(PathBuf::from(&rest[i]));
+                let Some(value) = rest.get(i) else {
+                    return Err(missing_value("--root"));
+                };
+                parsed.root = Some(PathBuf::from(value));
             }
-            "--no-plugins" => plugins_enabled = false,
-            "--" => {
+            "--no-plugins" if matches!(command, Command::Run | Command::Repl | Command::Test) => {
+                parsed.plugins_enabled = false;
+            }
+            "--deny-warnings" if command == Command::Lint => parsed.deny_warnings = true,
+            "--check" if command == Command::Fmt => parsed.check_only = true,
+            "--filter" if command == Command::Test => {
                 i += 1;
-                if i >= rest.len() {
+                let Some(value) = rest.get(i) else {
+                    return Err(missing_value("--filter"));
+                };
+                parsed.filter = Some(value.clone());
+            }
+            "--" if command == Command::Run => {
+                i += 1;
+                let Some(value) = rest.get(i) else {
                     usage_error();
-                    return 2;
-                }
-                file = Some(rest[i].clone());
-                script_args = rest[i + 1..].to_vec();
+                    return Err(2);
+                };
+                parsed.file = Some(value.clone());
+                parsed.script_args = rest[i + 1..].to_vec();
                 break;
             }
-            arg if arg.starts_with('-') && arg != "-" => return unknown_option(arg),
-            arg => {
-                file = Some(arg.to_string());
-                script_args = rest[i + 1..].to_vec();
+            "--" if takes_paths => {
+                parsed.paths.extend(rest[i + 1..].iter().cloned());
                 break;
             }
+            arg if arg.starts_with('-') => return Err(unknown_option(arg)),
+            arg if command == Command::Run => {
+                parsed.file = Some(arg.to_string());
+                parsed.script_args = rest[i + 1..].to_vec();
+                break;
+            }
+            arg if takes_paths => parsed.paths.push(arg.to_string()),
+            arg => return Err(unknown_option(arg)),
         }
         i += 1;
     }
-    let Some(file) = file else {
+    Ok(parsed)
+}
+
+fn cmd_run(rest: &[String]) -> i32 {
+    let parsed = match parse_command_args(Command::Run, rest) {
+        Ok(parsed) => parsed,
+        Err(code) => return code,
+    };
+    let Some(file) = parsed.file else {
         usage_error();
         return 2;
     };
-    run_file(Path::new(&file), script_args, root, plugins_enabled)
+    run_file(Path::new(&file), parsed.script_args, parsed.root, parsed.plugins_enabled)
 }
 
 #[cfg(feature = "repl")]
 fn cmd_repl(rest: &[String]) -> i32 {
-    let mut root: Option<PathBuf> = None;
-    let mut plugins_enabled = true;
-    let mut i = 0;
-    while i < rest.len() {
-        match rest[i].as_str() {
-            "--root" => {
-                i += 1;
-                if i >= rest.len() {
-                    return missing_value("--root");
-                }
-                root = Some(PathBuf::from(&rest[i]));
-            }
-            "--no-plugins" => plugins_enabled = false,
-            arg => return unknown_option(arg),
-        }
-        i += 1;
-    }
-    levitas_repl::run_with_root_plugins(VERSION, root, plugins_enabled)
+    let parsed = match parse_command_args(Command::Repl, rest) {
+        Ok(parsed) => parsed,
+        Err(code) => return code,
+    };
+    levitas_repl::run_with_root_plugins(VERSION, parsed.root, parsed.plugins_enabled)
 }
 
 fn resolve_root(explicit: Option<PathBuf>) -> PathBuf {
@@ -259,7 +287,7 @@ fn resolve_root(explicit: Option<PathBuf>) -> PathBuf {
     PathBuf::from(".")
 }
 
-fn collect_lv_files(root: &Path, out: &mut Vec<PathBuf>) {
+fn collect_files(root: &Path, out: &mut Vec<PathBuf>, wanted: fn(&Path, &str) -> bool) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
@@ -273,35 +301,23 @@ fn collect_lv_files(root: &Path, out: &mut Vec<PathBuf>) {
             if name.starts_with('.') || name == "target" {
                 continue;
             }
-            collect_lv_files(&path, out);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("lv") {
+            collect_files(&path, out, wanted);
+        } else if wanted(&path, &name) {
             out.push(path);
         }
     }
 }
 
-fn collect_test_files(root: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return;
-    };
-    let mut entries: Vec<_> = entries.flatten().collect();
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
-        let path = entry.path();
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if path.is_dir() {
-            if name.starts_with('.') || name == "target" {
-                continue;
-            }
-            collect_test_files(&path, out);
-        } else if name.ends_with("_test.lv") {
-            out.push(path);
-        }
-    }
+fn is_lv_file(path: &Path, _name: &str) -> bool {
+    path.extension().and_then(|e| e.to_str()) == Some("lv")
+}
+
+fn is_test_file(_path: &Path, name: &str) -> bool {
+    name.ends_with("_test.lv")
 }
 
 fn gather_files(paths: &[String], root: &Path, test_only: bool) -> Result<Vec<PathBuf>, String> {
+    let wanted: fn(&Path, &str) -> bool = if test_only { is_test_file } else { is_lv_file };
     let mut out = Vec::new();
     if paths.is_empty() {
         let base = if test_only && root.join("tests").is_dir() {
@@ -309,11 +325,7 @@ fn gather_files(paths: &[String], root: &Path, test_only: bool) -> Result<Vec<Pa
         } else {
             root.to_path_buf()
         };
-        if test_only {
-            collect_test_files(&base, &mut out);
-        } else {
-            collect_lv_files(&base, &mut out);
-        }
+        collect_files(&base, &mut out, wanted);
     } else {
         for raw in paths {
             let path = PathBuf::from(raw);
@@ -321,11 +333,7 @@ fn gather_files(paths: &[String], root: &Path, test_only: bool) -> Result<Vec<Pa
                 return Err(format!("path does not exist: '{}'", raw));
             }
             if path.is_dir() {
-                if test_only {
-                    collect_test_files(&path, &mut out);
-                } else {
-                    collect_lv_files(&path, &mut out);
-                }
+                collect_files(&path, &mut out, wanted);
             } else {
                 out.push(path);
             }
@@ -337,34 +345,17 @@ fn gather_files(paths: &[String], root: &Path, test_only: bool) -> Result<Vec<Pa
 }
 
 fn cmd_disasm(rest: &[String]) -> i32 {
-    let mut root: Option<PathBuf> = None;
-    let mut paths: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < rest.len() {
-        match rest[i].as_str() {
-            "--root" => {
-                i += 1;
-                if i >= rest.len() {
-                    return missing_value("--root");
-                }
-                root = Some(PathBuf::from(&rest[i]));
-            }
-            "--" => {
-                paths.extend(rest[i + 1..].iter().cloned());
-                break;
-            }
-            arg if arg.starts_with('-') && arg != "-" => return unknown_option(arg),
-            arg => paths.push(arg.to_string()),
-        }
-        i += 1;
-    }
-    if paths.is_empty() {
+    let parsed = match parse_command_args(Command::Disasm, rest) {
+        Ok(parsed) => parsed,
+        Err(code) => return code,
+    };
+    if parsed.paths.is_empty() {
         eprintln!("error: disasm needs at least one file");
         usage_error();
         return 2;
     }
-    let root = resolve_root(root);
-    let files = match gather_files(&paths, &root, false) {
+    let root = resolve_root(parsed.root);
+    let files = match gather_files(&parsed.paths, &root, false) {
         Ok(files) => files,
         Err(e) => {
             eprintln!("error: {}", e);
@@ -377,7 +368,7 @@ fn cmd_disasm(rest: &[String]) -> i32 {
         let source = match std::fs::read_to_string(file) {
             Ok(source) => source,
             Err(e) => {
-                eprintln!("Error: cannot read '{}': {}", display, e);
+                eprintln!("error: cannot read '{}': {}", display, e);
                 failed = true;
                 continue;
             }
@@ -415,31 +406,12 @@ fn cmd_disasm(rest: &[String]) -> i32 {
 
 #[cfg(feature = "lint")]
 fn cmd_lint(rest: &[String]) -> i32 {
-    let mut root: Option<PathBuf> = None;
-    let mut deny_warnings = false;
-    let mut paths: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < rest.len() {
-        match rest[i].as_str() {
-            "--root" => {
-                i += 1;
-                if i >= rest.len() {
-                    return missing_value("--root");
-                }
-                root = Some(PathBuf::from(&rest[i]));
-            }
-            "--deny-warnings" => deny_warnings = true,
-            "--" => {
-                paths.extend(rest[i + 1..].iter().cloned());
-                break;
-            }
-            arg if arg.starts_with('-') && arg != "-" => return unknown_option(arg),
-            arg => paths.push(arg.to_string()),
-        }
-        i += 1;
-    }
-    let root = resolve_root(root);
-    let files = match gather_files(&paths, &root, false) {
+    let parsed = match parse_command_args(Command::Lint, rest) {
+        Ok(parsed) => parsed,
+        Err(code) => return code,
+    };
+    let root = resolve_root(parsed.root);
+    let files = match gather_files(&parsed.paths, &root, false) {
         Ok(files) => files,
         Err(e) => {
             eprintln!("error: {}", e);
@@ -452,7 +424,7 @@ fn cmd_lint(rest: &[String]) -> i32 {
         let source = match std::fs::read_to_string(&file) {
             Ok(source) => source,
             Err(e) => {
-                eprintln!("Error: cannot read '{}': {}", display, e);
+                eprintln!("error: cannot read '{}': {}", display, e);
                 failed = true;
                 continue;
             }
@@ -461,7 +433,9 @@ fn cmd_lint(rest: &[String]) -> i32 {
         let diagnostics = levitas_lint::lint_source(&source);
         for diagnostic in &diagnostics {
             eprintln!("{}", diagnostic.render(&display, &source_map));
-            if diagnostic.severity == Severity::Error || (deny_warnings && diagnostic.severity == Severity::Warning) {
+            if diagnostic.severity == Severity::Error
+                || (parsed.deny_warnings && diagnostic.severity == Severity::Warning)
+            {
                 failed = true;
             }
         }
@@ -471,39 +445,12 @@ fn cmd_lint(rest: &[String]) -> i32 {
 
 #[cfg(feature = "test")]
 fn cmd_test(rest: &[String]) -> i32 {
-    let mut root: Option<PathBuf> = None;
-    let mut filter: Option<String> = None;
-    let mut paths: Vec<String> = Vec::new();
-    let mut plugins_enabled = true;
-    let mut i = 0;
-    while i < rest.len() {
-        match rest[i].as_str() {
-            "--root" => {
-                i += 1;
-                if i >= rest.len() {
-                    return missing_value("--root");
-                }
-                root = Some(PathBuf::from(&rest[i]));
-            }
-            "--no-plugins" => plugins_enabled = false,
-            "--filter" => {
-                i += 1;
-                if i >= rest.len() {
-                    return missing_value("--filter");
-                }
-                filter = Some(rest[i].clone());
-            }
-            "--" => {
-                paths.extend(rest[i + 1..].iter().cloned());
-                break;
-            }
-            arg if arg.starts_with('-') && arg != "-" => return unknown_option(arg),
-            arg => paths.push(arg.to_string()),
-        }
-        i += 1;
-    }
-    let root = resolve_root(root);
-    let files = match gather_files(&paths, &root, true) {
+    let parsed = match parse_command_args(Command::Test, rest) {
+        Ok(parsed) => parsed,
+        Err(code) => return code,
+    };
+    let root = resolve_root(parsed.root);
+    let files = match gather_files(&parsed.paths, &root, true) {
         Ok(files) => files,
         Err(e) => {
             eprintln!("error: {}", e);
@@ -514,7 +461,12 @@ fn cmd_test(rest: &[String]) -> i32 {
         eprintln!("error: no tests found");
         return 1;
     }
-    let report = levitas_test::run_files_with_root_plugins(&files, filter.as_deref(), Some(&root), plugins_enabled);
+    let report = levitas_test::run_files_with_root_plugins(
+        &files,
+        parsed.filter.as_deref(),
+        Some(&root),
+        parsed.plugins_enabled,
+    );
     for outcome in &report.outcomes {
         if outcome.passed {
             println!("ok   {}", outcome.name);
@@ -532,31 +484,12 @@ fn cmd_test(rest: &[String]) -> i32 {
 
 #[cfg(feature = "fmt")]
 fn cmd_fmt(rest: &[String]) -> i32 {
-    let mut root: Option<PathBuf> = None;
-    let mut check_only = false;
-    let mut paths: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < rest.len() {
-        match rest[i].as_str() {
-            "--root" => {
-                i += 1;
-                if i >= rest.len() {
-                    return missing_value("--root");
-                }
-                root = Some(PathBuf::from(&rest[i]));
-            }
-            "--check" => check_only = true,
-            "--" => {
-                paths.extend(rest[i + 1..].iter().cloned());
-                break;
-            }
-            arg if arg.starts_with('-') && arg != "-" => return unknown_option(arg),
-            arg => paths.push(arg.to_string()),
-        }
-        i += 1;
-    }
-    let root = resolve_root(root);
-    let files = match gather_files(&paths, &root, false) {
+    let parsed = match parse_command_args(Command::Fmt, rest) {
+        Ok(parsed) => parsed,
+        Err(code) => return code,
+    };
+    let root = resolve_root(parsed.root);
+    let files = match gather_files(&parsed.paths, &root, false) {
         Ok(files) => files,
         Err(e) => {
             eprintln!("error: {}", e);
@@ -570,7 +503,7 @@ fn cmd_fmt(rest: &[String]) -> i32 {
         let source = match std::fs::read_to_string(&file) {
             Ok(source) => source,
             Err(e) => {
-                eprintln!("Error: cannot read '{}': {}", display, e);
+                eprintln!("error: cannot read '{}': {}", display, e);
                 failed = true;
                 continue;
             }
@@ -579,11 +512,11 @@ fn cmd_fmt(rest: &[String]) -> i32 {
         match levitas_fmt::format_source(&source) {
             Ok(formatted) => {
                 if formatted != source {
-                    if check_only {
+                    if parsed.check_only {
                         println!("{}", display);
                         would_change = true;
                     } else if let Err(e) = std::fs::write(&file, formatted) {
-                        eprintln!("Error: cannot write '{}': {}", display, e);
+                        eprintln!("error: cannot write '{}': {}", display, e);
                         failed = true;
                     }
                 }
@@ -594,5 +527,5 @@ fn cmd_fmt(rest: &[String]) -> i32 {
             }
         }
     }
-    if failed || (check_only && would_change) { 1 } else { 0 }
+    if failed || (parsed.check_only && would_change) { 1 } else { 0 }
 }

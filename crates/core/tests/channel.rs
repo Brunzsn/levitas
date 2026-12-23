@@ -14,23 +14,23 @@ use levitas_core::{
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
-fn chan(id: u64, capacity: usize) -> Arc<ChannelShared> {
-    Arc::new(ChannelShared::new_with_capacity(id, capacity))
-}
+mod common;
+use common::{chan, materialize, snap};
 
-fn snap(value: &Value) -> TransferSnapshot {
-    TransferSnapshot::from_value(value).expect("snapshot builds")
+const SPIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + SPIN_TIMEOUT;
+    while !condition() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::hint::spin_loop();
+    }
 }
 
 fn snap_int(n: i64) -> TransferSnapshot {
     snap(&Value::int(n))
-}
-
-fn materialize(snapshot: &TransferSnapshot) -> Value {
-    snapshot
-        .materialize_default()
-        .expect("materialize received snapshot")
 }
 
 fn waiting_send(channel: &Arc<ChannelShared>, snapshot: TransferSnapshot) -> WaitToken {
@@ -1221,9 +1221,7 @@ fn live_source_concurrent_enqueue_never_sweeps_queued_target() {
         let thread_ready = ready.clone();
         let handle = std::thread::spawn(move || {
             thread_ready.store(true, Ordering::Relaxed);
-            while !thread_go.load(Ordering::Relaxed) {
-                std::hint::spin_loop();
-            }
+            wait_until("sender release", || thread_go.load(Ordering::Relaxed));
             match thread_live.try_send(snapshot, false).expect("live enqueue") {
                 TrySend::Committed => {}
                 other => panic!("bounded live enqueue must commit, got {other:?}"),
@@ -1232,17 +1230,13 @@ fn live_source_concurrent_enqueue_never_sweeps_queued_target() {
         // Wait until the sender is hot-spinning, then release it and
         // sweep concurrently: its entry claim lands while the sweep
         // is still in its mark phase.
-        while !ready.load(Ordering::Relaxed) {
-            std::hint::spin_loop();
-        }
+        wait_until("sender thread ready", || ready.load(Ordering::Relaxed));
         go.store(true, Ordering::Relaxed);
         // Deterministic barrier on the observable enqueue point:
         // wait until the snapshot is queued in the live source (its
         // deferred register apply may still be in flight), then sweep
         // concurrently with that apply.
-        while live.queued_count() == 0 {
-            std::hint::spin_loop();
-        }
+        wait_until("snapshot queued in live source", || live.queued_count() > 0);
         let _report = graph.sweep_unreachable();
         handle.join().expect("enqueue thread");
         assert_eq!(

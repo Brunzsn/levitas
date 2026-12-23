@@ -1,9 +1,9 @@
-//! Temporary diagnostic bytecode disassembler.
+//! Bytecode disassembler used by `lv disasm` and disassembly tests.
 //!
-//! Not used by the VM at runtime. It decodes the same instruction stream as
-//! `runtime.rs` (sharing `decode_instruction`) and renders symbolic operands,
+//! Not used by the VM at runtime. It decodes the same instruction stream via
+//! the runtime's `decode_instruction` and renders symbolic operands,
 //! side-table metadata, source lines, and static statistics so generated
-//! bytecode can be inspected for optimization opportunities.
+//! bytecode can be inspected.
 
 use super::bytecode::*;
 use super::compiler::{compile_program, ModuleContext, RootOptions};

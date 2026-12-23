@@ -54,92 +54,53 @@ pub fn range_spec(args: &[Value], line: usize) -> IResult<RangeSpec> {
     Ok(RangeSpec { start, step, count: count as usize })
 }
 
-/// Bounds for the shared `range()` template cache (#105).
+/// Bounds for the shared `range()` template cache.
 ///
-/// At most 32 distinct sequences are retained, covering the handful
-/// of shapes a script typically re-requests in a loop (the measured
-/// bench shapes are a single 512-element and a single 256-element
-/// sequence). Total retained elements are capped at 1,000,000
-/// `Value`s (24 bytes each, so at most ~24 MiB per thread, and that
-/// ceiling is reached only if a script actually requested that many
-/// elements across <=32 distinct cached sequences). A single
-/// sequence larger than 65,536 elements (1.5 MiB) is never cached:
-/// templates exist for the common small sizes, and capping the
-/// entry size also caps the one-off COW clone a mutate-after-
-/// `range()` pays (see `range_list`). Larger sequences fall back
-/// to a fresh unique list on every call, exactly as before this
-/// cache existed, so they never regress.
+/// At most 32 distinct sequences are retained, totaling at most 1,000,000
+/// `Value`s per thread. A single sequence larger than 65,536 elements is
+/// never cached, bounding the one-off COW clone paid by a mutation after
+/// `range()`; larger sequences materialize fresh on every call.
 const RANGE_CACHE_MAX_ENTRIES: usize = 32;
 const RANGE_CACHE_MAX_TOTAL_ELEMENTS: usize = 1_000_000;
 const RANGE_CACHE_MAX_ENTRY_ELEMENTS: usize = 65_536;
 
 /// FIFO-bounded cache of immutable `range()` templates, keyed by the
-/// validated `RangeSpec`. Two specs with the same `(start, step,
-/// count)` produce the identical sequence, so the key is complete;
-/// all empty sequences share one normalized key (see `range_list`).
+/// validated `RangeSpec`. Equal `(start, step, count)` specs produce the
+/// identical sequence; all empty sequences share one normalized key.
 struct RangeCache {
     entries: Vec<(RangeSpec, Rc<Vec<Value>>)>, // front is oldest
     total_elements: usize,
 }
 
 thread_local! {
-    // Shared immutable `range()` templates (#105). Thread-local
-    // because the builtin entry point receives only `(args, line)`
-    // -- there is no interpreter handle to own the cache -- and
-    // because the cached `Rc<Vec<Value>>` payloads are not `Send`
-    // (`Value` is `Rc`-based, not `Send`/`Sync`): a cached clone is
-    // only ever produced and consumed on the thread that built it,
-    // each thread lazily builds (and at thread exit drops) its own
-    // copies, and `thread_local!` gives that lazy per-thread
-    // initialization with no unsafe and no `Sync` bound. This is
-    // the same justification as the static type-name intern cache
-    // in `levitas_core::value` (#89). The entry `Vec` is created
-    // with its full bounded capacity up front so cache hits and
-    // the first insert of each bounded entry never grow it.
+    // Thread-local because the builtin entry point has no interpreter
+    // handle to own the cache, and `Value` is `Rc`-based (not `Send`/`Sync`):
+    // each thread lazily builds and drops its own copies. The entry `Vec`
+    // is created with its full bounded capacity up front so inserting a new
+    // entry never grows it.
     static RANGE_TEMPLATE_CACHE: RefCell<RangeCache> = RefCell::new(RangeCache {
         entries: Vec::with_capacity(RANGE_CACHE_MAX_ENTRIES),
         total_elements: 0,
     });
 }
 
-/// Build the list value for a validated `RangeSpec` (#105).
+/// Build the list value for a validated `RangeSpec`.
 ///
-/// A cache hit returns a clone of the cached template's `Rc` -- a
-/// refcount bump, zero allocations. A miss builds the exact
-/// sequence the former per-call materialization built, caches it
-/// (subject to the bounds above), and returns that same `Rc`.
+/// A cache hit returns a clone of the cached template's `Rc` (a refcount
+/// bump, zero allocations). A miss builds the sequence, caches it subject
+/// to the bounds above, and returns that same `Rc`.
 ///
-/// Sharing is unobservable because every list mutation in the
-/// language goes through the COW `make_list_mut` /
-/// `make_list_mut_reserve` helpers (`core::value::cow_make_mut`):
-/// those helpers mutate in place only when the `Rc` is uniquely
-/// owned (`strong == 1 && weak == 0`, exactly `Rc::get_mut`'s
-/// condition) and otherwise clone the buffer before mutating.
-/// While a template is cached the cache itself holds a strong
-/// `Rc`, so a returned template list is never uniquely owned and
-/// any mutation clones first -- the cached template, and every
-/// other list returned for the same spec, keep the original
-/// contents, exactly as if `range()` had materialized a fresh
-/// list per call. After a template is evicted, a caller still
-/// holding the previous `Rc` may become its sole owner; mutating
-/// it in place then is correct too, because no other alias --
-/// cache or caller -- observes that buffer any more (the same
-/// situation as an ordinary aliased list whose other aliases were
-/// dropped). Template elements are plain integers by
-/// construction, so dropping an evicted template runs no user
-/// code and cannot reenter this cache.
-///
-/// The tradeoff is the mutate-after-`range()` pattern: instead
-/// of mutating a unique list in place, the first mutation pays
-/// one COW clone of the template (buffer + `Rc` box, with the
-/// #96 spare capacity so the following growth does not
-/// reallocate). Read-only reuse -- the measured
-/// `length(range(...))` loop shapes -- pays nothing after the
-/// first call for a spec.
+/// Sharing is unobservable because every list mutation goes through the
+/// COW helpers (`make_list_mut` / `make_list_mut_reserve`): while a
+/// template is cached the cache holds a strong `Rc`, so a returned template
+/// list is never uniquely owned and any mutation clones first. After a
+/// template is evicted, a remaining caller may become its sole owner; a
+/// later in-place mutation is then correct because no other alias observes
+/// the buffer. Template elements are plain integers, so dropping an
+/// evicted template runs no user code and cannot reenter this cache.
 fn range_list(spec: RangeSpec) -> Value {
-    // Every empty sequence is the same list; normalize its key so
-    // all count-0 shapes share one cached empty template (one `Rc`
-    // box on the first ever call, a refcount bump thereafter).
+    // Every empty sequence is the same list; normalize its key so all
+    // count-0 shapes share one cached empty template.
     let key = if spec.count == 0 {
         RangeSpec { start: 0, step: 1, count: 0 }
     } else {
@@ -156,8 +117,6 @@ fn range_list(spec: RangeSpec) -> Value {
     if let Some(template) = hit {
         return Value::List(template);
     }
-    // Miss: materialize exactly as the former unbounded per-call
-    // code did (exact capacity, i128 stepping, `i64` elements).
     let mut out = Vec::with_capacity(key.count);
     let mut cur = key.start as i128;
     for _ in 0..key.count {
@@ -165,26 +124,18 @@ fn range_list(spec: RangeSpec) -> Value {
         cur += key.step as i128;
     }
     if key.count > RANGE_CACHE_MAX_ENTRY_ELEMENTS {
-        // Too large to retain: return the fresh unique list
-        // uncached, exactly as before the cache existed.
         return Value::list(out);
     }
     let template = Rc::new(out);
-    let _ = RANGE_TEMPLATE_CACHE.with(|cache| {
+    RANGE_TEMPLATE_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        // No user code can run during the build above, so no other
-        // insert can have raced this key in; recheck defensively
-        // anyway so the cache can never hold a duplicate key.
-        if let Some((_, cached)) = cache.entries.iter().find(|(k, _)| *k == key) {
-            return cached.clone();
-        }
-        // Evict oldest-first (FIFO) until both bounds hold with
-        // the new entry included. `key.count` is at most
+        // The build above runs no user code and this is a single-threaded
+        // RefCell, so `key` cannot have been inserted concurrently.
+        // Evict oldest-first (FIFO) until both bounds hold with the new
+        // entry included. `key.count` is at most
         // RANGE_CACHE_MAX_ENTRY_ELEMENTS, itself at most
-        // RANGE_CACHE_MAX_TOTAL_ELEMENTS, so an empty cache
-        // always has room and
-        // this loop terminates. At the 32-entry bound,
-        // `Vec::remove(0)` shifts at most 31 entries -- trivial.
+        // RANGE_CACHE_MAX_TOTAL_ELEMENTS, so an empty cache always has
+        // room and this loop terminates.
         while cache.entries.len() >= RANGE_CACHE_MAX_ENTRIES
             || cache.total_elements + key.count > RANGE_CACHE_MAX_TOTAL_ELEMENTS
         {
@@ -193,7 +144,6 @@ fn range_list(spec: RangeSpec) -> Value {
         }
         cache.total_elements += key.count;
         cache.entries.push((key, template.clone()));
-        template.clone()
     });
     Value::List(template)
 }
@@ -232,12 +182,9 @@ pub fn call_builtin(name: &str, args: &[Value], line: usize, script_args: &[Stri
 pub fn call_builtin_with_stdio(name: &str, args: &[Value], line: usize, script_args: &[String], stdio: &mut dyn ScriptStdio) -> IResult<Value> {
     match name {
         "print" => {
-            // One output buffer, each argument written through Display
-            // directly into it (#90): no per-argument temporary Strings
-            // and no join buffer. The single write+flush below (and its
-            // error mapping) is exactly the former behaviour, as are the
-            // single-space separators and trailing newline. The capacity
-            // is only an estimate; it never affects the bytes written.
+            // One output buffer: each argument is written through Display
+            // directly, with single-space separators and a trailing newline,
+            // then one write+flush. The capacity estimate only avoids growth.
             let capacity = args
                 .iter()
                 .fold(1usize, |acc, a| acc.saturating_add(display_capacity_estimate(a)))
@@ -245,7 +192,7 @@ pub fn call_builtin_with_stdio(name: &str, args: &[Value], line: usize, script_a
             let mut text = String::with_capacity(capacity);
             for (i, a) in args.iter().enumerate() {
                 if i > 0 { text.push(' '); }
-                let _ = write!(&mut text, "{}", a);
+                write!(&mut text, "{}", a).expect("writing into a String cannot fail");
             }
             text.push('\n');
             stdio.write(&text).map_err(|e| err_kind(line, "io", format!("print() failed: {}", e)))?;
@@ -267,18 +214,17 @@ pub fn call_builtin_with_stdio(name: &str, args: &[Value], line: usize, script_a
         "string" => {
             arity("string()", args, &[1], line)?;
             // A string argument's Display form is its raw content, so the
-            // clone below is the identity result with no allocation at
-            // all (#90). Every other kind builds exactly one String by
-            // writing Display straight into it -- numbers never pass
-            // through a format_number temporary, and containers reuse the
-            // single-pass repr writer (#64) into this same buffer. The
-            // Rc<str> box inside Value::str_owned is the only other
-            // allocation; the capacity estimate only avoids growth.
+            // clone is the identity result with no allocation. Every other
+            // kind builds one String by writing Display straight into it;
+            // containers reuse the single-pass repr writer into this same
+            // buffer. The Rc<StrVal> payload box inside Value::str_owned is
+            // the only other allocation; the capacity estimate only avoids
+            // growth.
             if matches!(args[0], Value::Str(_)) {
                 Ok(args[0].clone())
             } else {
                 let mut out = String::with_capacity(display_capacity_estimate(&args[0]));
-                let _ = write!(&mut out, "{}", args[0]);
+                write!(&mut out, "{}", args[0]).expect("writing into a String cannot fail");
                 Ok(Value::str_owned(out))
             }
         }
@@ -316,13 +262,12 @@ pub fn call_builtin_with_stdio(name: &str, args: &[Value], line: usize, script_a
         }
         "enumerate" => {
             arity("enumerate()", args, &[1], line)?;
-            // Iterate the source directly into a pre-sized outer Vec: no
-            // intermediate items Vec and no clone of a list source. The
-            // per-pair lists (Vec buffer + Rc box) are inherent to the
-            // returned representation. For strings, each one-char value
-            // comes from Value::char_str (#146): ASCII chars clone the
-            // bounded cached payload (no per-char allocation), while
-            // non-ASCII chars allocate their one inline Rc<StrVal> box as before.
+            // Iterate the source directly into a pre-sized outer Vec with
+            // no intermediate items Vec and no clone of a list source. The
+            // per-pair lists are inherent to the returned representation.
+            // For strings, each one-char value comes from Value::char_str:
+            // ASCII chars clone the bounded cached payload, while
+            // non-ASCII chars allocate their one inline Rc<StrVal> box.
             let out: Vec<Value> = match &args[0] {
                 Value::List(items) => {
                     let mut out = Vec::with_capacity(items.len());
@@ -332,7 +277,7 @@ pub fn call_builtin_with_stdio(name: &str, args: &[Value], line: usize, script_a
                     out
                 }
                 Value::Str(s) => {
-                    // Cached scalar count (#147): O(1) here, no rescan.
+                    // Cached scalar count: O(1) here, no rescan.
                     let mut out = Vec::with_capacity(s.char_len());
                     for (i, c) in s.chars().enumerate() {
                         out.push(Value::list(vec![Value::int(i as i64), Value::char_str(c)]));
@@ -358,19 +303,17 @@ pub fn call_builtin_with_stdio(name: &str, args: &[Value], line: usize, script_a
             Ok(Value::list(out))
         }
         "range" => {
-            // Shared immutable templates with COW on mutation
-            // (#105); see `range_list` for the bounds and the
-            // mutation-safety argument. Validation and errors are
-            // unchanged (`range_spec`).
+            // Shared immutable templates with COW on mutation; see
+            // `range_list` for the bounds and mutation-safety argument.
             Ok(range_list(range_spec(args, line)?))
         }
         "input" => {
             arity("input()", args, &[0, 1], line)?;
             if let Some(prompt) = args.first() {
-                // One buffer written through Display directly (#90), then
-                // the same single write+flush as before (no newline added).
+                // Write the prompt through Display into one buffer, then
+                // one write+flush (no newline added).
                 let mut text = String::with_capacity(display_capacity_estimate(prompt));
-                let _ = write!(&mut text, "{}", prompt);
+                write!(&mut text, "{}", prompt).expect("writing into a String cannot fail");
                 stdio.write(&text).map_err(|e| err_kind(line, "io", format!("input() failed: {}", e)))?;
                 stdio.flush().map_err(|e| err_kind(line, "io", format!("input() failed: {}", e)))?;
             }
@@ -384,6 +327,8 @@ pub fn call_builtin_with_stdio(name: &str, args: &[Value], line: usize, script_a
         "args" => { arity("args()", args, &[0], line)?; Ok(Value::list(script_args.iter().map(|s| Value::str(s)).collect())) }
         "exit" => {
             arity("exit()", args, &[0, 1], line)?;
+            // SPEC §8 builtin table / §5.7 integer rule: the code is
+            // converted to i32.
             let code = if args.is_empty() { 0 } else { to_i64(&args[0], line, "exit() argument")? as i32 };
             std::process::exit(code);
         }
@@ -392,7 +337,7 @@ pub fn call_builtin_with_stdio(name: &str, args: &[Value], line: usize, script_a
 }
 
 /// Capacity estimate for one `Display` rendering of `value`, used only to
-/// pre-size the single output buffers in `string()`/`print()`/`input()` (#90). It
+/// pre-size the single output buffers in `string()`/`print()`/`input()`. It
 /// never affects output bytes: under-estimates (for example very long
 /// float spellings or escape-heavy nested strings) simply grow the buffer
 /// amortized. Container estimates walk the value once counting lengths;
@@ -612,7 +557,7 @@ mod tests {
                 "type() for {value:?}"
             );
         }
-        // Arity error path is unchanged.
+        // Arity error path is exact.
         let err = call_builtin("type", &[], 7, &[]).unwrap_err();
         assert_eq!(err.kind(), "arity");
         assert_eq!(err.line(), 7);
@@ -620,8 +565,8 @@ mod tests {
 
     #[test]
     fn length_builtin_uses_cached_scalar_counts() {
-        // #147: builtin length() reads the payload's cached scalar
-        // count (byte length for ASCII), exact for Unicode scalars.
+        // Builtin length() reads the payload's cached scalar count (byte
+        // length for ASCII), exact for Unicode scalars.
         assert_eq!(call_builtin("length", &[Value::str("")], 1, &[]).unwrap(), Value::int(0));
         assert_eq!(call_builtin("length", &[Value::str("héllo")], 1, &[]).unwrap(), Value::int(5));
         assert_eq!(call_builtin("length", &[Value::str_owned("a".repeat(100))], 1, &[]).unwrap(), Value::int(100));
@@ -661,7 +606,7 @@ mod tests {
     fn string_builtin_all_kinds_exact() {
         let s = |v: &Value| call_builtin("string", &[v.clone()], 1, &[]).unwrap();
         // Strings: raw content identity (no quoting); the result shares
-        // the very same Rc<str> allocation (#90 shortcut).
+        // the same Rc<StrVal> payload allocation.
         let shared = Value::str("h\u{e9}llo");
         let result = s(&shared);
         assert_eq!(result, Value::str("h\u{e9}llo"));
@@ -726,8 +671,7 @@ mod tests {
         assert_eq!(result, Value::None);
         assert_eq!(stdio.writes, vec!["1 a true 1 [1, 2]\n".to_string(), "\n".to_string()]);
         assert_eq!(stdio.flushes, 2);
-        // A failing write keeps the former io error mapping and never
-        // reaches the flush.
+        // A failing write maps to an io error and never reaches flush.
         stdio.fail_write = true;
         let e = call_builtin_with_stdio("print", &[Value::int(1)], 7, &[], &mut stdio).unwrap_err();
         assert_eq!((e.kind(), e.msg()), ("io", "print() failed: boom"));
@@ -743,10 +687,10 @@ mod tests {
         assert_eq!(stdio.flushes, 1);
     }
 
-    // #105: shared `range()` templates. Two results for the same
-    // spec deliberately share one `Rc` while cached; every
-    // mutation below must leave the other result and every later
-    // `range()` result for that spec untouched (COW isolation).
+    // Shared `range()` templates: two results for the same spec share one
+    // `Rc` while cached; every mutation below must leave the other result
+    // and every later `range()` result for that spec untouched (COW
+    // isolation).
     fn range_of(args: &[Value]) -> Value {
         call_builtin("range", args, 7, &[]).unwrap()
     }
@@ -985,7 +929,7 @@ mod tests {
                 cache.borrow().entries.iter().map(|(key, _)| *key).collect()
             })
         }
-        fn cache_total() -> usize {
+        fn cache_total() {
             RANGE_TEMPLATE_CACHE.with(|cache| {
                 let cache = cache.borrow();
                 assert_eq!(
@@ -995,8 +939,7 @@ mod tests {
                 );
                 assert!(cache.entries.len() <= RANGE_CACHE_MAX_ENTRIES);
                 assert!(cache.total_elements <= RANGE_CACHE_MAX_TOTAL_ELEMENTS);
-                cache.total_elements
-            })
+            });
         }
 
         // Entry bound: 40 distinct small specs (unique to this
@@ -1013,11 +956,11 @@ mod tests {
         assert!(keys.len() <= RANGE_CACHE_MAX_ENTRIES);
         assert!(!keys.contains(&first), "oldest spec must have been evicted FIFO");
         assert!(keys.contains(&RangeSpec { start: 500_039, step: 1, count: 3 }));
-        let _ = cache_total();
+        cache_total();
         let regenerated = range_of(&[Value::int(500_000), Value::int(500_003)]);
         assert_eq!(ints_of(&regenerated), vec![500_000, 500_001, 500_002]);
         assert!(cache_keys().contains(&first), "regenerated spec must be re-cached");
-        let _ = cache_total();
+        cache_total();
 
         // Total-elements bound: 18 sequences of the maximum
         // cacheable entry size (65,536) would retain
@@ -1028,7 +971,7 @@ mod tests {
             let got = range_of(&[Value::int(start), Value::int(start + 65_536)]);
             assert_eq!(got.list_items().unwrap().len(), 65_536);
         }
-        let _ = cache_total();
+        cache_total();
         // The newest max-size spec survives and still hits.
         assert!(cache_keys().contains(&RangeSpec { start: 600_000 + 17 * 100_000, step: 1, count: 65_536 }));
 
@@ -1041,7 +984,7 @@ mod tests {
             assert_eq!(ints_of(&got)[0], 700_000);
             assert!(!cache_keys().contains(&big_key), "oversized spec must not be cached");
         }
-        let _ = cache_total();
+        cache_total();
     }
 }
 

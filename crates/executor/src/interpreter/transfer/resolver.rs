@@ -5,6 +5,111 @@ use super::*;
 use levitas_core::transfer::{EnumTypeKey, RecordTypeKey};
 use levitas_core::value::{EnumTypeVal, RecordTypeVal};
 
+/// Resolve a snapshot record type through `types`, falling back to the
+/// type key's own declaration when the destination has no matching nominal
+/// type.
+pub(crate) fn resolve_record_type_in(
+    types: &HashMap<RecordTypeKey, Rc<RecordTypeVal>>,
+    key: &RecordTypeKey,
+) -> Rc<RecordTypeVal> {
+    types.get(key).cloned().unwrap_or_else(|| key.to_type())
+}
+
+/// Resolve a snapshot enum type through `types`, falling back to the type
+/// key's own declaration when the destination has no matching nominal type.
+pub(crate) fn resolve_enum_type_in(
+    types: &HashMap<EnumTypeKey, Rc<EnumTypeVal>>,
+    key: &EnumTypeKey,
+) -> Rc<EnumTypeVal> {
+    types.get(key).cloned().unwrap_or_else(|| key.to_type())
+}
+
+/// Construct a destination-bound VmFunctionVal from a snapshot identity.
+pub(crate) fn vm_function_value(
+    dest_interpreter_id: u64,
+    module_id: usize,
+    identity: &VmFunctionIdentity,
+    captures: Vec<Option<Value>>,
+) -> Value {
+    Value::VmFunction(Rc::new(VmFunctionVal {
+        name: identity.name.as_ref().map(|name| Rc::from(name.as_str())),
+        proto_id: identity.proto_id,
+        captures: Captures::from(captures),
+        module_id,
+        module_identity: identity.module_identity.as_ref().map(|id| Rc::from(id.as_str())),
+        interpreter_id: dest_interpreter_id,
+    }))
+}
+
+/// Resolve a capture-free named module function to its destination binding.
+pub(crate) fn named_module_binding(
+    env_bound: &HashMap<(usize, String, usize), Value>,
+    captures: &[Option<Value>],
+    identity: &VmFunctionIdentity,
+    dest_module: Option<usize>,
+) -> Option<Value> {
+    if !captures.is_empty() {
+        return None;
+    }
+    let name = identity.name.as_ref()?;
+    let dest_module = dest_module?;
+    env_bound
+        .get(&(dest_module, name.clone(), identity.proto_id))
+        .cloned()
+}
+
+/// Look up a destination native export by module/export identity.
+pub(crate) fn find_native_export(
+    native_exports: &HashMap<String, HashMap<String, Value>>,
+    identity: &NativeFunctionIdentity,
+) -> Option<Value> {
+    native_exports
+        .get(&identity.module)
+        .and_then(|exports| exports.get(&identity.name))
+        .cloned()
+}
+
+pub(crate) fn native_export_or_missing(
+    native_exports: &HashMap<String, HashMap<String, Value>>,
+    identity: &NativeFunctionIdentity,
+) -> Result<Value, HostError> {
+    find_native_export(native_exports, identity).ok_or_else(|| {
+        HostError::host(format!(
+            "native module '{}' export '{}' is not available in the destination isolate",
+            identity.module, identity.name
+        ))
+    })
+}
+
+/// Rebuild a native function fallback value for a destination interpreter,
+/// preserving closure-backed sync/async exports before static producers.
+fn native_function_value(dest_interpreter_id: u64, identity: &NativeFunctionIdentity) -> Value {
+    let module = identity.module.clone();
+    let name = identity.name.clone();
+    let val = if let Some(closure) = &identity.closure {
+        NativeFnVal::new_sync_closure(
+            module,
+            name,
+            identity.arity,
+            closure.clone(),
+            dest_interpreter_id,
+        )
+    } else if let Some(async_closure) = &identity.async_closure {
+        NativeFnVal::new_async_closure(
+            module,
+            name,
+            identity.arity,
+            async_closure.clone(),
+            dest_interpreter_id,
+        )
+    } else if let Some(f) = identity.async_func {
+        NativeFnVal::new_async(module, name, identity.arity, f, dest_interpreter_id)
+    } else {
+        NativeFnVal::new_sync(module, name, identity.arity, identity.func, dest_interpreter_id)
+    };
+    Value::NativeFunction(Rc::new(val))
+}
+
 /// Executor transfer resolver for channel messages (SPEC 10.7):
 /// every send -- even within one isolate -- builds a core
 /// TransferSnapshot through the build-side hooks and the receiver
@@ -51,21 +156,13 @@ impl ChannelTransferResolver {
 
 impl TransferResolver for ChannelTransferResolver {
     fn resolve_record_type(&self, key: &RecordTypeKey) -> Result<Rc<RecordTypeVal>, HostError> {
-        Ok(self
-            .record_types
-            .get(key)
-            .cloned()
-            .unwrap_or_else(|| key.to_type()))
+        Ok(resolve_record_type_in(&self.record_types, key))
     }
 
     fn resolve_enum_type(&self, key: &EnumTypeKey) -> Result<Rc<EnumTypeVal>, HostError> {
         // EnumTypeKey equality is the canonical nominal match
         // (name + variant names and field-name lists, in order).
-        Ok(self
-            .enum_types
-            .get(key)
-            .cloned()
-            .unwrap_or_else(|| key.to_type()))
+        Ok(resolve_enum_type_in(&self.enum_types, key))
     }
 
     fn resolve_named_module_function(
@@ -73,26 +170,15 @@ impl TransferResolver for ChannelTransferResolver {
         identity: &VmFunctionIdentity,
         captures: &[Option<Value>],
     ) -> Result<Option<Value>, HostError> {
-        if !captures.is_empty() {
-            return Ok(None);
-        }
-        let Some(name) = &identity.name else {
-            return Ok(None);
-        };
         let dest_module = if identity.source_interpreter_id == self.dest_interpreter_id {
-            identity.module_id
-        } else if let Some(module_identity) = &identity.module_identity {
-            match self.identity_modules.get(module_identity) {
-                Some(dest) => *dest,
-                None => return Ok(None),
-            }
+            Some(identity.module_id)
         } else {
-            return Ok(None);
+            identity
+                .module_identity
+                .as_ref()
+                .and_then(|module_identity| self.identity_modules.get(module_identity).copied())
         };
-        Ok(self
-            .env_bound
-            .get(&(dest_module, name.clone(), identity.proto_id))
-            .cloned())
+        Ok(named_module_binding(&self.env_bound, captures, identity, dest_module))
     }
 
     fn resolve_vm_function(
@@ -109,14 +195,7 @@ impl TransferResolver for ChannelTransferResolver {
         } else {
             return Err(HostError::host("channel message function refers to a module outside the transfer graph"));
         };
-        Ok(Value::VmFunction(Rc::new(VmFunctionVal {
-            name: identity.name.as_ref().map(|name| Rc::from(name.as_str())),
-            proto_id: identity.proto_id,
-            captures: Captures::from(captures),
-            module_id,
-            module_identity: identity.module_identity.as_ref().map(|identity| Rc::from(identity.as_str())),
-            interpreter_id: self.dest_interpreter_id,
-        })))
+        Ok(vm_function_value(self.dest_interpreter_id, module_id, identity, captures))
     }
 
     fn resolve_native_function(&self, identity: &NativeFunctionIdentity) -> Result<Value, HostError> {
@@ -124,30 +203,10 @@ impl TransferResolver for ChannelTransferResolver {
         // with this isolate's native exports (materialize path);
         // otherwise fall back to the stored producer pointer bound
         // to this isolate (same-process native functions).
-        if let Some(value) = self
-            .native_exports
-            .get(&identity.module)
-            .and_then(|exports| exports.get(&identity.name))
-        {
-            return Ok(value.clone());
+        if let Some(value) = find_native_export(&self.native_exports, identity) {
+            return Ok(value);
         }
-        let val = match identity.async_func {
-            Some(f) => NativeFnVal::new_async(
-                identity.module.clone(),
-                identity.name.clone(),
-                identity.arity,
-                f,
-                self.dest_interpreter_id,
-            ),
-            None => NativeFnVal::new_sync(
-                identity.module.clone(),
-                identity.name.clone(),
-                identity.arity,
-                identity.func,
-                self.dest_interpreter_id,
-            ),
-        };
-        Ok(Value::NativeFunction(Rc::new(val)))
+        Ok(native_function_value(self.dest_interpreter_id, identity))
     }
     // Builtins rebound by name, host values per descriptor policy
     // (core defaults).
@@ -189,14 +248,7 @@ impl TransferResolver for DestResolver<'_> {
         if let Some(existing) = self.canonical.borrow().get(&key) {
             return Ok(Some(existing.clone()));
         }
-        let value = Value::VmFunction(Rc::new(VmFunctionVal {
-            name: Some(Rc::from(name.as_str())),
-            proto_id: identity.proto_id,
-            captures: Captures::Empty,
-            module_id: dest_module,
-            module_identity: identity.module_identity.as_ref().map(|identity| Rc::from(identity.as_str())),
-            interpreter_id: self.dest_interpreter_id,
-        }));
+        let value = vm_function_value(self.dest_interpreter_id, dest_module, identity, Vec::new());
         self.canonical.borrow_mut().insert(key, value.clone());
         Ok(Some(value))
     }
@@ -209,31 +261,76 @@ impl TransferResolver for DestResolver<'_> {
         let dest_module = self.module_map.get(&identity.module_id).copied().ok_or_else(|| {
             HostError::host("transfer snapshot function refers to a module outside the transfer graph")
         })?;
-        Ok(Value::VmFunction(Rc::new(VmFunctionVal {
-            name: identity.name.as_ref().map(|name| Rc::from(name.as_str())),
-            proto_id: identity.proto_id,
-            captures: Captures::from(captures),
-            module_id: dest_module,
-            module_identity: identity.module_identity.as_ref().map(|identity| Rc::from(identity.as_str())),
-            interpreter_id: self.dest_interpreter_id,
-        })))
+        Ok(vm_function_value(self.dest_interpreter_id, dest_module, identity, captures))
     }
 
     fn resolve_native_function(&self, identity: &NativeFunctionIdentity) -> Result<Value, HostError> {
-        self.native_exports
-            .get(&identity.module)
-            .and_then(|exports| exports.get(&identity.name))
-            .cloned()
-            .ok_or_else(|| {
-                HostError::host(format!(
-                    "native module '{}' export '{}' is not available in the destination isolate",
-                    identity.module, identity.name
-                ))
-            })
+        native_export_or_missing(&self.native_exports, identity)
     }
     // Builtins rebound by name (core default), record/enum types fresh
     // per snapshot type node (core default, memoized by the
     // materializer), host values rejected at build time (core default).
 }
 
-// ---- reachable-closure computation -------------------------------------------
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use levitas_core::host::{
+        AsyncNativeStart, HostContext, NativeAsyncClosure, NativeClosure, NativeResult,
+    };
+
+    fn dummy_sync(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
+        Ok(Value::None)
+    }
+
+    fn closure_identity(
+        closure: Option<NativeClosure>,
+        async_closure: Option<NativeAsyncClosure>,
+    ) -> NativeFunctionIdentity {
+        NativeFunctionIdentity {
+            module: "myapp.plugin".to_string(),
+            name: "export".to_string(),
+            arity: levitas_core::Arity::exact(0),
+            func: dummy_sync,
+            async_func: None,
+            closure,
+            async_closure,
+            source_interpreter_id: 41,
+        }
+    }
+
+    #[test]
+    fn fallback_native_function_preserves_sync_and_async_closures() {
+        let resolver = ChannelTransferResolver::for_build(9);
+        let sync = closure_identity(
+            Some(NativeClosure::new(|_ctx, _args| Ok(Value::int(7)))),
+            None,
+        );
+        let value = resolver.resolve_native_function(&sync).expect("sync closure rebind");
+        let Value::NativeFunction(func) = value else {
+            panic!("expected native function");
+        };
+        assert!(func.closure.is_some(), "sync closure must be preserved");
+        assert!(!func.is_async());
+        assert_eq!(func.interpreter_id, 9);
+
+        let async_id = closure_identity(
+            None,
+            Some(NativeAsyncClosure::new(|_ctx, _args| {
+                Ok(AsyncNativeStart::Ready(Ok(Value::int(8))))
+            })),
+        );
+        let value = resolver
+            .resolve_native_function(&async_id)
+            .expect("async closure rebind");
+        let Value::NativeFunction(func) = value else {
+            panic!("expected native function");
+        };
+        assert!(
+            func.async_closure.is_some(),
+            "async closure must be preserved"
+        );
+        assert!(func.is_async(), "closure-backed async export stays async");
+        assert_eq!(func.interpreter_id, 9);
+    }
+}

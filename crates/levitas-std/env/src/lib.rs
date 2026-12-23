@@ -1,3 +1,7 @@
+// `forbid` cannot be used here: Rust 2024 marks `std::env::set_var` and
+// `remove_var` unsafe, and the audited `sys` module below is the crate's
+// single narrow unsafe boundary. Crate-wide `deny` with a module-scoped
+// allow keeps every other module checked while permitting that boundary.
 #![deny(unsafe_code)]
 
 //! Bundled native module `std.env` (SPEC 10.5): synchronous access to the
@@ -6,12 +10,14 @@
 //! Environment variables are process-global state: mutations made through
 //! `set` and `remove` are visible to later calls and to isolates in the same
 //! process. All access made through this module is serialized by one
-//! process-wide lock. The only `unsafe` boundary is the `sys` submodule
-//! (Rust 2024 makes `std::env::set_var`/`remove_var` unsafe); see its
-//! safety comment. No host values are created or exposed.
+//! process-wide lock. Argument validation raises `"type"`/`"value"`;
+//! non-Unicode environment data raises `"io"`; an OS failure to update the
+//! environment raises `"host"`. The only `unsafe` boundary is the `sys`
+//! submodule; see its safety comment. No host values are created or exposed.
 
 use levitas_core::host::{Arity, HostContext, HostError, NativeModule, NativeResult};
 use levitas_core::value::Value;
+use levitas_std_util::string_arg;
 
 /// The single audited unsafe boundary for process-environment mutation.
 ///
@@ -107,18 +113,6 @@ mod sys {
     }
 }
 
-fn string_arg<'a>(value: &'a Value, func: &str, what: &str) -> Result<&'a str, HostError> {
-    match value {
-        Value::Str(s) => Ok(&**s),
-        other => Err(HostError::type_error(format!(
-            "{}() {} must be a string, got {}",
-            func,
-            what,
-            other.type_name()
-        ))),
-    }
-}
-
 /// Environment variable names must be usable on every supported platform:
 /// non-empty and free of `=` and NUL. (Windows also allows special names
 /// beginning with `=`, but rejecting them keeps the contract portable and
@@ -128,35 +122,11 @@ fn is_valid_name(name: &str) -> bool {
 }
 
 fn validate_name(name: &str, func: &str) -> Result<(), HostError> {
-    if name.is_empty() {
-        return Err(HostError::value(format!(
-            "{}() name must not be empty",
-            func
-        )));
-    }
-    if name.contains('=') {
-        return Err(HostError::value(format!(
-            "{}() name must not contain '='",
-            func
-        )));
-    }
-    if name.contains('\0') {
-        return Err(HostError::value(format!(
-            "{}() name must not contain a NUL character",
-            func
-        )));
-    }
-    Ok(())
+    levitas_std_util::validate_name(name, func, "name")
 }
 
 fn validate_value(value: &str, func: &str) -> Result<(), HostError> {
-    if value.contains('\0') {
-        return Err(HostError::value(format!(
-            "{}() value must not contain a NUL character",
-            func
-        )));
-    }
-    Ok(())
+    levitas_std_util::validate_value(value, func, "value")
 }
 
 fn invalid_value_error(name: &str) -> HostError {
@@ -314,7 +284,7 @@ mod tests {
     #[test]
     fn set_get_has_remove_roundtrip_and_vars_snapshot() {
         let key = unique_key("ROUNDTRIP");
-        let _ = sys::remove(&key);
+        sys::remove(&key).expect("remove test env var");
         assert_eq!(get_lookup(&key, None).unwrap(), Value::None);
         let fallback = Value::list(vec![Value::int(1), Value::str("fallback")]);
         assert_eq!(get_lookup(&key, Some(&fallback)).unwrap(), fallback);

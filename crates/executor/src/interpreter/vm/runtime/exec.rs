@@ -2,6 +2,10 @@
 //! instruction decoding. `fast_path` is the fused optimization strategy.
 
 use super::*;
+use super::construct::{
+    cannot_construct_record, enum_has_no_variant, enum_type_requires_variant,
+    record_type_has_no_variants, variant_has_no_field,
+};
 
 pub(in crate::interpreter) enum Step {
     Continue,
@@ -11,7 +15,7 @@ pub(in crate::interpreter) enum Step {
     Suspended,
 }
 
-/// Terminal outcome of one [`Interpreter::vm_dispatch_loop`] run (#141):
+/// Terminal outcome of one [`Interpreter::vm_dispatch_loop`] run:
 /// the single tight dispatch loop shared by the synchronous runner and
 /// the task-slice runner, which only map this outcome onto their own
 /// return types.
@@ -29,7 +33,7 @@ pub(in crate::interpreter) struct VmDispatch {
     pub(in crate::interpreter) depth: usize,
     pub(in crate::interpreter) proto_id: usize,
     pub(in crate::interpreter) proto: Rc<Proto>,
-    /// Previous frame transition's proto (#142): call/return and
+    /// Previous frame transition's proto: call/return and
     /// mutual-recursion ping-pong revisit the last two protos, so
     /// swapping this cache back in avoids an `Rc<Proto>` clone and
     /// drop on every transition. Protos are immutable and ids are
@@ -158,27 +162,33 @@ pub(in crate::interpreter) fn sign_extend16(raw: u32) -> i32 {
 }
 
 impl Interpreter {
-    pub(in crate::interpreter) fn vm_run_repl(&mut self, stmts: &[Stmt]) -> IResult<Option<Value>> {
+    /// Resolve top-level imports for a script/REPL batch into loaded modules
+    /// and module-init steps. A dependency shared by two imports is planned
+    /// once, at its first step position.
+    fn prepare_repl_entry(&mut self, stmts: &[Stmt]) -> IResult<(Vec<crate::interpreter::LoadedModule>, Vec<InitStep>)> {
         let decls = crate::interpreter::extract_import_decls(stmts);
-        let has_trailing_expr = stmts
-            .last()
-            .map(|s| matches!(s.kind, levitas_syntax::ast::StmtKind::Expr(_)))
-            .unwrap_or(false);
         let mut loaded: Vec<crate::interpreter::LoadedModule> = Vec::new();
         let mut steps: Vec<InitStep> = Vec::new();
         if !decls.is_empty() {
             let (prepared_loaded, resolved) = self.prepare_repl_imports(stmts, &decls)?;
             loaded = prepared_loaded;
-            // One shared planned set across decls: a dependency shared by
-            // two imports initializes once, at its first step position.
             let mut planned: HashSet<usize> = HashSet::new();
             let by_id = crate::interpreter::loaded_module_index(&loaded);
             for decl in resolved {
-                let dep_id = decl.dep_id.expect("resolved repl import");
+                let dep_id = decl.dep_id.expect("resolved import");
                 self.expand_module_init_steps(&mut loaded, &by_id, dep_id, &mut steps, &mut planned);
                 steps.push(InitStep::Bind { importer: 0, decl });
             }
         }
+        Ok((loaded, steps))
+    }
+
+    pub(in crate::interpreter) fn vm_run_repl(&mut self, stmts: &[Stmt]) -> IResult<Option<Value>> {
+        let has_trailing_expr = stmts
+            .last()
+            .map(|s| matches!(s.kind, levitas_syntax::ast::StmtKind::Expr(_)))
+            .unwrap_or(false);
+        let (mut loaded, mut steps) = self.prepare_repl_entry(stmts)?;
         // The REPL input itself runs as the final module-init step of
         // the same root task, so top-level await in imports and in the
         // input suspends one task (SPEC 6.7/9.7).
@@ -204,20 +214,7 @@ impl Interpreter {
         // into module 0 before the statements run, or imported names
         // are undefined at their first use (the lv test runner drives
         // scripts through this entry point).
-        let decls = crate::interpreter::extract_import_decls(stmts);
-        let mut loaded: Vec<crate::interpreter::LoadedModule> = Vec::new();
-        let mut steps: Vec<InitStep> = Vec::new();
-        if !decls.is_empty() {
-            let (prepared_loaded, resolved) = self.prepare_repl_imports(stmts, &decls)?;
-            loaded = prepared_loaded;
-            let mut planned: HashSet<usize> = HashSet::new();
-            let by_id = crate::interpreter::loaded_module_index(&loaded);
-            for decl in resolved {
-                let dep_id = decl.dep_id.expect("resolved import");
-                self.expand_module_init_steps(&mut loaded, &by_id, dep_id, &mut steps, &mut planned);
-                steps.push(InitStep::Bind { importer: 0, decl });
-            }
-        }
+        let (mut loaded, mut steps) = self.prepare_repl_entry(stmts)?;
         loaded.push(crate::interpreter::LoadedModule { id: 0, stmts: stmts.to_vec(), decls: Vec::new() });
         steps.push(InitStep::Run { module_id: 0, dynamic: true, flow_line_zero: true, repl_result: false });
         let loaded_ids: Vec<usize> = loaded.iter().map(|m| m.id).collect();
@@ -232,16 +229,16 @@ impl Interpreter {
         }
     }
 
-    /// The single tight dispatch loop (#141): one envelope serving
+    /// The single tight dispatch loop: one envelope serving
     /// both the synchronous runner and the task-slice runner. Common
     /// pure instructions complete inline on the current frame's
     /// register slice (no IResult<Step> round-trip, no line_for
     /// lookup; the frame is still re-indexed once per instruction to
     /// borrow that slice); everything else delegates to vm_step, whose
     /// result drives the frame-transition / error-handler refresh
-    /// exactly as the former duplicated loops did. The frame ip and
-    /// last_ip are synchronized on suspension and error so handler
-    /// lookup and task resumption observe identical state.
+    /// consistently across the synchronous and task-slice runners. The
+    /// frame ip and last_ip are synchronized on suspension and error so
+    /// handler lookup and task resumption observe identical state.
     pub(in crate::interpreter) fn vm_dispatch_loop(&mut self, base_depth: usize) -> DispatchEnd {
         let mut dispatch = VmDispatch::new(self);
         loop {
@@ -251,13 +248,13 @@ impl Interpreter {
             let mut start_ip = d.ip;
             if d.depth > 0 && self.vm_frames.len() == d.depth {
                 let fi = d.depth - 1;
-                // Single gate bool (#152): inactive iff no parent signal
+                // Single gate bool: inactive iff no parent signal
                 // is installed and no sticky request was recorded.
                 let safepoint_inactive = !self.safepoint_checks_active;
                 let sweep_armed = self.collector.scoped_sweep_armed();
                 let module_id = self.vm_frames[fi].module_id;
                 let frame = &mut self.vm_frames[fi];
-                // The frame's module-global slots for the #155
+                // Borrow the frame's module-global slots for the
                 // global fast arms; a missing module (invalid
                 // frame state the slow arms would reject) gets
                 // an empty slice so every global arm delegates.
@@ -503,7 +500,7 @@ impl Interpreter {
                 return Err(err_kind(line, "undefined", format!("undefined variable '{}'", name)));
             }
             OP_CLEAR_TEMPS => {
-                // a=base, b=exclusive end (0 = frame end, legacy).
+                // a=base, b=exclusive end (0 = frame end).
                 self.vm_clear_temps_range(fi, a as usize, b as usize);
             }
             OP_UNARY_NEG | OP_UNARY_NOT | OP_UNARY_BITNOT => {
@@ -644,7 +641,7 @@ impl Interpreter {
                 if op == OP_LOOP_JUMP && self.safepoint_checks_active {
                     // Loop back-edge cancellation safepoint (SPEC 6.7):
                     // delivery only, before the jump is applied. Skipped
-                    // entirely while the single gate bool is false (#152).
+                    // entirely while the single gate bool is false.
                     self.vm_check_safepoint(line)?;
                 }
                 let delta = sign_extend24(word >> 8);
@@ -725,14 +722,14 @@ impl Interpreter {
             }
             OP_MAKE_CLOSURE => {
                 let child_id = b as usize;
-                // Borrow (never clone/drop) the child proto Rc (#154):
+                // Borrow (never clone/drop) the child proto Rc:
                 // capture evaluation below is infallible reads of the
                 // disjoint vm_frames field, no user code runs and
                 // vm_protos is append-only during dispatch, so holding
                 // &Proto across it cannot observe a change. The name
                 // Rc<str> clone and module_identity Rc<str> clone are
-                // the shareable interned handles from #99 (refcount
-                // bumps, no allocation) -- VmFunctionVal must own them
+                // the shareable interned handles (refcount bumps, no
+                // allocation) -- VmFunctionVal must own them
                 // for transfer snapshots, and embedding Rc<Proto> in
                 // every closure would retain whole protos per closure
                 // and grow the value, so proto_id stays the reference.
@@ -741,7 +738,7 @@ impl Interpreter {
                     .get(child_id)
                     .ok_or_else(|| err_kind(line, "value", "internal error: missing child proto"))?;
                 let module_id = self.vm_frames[fi].module_id;
-                // Lean capture construction (#154): 0 captures finish
+                // Lean capture construction: 0 captures finish
                 // as Empty with no collector or scan, 1 as One, 2..=8
                 // from an exact-size array, >8 from a pre-sized Vec;
                 // slot values (including None uninitialized markers),
@@ -839,10 +836,10 @@ impl Interpreter {
                 let bounds = (meta.start, meta.stop, meta.step);
                 // Borrow base/start/stop/step directly from the frame
                 // (constants from the proto pool) instead of cloning
-                // up to four register Values (#156); index_slice takes
-                // Option<&Value>. Reads happen in the same
-                // base -> start -> stop -> step order as before, with
-                // the same unset-register errors. The result is an
+                // up to four register Values; index_slice takes
+                // Option<&Value>. Reads happen in base -> start ->
+                // stop -> step order, with the same unset-register
+                // errors. The result is an
                 // owned snapshot (list elements cloned, string/bytes
                 // copied by index_slice), so the destination write
                 // after this block is safe even if dest aliases an
@@ -877,19 +874,18 @@ impl Interpreter {
             OP_FORMAT => {
                 let meta = &proto.formats[b as usize];
                 // Capacity was precomputed in FormatMeta at compile
-                // time (#156): literal text lengths plus a 16-byte
-                // per-register estimate, exactly the fold that used
-                // to run on every execution. Capacity never affects
+                // time: literal text lengths plus a 16-byte
+                // per-register estimate. Capacity never affects
                 // output, and longer spellings grow amortized. Writing
                 // each register through Display into `out` allocates
-                // no temporary String per interpolation (#90).
+                // no temporary String per interpolation.
                 let mut out = String::with_capacity(meta.capacity);
                 for part in &meta.parts {
                     match part {
                         FormatPartMeta::Text(t) => out.push_str(t),
                         FormatPartMeta::Reg(r) => {
                             // Borrow the register instead of cloning
-                            // it (#156): Display takes &Value and the
+                            // it: Display takes &Value and the
                             // parts are read in order, so the first
                             // unset register still reports the same
                             // unset_reg_error. `out` is fully built
@@ -969,15 +965,14 @@ impl Interpreter {
                 match &callee {
                     Value::VmFunction(f) => {
                         // Borrow the callee instead of cloning its
-                        // `Rc<VmFunctionVal>` again (#142): `callee`
+                        // `Rc<VmFunctionVal>` again: `callee`
                         // is a detached local, so builders may take
                         // `&mut self` while `f` lives.
                         let is_async = self.vm_protos.get(f.proto_id).map(|p| p.is_async).unwrap_or(false);
                         if !is_async && self.safepoint_checks_active {
                             // Synchronous VM-function call boundary is a
                             // cancellation safepoint (SPEC 6.7): check
-                            // before interpreter/arity validation, as the
-                            // old prologue did.
+                            // before interpreter/arity validation.
                             self.vm_check_safepoint(line)?;
                         }
                         if f.interpreter_id != 0 && f.interpreter_id != self.id {
@@ -993,7 +988,7 @@ impl Interpreter {
                             self.reg_set(fi, dest as u32, task);
                         } else {
                             // Fill the callee directly in its
-                            // `vm_frames` slot (#142); fill errors
+                            // `vm_frames` slot; fill errors
                             // pop and recycle it, leaving the caller
                             // frame untouched.
                             self.vm_push_callee_frame_from_meta(f, fi, proto, meta, line, Some(dest), false)?;
@@ -1040,13 +1035,12 @@ impl Interpreter {
                 let meta = &proto.compound_globals[a as usize];
                 let module_id = self.vm_frames[fi].module_id;
                 let slot = meta.slot as usize;
-                // Resolve in the meta's encoded order (#155): compound
-                // assignments evaluated the rhs first (former temp
-                // load), plain self-assignments read the lhs first
-                // (former BINARY_SRC). Undefined-old errors use the
-                // meta lhs line; apply errors use the instruction
-                // line (statement line for compound, binary line for
-                // plain), matching the former paths.
+                // Resolve in the meta's encoded order: compound
+                // assignments evaluate the rhs first, plain
+                // self-assignments read the lhs first. Undefined
+                // prior-value errors use the meta lhs line; apply errors
+                // use the instruction line (statement line for compound,
+                // binary line for plain).
                 let (old, rhs) = if meta.rhs_first {
                     let rhs = self.vm_global_rhs_value(fi, proto, &meta.rhs, line)?;
                     let old =
@@ -1093,22 +1087,22 @@ impl Interpreter {
             }
             OP_CONSTRUCT_PREPARE => {
                 let prefix = self.reg_get(fi, a)?;
-                // #100: prepares hold interned Rc<str> names, so this
-                // clone is a refcount bump — no String allocation.
+                // The prepares table holds interned Rc<str> names, so
+                // this clone is a refcount bump with no String allocation.
                 let variant = proto.prepares[b as usize].clone();
                 match prefix {
                     Value::EnumType(decl) => {
-                        // #43: variant existence for dotted construction
-                        // heads via the cached per-type index, not a
+                        // Variant existence for dotted construction
+                        // heads uses the cached per-type index, not a
                         // linear scan of the variants per construction.
                         let index = self.construct_index_cache.enum_index(&decl);
                         if index.variant_index(&variant).is_none() {
-                            return Err(err_kind(line, "type", format!("enum {} has no variant '{}'", decl.name(), variant)));
+                            return Err(enum_has_no_variant(line, decl.name(), &variant));
                         }
                         self.reg_set(fi, c, Value::Bool(true));
                     }
                     Value::RecordType(rt) => {
-                        return Err(err_kind(line, "type", format!("record type {} has no variants", rt.name())));
+                        return Err(record_type_has_no_variants(line, rt.name()));
                     }
                     other => {
                         let head_value = match &other {
@@ -1125,22 +1119,10 @@ impl Interpreter {
                                 self.reg_set(fi, c, Value::Bool(false));
                             }
                             Value::EnumType(decl) => {
-                                let first = decl.variants().first().map(|v| v.name()).unwrap_or("Variant");
-                                return Err(err_kind(
-                                    line,
-                                    "type",
-                                    format!(
-                                        "enum type {} requires a variant name (write {}.{} {{ ... }})",
-                                        decl.name(), decl.name(), first
-                                    ),
-                                ));
+                                return Err(enum_type_requires_variant(line, &decl));
                             }
                             other => {
-                                return Err(err_kind(
-                                    line,
-                                    "type",
-                                    format!("cannot construct record from {} (type {})", other.repr(), other.type_name()),
-                                ));
+                                return Err(cannot_construct_record(line, &other));
                             }
                         }
                     }
@@ -1151,22 +1133,10 @@ impl Interpreter {
                 match head {
                     Value::RecordType(_) => {}
                     Value::EnumType(decl) => {
-                        let first = decl.variants().first().map(|v| v.name()).unwrap_or("Variant");
-                        return Err(err_kind(
-                            line,
-                            "type",
-                            format!(
-                                "enum type {} requires a variant name (write {}.{} {{ ... }})",
-                                decl.name(), decl.name(), first
-                            ),
-                        ));
+                        return Err(enum_type_requires_variant(line, &decl));
                     }
                     other => {
-                        return Err(err_kind(
-                            line,
-                            "type",
-                            format!("cannot construct record from {} (type {})", other.repr(), other.type_name()),
-                        ));
+                        return Err(cannot_construct_record(line, &other));
                     }
                 }
             }
@@ -1186,19 +1156,11 @@ impl Interpreter {
                 };
                 for check in &meta.checks {
                     let Some(vdecl) = decl.variant(&check.variant) else {
-                        return Err(err_kind(
-                            line,
-                            "type",
-                            format!("enum {} has no variant '{}'", decl.name(), check.variant),
-                        ));
+                        return Err(enum_has_no_variant(line, decl.name(), &check.variant));
                     };
                     for fname in &check.fields {
                         if vdecl.field_position(fname).is_none() {
-                            return Err(err_kind(
-                                line,
-                                "type",
-                                format!("variant {}.{} has no field '{}'", decl.name(), check.variant, fname),
-                            ));
+                            return Err(variant_has_no_field(line, decl.name(), &check.variant, fname));
                         }
                     }
                 }
@@ -1403,7 +1365,7 @@ impl Interpreter {
             OP_FOR_PREPARE => {
                 let base = a as usize;
                 let iter_val = self.reg_get(fi, base as u32)?;
-                // Cache the iterator kind once at prepare (#143): the
+                // Cache the iterator kind once at prepare: the
                 // step op must not re-check the host descriptor or
                 // re-match the container variant every iteration.
                 let kind = match &iter_val {
@@ -1420,7 +1382,7 @@ impl Interpreter {
                 if kind == LoopIterKind::Host {
                     // The host iterator stays in registers[base] (its
                     // collector root); the result register clears and
-                    // no Value counter is written (#143).
+                    // no Value counter is written.
                     frame.registers[base + 1] = Some(Value::None);
                     frame.registers[base + 2] = Some(Value::None);
                     frame.registers[base + 3] = Some(Value::None);
@@ -1446,8 +1408,8 @@ impl Interpreter {
                 let arg_base = b as usize;
                 let argc = c as usize;
                 // Only the registers actually supplied are read into
-                // sized storage (#153, same pattern as the call sites):
-                // argc above 3 keeps the former first-three behaviour.
+                // sized storage (same pattern as the call sites):
+                // argc above 3 stores the first three arguments.
                 let vals = match argc.min(3) {
                     0 => SmallArgs::Empty,
                     1 => SmallArgs::One(self.reg_get(fi, arg_base as u32)?),
@@ -1465,8 +1427,8 @@ impl Interpreter {
                 };
                 let spec = range_spec(vals.as_slice(), line)?;
                 let frame = &mut self.vm_frames[fi];
-                // Working counters live only in the raw loop state
-                // (#143); no Value counters are written to the block.
+                // Working counters live only in the raw loop state;
+                // no Value counters are written to the block.
                 frame.registers[base] = Some(Value::None);
                 frame.registers[base + 1] = Some(Value::None);
                 frame.registers[base + 2] = Some(Value::None);
@@ -1488,18 +1450,18 @@ impl Interpreter {
                 }
                 if meta.backedge_safepoint && self.safepoint_checks_active {
                     // Bottom-of-loop next is the back-edge safepoint
-                    // (equivalent to the old body-end LOOP_JUMP).
+                    // (the same point as an explicit LOOP_JUMP at body end).
                     self.vm_check_safepoint(line)?;
                 }
-                // Raw counters (#143): no Value decode and no i128.
+                // Raw counters: no Value decode and no i128.
                 // Prepare always precedes every next of its loop
                 // (compiler invariant), so a missing state means the
-                // loop is exhausted, matching the old register-default
-                // remaining of zero. The advance happens only when a
-                // next value remains; that value lies strictly between
-                // the validated i64 start/stop bounds (count is capped
-                // at prepare), so it cannot overflow, and wrapping_add
-                // matches the old i128 truncation bit-for-bit anyway.
+                // loop is exhausted, matching a register-default remaining
+                // of zero. The advance happens only when a next value
+                // remains; that value lies strictly between the validated
+                // i64 start/stop bounds (count is capped at prepare), so it
+                // cannot overflow, and wrapping_add matches i128 truncation
+                // bit-for-bit anyway.
                 let state = match self.vm_frames[fi].loop_states.get(base).copied().flatten() {
                     Some(LoopState::Range { cur, step, remaining }) => Some((cur, step, remaining)),
                     _ => None,
@@ -1538,12 +1500,12 @@ impl Interpreter {
                 if meta.backedge_safepoint && self.safepoint_checks_active {
                     self.vm_check_safepoint(line)?;
                 }
-                // Cached kind + plain usize index (#143): no host
+                // Cached kind + plain usize index: no host
                 // descriptor re-check and no Value counter decode per
                 // iteration. Prepare always precedes every next of
                 // its loop, so a missing state is exhaustion. The
                 // snapshot/host Value stays in its register (the
-                // collector root), exactly as before.
+                // collector root).
                 let iter_state = match self.vm_frames[fi].loop_states.get(base).copied().flatten() {
                     Some(LoopState::Iter { kind, idx }) => Some((kind, idx)),
                     _ => None,
@@ -1590,7 +1552,7 @@ impl Interpreter {
                                     // idx is a byte offset on a char
                                     // boundary by construction (starts
                                     // at 0, advances by len_utf8).
-                                    // #146: warmed ASCII chars clone the
+                                    // Warmed ASCII chars clone the
                                     // bounded cached Rc<StrVal> payload;
                                     // non-ASCII scalars allocate their
                                     // one inline box via the fallback.

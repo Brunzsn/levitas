@@ -1,0 +1,12 @@
+[package]
+name = "levitas-plugin-test-support"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Internal helper for building the dynamic plugin test fixture cdylib"
+
+[lib]
+doctest = false
+
+[dependencies]
+levitas-plugin-loader.workspace = true

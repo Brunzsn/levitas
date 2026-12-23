@@ -127,7 +127,7 @@ pub(in crate::interpreter) fn fast_unary_value(op: u8, v: &Value) -> Option<Valu
 }
 
 /// Try to execute one non-wide instruction directly on the current
-/// frame's register slice (#141). Returns true only when the instruction
+/// frame's register slice. Returns true only when the instruction
 /// completed exactly as the corresponding vm_step arm would, with
 /// ip advanced; on false nothing was mutated (registers and ip
 /// are unchanged) and the caller runs the slow vm_step arm.
@@ -136,7 +136,7 @@ pub(in crate::interpreter) fn fast_unary_value(op: u8, v: &Value) -> Option<Valu
 /// safepoint_inactive, where the safepoint is a proven no-op),
 /// statement-boundary temp clears (cycle-collector safepoint),
 /// and meta-driven ops without a fast arm delegate to vm_step.
-/// Module-global slots (#155) ride along as a disjoint slice so
+/// Module-global slots ride along as a disjoint slice so
 /// global loads/stores, fused global arithmetic, binary sources,
 /// and global loop targets stay on this path without touching the
 /// frame registers of another module.
@@ -678,7 +678,7 @@ pub(in crate::interpreter) fn try_fast_step(
             true
         }
         OP_COMPOUND_GLOBAL => {
-            // Fused module-global self-arithmetic (#155): succeeds
+            // Fused module-global self-arithmetic: succeeds
             // only when both operands resolve and the numeric fast
             // path covers the op; any missing operand or uncovered
             // op delegates untouched so vm_step raises the first
@@ -816,7 +816,7 @@ pub(in crate::interpreter) fn try_fast_step(
             true
         }
         OP_FOR_RANGE_NEXT => {
-            // Mirrors the vm_step arm on the #143 raw loop state:
+            // Mirrors the vm_step arm on the raw loop state:
             // counters live in loop_states[base] (prepare always
             // precedes next; a missing/non-Range/exhausted state is
             // loop exhaustion), the produced value goes through the
@@ -1201,7 +1201,7 @@ pub(in crate::interpreter) fn try_fast_step(
             true
         }
         OP_FOR_NEXT => {
-            // Snapshot-iteration step (#155/#143): mirrors the
+            // Snapshot-iteration step: mirrors the
             // vm_step arm for the prepare-cached non-host kinds.
             // Host iterators, snapshot mismatches, and exhaustion
             // delegate untouched; a fused clear runs inline only when

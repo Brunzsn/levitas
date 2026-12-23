@@ -10,8 +10,6 @@ use std::path::Path;
 /// valid (the registry also keeps an Arc alive for process lifetime).
 pub(crate) struct Library {
     handle: *mut core::ffi::c_void,
-    #[allow(dead_code)]
-    path: std::path::PathBuf,
 }
 
 // The raw OS module handle is immutable after opening and only ever passed
@@ -23,7 +21,7 @@ unsafe impl Sync for Library {}
 impl Library {
     pub(crate) fn open(path: &Path) -> Result<Self, String> {
         let handle = imp::open(path)?;
-        Ok(Library { handle, path: path.to_path_buf() })
+        Ok(Library { handle })
     }
 
     /// Look up a NUL-terminated symbol name. The returned pointer is a
@@ -35,7 +33,6 @@ impl Library {
 
 #[cfg(windows)]
 mod imp {
-    use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
 
@@ -76,10 +73,6 @@ mod imp {
             Ok(proc)
         }
     }
-
-    // Silence unused import warning on some cfg combinations.
-    #[allow(dead_code)]
-    fn _assert_os_str(_: &OsStr) {}
 }
 
 #[cfg(unix)]

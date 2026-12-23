@@ -28,14 +28,14 @@ impl HostWakeQueue {
     }
 
     pub(crate) fn push(&self, key: usize, generation: u64) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if inner.queued.insert((key, generation)) {
             inner.queue.push_back((key, generation));
         }
     }
 
     pub(crate) fn take_all(&self) -> Vec<(usize, u64)> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner.queued.clear();
         inner.queue.drain(..).collect()
     }
@@ -102,21 +102,16 @@ pub(crate) fn channel_task_waker(queue: &Arc<ChannelWakeQueue>, key: usize) -> s
 
 impl Interpreter {
     /// If `key` is suspended at an await (or adoption) on an incomplete,
-    /// non-shielded target and now has an unmasked pending request,
+    /// non-shielded target and has an unmasked pending request,
     /// cancel that pending operation: remove the waiter from the
     /// target (its cached outcome is not consumed or corrupted),
     /// preset a cancellation delivery, and requeue `key` at the ready
     /// tail so it resumes to raise the cancellation error at that
-    /// await. This is the hook a cancelled channel waiter or host
-    /// operation uses to detach without consuming a message. Returns
-    /// whether the task was woken.
-    /// Wake a cancelled waiter using the cancel-tree walk's
-    /// already-fetched handle (#157): the walk fetched this task's
-    /// runtime to stamp the request and reuses it here. The host-op
-    /// screen, the await screen, the delivery preset, and the
-    /// requeue all share this handle (borrows still scoped per
-    /// phase). (The former key-based entry point had this walk as
-    /// its only caller.)
+    /// await. Returns whether the task was woken.
+    ///
+    /// Uses the cancel-tree walk's already-fetched runtime handle:
+    /// the host-op screen, await screen, delivery preset, and requeue all
+    /// share the handle, with borrows scoped per phase.
     pub(in crate::interpreter) fn vm_wake_cancelled_waiter_rc(&mut self, key: usize, runtime: &Rc<RefCell<TaskRuntime>>) -> bool {
         // Async host operation (SPEC 10.6): a task suspended on a pending
         // operation with an unmasked request is requeued so its next
@@ -141,7 +136,7 @@ impl Interpreter {
             }
         };
         // One registry fetch for the target too; a missing target
-        // blocks the wake exactly as before.
+        // blocks the wake.
         let Some(target_runtime) = self.vm_task_runtime_opt(target_key) else { return false };
         let target_blocked = {
             let t = target_runtime.borrow();
@@ -163,7 +158,7 @@ impl Interpreter {
         true
     }
 
-    /// If `key` is suspended on a std.channel operation and now has
+    /// If `key` is suspended on a std.channel operation and has
     /// an unmasked pending request, cancel the core wait: the waiter
     /// entry is removed (a waiting send's snapshot is dropped, no
     /// message is consumed or reordered) and the task is requeued at
@@ -175,10 +170,10 @@ impl Interpreter {
     /// path cross-isolate cancellation takes: apply_external_cancel
     /// runs vm_cancel_task_tree, which reaches channel-waiting
     /// descendants here.
-    /// Cancel a channel waiter using the cancel-tree walk's
-    /// already-fetched handle (#157): one fetch shared by the
-    /// walk, the delivery store, and the requeue. (The former
-    /// key-based entry point had this walk as its only caller.)
+    ///
+    /// Uses the cancel-tree walk's already-fetched runtime handle:
+    /// one fetch is shared by the walk, the delivery store, and the
+    /// requeue.
     pub(in crate::interpreter) fn vm_cancel_channel_waiter_rc(&mut self, key: usize, runtime: &Rc<RefCell<TaskRuntime>>) -> bool {
         let token = {
             let t = runtime.borrow();

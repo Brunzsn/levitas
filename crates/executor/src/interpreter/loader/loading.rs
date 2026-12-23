@@ -8,8 +8,6 @@ use super::registry::ModuleEnv;
 use crate::interpreter::{host_err, Interpreter};
 use levitas_analysis::bindings::collect_block_bindings;
 use levitas_core::error::{err_kind, IResult};
-use levitas_core::host::{validate_exports, NativeExport, NativeFnVal};
-use levitas_core::value::Value;
 use levitas_syntax::ast::{Stmt, StmtKind};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -47,8 +45,8 @@ pub(in crate::interpreter) struct LoadedModule {
 /// Build the `id -> position` index for a loaded-module table once, so
 /// init planning/progress look modules up in O(1) instead of scanning
 /// the Vec per module. First entry wins for a duplicate id, matching
-/// the previous linear search for the first matching id; the Vec
-/// itself is retained for load-order iteration.
+/// linear first-match semantics; the Vec itself is retained for
+/// load-order iteration.
 pub(in crate::interpreter) fn loaded_module_index(loaded: &[LoadedModule]) -> HashMap<usize, usize> {
     let mut by_id = HashMap::with_capacity(loaded.len());
     for (pos, lm) in loaded.iter().enumerate() {
@@ -57,9 +55,7 @@ pub(in crate::interpreter) fn loaded_module_index(loaded: &[LoadedModule]) -> Ha
     by_id
 }
 
-#[allow(dead_code)]
 pub(in crate::interpreter) struct LoadFrame {
-    pub(in crate::interpreter) id: usize,
     pub(in crate::interpreter) identity: String,
     pub(in crate::interpreter) display: String,
 }
@@ -155,66 +151,18 @@ impl Interpreter {
             }
             if let Some(id) = self.loader.module_cache.get(&identity) { return Ok(*id); }
             let mapped = mapped_module_path(root, &segments);
-            let Some(module) = self.loader.native_modules.get(dotted).cloned() else {
-                return Err(err_kind(0, "io", format!("module '{}' not found (expected {})", dotted, mapped.display())));
-            };
             // Lazy materialization (SPEC 10.6): registration recorded
             // only the descriptor; the init hook (if any) runs now, once
             // per interpreter, and its failure aborts loading before the
             // importing module's body runs.
-            let declared: Vec<NativeExport> = match module.init_hook() {
-                Some(hook) => {
-                    let mut ctx = self.host_context(0);
-                    let produced = hook(&mut ctx).map_err(|e| host_err(0, &e))?;
-                    validate_exports(dotted, &produced).map_err(|m| err_kind(0, "host", m))?;
-                    produced
-                }
-                None => module.exports().to_vec(),
+            let Some(module) = self.loader.native_modules.get(dotted).cloned() else {
+                return Err(err_kind(0, "io", format!("module '{}' not found (expected {})", dotted, mapped.display())));
             };
-            let mut exports: levitas_core::fast_hash::FastHashMap<String, Value> =
-                levitas_core::fast_hash::FastHashMap::default();
-            for export in declared {
-                match export {
-                    NativeExport::Function { name, arity, func } => {
-                        let value = Value::NativeFunction(Rc::new(NativeFnVal::new_sync(
-                            dotted.to_string(),
-                            name.clone(),
-                            arity,
-                            func,
-                            self.id,
-                        )));
-                        exports.insert(name, value);
-                    }
-                    // Async native values materialize as ordinary
-                    // native function values (SPEC 10.6); calling them
-                    // returns a lazy task via the executor bridge.
-                    NativeExport::AsyncFunction { name, arity, func } => {
-                        let value = Value::NativeFunction(Rc::new(NativeFnVal::new_async(
-                            dotted.to_string(),
-                            name.clone(),
-                            arity,
-                            func,
-                            self.id,
-                        )));
-                        exports.insert(name, value);
-                    }
-                    NativeExport::Constant { name, value } => {
-                        exports.insert(name, value);
-                    }
-                }
-            }
-            let export_values: Vec<Value> = exports.values().cloned().collect();
-            for value in &export_values {
-                self.register_cells_deep(value);
-            }
-            let id = self.loader.modules.len();
-            let mut env = ModuleEnv::new(dotted.to_string(), Rc::from(identity.as_str()), None);
-            env.imports = levitas_core::fast_hash::FastHashMap::default();
-            env.exports = exports.into_iter().filter(|(name, _)| !name.starts_with('_')).collect();
-            env.initialized = true;
-            self.loader.modules.push(env);
+            let exports = self
+                .native_module_exports(dotted, &module)
+                .map_err(|e| host_err(0, &e))?;
+            let id = self.install_native_module_env(dotted, identity, exports);
             loaded.push(LoadedModule { id, stmts: Vec::new(), decls: Vec::new() });
-            self.loader.module_cache.insert(identity, id);
             return Ok(id);
         }
         let mapped = mapped_module_path(root, &segments);
@@ -260,12 +208,12 @@ impl Interpreter {
         let stmts = levitas_syntax::parse_source(&source)
             .map_err(|e| err_kind(0, "parse", format!("{}:{}:{}: {}", mapped.display(), e.line, e.col, e.message)))?;
         let id = self.loader.modules.len();
-        self.loader.modules.push(ModuleEnv::new(dotted.to_string(), Rc::from(identity.as_str()), Some(canonical.clone())));
+        self.loader.modules.push(ModuleEnv::new(dotted.to_string(), Rc::from(identity.as_str())));
         let pos = loaded.len();
         loaded.push(LoadedModule { id, stmts, decls: Vec::new() });
         let decls = extract_import_decls(&loaded[pos].stmts);
         loaded[pos].decls = decls;
-        stack.push(LoadFrame { id, identity: identity.clone(), display: dotted.to_string() });
+        stack.push(LoadFrame { identity: identity.clone(), display: dotted.to_string() });
         for i in 0..loaded[pos].decls.len() {
             let dep_dotted = loaded[pos].decls[i].dotted.clone();
             let dep_id = self.load_module_graph(loaded, stack, &dep_dotted, root)?;
@@ -295,7 +243,7 @@ impl Interpreter {
 
     pub(in crate::interpreter) fn prepare_repl_imports_inner(&mut self, decls: &[ImportDeclInfo], loaded: &mut Vec<LoadedModule>, resolved: &mut Vec<ImportDeclInfo>) -> IResult<()> {
         let root = self.loader.project_root.clone();
-        let mut stack = LoadStack::with_root(LoadFrame { id: 0, identity: "repl:root".to_string(), display: "main".to_string() });
+        let mut stack = LoadStack::with_root(LoadFrame { identity: "repl:root".to_string(), display: "main".to_string() });
         for decl in resolved.iter_mut() {
             let dep_id = self.load_module_graph(loaded, &mut stack, &decl.dotted.clone(), &root)?;
             decl.dep_id = Some(dep_id);

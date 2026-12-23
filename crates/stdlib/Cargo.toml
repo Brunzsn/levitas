@@ -45,3 +45,6 @@ levitas-std-math = { workspace = true, optional = true }
 levitas-std-process = { workspace = true, optional = true }
 levitas-std-task = { workspace = true, optional = true }
 levitas-std-time = { workspace = true, optional = true }
+
+[dev-dependencies]
+levitas-std-test-support.workspace = true

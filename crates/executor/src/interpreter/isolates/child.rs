@@ -2,6 +2,10 @@
 //! and return-result materialization.
 
 use super::*;
+use crate::interpreter::transfer::{
+    named_module_binding, native_export_or_missing, resolve_enum_type_in, resolve_record_type_in,
+    vm_function_value,
+};
 
 /// Thread-shareable form of a `NativeModule` descriptor: function
 /// exports are fn pointers, host descriptors are `Arc`s, init hooks
@@ -51,42 +55,28 @@ impl SharedNativeDescriptor {
         }
     }
 
-    fn into_native_module(self) -> NativeModule {
+    fn into_native_module(self) -> Result<NativeModule, HostError> {
         let mut module = NativeModule::new(self.name);
         for descriptor in &self.host_types {
             module = module.host_type(Rc::new((**descriptor).clone()));
         }
         if let Some(hook) = self.init {
-            module = module.init(hook);
+            return Ok(module.init(hook));
         }
-        match self.init {
-            Some(_) => {
-                // The init hook produces exports per isolate; declared
-                // exports are ignored by materialization (spec 10.6),
-                // exactly as in the parent descriptor.
-                let _ = &self.exports;
-            }
-            None => {
-                for export in self.exports {
-                    module = match export {
-                        SharedNativeExport::Function { name, arity, func } => {
-                            module.function(name, arity, func)
-                        }
-                        SharedNativeExport::AsyncFunction { name, arity, func } => {
-                            module.async_function(name, arity, func)
-                        }
-                        SharedNativeExport::Constant { name, snapshot } => match snapshot {
-                            Ok(snapshot) => match snapshot.materialize_default() {
-                                Ok(value) => module.constant(name, value),
-                                Err(_) => module,
-                            },
-                            Err(_) => module,
-                        },
-                    };
+        for export in self.exports {
+            module = match export {
+                SharedNativeExport::Function { name, arity, func } => module.function(name, arity, func),
+                SharedNativeExport::AsyncFunction { name, arity, func } => {
+                    module.async_function(name, arity, func)
                 }
-            }
+                SharedNativeExport::Constant { name, snapshot } => {
+                    let snapshot = snapshot.map_err(|(kind, message)| HostError::new(kind, message))?;
+                    let value = snapshot.materialize_default()?;
+                    module.constant(name, value)
+                }
+            };
         }
-        module
+        Ok(module)
     }
 }
 
@@ -112,14 +102,14 @@ pub(crate) struct IsolateChildConfig {
 
 
 impl Interpreter {
-    pub(crate) fn build_child_config(&self) -> IsolateChildConfig {
+    pub(crate) fn build_child_config(&self, native_names: &[String]) -> IsolateChildConfig {
         IsolateChildConfig {
             script_args: self.script_args.clone(),
             project_root: self.loader.project_root.clone(),
             project_root_override: self.loader.project_root_override.clone(),
-            native_modules: self
-                .loader.native_modules
-                .values()
+            native_modules: native_names
+                .iter()
+                .filter_map(|name| self.loader.native_modules.get(name))
                 .map(SharedNativeDescriptor::from_native)
                 .collect(),
             dynamic_plugins: self.loader.dynamic_plugins,
@@ -131,7 +121,7 @@ impl Interpreter {
         }
     }
 
-    pub(crate) fn configure_child(config: IsolateChildConfig, dest: &mut Interpreter) {
+    pub(crate) fn configure_child(config: IsolateChildConfig, dest: &mut Interpreter) -> Result<(), HostError> {
         dest.set_script_args(config.script_args);
         if let Some(root) = &config.project_root_override {
             dest.set_project_root(root.clone());
@@ -151,13 +141,14 @@ impl Interpreter {
         dest.set_isolate_spawner(config.isolate_spawner);
         dest.set_channel_graph(config.channel_graph);
         for shared in config.native_modules {
-            let module = shared.into_native_module();
+            let module = shared.into_native_module()?;
             if module.name().starts_with("std.") {
-                let _ = dest.register_bundled_module(module);
+                dest.register_bundled_module(module).map_err(HostError::host)?;
             } else {
-                let _ = dest.register_native_module(module);
+                dest.register_native_module(module).map_err(HostError::host)?;
             }
         }
+        Ok(())
     }
 }
 
@@ -236,15 +227,26 @@ fn run_child_isolate_inner(
 ) {
     let mut child = Interpreter::new();
     child.id = child_interpreter_id;
-    Interpreter::configure_child(config, &mut child);
+    if let Err(e) = Interpreter::configure_child(config, &mut child) {
+        parent_queue.push_completion(ExternalEvent {
+            task_key: parent_task_key,
+            shared,
+            outcome: ExternalOutcome::Error {
+                kind: e.kind().to_string(),
+                message: e.message().to_string(),
+            },
+            reverse_modules: HashMap::new(),
+        });
+        return;
+    }
     child.vm_protos = shared_program
         .iter()
         .map(|proto| Rc::new(proto.clone().into_proto()))
         .collect();
     child.external_queue = child_queue;
     child.external_cancel = Some(signal);
-    // Installing the parent signal arms the single safepoint gate
-    // (#152): every loop/call boundary must poll apply_external_cancel
+    // Installing the parent signal arms the single safepoint gate:
+    // every loop/call boundary must poll apply_external_cancel
     // until the request is consumed.
     child.safepoint_checks_active = true;
     let prepared_result = prepared.materialize_into(&mut child);
@@ -357,21 +359,13 @@ pub(crate) struct ReturnResolver {
 
 impl TransferResolver for ReturnResolver {
     fn resolve_record_type(&self, key: &RecordTypeKey) -> Result<Rc<RecordTypeVal>, HostError> {
-        Ok(self
-            .record_types
-            .get(key)
-            .cloned()
-            .unwrap_or_else(|| key.to_type()))
+        Ok(resolve_record_type_in(&self.record_types, key))
     }
 
     fn resolve_enum_type(&self, key: &EnumTypeKey) -> Result<Rc<EnumTypeVal>, HostError> {
         // EnumTypeKey equality is the canonical nominal match
         // (name + variant names and field-name lists, in order).
-        Ok(self
-            .enum_types
-            .get(key)
-            .cloned()
-            .unwrap_or_else(|| key.to_type()))
+        Ok(resolve_enum_type_in(&self.enum_types, key))
     }
 
     fn resolve_named_module_function(
@@ -379,19 +373,8 @@ impl TransferResolver for ReturnResolver {
         identity: &VmFunctionIdentity,
         captures: &[Option<Value>],
     ) -> Result<Option<Value>, HostError> {
-        if !captures.is_empty() {
-            return Ok(None);
-        }
-        let Some(name) = &identity.name else {
-            return Ok(None);
-        };
-        let Some(dest_module) = self.reverse_modules.get(&identity.module_id).copied() else {
-            return Ok(None);
-        };
-        Ok(self
-            .env_bound
-            .get(&(dest_module, name.clone(), identity.proto_id))
-            .cloned())
+        let dest_module = self.reverse_modules.get(&identity.module_id).copied();
+        Ok(named_module_binding(&self.env_bound, captures, identity, dest_module))
     }
 
     fn resolve_vm_function(
@@ -406,26 +389,10 @@ impl TransferResolver for ReturnResolver {
             .ok_or_else(|| {
                 HostError::host("returned function refers to a module outside the transfer graph")
             })?;
-        Ok(Value::VmFunction(Rc::new(VmFunctionVal {
-            name: identity.name.as_ref().map(|name| Rc::from(name.as_str())),
-            proto_id: identity.proto_id,
-            captures: Captures::from(captures),
-            module_id,
-            module_identity: identity.module_identity.as_ref().map(|identity| Rc::from(identity.as_str())),
-            interpreter_id: self.dest_interpreter_id,
-        })))
+        Ok(vm_function_value(self.dest_interpreter_id, module_id, identity, captures))
     }
 
     fn resolve_native_function(&self, identity: &NativeFunctionIdentity) -> Result<Value, HostError> {
-        self.native_exports
-            .get(&identity.module)
-            .and_then(|exports| exports.get(&identity.name))
-            .cloned()
-            .ok_or_else(|| {
-                HostError::host(format!(
-                    "native module '{}' export '{}' is not available in the destination isolate",
-                    identity.module, identity.name
-                ))
-            })
+        native_export_or_missing(&self.native_exports, identity)
     }
 }

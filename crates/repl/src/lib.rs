@@ -5,18 +5,14 @@ use std::io::Write;
 
 /// Run the interactive REPL until EOF or `exit`/`quit`.
 pub fn run(version: &str) -> i32 {
-    run_with_root(version, None)
+    run_with_root_plugins(version, None, true)
 }
 
-/// Run the REPL with an explicit project root override (`--root`); without
-/// one the project root is the process working directory at startup (§9.7).
-pub fn run_with_root(version: &str, root: Option<std::path::PathBuf>) -> i32 {
-    run_with_root_plugins(version, root, true)
-}
-
-/// Run the REPL with an explicit project root and dynamic native plugin policy
-/// (SPEC 10.8: the official CLI enables plugins by default; `--no-plugins`
-/// disables resolution against `<project-root>/src/`).
+/// Run the REPL with an optional project root override (`--root`; without one
+/// the project root is the process working directory at startup, §9.7) and
+/// dynamic native plugin policy (SPEC 10.8: the official CLI enables plugins
+/// by default; `--no-plugins` disables resolution against
+/// `<project-root>/src/`).
 pub fn run_with_root_plugins(version: &str, root: Option<std::path::PathBuf>, plugins_enabled: bool) -> i32 {
     println!("lv {} - type 'exit' to quit, multi-line blocks are joined automatically", version);
     let mut interp = Interpreter::new();
@@ -45,7 +41,10 @@ pub fn run_with_root_plugins(version: &str, root: Option<std::path::PathBuf>, pl
     let mut prompt = "lv> ";
     loop {
         print!("{}", prompt);
-        let _ = std::io::stdout().flush();
+        if let Err(e) = std::io::stdout().flush() {
+            eprintln!("Error: failed to write prompt: {}", e);
+            return 1;
+        }
         let mut line = String::new();
         match stdin.read_line(&mut line) {
             Ok(0) => {
@@ -100,7 +99,7 @@ mod tests {
 
     /// The REPL prompts for continuation (`... `) exactly when the lex/parse
     /// error is flagged `is_eof`, so these assertions pin that behavior for
-    /// formatted strings (deficiency D1).
+    /// formatted strings.
     #[test]
     fn unterminated_interpolation_at_eof_requests_continuation() {
         let (_, is_eof) = parse_source_full("x = f\"{1 + 2").unwrap_err();

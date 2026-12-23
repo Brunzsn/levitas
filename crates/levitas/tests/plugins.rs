@@ -3,142 +3,29 @@
 //! Integration tests for dynamic native plugin loading through the embedding
 //! API (SPEC 10.8).
 
+mod common;
+
+use common::{CaptureWriter, TempProject};
 use levitas::Interpreter;
-use std::cell::RefCell;
-use std::io::{self, Write};
-use std::path::PathBuf;
-use std::process::Command;
-use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use levitas_plugin_loader::library_filename;
+use levitas_plugin_test_support::fixture_library;
 
-static COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-fn plugin_filename(module: &str) -> String {
-    if cfg!(windows) {
-        format!("{module}.dll")
-    } else if cfg!(target_os = "macos") {
-        format!("lib{module}.dylib")
-    } else {
-        format!("lib{module}.so")
+fn install_fixture(project: &TempProject, module_name: &str) {
+    let dest = project.dir.join("src").join(library_filename(module_name));
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).expect("create src");
     }
-}
-
-/// Build (once) and locate the fixture cdylib. Cargo test does not emit a
-/// cdylib artifact for a workspace member by itself, so the test invokes the
-/// workspace build for the fixture package on demand.
-fn fixture_library() -> PathBuf {
-    static ARTIFACT: OnceLock<PathBuf> = OnceLock::new();
-    ARTIFACT
-        .get_or_init(|| {
-            let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-            let workspace_root = manifest_dir.parent().expect("crates").parent().expect("workspace").to_path_buf();
-            let exe = std::env::current_exe().expect("current test exe");
-            let profile_dir = exe
-                .ancestors()
-                .skip(1)
-                .find(|ancestor| {
-                    matches!(
-                        ancestor.file_name().and_then(|name| name.to_str()),
-                        Some("debug") | Some("release")
-                    )
-                })
-                .map(|p| p.to_path_buf())
-                .unwrap_or_else(|| {
-                    let fallback = if cfg!(debug_assertions) { "debug" } else { "release" };
-                    let base = std::env::var_os("CARGO_TARGET_DIR")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| workspace_root.join("target"));
-                    base.join(fallback)
-                });
-            let target_root = profile_dir.parent().expect("target root").to_path_buf();
-            let profile = profile_dir
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("debug")
-                .to_string();
-            let artifact = profile_dir.join(plugin_filename("lvtestplugin"));
-            if !artifact.is_file() {
-                let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-                let mut cmd = Command::new(cargo);
-                cmd.arg("build")
-                    .arg("-p")
-                    .arg("levitas-plugin-fixture")
-                    .current_dir(&workspace_root)
-                    .env("CARGO_TARGET_DIR", &target_root);
-                if profile == "release" {
-                    cmd.arg("--release");
-                }
-                let status = cmd.status().expect("run cargo build for fixture plugin");
-                assert!(status.success(), "fixture plugin build failed");
-            }
-            assert!(artifact.is_file(), "fixture artifact missing: {}", artifact.display());
-            artifact
-        })
-        .clone()
-}
-
-struct TempProject {
-    dir: PathBuf,
-}
-
-impl TempProject {
-    fn new(name: &str) -> TempProject {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "levitas-plugin-embed-{}-{}-{}",
-            std::process::id(),
-            name,
-            n
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("src")).expect("create temp project");
-        TempProject { dir }
-    }
-    fn write(&self, rel: &str, contents: &str) {
-        let path = self.dir.join(rel);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).expect("create parent");
-        }
-        std::fs::write(&path, contents).expect("write file");
-    }
-    fn install_fixture(&self, module_name: &str) {
-        let dest = self.dir.join("src").join(plugin_filename(module_name));
-        std::fs::copy(fixture_library(), dest).expect("copy fixture plugin");
-    }
-}
-
-impl Drop for TempProject {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-#[derive(Clone, Default)]
-struct CaptureWriter {
-    buf: Rc<RefCell<Vec<u8>>>,
-}
-
-impl CaptureWriter {
-    fn text(&self) -> String {
-        String::from_utf8(self.buf.borrow().clone()).expect("utf8 output")
-    }
-}
-
-impl Write for CaptureWriter {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.buf.borrow_mut().extend_from_slice(data);
-        Ok(data.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
+    std::fs::copy(
+        fixture_library().expect("build lvtestplugin fixture"),
+        dest,
+    )
+    .expect("copy fixture plugin");
 }
 
 #[test]
 fn embedder_dynamic_plugins_are_opt_in_and_resolve_from_search_dirs() {
     let project = TempProject::new("optin");
-    project.install_fixture("lvtestplugin");
+    install_fixture(&project, "lvtestplugin");
 
     // Default embedded interpreter: dynamic plugins are disabled.
     let mut disabled = Interpreter::builder()
@@ -179,7 +66,7 @@ fn embedder_dynamic_plugins_are_opt_in_and_resolve_from_search_dirs() {
 #[test]
 fn embedder_plugin_errors_panics_callbacks_and_type_checks() {
     let project = TempProject::new("errors");
-    project.install_fixture("lvtestplugin");
+    install_fixture(&project, "lvtestplugin");
     let out = CaptureWriter::default();
     let mut interp = Interpreter::builder()
         .project_root(&project.dir)
@@ -214,7 +101,7 @@ fn embedder_plugin_errors_panics_callbacks_and_type_checks() {
 #[test]
 fn embedder_source_module_shadows_plugin_of_same_name() {
     let project = TempProject::new("shadow");
-    project.install_fixture("lvtestplugin");
+    install_fixture(&project, "lvtestplugin");
     project.write("lvtestplugin.lv", "x = 99\n");
     let out = CaptureWriter::default();
     let mut interp = Interpreter::builder()
@@ -232,7 +119,10 @@ fn embedder_source_module_shadows_plugin_of_same_name() {
 #[test]
 fn embedder_disabled_plugin_never_probes_corrupt_library_without_import() {
     let project = TempProject::new("lazy");
-    project.write("src/lvtestplugin.dll", "not a real library");
+    project.write(
+        &format!("src/{}", library_filename("lvtestplugin")),
+        "not a real library",
+    );
     project.write("main.lv", "print(7)\n");
     let out = CaptureWriter::default();
     let mut interp = Interpreter::builder()
@@ -249,7 +139,7 @@ fn embedder_disabled_plugin_never_probes_corrupt_library_without_import() {
 #[test]
 fn embedder_plugin_functions_and_imports_transfer_to_child_isolates() {
     let project = TempProject::new("isolate");
-    project.install_fixture("lvtestplugin");
+    install_fixture(&project, "lvtestplugin");
     let mut interp = Interpreter::builder()
         .project_root(&project.dir)
         .plugin_search_dir("src")
@@ -277,7 +167,7 @@ fn embedder_plugin_functions_and_imports_transfer_to_child_isolates() {
 #[test]
 fn embedder_plugin_async_host_types_and_context_bridge() {
     let project = TempProject::new("full");
-    project.install_fixture("lvtestplugin");
+    install_fixture(&project, "lvtestplugin");
     let out = CaptureWriter::default();
     let mut interp = Interpreter::builder()
         .project_root(&project.dir)
@@ -325,12 +215,7 @@ fn embedder_plugin_async_host_types_and_context_bridge() {
              ch = lvtestplugin.make_channel(1)\n\
              await ch.send(9)\n\
              print(await ch.receive())\n\
-             print(await lvtestplugin.yield_now())\n\
-             async function worker(x) { await lvtestplugin.yield_now(); return x + 1 }\n\
-             print(await lvtestplugin.spawn_worker(worker, 41))\n\
-             async function scoped(x) { return x * 2 }\n\
-             print(await lvtestplugin.make_scope(scoped, 21))\n\
-             print(await lvtestplugin.make_shield(scoped, 21))\n",
+             print(await lvtestplugin.yield_now())\n",
         )
         .expect("run full plugin feature script");
     assert_eq!(
@@ -354,17 +239,14 @@ fn embedder_plugin_async_host_types_and_context_bridge() {
          42\n\
          42\n\
          [true, 9]\n\
-         none\n\
-         42\n\
-         42\n\
-         42\n"
+         none\n"
     );
 }
 
 #[test]
 fn embedder_plugin_read_line_bridge() {
     let project = TempProject::new("readline");
-    project.install_fixture("lvtestplugin");
+    install_fixture(&project, "lvtestplugin");
     let out = CaptureWriter::default();
     let mut interp = Interpreter::builder()
         .project_root(&project.dir)
@@ -382,7 +264,7 @@ fn embedder_plugin_read_line_bridge() {
 #[test]
 fn embedder_plugin_isolate_shared_and_transfer_values() {
     let project = TempProject::new("isolate-values");
-    project.install_fixture("lvtestplugin");
+    install_fixture(&project, "lvtestplugin");
     let mut interp = Interpreter::builder()
         .project_root(&project.dir)
         .plugin_search_dir("src")

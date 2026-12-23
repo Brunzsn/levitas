@@ -17,7 +17,7 @@ pub(crate) struct ScopeInfo {
     pub(crate) locals_sorted: Vec<u16>,
     pub(crate) self_slot: Option<u16>,
     /// Set during analysis when a reference resolves to the self
-    /// slot (#142), including a nested scope resolving it as a
+    /// slot, including a nested scope resolving it as a
     /// capture source; `finish` publishes it as `Proto::reads_self`
     /// so call setup can skip materializing an unread self value.
     pub(crate) self_used: Cell<bool>,
@@ -72,9 +72,9 @@ impl ScopeGraph {
         let all_locals = collect_function_locals_ref_sorted(name, params, body);
         let mut local_names: Vec<String> = Vec::with_capacity(all_locals.len());
         // Seen-set for the function name + parameters: the first occurrence
-        // of each name wins its slot (silently dropping later duplicates,
-        // as the old linear scans did), and a collected local is appended
-        // only when it is neither the function name nor a parameter.
+        // of each name wins its slot (silently dropping later duplicates),
+        // and a collected local is appended only when it is neither the
+        // function name nor a parameter.
         // `all_locals` is already sorted and de-duplicated, so remaining
         // locals keep their sorted order; total work is linear in
         // params + locals instead of O(P^2 + P*L).
@@ -123,7 +123,7 @@ impl ScopeGraph {
         if let Some(slot) = self.scopes[scope_id].local_slot(name) {
             // A direct read (or a nested scope's capture of this
             // slot, which recurses back here) proves the self value
-            // must be materialized on every call (#142).
+            // must be materialized on every call.
             if self.scopes[scope_id].self_slot == Some(slot) {
                 self.scopes[scope_id].self_used.set(true);
             }
@@ -248,7 +248,7 @@ impl ScopeGraph {
         }
         let mut indices = Vec::new();
         if let Some(root) = collect(target, &mut indices) {
-            // collect appended in reverse path order; analysis order is not observable.
+            // collect appends indices in source order; analysis order is not observable.
             self.resolve_name(scope, root);
             for idx in indices {
                 self.analyze_expr(scope, idx);

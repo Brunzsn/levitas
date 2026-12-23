@@ -1,0 +1,143 @@
+//! Dev-only test support for the workspace dynamic-plugin fixture cdylib.
+//!
+//! [`fixture_library`] builds the `levitas-plugin-fixture` package (module
+//! name `lvtestplugin`) for the active Cargo profile by running
+//! `cargo build -p levitas-plugin-fixture` and returns the resulting library
+//! path.
+//!
+//! Cargo's incremental build decides whether anything needs recompiling, so
+//! source, manifest, lockfile, dependency, and toolchain changes are all
+//! handled without a hand-maintained staleness check. The first call in a
+//! process always invokes Cargo and caches the result (success or error) in a
+//! [`OnceLock`]; later calls in the same process return the cached result
+//! without spawning Cargo again.
+//!
+//! This crate is unpublished, test-only workspace support and assumes the
+//! standard repository layout (`crates/<member>`); it locates the workspace
+//! root from `CARGO_MANIFEST_DIR` at compile time and derives the target
+//! profile directory from the current test/benchmark executable, falling back
+//! to `CARGO_TARGET_DIR` or `<workspace>/target`. Callers must run from a
+//! Cargo-built test or benchmark executable in this workspace. The function
+//! shells out to Cargo and returns an error when the workspace layout is
+//! unexpected, Cargo cannot be invoked, the build fails, or the expected
+//! artifact is missing after the build; it does not panic.
+
+#![forbid(unsafe_code)]
+
+use levitas_plugin_loader::library_filename;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::OnceLock;
+
+fn fixture_build_profile_dir() -> Result<(PathBuf, PathBuf, &'static str), String> {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir
+        .parent()
+        .and_then(std::path::Path::parent)
+        .ok_or_else(|| {
+            format!(
+                "plugin test support expects crates/<member> layout, got {}",
+                manifest_dir.display()
+            )
+        })?
+        .to_path_buf();
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("cannot locate current test/benchmark executable: {}", e))?;
+    let profile_dir = exe
+        .ancestors()
+        .skip(1)
+        .find(|ancestor| {
+            matches!(
+                ancestor.file_name().and_then(|name| name.to_str()),
+                Some("debug") | Some("release")
+            )
+        })
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| {
+            let fallback = if cfg!(debug_assertions) { "debug" } else { "release" };
+            let base = std::env::var_os("CARGO_TARGET_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| workspace_root.join("target"));
+            base.join(fallback)
+        });
+    let profile: &'static str = match profile_dir.file_name().and_then(|name| name.to_str()) {
+        Some("release") => "release",
+        _ => "debug",
+    };
+    Ok((workspace_root, profile_dir, profile))
+}
+
+fn build_fixture() -> Result<PathBuf, String> {
+    let (workspace_root, profile_dir, profile) = fixture_build_profile_dir()?;
+    let target_root = profile_dir
+        .parent()
+        .ok_or_else(|| {
+            format!(
+                "target profile directory has no parent: {}",
+                profile_dir.display()
+            )
+        })?
+        .to_path_buf();
+    let artifact = profile_dir.join(library_filename("lvtestplugin"));
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut cmd = Command::new(cargo);
+    cmd.arg("build")
+        .arg("-p")
+        .arg("levitas-plugin-fixture")
+        .current_dir(&workspace_root)
+        .env("CARGO_TARGET_DIR", &target_root);
+    if profile == "release" {
+        cmd.arg("--release");
+    }
+    let status = cmd.status().map_err(|e| {
+        format!(
+            "failed to run cargo build -p levitas-plugin-fixture in {}: {}",
+            workspace_root.display(),
+            e
+        )
+    })?;
+    if !status.success() {
+        return Err(format!(
+            "cargo build -p levitas-plugin-fixture failed with status {}",
+            status
+        ));
+    }
+    if !artifact.is_file() {
+        return Err(format!(
+            "fixture plugin artifact missing after build: {}",
+            artifact.display()
+        ));
+    }
+    Ok(artifact)
+}
+
+/// Build (once per process) and return the workspace `lvtestplugin` fixture
+/// cdylib for the active Cargo profile.
+///
+/// The first call runs `cargo build -p levitas-plugin-fixture` (Cargo performs
+/// incremental staleness checking); subsequent calls in the same process
+/// return the cached path. Returns an error instead of panicking if the
+/// workspace layout is unexpected, Cargo cannot run, the build fails, or the
+/// artifact does not exist.
+pub fn fixture_library() -> Result<PathBuf, String> {
+    static ARTIFACT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    ARTIFACT.get_or_init(build_fixture).clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixture_library_builds_and_caches_workspace_cdylib() {
+        let first = fixture_library().expect("fixture library must build");
+        let second = fixture_library().expect("cached fixture library must be reused");
+        assert_eq!(first, second);
+        assert!(first.is_file(), "fixture artifact missing: {}", first.display());
+        let expected = levitas_plugin_loader::library_filename("lvtestplugin");
+        assert_eq!(
+            first.file_name().and_then(|name| name.to_str()),
+            Some(expected.as_str())
+        );
+    }
+}

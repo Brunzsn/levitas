@@ -11,8 +11,6 @@ pub enum Number {
 }
 
 impl Number {
-    pub fn int(n: i64) -> Number { Number::Int(n) }
-    pub fn float(n: f64) -> Number { Number::Float(n) }
     /// Convert to f64 (rounding an Int), for float arithmetic/conversion only.
     /// Never used for equality or ordering comparisons (SPEC 4.4/4.5).
     pub fn as_f64(self) -> f64 {
@@ -82,15 +80,13 @@ pub fn numbers_cmp(a: Number, b: Number) -> Option<std::cmp::Ordering> {
     }
 }
 
-/// Write `n` directly into `out` without allocating (#90). Ints go through
-/// `write!` of the i64 and floats through `write!` of the f64 with the
-/// identical specifier the former `format_number` body used, so the
-/// output bytes are exactly the former `format_number` bytes (SPEC 4.6):
-/// exact integers as decimal; float 0.0/-0.0 as "0"; finite integral
-/// floats without a trailing .0 (Rust Display already does this, e.g.
-/// 1.0 -> "1" and 1e20 -> the full decimal digits, never exponent form);
-/// other floats via Rust Display (inf, -inf, NaN). Writing through
-/// `fmt::Write` allocates nothing in the sink itself.
+/// Write `n` directly into `out` without allocating. Ints go through
+/// `write!` of the i64 and floats through `write!` of the f64, producing
+/// the canonical text form (SPEC 4.6): exact integers as decimal; float
+/// 0.0/-0.0 as "0"; finite integral floats without a trailing .0 (Rust
+/// Display already does this, e.g. 1.0 -> "1" and 1e20 -> the full decimal
+/// digits, never exponent form); other floats via Rust Display (inf, -inf,
+/// NaN). Writing through `fmt::Write` allocates nothing in the sink itself.
 pub fn write_number<W: fmt::Write>(out: &mut W, n: Number) -> fmt::Result {
     match n {
         Number::Int(i) => write!(out, "{}", i),

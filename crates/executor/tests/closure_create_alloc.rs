@@ -1,4 +1,4 @@
-//! Allocation regression test for closure creation (#99).
+//! Allocation regression test for closure creation.
 //!
 //! This binary is a counting-allocator test in the workspace; like
 //! format_writes_alloc.rs it contains a single test, so deltas of the
@@ -9,68 +9,35 @@
 //! per-iteration allocations (minus the no-closure control delta).
 //!
 //! Design counts per closure creation (OP_MAKE_CLOSURE), with
-//! inline Captures storage on VmFunctionVal (#99):
+//! inline Captures storage on VmFunctionVal:
 //! - capture-free: 1 allocation, the Rc<VmFunctionVal> box only
-//!   (Captures::Empty; module identity and proto name are Rc<str>
-//!   refcount bumps, no String allocation).
+//! (Captures::Empty; module identity and proto name are Rc<str>
+//! refcount bumps, no String allocation).
 //! - exactly 1 capture (including named functions): 1 allocation,
-//!   the box only (Captures::One inline; no captures allocation).
+//! the box only (Captures::One inline; no captures allocation).
 //! - 2..=8 captures: 2 allocations, the Rc<[Option<Value>]> Many
-//!   box built in one allocation from an exact-size stack array
-//!   (only the used slots initialized, #154; no temporary Vec
-//!   buffer) plus the function box. Both crates forbid
-//!   unsafe_code, so the one-allocation Rc::new_uninit_slice route
-//!   (which needs unsafe slot writes) is unavailable for the Many
-//!   slice; the exact-size array route needs no unsafe and never
-//!   zeroes the former collector's 8-slot array.
+//! box built in one allocation from an exact-size stack array
+//! (only the used slots initialized; no temporary Vec
+//! buffer) plus the function box. Both crates forbid
+//! unsafe_code, so the one-allocation Rc::new_uninit_slice route
+//! (which needs unsafe slot writes) is unavailable for the Many
+//! slice; the exact-size array route needs no unsafe and never
+//! zeroes an 8-slot stack array for ordinary closures.
 //! - more than 8 captures: 3 allocations, the documented fallback
-//!   (pre-sized Vec buffer + Rc copy + function box).
+//! (pre-sized Vec buffer + Rc copy + function box).
 //! Frame captures hold the same Captures enum, so calling a
 //! one-capture closure clones One (a handle clone, no allocation)
 //! instead of materialising an Rc slice per call.
-//!
-//! Before this fix a one-capture closure cost ~4 allocations per
-//! creation (capture Vec, Rc copy, module_identity String, function
-//! box; plus a name String for named functions).
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 
 use levitas_core::{Captures, Value, VmFunctionVal};
 use levitas_executor::Interpreter;
 use levitas_syntax::{lexer, parser};
 
-static COUNTING: AtomicBool = AtomicBool::new(false);
-static ALLOCS: AtomicUsize = AtomicUsize::new(0);
-
-struct CountingAlloc;
-
-#[inline]
-fn bump() {
-    if COUNTING.load(Ordering::SeqCst) {
-        ALLOCS.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-// SAFETY: every method delegates to System with the same layout/pointer
-// arguments and only updates the gated counter alongside.
-unsafe impl GlobalAlloc for CountingAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        bump();
-        unsafe { System.alloc(layout) }
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        bump();
-        unsafe { System.alloc_zeroed(layout) }
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        bump();
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
+#[path = "common/alloc.rs"]
+mod common_alloc;
+use common_alloc::{CountingAlloc, ALLOCS, COUNTING};
 
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
@@ -160,9 +127,9 @@ fn closure_creation_allocations_and_capture_semantics() {
     assert_eq!(run("function make() { a = 1; b = 2; c = 3; return x => x + a * 100 + b * 10 + c }\nf = make()\nf(0)").repr(), "123");
     // Nine captures (spill path) keep order and values.
     assert_eq!(run("function make() { l1 = 1; l2 = 2; l3 = 3; l4 = 4; l5 = 5; l6 = 6; l7 = 7; l8 = 8; l9 = 9; return x => x + l1 + l2 + l3 + l4 + l5 + l6 + l7 + l8 + l9 }\nf = make()\nf(100)").repr(), "145");
-    // Two captures (#154 exact-size arm): order and values.
+    // Two captures: order and values.
     assert_eq!(run("function make() { a = 1; b = 2; return x => [a, b, x] }\nf = make()\nf(9)").repr(), "[1, 2, 9]");
-    // Eight captures (#154 upper exact-size boundary): order and values.
+    // Eight captures: order and values.
     assert_eq!(run("function make() { l1 = 1; l2 = 2; l3 = 3; l4 = 4; l5 = 5; l6 = 6; l7 = 7; l8 = 8; return x => [l1, l2, l3, l4, l5, l6, l7, l8] }\nf = make()\nf(0)").repr(), "[1, 2, 3, 4, 5, 6, 7, 8]");
     // Uninitialized markers keep their positions in a 2-capture
     // closure: reading either one raises its own name's error.
@@ -170,7 +137,7 @@ fn closure_creation_allocations_and_capture_semantics() {
     assert!(err.contains("local variable 'a' is used before assignment"), "first-capture error was: {err}");
     let err = run_err("function outer() { a = 1; function inner() { return a + b } b = 2; return inner() }\nouter()");
     assert!(err.contains("local variable 'b' is used before assignment"), "second-capture error was: {err}");
-    // A Cell captured alongside a plain local (#154 small-arm cell
+    // A Cell captured alongside a plain local (small-arm cell
     // path): the cell handle is shared (mutations persist) while
     // the plain capture stays snapshot-isolated.
     assert_eq!(run("from std.cell import cell\nfunction make() { c = cell(10); k = 5; function inc() { c.set(c.get() + 1); return [c.get(), k] } k = 99; return inc }\nf = make()\n[f(), f()]").repr(), "[[11, 5], [12, 5]]");

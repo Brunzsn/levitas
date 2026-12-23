@@ -37,6 +37,19 @@ fn assert_err(source: &str, expected: &str) {
     assert!(msg.contains(expected), "expected {:?} in {:?} for source {:?}", expected, msg, source);
 }
 
+fn caught_pair(source: &str) -> Vec<String> {
+    match value_of(source) {
+        Value::List(items) => items
+            .iter()
+            .map(|x| match x {
+                Value::Str(s) => (**s).to_owned(),
+                other => panic!("expected string, got {}", other.repr()),
+            })
+            .collect(),
+        other => panic!("expected list, got {}", other.repr()),
+    }
+}
+
 #[test]
 fn bytes_type_truthy_display_repr_and_string() {
     assert_eq!(repr_of(r#"type(b"hi")"#), "\"bytes\"");
@@ -436,18 +449,6 @@ fn identifier_b_and_bytes_variable() {
 }
 #[test]
 fn bytes_errors_carry_upstream_kinds() {
-    fn caught_pair(source: &str) -> Vec<String> {
-        match value_of(source) {
-            Value::List(items) => items
-                .iter()
-                .map(|x| match x {
-                    Value::Str(s) => (**s).to_owned(),
-                    other => panic!("expected string, got {}", other.repr()),
-                })
-                .collect(),
-            other => panic!("expected list, got {}", other.repr()),
-        }
-    }
     // (setup, statement, expected kind, expected message)
     let cases: Vec<(&str, &str, &str, &str)> = vec![
         ("", r#"x = b"\xff".decode()"#, "value", "invalid UTF-8 at byte 0"),
@@ -499,7 +500,7 @@ fn bytes_keys_are_valid_alongside_nan_key_rejection() {
 #[test]
 fn bytes_captured_bindings_are_read_only_for_mutation() {
     // Mutating methods, place assignment, compound assignment, and mutation
-    // through a captured place all reject captured bytes bindings (#9).
+    // through a captured place all reject captured bytes bindings.
     assert_err(
         "function outer() {\n  b = b\"hi\"\n  function inner() { b.append(33) }\n  inner()\n}\nouter()",
         "cannot mutate captured binding 'b' (captured by value; use a cell)",
@@ -562,7 +563,7 @@ fn bytes_newline_termination_and_continuations() {
     assert_eq!(repr_of("x = b\"hi\"\n  .hex()\nx"), "\"6869\"");
     assert_eq!(repr_of("r = b\"hi\"\n  .decode()\nr"), "\"hi\"");
     // A newline terminates a statement: a bracket on the next line is a new
-    // list statement, not an index into the previous bytes value.
+    // list statement, not an index into the preceding bytes value.
     assert_eq!(repr_of("x = b\"hi\"\n[0]\nx"), "b\"hi\"");
     // Multi-line containers / index / slice expressions with bytes.
     assert_eq!(repr_of("lst = [\n  b\"a\",\n  b\"b\",\n]\nlst"), "[b\"a\", b\"b\"]");

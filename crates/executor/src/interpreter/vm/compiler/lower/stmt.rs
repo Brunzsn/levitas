@@ -3,6 +3,27 @@
 use super::*;
 
 impl<'a> FunctionBuilder<'a> {
+    fn push_for_meta(
+        &mut self,
+        done_label: usize,
+        target_slot: Option<u16>,
+        target_global: Option<u16>,
+        loop_label: Option<usize>,
+        backedge_safepoint: bool,
+        clear: Option<(u16, u16)>,
+    ) -> u32 {
+        let idx = self.for_metas.len() as u32;
+        self.for_metas.push(CForMeta {
+            done_label,
+            target_slot,
+            target_global,
+            loop_label,
+            backedge_safepoint,
+            clear_base: clear.map(|(base, _)| base),
+            clear_end: clear.map(|(_, end)| end).unwrap_or(0),
+        });
+        idx
+    }
     /// Compile a statement list; returns whether normal execution can fall
     /// through past the list (false when every path terminates).
     pub(crate) fn compile_block(&mut self, shared: &SharedCtx<'_>, stmts: &[Stmt]) -> IResult<bool> {
@@ -20,7 +41,7 @@ impl<'a> FunctionBuilder<'a> {
         let base = self.next_reg;
         let outer_used = self.stmt_used_temp;
         let outer_high = self.stmt_temp_high;
-        // Clear floor (#152): a nested statement must also clear any
+        // Clear floor: a nested statement must also clear any
         // temps the enclosing construct wrote before this statement
         // started (loop-header range args/iterator intermediates,
         // condition temps, earlier siblings) — the enclosing
@@ -29,7 +50,7 @@ impl<'a> FunctionBuilder<'a> {
         // entry (inductively: frame init, then each emitted boundary
         // clear). Root/function-body statements have no enclosing
         // header, so their floor is just their own base — except the
-        // pre-body floor left by parameter defaults (#152 F1), which
+        // pre-body floor left by parameter defaults, which
         // applies until a root-level wrapper clear actually emits.
         let at_root = self.stmt_nesting == 0;
         let floor = if self.stmt_nesting > 0 {
@@ -42,7 +63,7 @@ impl<'a> FunctionBuilder<'a> {
         // Fold the floor into this statement's peak so nested
         // statements inherit it through their own `outer_high` (a
         // compound body's inner boundaries then also cover header /
-        // default temps, as the legacy clear-to-end did).
+        // default temps).
         self.stmt_temp_high = base.max(floor);
         let falls = self.compile_stmt_inner(shared, stmt)?;
         self.stmt_nesting -= 1;
@@ -51,7 +72,7 @@ impl<'a> FunctionBuilder<'a> {
         // Child statements already cleared their own temporaries (or
         // terminated), so only temporaries allocated directly by this
         // statement remain dirty for the parent's fallthrough path.
-        // The clear range is `base..end` (#152) where `end` is the
+        // The clear range is `base..end` where `end` is the
         // allocator peak over the whole statement (nested peaks merge
         // upward on exit), floored at `floor` above — never the
         // frame-wide register count. Slots at or above `end` cannot
@@ -175,17 +196,8 @@ impl<'a> FunctionBuilder<'a> {
                 let next_op = if is_range { OP_FOR_RANGE_NEXT } else { OP_FOR_NEXT };
                 // Loop-entry next: fetch the first value and fall into the
                 // body; it carries no back-edge safepoint.
-                let entry_meta = self.for_metas.len();
-                self.for_metas.push(CForMeta {
-                    done_label: end,
-                    target_slot: direct_slot,
-                    target_global: direct_global,
-                    loop_label: None,
-                    backedge_safepoint: false,
-                    clear_base: None,
-                    clear_end: 0,
-                });
-                self.emit(next_op, base as u32, entry_meta as u32, 0, line);
+                let entry_meta = self.push_for_meta(end, direct_slot, direct_global, None, false, None);
+                self.emit(next_op, base as u32, entry_meta, 0, line);
                 self.place_label(bind_label);
                 if direct_slot.is_none() && direct_global.is_none() {
                     self.compile_loop_binding(shared, pattern, base, line)?;
@@ -210,40 +222,29 @@ impl<'a> FunctionBuilder<'a> {
                 // the body (or exits at end on exhaustion).
                 // No trailing clear => the body's fallthrough path wrote
                 // no temp (empty body, or last statement allocated none),
-                // so the bottom next carries no clear at all (#152).
+                // so the bottom next carries no clear at all.
                 let (clear_base, clear_end) = match self.take_trailing_clear() {
                     Some((base, end)) => (Some(base), end),
                     None => (None, 0),
                 };
-                let back_meta = self.for_metas.len();
-                self.for_metas.push(CForMeta {
-                    done_label: end,
-                    target_slot: direct_slot,
-                    target_global: direct_global,
-                    loop_label: Some(bind_label),
-                    backedge_safepoint: true,
-                    clear_base,
-                    clear_end,
-                });
+                let back_meta = self.push_for_meta(
+                    end,
+                    direct_slot,
+                    direct_global,
+                    Some(bind_label),
+                    true,
+                    clear_base.map(|base| (base, clear_end)),
+                );
                 self.place_label(next_back_label);
-                self.emit(next_op, base as u32, back_meta as u32, 0, line);
+                self.emit(next_op, base as u32, back_meta, 0, line);
                 // Continue target: advance without a cancellation check so a
                 // continue lexically inside a finally overrides pending
                 // cancellation (SPEC 6.7); other continue paths run their
                 // own safepoint (OP_LOOP_JUMP / finally dispatch) before
                 // reaching this instruction.
-                let nosafe_meta = self.for_metas.len();
-                self.for_metas.push(CForMeta {
-                    done_label: end,
-                    target_slot: direct_slot,
-                    target_global: direct_global,
-                    loop_label: Some(bind_label),
-                    backedge_safepoint: false,
-                    clear_base: None,
-                    clear_end: 0,
-                });
+                let nosafe_meta = self.push_for_meta(end, direct_slot, direct_global, Some(bind_label), false, None);
                 self.place_label(next_nosafepoint_label);
-                self.emit(next_op, base as u32, nosafe_meta as u32, 0, line);
+                self.emit(next_op, base as u32, nosafe_meta, 0, line);
                 self.place_label(end);
                 self.release_to(mark);
                 return Ok(true);
@@ -371,16 +372,14 @@ impl<'a> FunctionBuilder<'a> {
                         // to overrides pending cancellation (SPEC 6.7);
                         // it is not a loop-back-edge safepoint.
                         if let Some(fc) = for_continue {
-                            let meta_idx = self.for_metas.len() as u32;
-                            self.for_metas.push(CForMeta {
-                                done_label: fc.done_label,
-                                target_slot: fc.target_slot,
-                                target_global: fc.target_global,
-                                loop_label: Some(fc.loop_label),
-                                backedge_safepoint: false,
-                                clear_base: None,
-                                clear_end: 0,
-                            });
+                            let meta_idx = self.push_for_meta(
+                                fc.done_label,
+                                fc.target_slot,
+                                fc.target_global,
+                                Some(fc.loop_label),
+                                false,
+                                None,
+                            );
                             self.emit(fc.next_op, fc.base as u32, meta_idx, 0, flow_line);
                         } else {
                             self.emit_jump(loop_ctx.continue_label, flow_line);
@@ -389,16 +388,14 @@ impl<'a> FunctionBuilder<'a> {
                         // Advance-and-continue in one dispatch: the next op
                         // performs the back-edge safepoint then advances and
                         // jumps to the body binder/start.
-                        let meta_idx = self.for_metas.len() as u32;
-                        self.for_metas.push(CForMeta {
-                            done_label: fc.done_label,
-                            target_slot: fc.target_slot,
-                            target_global: fc.target_global,
-                            loop_label: Some(fc.loop_label),
-                            backedge_safepoint: true,
-                            clear_base: None,
-                            clear_end: 0,
-                        });
+                        let meta_idx = self.push_for_meta(
+                            fc.done_label,
+                            fc.target_slot,
+                            fc.target_global,
+                            Some(fc.loop_label),
+                            true,
+                            None,
+                        );
                         self.emit(fc.next_op, fc.base as u32, meta_idx, 0, flow_line);
                     } else {
                         self.emit_loop_jump(loop_ctx.continue_label, flow_line);

@@ -2,134 +2,48 @@
 //! field iteration.
 
 use super::*;
+use crate::fast_hash::{FastHashMap, FastHasher};
 
-fn first_positions(names: &[String]) -> HashMap<String, usize> {
-    // First declaration of a name wins, matching the former linear
-    // position/find scans for degenerate repeated names (#48).
-    let mut positions = HashMap::with_capacity(names.len());
-    for (index, name) in names.iter().enumerate() {
-        positions.entry(name.clone()).or_insert(index);
-    }
-    positions
-}
-
-/// Records with at most this many declared fields resolve field
-/// names by a direct linear scan of the fields list instead of a
-/// hash lookup (#149). The bound is the probe crossover on this
-/// host (standalone rustc -O microprobe, median of 7 runs, short
-/// f0.. and common-prefix field_name_0.. names): linear wins on
-/// average at 1/2/4 fields, is already losing on last-field access
-/// at 8 fields with common-prefix names, and loses clearly at
-/// 16/64. Records above the bound use the cheap deterministic
-/// hasher below, which beat SipHash at 8/16/64 in the same probe,
-/// so no record size regresses versus the former SipHash map.
-const RECORD_LINEAR_FIELD_LIMIT: usize = 4;
-
-/// Cheap deterministic hasher for the (large-record) field-name
-/// index: the FxHash-style rotate/xor/multiply mixing used by
-/// rustc-hash, implemented in-crate with safe code only (#149).
-/// Field names come from record declarations (program/host API
-/// surface, not untrusted remote input) and the index is built
-/// once per type; the previous RandomState SipHash cost dominated
-/// every field read/write on tiny records. Keys are strings: the
-/// Hash impl for str feeds the bytes plus a 0xff sentinel, which
-/// write/write_u8 below mix in 8/4/1-byte chunks.
-#[derive(Debug, Default, Clone)]
-pub(super) struct CheapFieldHasher {
-    pub(super) hash: u64,
-}
-
-const CHEAP_FIELD_HASH_MULTIPLIER: u64 = 0x517c_c1b7_2722_0a95;
-
-impl CheapFieldHasher {
-    #[inline]
-    fn add_word(&mut self, word: u64) {
-        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(CHEAP_FIELD_HASH_MULTIPLIER);
-    }
-}
-
-impl Hasher for CheapFieldHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.hash
-    }
-
-    #[inline]
-    fn write(&mut self, mut bytes: &[u8]) {
-        while bytes.len() >= 8 {
-            let word = u64::from_le_bytes(bytes[..8].try_into().expect("at least 8 bytes"));
-            self.add_word(word);
-            bytes = &bytes[8..];
-        }
-        if bytes.len() >= 4 {
-            let word = u32::from_le_bytes(bytes[..4].try_into().expect("at least 4 bytes")) as u64;
-            self.add_word(word);
-            bytes = &bytes[4..];
-        }
-        for &byte in bytes {
-            self.add_word(u64::from(byte));
-        }
-    }
-
-    #[inline]
-    fn write_u8(&mut self, n: u8) {
-        self.add_word(u64::from(n));
-    }
-
-    #[inline]
-    fn write_u16(&mut self, n: u16) {
-        self.add_word(u64::from(n));
-    }
-
-    #[inline]
-    fn write_u32(&mut self, n: u32) {
-        self.add_word(u64::from(n));
-    }
-
-    #[inline]
-    fn write_u64(&mut self, n: u64) {
-        self.add_word(n);
-    }
-
-    #[inline]
-    fn write_usize(&mut self, n: usize) {
-        self.add_word(n as u64);
-    }
-}
-
-type CheapFieldPositions = HashMap<String, usize, BuildHasherDefault<CheapFieldHasher>>;
-
-fn first_positions_cheap(names: &[String]) -> CheapFieldPositions {
-    // First declaration of a name wins, matching first_positions.
-    let mut positions = CheapFieldPositions::with_capacity_and_hasher(
-        names.len(),
-        BuildHasherDefault::default(),
+/// First declaration of a name wins for duplicate names, indexed with the
+/// shared deterministic fast hasher.
+fn first_positions<T>(items: &[T], name: impl Fn(&T) -> &str) -> FastHashMap<String, usize> {
+    let mut positions = FastHashMap::with_capacity_and_hasher(
+        items.len(),
+        BuildHasherDefault::<FastHasher>::default(),
     );
-    for (index, name) in names.iter().enumerate() {
-        positions.entry(name.clone()).or_insert(index);
+    for (index, item) in items.iter().enumerate() {
+        positions.entry(name(item).to_owned()).or_insert(index);
     }
     positions
 }
+
+/// Records with at most this many declared fields resolve field names by a
+/// direct linear scan of the fields list instead of a hash lookup. The bound
+/// is the probe crossover on this host (short f0.. and common-prefix
+/// field_name_0.. names): linear wins on average at 1/2/4 fields, is already
+/// losing on last-field access at 8 fields, and loses clearly at 16/64.
+/// Records above the bound use the shared deterministic fast-hash index.
+const RECORD_LINEAR_FIELD_LIMIT: usize = 4;
 
 /// A record declaration: nominal identity is this allocation (Rc identity),
 /// not the name, so two declarations with the same name/fields differ.
-/// Storage is private and descriptors are immutable after construction,
-/// so the field-name index built by new stays in sync with fields (#48).
+/// Storage is private and descriptors are immutable after construction, so
+/// the field-name index built by `new` stays in sync with `fields`.
 #[derive(Debug, Clone)]
 pub struct RecordTypeVal {
     pub(super) name: String,
     pub(super) fields: Vec<String>,
     // Empty for small records (linear scan in field_position);
-    // populated with the cheap hasher only above the linear limit.
-    pub(super) field_positions: CheapFieldPositions,
+    // populated with the fast-hash index only above the linear limit.
+    pub(super) field_positions: FastHashMap<String, usize>,
 }
 
 impl RecordTypeVal {
     pub fn new(name: impl Into<String>, fields: Vec<String>) -> Self {
         let field_positions = if fields.len() <= RECORD_LINEAR_FIELD_LIMIT {
-            CheapFieldPositions::default()
+            FastHashMap::default()
         } else {
-            first_positions_cheap(&fields)
+            first_positions(&fields, |field| field.as_str())
         };
         Self { name: name.into(), fields, field_positions }
     }
@@ -145,7 +59,7 @@ impl RecordTypeVal {
     /// Declaration-order index of name, if declared. Small
     /// records scan the declared names directly (first match wins,
     /// preserving repeated-declaration semantics); larger records
-    /// use the cheap-hash index built by new (#149).
+    /// use the fast-hash index built by `new`.
     pub fn field_position(&self, name: &str) -> Option<usize> {
         if self.fields.len() <= RECORD_LINEAR_FIELD_LIMIT {
             self.fields.iter().position(|f| f.as_str() == name)
@@ -178,8 +92,6 @@ pub enum ErrorText {
 }
 
 impl ErrorText {
-    pub fn owned(text: impl Into<String>) -> Self { ErrorText::Owned(text.into()) }
-    pub fn shared(text: Rc<StrVal>) -> Self { ErrorText::Shared(text) }
     pub fn as_str(&self) -> &str {
         match self {
             ErrorText::Owned(text) => text.as_str(),
@@ -203,9 +115,6 @@ impl PartialEq for ErrorText {
     fn eq(&self, other: &Self) -> bool { self.as_str() == other.as_str() }
 }
 impl Eq for ErrorText {}
-impl PartialEq<str> for ErrorText {
-    fn eq(&self, other: &str) -> bool { self.as_str() == other }
-}
 impl PartialEq<&str> for ErrorText {
     fn eq(&self, other: &&str) -> bool { self.as_str() == *other }
 }
@@ -301,18 +210,18 @@ impl fmt::Debug for ErrorVal {
 
 /// One declared variant of an enum type (name plus declared field names
 /// in declaration order; empty fields means a zero-field variant).
-/// Immutable after construction; new builds the field-name index (#48).
-/// Storage is private so the index cannot desync (#48 review).
+/// Immutable after construction; `new` builds the field-name index.
+/// Storage is private so the index cannot desync.
 #[derive(Debug, Clone)]
 pub struct EnumVariantVal {
     pub(super) name: String,
     pub(super) fields: Vec<String>,
-    pub(super) field_positions: HashMap<String, usize>,
+    pub(super) field_positions: FastHashMap<String, usize>,
 }
 
 impl EnumVariantVal {
     pub fn new(name: impl Into<String>, fields: Vec<String>) -> Self {
-        let field_positions = first_positions(&fields);
+        let field_positions = first_positions(&fields, |field| field.as_str());
         Self { name: name.into(), fields, field_positions }
     }
 
@@ -331,8 +240,8 @@ impl EnumVariantVal {
 }
 
 // Equality/hash cover name and declared fields only: the index is a
-// derived function of fields, and EnumTypeKey hashing (#62) must not
-// depend on map iteration or rebuild history.
+// derived function of fields, and EnumTypeKey hashing must not depend on
+// map iteration or rebuild history.
 impl PartialEq for EnumVariantVal {
     fn eq(&self, other: &Self) -> bool {
         self.name == other.name && self.fields == other.fields
@@ -355,7 +264,7 @@ impl Hash for EnumVariantVal {
 pub struct EnumTypeVal {
     pub(super) name: String,
     pub(super) variants: Vec<EnumVariantVal>,
-    pub(super) variant_positions: HashMap<String, usize>,
+    pub(super) variant_positions: FastHashMap<String, usize>,
     /// Weak cache of nullary variant values: nullary variants are
     /// immutable pure values, so repeated access (`Color.Red`) can
     /// share one `Rc<EnumVal>` while any live value exists. Weak
@@ -367,30 +276,27 @@ pub struct EnumTypeVal {
 
 impl Clone for EnumTypeVal {
     fn clone(&self) -> Self {
-        let mut nullary_values = Vec::with_capacity(self.variants.len());
-        nullary_values.resize_with(self.variants.len(), || None);
+        // A cloned declaration has fresh nominal identity, so it starts
+        // with an empty weak cache; cached values belong to the source
+        // declaration and would carry its identity.
         Self {
             name: self.name.clone(),
             variants: self.variants.clone(),
             variant_positions: self.variant_positions.clone(),
-            nullary_values: RefCell::new(nullary_values),
+            nullary_values: RefCell::new(vec![None; self.variants.len()]),
         }
     }
 }
 
 impl EnumTypeVal {
     pub fn new(name: impl Into<String>, variants: Vec<EnumVariantVal>) -> Self {
-        let mut variant_positions = HashMap::with_capacity(variants.len());
-        for (index, variant) in variants.iter().enumerate() {
-            variant_positions.entry(variant.name.clone()).or_insert(index);
-        }
-        let mut nullary_values = Vec::with_capacity(variants.len());
-        nullary_values.resize_with(variants.len(), || None);
+        let variant_positions = first_positions(&variants, |variant| variant.name());
+        let nullary_values = RefCell::new(vec![None; variants.len()]);
         Self {
             name: name.into(),
             variants,
             variant_positions,
-            nullary_values: RefCell::new(nullary_values),
+            nullary_values,
         }
     }
 
@@ -434,7 +340,7 @@ impl EnumTypeVal {
     }
 }
 
-/// Storage for an enum value (#100): review issues #48/#100.
+/// Storage for an enum value.
 ///
 /// `Declared` is the well-formed representation: the variant is an
 /// index into the shared declaration and field values are stored in
@@ -448,11 +354,10 @@ impl EnumTypeVal {
 /// and a Custom value with identical normalized sequences compare
 /// and hash equal regardless of representation.
 ///
-/// Descriptor choice (#100): EnumTypeVal/EnumVariantVal keep
-/// their String names (shared once per declaration; converting
-/// them to Rc<str> would churn the String-based transfer-key and
-/// bytecode shared-constant boundaries for no per-value gain, since
-/// values now store an index and never copy descriptor names).
+/// EnumTypeVal/EnumVariantVal keep their String names (shared once per
+/// declaration; values store an index and never copy descriptor names,
+/// and the String-based transfer-key and bytecode shared-constant
+/// boundaries stay unchanged).
 #[derive(Debug, Clone)]
 pub(super) enum EnumStorage {
     Declared { variant_index: usize, values: Vec<Value> },
@@ -463,8 +368,7 @@ pub(super) enum EnumStorage {
 /// (spec section 4.11). Storage is private; `new` classifies the
 /// supplied sequence once at construction (declared-matching becomes
 /// `Declared`, anything else stays `Custom`), which is what makes
-/// the declared-index fast path in `field_value` exact (#48 review,
-/// premise of the #100 storage change).
+/// the declared-index fast path in `field_value` exact.
 #[derive(Debug, Clone)]
 pub struct EnumVal {
     pub(super) enum_type: Rc<EnumTypeVal>,
@@ -472,8 +376,8 @@ pub struct EnumVal {
 }
 
 impl EnumVal {
-    /// Host/API constructor (signature unchanged from before #100):
-    /// accepts any (variant, (name, value)...) sequence. A sequence
+    /// Host/API constructor: accepts any (variant, (name, value)...)
+    /// sequence. A sequence
     /// exactly matching the declared variant (first declaration of
     /// that variant name, same length, same names in order) becomes
     /// `Declared` and drops the supplied name Strings; any other
@@ -503,9 +407,9 @@ impl EnumVal {
         }
     }
 
-    /// Hot-path constructor for already-validated VM construction
-    /// (#100): takes the declaration-order values directly, stores no
-    /// name Strings, and allocates nothing beyond the caller's values
+    /// Hot-path constructor for already-validated VM construction:
+    /// takes the declaration-order values directly, stores no name
+    /// Strings, and allocates nothing beyond the caller's values
     /// buffer. Precondition: `variant_index` names a declared variant
     /// and `values` holds exactly its declared fields in order (the
     /// VM and nullary paths guarantee both). A violating call falls
@@ -603,11 +507,9 @@ impl EnumVal {
 
     pub fn field_value(&self, name: &str) -> Option<&Value> {
         // Declared values store values exactly in declared order
-        // (checked once at construction), so the declared field
-        // position indexes the value directly — the former
-        // first-match scan result for well-formed values. Custom
-        // (deviating host) values keep that scan, preserving old
-        // semantics for every constructible value (#48 review).
+        // (checked once at construction), so the declared field position
+        // indexes the value directly. Custom (deviating host) values use
+        // the first-match scan, preserving every constructible sequence.
         match &self.storage {
             EnumStorage::Declared { variant_index, values } => {
                 let declared = self.enum_type.variants().get(*variant_index)?;
@@ -631,7 +533,7 @@ impl EnumVal {
     }
 }
 
-/// Normalized field iterator for `EnumVal::iter_fields` (#100):
+/// Normalized field iterator for `EnumVal::iter_fields`:
 /// zips declared names with values for `Declared` storage, walks
 /// the stored pairs for `Custom`. Borrows only; allocates nothing.
 pub struct EnumFieldIter<'a> {

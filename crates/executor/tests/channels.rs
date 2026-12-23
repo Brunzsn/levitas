@@ -10,8 +10,10 @@ use levitas_core::host::{HostContext, HostDescriptor, HostError, HostType, Nativ
 use levitas_core::{Arity, RuntimeError, Value};
 use levitas_executor::Interpreter;
 use levitas_syntax::{lexer, parser};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
+
+pub mod common;
+use common::TempProject;
 
 fn parse(src: &str) -> Vec<levitas_syntax::ast::Stmt> {
     let tokens = lexer::lex(src).expect("lex");
@@ -34,43 +36,6 @@ fn eval(interp: &mut Interpreter, src: &str) -> Value {
 
 fn eval_repr(interp: &mut Interpreter, src: &str) -> String {
     eval(interp, src).repr()
-}
-
-static COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-struct TempProject {
-    dir: PathBuf,
-}
-
-impl TempProject {
-    fn new(name: &str) -> TempProject {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "levitas-channels-{}-{}-{}",
-            std::process::id(),
-            name,
-            n
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp project");
-        TempProject { dir }
-    }
-    fn write(&self, rel: &str, contents: &str) {
-        let path = self.dir.join(rel);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).expect("create parent");
-        }
-        std::fs::write(&path, contents).expect("write file");
-    }
-    fn entry(&self) -> PathBuf {
-        self.dir.join("main.lv")
-    }
-}
-
-impl Drop for TempProject {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
 }
 
 #[test]
@@ -366,15 +331,15 @@ await main()
 }
 #[test]
 fn channel_transfer_many_record_and_enum_types_rebind_to_destination() {
-    // Structural scaling (issue #62): 128 distinct record types and
+    // Structural scaling: 128 distinct record types and
     // 128 distinct enum types (256 total) cross a channel message in
     // one transfer. Record/enum equality is allocation identity
     // (Rc::ptr_eq on the type), so whole-list equality against
     // freshly constructed destination values proves every received
     // type rebound to the destination allocation through the
-    // hash-keyed registry. No timing assertion (flaky); at this size
-    // the former quadratic registry build and per-node linear
-    // resolver scans would each perform 256*256 comparisons.
+    // hash-keyed registry. No timing assertion (flaky); a quadratic
+    // registry build or per-node linear resolver scans would each perform
+    // 256*256 comparisons at this size.
     let mut interp = interp();
     let mut decls = String::new();
     let mut values = String::new();
@@ -710,9 +675,9 @@ held
     assert_eq!(interp2.live_channel_count(), 1);
     // The garbage cell cycle is swept, but live aliases (the module
     // global and this Rust handle) keep the wrapper externally
-    // alive: the sweep tally must NOT release or sweep it (#32
-    // tracked-wrapper model: release exactly once, at wrapper
-    // death, when no holder outside the garbage remains).
+    // alive: the sweep tally must NOT release or sweep it. Under the
+    // tracked-wrapper model, release happens exactly once, at wrapper
+    // death, when no holder outside the garbage remains.
     interp2.collect_scoped_cycles();
     assert_eq!(shared.external_ref_count(), 1);
     assert!(!shared.is_swept());
@@ -1004,7 +969,7 @@ fn waiting_on_empty_open_channel_deadlocks_without_spinning() {
 
 #[test]
 fn many_distinct_local_channel_waits_deadlock() {
-    // Structural scaling guard (#59): W tasks suspended on W distinct
+    // Structural scaling guard: W tasks suspended on W distinct
     // purely-local channels. The blocked-wait check dedupes channels
     // by allocation pointer in a hash map, so reaching the deadlock
     // outcome is linear in W; a missed external holder would hang
@@ -1620,7 +1585,7 @@ await main()
     assert_eq!(interp.channel_graph().registered_count(), 0);
 }
 
-/// #157 regression: rendezvous receivers queued FIFO receive
+/// Rendezvous receivers queued FIFO receive
 /// messages in registration order (channel waiter registry stays
 /// accurate when wake/enqueue go through cached runtime handles
 /// and the per-task queued flag).
@@ -1653,7 +1618,7 @@ await main()
     assert_eq!(v, "[[true, 10], [true, 20], [true, 30]]");
 }
 
-/// #157 regression: cancelling a task suspended on a channel
+/// Cancelling a task suspended on a channel
 /// receive removes its waiter without consuming a message; a
 /// later receiver still gets the next send intact, and the
 /// cancelled receiver reports the cancellation error.

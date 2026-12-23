@@ -1,5 +1,4 @@
-//! Allocation-counting evidence for pre-sized slice/concat output
-//! buffers (#95).
+//! Allocation-counting evidence for pre-sized slice/concat output buffers.
 //!
 //! This integration-test binary contains a single test and installs
 //! its own counting global allocator, so allocation deltas measured
@@ -9,119 +8,41 @@
 //! counted distinctly (alloc/alloc_zeroed vs realloc), matching the
 //! bench PeakAlloc/StatsAlloc distinction.
 //!
-//! Expected counts (buffer + Rc box, inherent to the result value):
+//! Expected counts (output buffer/Rc box, inherent to the result value):
 //! - list/bytes slices with a non-empty result: 2 allocations (one
 //!   exact-capacity output buffer + the Rc box), 0 reallocations.
-//!   Step-1 string slices copy the source slice straight into the
-//!   single Rc<str> box: 1 allocation (#91). Stepped string slices
-//!   build one buffer (min(count*4, byte-span) upper-bound capacity
-//!   for non-ASCII) then copy it into the exact-fit Rc<str> box:
-//!   2 allocations, 0 reallocations, spare capacity dropped (#91).
-//!   String concat/repeat likewise: builder buffer + Rc<str> box = 2.
+//!   Step-1 string slices wrap the borrowed slice with `Value::str`:
+//!   inline results (<= 16 bytes) allocate only the `Rc<StrVal>` box (1);
+//!   longer results allocate a heap `String` copy plus the box (2).
+//!   Stepped string slices build one output buffer (min(count*4,
+//!   byte-span) upper-bound capacity for non-ASCII) and wrap it with
+//!   `Value::str_owned`: short results copy inline into the box and free
+//!   the buffer, while long results move the buffer into `StrVal::Heap`
+//!   retaining any spare capacity; either way 2 allocations,
+//!   0 reallocations. String concat/repeat likewise build one buffer and
+//!   wrap it with `str_owned` (short inline copy vs long move): 2
+//!   allocations.
 //! - empty slices/concats/repeats: 1 allocation (the Rc box only;
 //!   with_capacity(0) allocates no buffer), 0 reallocations.
 //! - list/bytes/string concat of non-empty operands: 2 allocations
 //!   (one exact-capacity buffer + Rc box), 0 reallocations.
-//! - list/bytes/string repeat with count > 0: 2 allocations,
-//!   0 reallocations (bytes repeat builds directly into its output
-//!   buffer; there is no temporary clone of the source bytes).
+//! - list/bytes/string repeat with count > 0 and a non-empty operand:
+//!   2 allocations, 0 reallocations (bytes repeat builds directly into
+//!   its output buffer; there is no temporary clone of the source bytes).
+//!   Repeat of an empty operand allocates only the Rc box (1).
 
-use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use levitas_core::ops::{apply_binary, index_slice, repeat};
 use levitas_core::Value;
 use levitas_core::ops::BinaryOp;
 
-static COUNTING: AtomicBool = AtomicBool::new(false);
-static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
-static REALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
-static ALLOCATED_BYTES: AtomicUsize = AtomicUsize::new(0);
-
-struct CountingAlloc;
-
-#[inline]
-fn record_alloc(size: usize) {
-    if COUNTING.load(Ordering::SeqCst) {
-        ALLOCATIONS.fetch_add(1, Ordering::SeqCst);
-        ALLOCATED_BYTES.fetch_add(size, Ordering::SeqCst);
-    }
-}
-
-#[inline]
-fn record_realloc(new_size: usize) {
-    if COUNTING.load(Ordering::SeqCst) {
-        REALLOCATIONS.fetch_add(1, Ordering::SeqCst);
-        ALLOCATED_BYTES.fetch_add(new_size, Ordering::SeqCst);
-    }
-}
-
-// SAFETY: every method delegates to System with the same layout/pointer
-// arguments and only updates the atomic counters alongside.
-unsafe impl GlobalAlloc for CountingAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        record_alloc(layout.size());
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        record_alloc(layout.size());
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        record_realloc(new_size);
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
+#[path = "common/alloc.rs"]
+mod alloc;
+use alloc::{CountingAlloc, check_no_reallocs as check, measure};
 
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
-
-/// Statistics snapshot for one measured window.
-#[derive(Debug)]
-struct Stats {
-    allocs: usize,
-    reallocs: usize,
-    bytes: usize,
-}
-
-fn start() {
-    ALLOCATIONS.store(0, Ordering::SeqCst);
-    REALLOCATIONS.store(0, Ordering::SeqCst);
-    ALLOCATED_BYTES.store(0, Ordering::SeqCst);
-    COUNTING.store(true, Ordering::SeqCst);
-}
-
-fn stop() -> Stats {
-    COUNTING.store(false, Ordering::SeqCst);
-    Stats {
-        allocs: ALLOCATIONS.load(Ordering::SeqCst),
-        reallocs: REALLOCATIONS.load(Ordering::SeqCst),
-        bytes: ALLOCATED_BYTES.load(Ordering::SeqCst),
-    }
-}
-
-fn measure<R>(f: impl FnOnce() -> R) -> (Stats, R) {
-    start();
-    let result = f();
-    let stats = stop();
-    (stats, result)
-}
-
-fn check(name: &str, stats: &Stats, expected_allocs: usize) {
-    println!(
-        "{name}: allocs={} reallocs={} bytes={}",
-        stats.allocs, stats.reallocs, stats.bytes
-    );
-    assert_eq!(stats.allocs, expected_allocs, "{name}: allocation count");
-    assert_eq!(stats.reallocs, 0, "{name}: must not reallocate");
-}
 
 fn list_cap(v: &Value) -> usize {
     v.list_items().expect("list").capacity()
@@ -133,8 +54,8 @@ fn bytes_cap(v: &Value) -> usize {
 
 fn str_len(v: &Value) -> usize {
     match v {
-        // Rc<str> payloads are exact-fit by construction (#91):
-        // there is no spare capacity to observe.
+        // Byte length of the string content; heap-backed StrVal storage
+        // may retain spare String capacity, which is not observable here.
         Value::Str(s) => s.len(),
         other => panic!("expected string, got {other:?}"),
     }
@@ -174,7 +95,7 @@ fn slice_and_concat_buffers_are_presized() {
     black_box(repeat(&ascii, 2, 1).unwrap());
 
     // Sanity: the counter really counts -- a temporary Value::str is
-    // the single Rc<str> allocation (1 alloc, 0 reallocs, #91). The
+    // the single Rc<StrVal> allocation (1 alloc, 0 reallocs). The
     // exact deltas below are therefore not vacuous.
     let (s, _) = measure(|| Value::str("probe"));
     check("probe Value::str", &s, 1);
@@ -233,10 +154,10 @@ fn slice_and_concat_buffers_are_presized() {
     assert_eq!(bytes_cap(&r), 32);
     assert_eq!(r, Value::bytes((0..32u8).collect()));
 
-    // String concat: String::with_capacity(a.len()+b.len()) buffer
-    // copied into the Rc<str> box -- 2 allocations (str_owned, #91).
-    // Operands are pre-built so their own buffers/Rc boxes are
-    // outside the measured window.
+    // String concat: String::with_capacity(a.len()+b.len()) buffer;
+    // this 11-byte result is short, so str_owned copies it inline into
+    // the Rc<StrVal> box -- 2 allocations. Operands are pre-built so
+    // their own buffers/Rc boxes are outside the measured window.
     let lhs = Value::str("hello");
     let rhs = Value::str(" world");
     let (s, r) = measure(|| apply_binary(BinaryOp::Add, &lhs, &rhs, 1).unwrap());
@@ -255,30 +176,33 @@ fn slice_and_concat_buffers_are_presized() {
     check("str concat empty+empty", &s, 1);
     assert_eq!(r, empty_str);
 
-    // ASCII string stepped slice [::2] of 64 chars: exact capacity 32.
+    // ASCII string stepped slice [::2] of 64 chars: builder capacity 32
+    // (the long result moves that heap buffer into StrVal).
     let (s, r) = measure(|| index_slice(&ascii, None, None, Some(&Value::int(2)), 1).unwrap());
     check("ascii str[::2]64", &s, 2);
     assert_eq!(str_len(&r), 32);
     assert_eq!(r, Value::str_owned("ac".repeat(16)));
 
-    // ASCII string step-1 slice copies the source slice directly
-    // into the Rc<str> box: 1 allocation (#91).
+    // ASCII string step-1 slice of 3 bytes is inline: the source slice
+    // is copied directly into the single Rc<StrVal> box: 1 allocation.
     let (s, r) = measure(|| index_slice(&ascii, Some(&Value::int(1)), Some(&Value::int(4)), None, 1).unwrap());
     check("ascii str[1:4]", &s, 1);
     assert_eq!(str_len(&r), 3);
     assert_eq!(r, Value::str("bcd"));
 
     // Non-ASCII stepped slice: 32 x 'é' (2 bytes each), [::2] selects
-    // 16 scalars = 32 output bytes; capacity min(16*4, 64-span) = 64
-    // is an upper bound; the spare is dropped in the Rc<str> copy.
+    // 16 scalars = 32 output bytes; builder capacity min(16*4, 64-span)
+    // = 64 is an upper bound, and the 32-byte heap StrVal keeps that
+    // 64-byte buffer with its spare capacity retained.
     let (s, r) = measure(|| index_slice(&e_acute, None, None, Some(&Value::int(2)), 1).unwrap());
     check("non-ascii str[::2]", &s, 2);
     assert_eq!(str_len(&r), 32);
     assert_eq!(r, Value::str_owned("é".repeat(16)));
 
     // Sparse non-ASCII stepped slice: [::8] of 32 scalars selects
-    // indices 0, 8, 16, 24 (4 scalars, 8 output bytes); capacity
-    // min(4*4, 64-byte span) = 16 (not the whole span).
+    // indices 0, 8, 16, 24 (4 scalars, 8 output bytes); builder capacity
+    // min(4*4, 64-byte span) = 16 (not the whole span); the 8-byte result
+    // is inline, so the builder buffer is freed after the copy.
     let (s, r) = measure(|| index_slice(&e_acute, None, None, Some(&Value::int(8)), 1).unwrap());
     check("non-ascii str[::8]", &s, 2);
     assert_eq!(str_len(&r), 8);
@@ -291,7 +215,8 @@ fn slice_and_concat_buffers_are_presized() {
     assert_eq!(str_len(&r), 11);
     assert_eq!(r, Value::str("b\u{1f600}€éa"));
 
-    // Non-ASCII step-1 slice copies the source slice directly: 1.
+    // Non-ASCII step-1 slice of 9 bytes is inline: copied directly into
+    // the single Rc<StrVal> box: 1 allocation.
     let (s, r) = measure(|| index_slice(&uni, Some(&Value::int(1)), Some(&Value::int(4)), None, 1).unwrap());
     check("non-ascii str[1:4]", &s, 1);
     assert_eq!(str_len(&r), 9);
@@ -302,7 +227,8 @@ fn slice_and_concat_buffers_are_presized() {
     check("str[5:5] empty", &s, 1);
     assert_eq!(r, Value::str(""));
 
-    // Repeat audits: list/bytes/str with count > 0 are buffer + Rc.
+    // Repeat audits: list/bytes/str with a non-empty operand and count > 0
+    // are buffer + Rc box.
     let small_list = Value::list(vec![Value::int(1), Value::int(2)]);
     let (s, r) = measure(|| repeat(&small_list, 3, 1).unwrap());
     check("list repeat x3", &s, 2);

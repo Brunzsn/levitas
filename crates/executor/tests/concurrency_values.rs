@@ -1,16 +1,17 @@
 #![forbid(unsafe_code)]
 
 //! Script-level value semantics for task/channel shared handles
-//! (SPEC 4.1/4.3/4.4/4.7, 6.7, 10.7). The handles are constructed by a
-//! test-only native module only; no script-visible constructors exist
-//! until the later std.task/std.channel runtime slices.
+//! (SPEC 4.1/4.3/4.4/4.7, 6.7, 10.7). Constructed by a test-only native
+//! module; script-level runtime behavior lives in the std.task/std.channel
+//! suites.
 
 use levitas_core::host::{HostContext, NativeModule, NativeResult};
 use levitas_core::{Arity, RuntimeError, Value};
 use levitas_executor::Interpreter;
 use levitas_syntax::{lexer, parser};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub mod common;
+use common::TempProject;
 
 fn make_task_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
     Ok(Value::task(args[0].as_i64()? as u64))
@@ -24,33 +25,6 @@ fn conc_module() -> NativeModule {
     NativeModule::new("myapp.conc")
         .function("make_task", Arity::Exact(1), make_task_fn)
         .function("make_channel", Arity::Exact(1), make_channel_fn)
-}
-
-static COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-struct TempProject {
-    dir: PathBuf,
-}
-
-impl TempProject {
-    fn new(name: &str) -> TempProject {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "levitas-conc-values-{}-{}-{}",
-            std::process::id(),
-            name,
-            n
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp project");
-        TempProject { dir }
-    }
-}
-
-impl Drop for TempProject {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
 }
 
 fn parse(src: &str) -> Vec<levitas_syntax::ast::Stmt> {

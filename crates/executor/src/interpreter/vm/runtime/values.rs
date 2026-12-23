@@ -29,19 +29,17 @@ impl Interpreter {
 
     /// Clear temporaries in `base..end` and run the statement-boundary
     /// cycle collector safepoint when due (shared by CLEAR_TEMPS and
-    /// fused loop bottoms, #152). `end == 0` is the legacy unbounded
-    /// range (frame end); compiler-emitted clears always carry the
-    /// precise exclusive end: the highest temp slot the emitting
-    /// statement/loop body could have written plus one, so slots above
-    /// it (which this statement cannot have dirtied — earlier
-    /// boundaries and the exception-handler waterline clear own
-    /// those) are never touched. Empty slots are not rewritten
-    /// (matching frame recycling, #142). The collector safepoint is
-    /// attempted at every boundary exactly as before, but the call is
-    /// skipped unless `scoped_sweep_armed` proves a sweep is due:
-    /// below the per-kind threshold of 16 the old three-counter check
-    /// returned without work, and the armed bool is set at precisely
-    /// the creations that would have crossed it.
+    /// fused loop bottoms). `end == 0` means an unbounded range (frame
+    /// end); compiler-emitted clears always carry the precise exclusive
+    /// end: the highest temp slot the emitting statement/loop body could
+    /// have written plus one, so slots above it (which this statement
+    /// cannot have dirtied; earlier boundaries and the exception-handler
+    /// waterline clear own those) are never touched. Empty slots are not
+    /// rewritten (matching frame recycling). The collector safepoint is
+    /// attempted at every boundary, but the call is skipped unless
+    /// `scoped_sweep_armed` proves a sweep is due: below the per-kind
+    /// threshold of 16 no creation count can arm a sweep, and the armed
+    /// bool is set at precisely the creations that cross the threshold.
     pub(in crate::interpreter) fn vm_clear_temps_range(&mut self, fi: usize, base: usize, end: usize) {
         let registers = &mut self.vm_frames[fi].registers;
         let end = if end == 0 {
@@ -61,10 +59,10 @@ impl Interpreter {
         }
     }
 
-    /// Resolve a fused global-arithmetic rhs (#155) by reusing the
-    /// value-source reader: a deferred source reads exactly as its
-    /// former temp-load or BINARY_SRC form did (same kind, message,
-    /// and line), with DirectReg carrying its binary-expression
+    /// Resolve a fused global-arithmetic rhs by reusing the
+    /// value-source reader: a deferred source produces the same kind,
+    /// message, and line as a direct register read, with DirectReg
+    /// carrying its binary-expression
     /// line and an evaluated Reg temp using the instruction line.
     pub(in crate::interpreter) fn vm_global_rhs_value(
         &self,
@@ -92,8 +90,8 @@ impl Interpreter {
         self.vm_value_source(fi, proto, &source, op_line)
     }
 
-    /// Undefined-old reader for fused global arithmetic (#155): the
-    /// former inline slot read, with the error at the meta lhs line.
+    /// Undefined prior-value reader for fused global arithmetic: direct
+    /// slot read, with the error at the meta lhs line.
     pub(in crate::interpreter) fn vm_global_old_value(
         &self,
         module_id: usize,
@@ -266,13 +264,13 @@ impl Interpreter {
     }
 
     /// Evaluate positional argument sources in source order into
-    /// sized stack storage (#153): zero to four arguments initialise
+    /// sized stack storage: zero to four arguments initialise
     /// exactly the supplied slots (no unused Value::None slots, no
     /// heap allocation); more fall back to a Vec pre-sized to the
     /// argument count. Evaluation order and error precedence are
     /// unchanged: each source is read strictly left to right, and
     /// on error the already-evaluated arguments drop as this helper
-    /// returns, exactly as the former stack array dropped then.
+    /// returns.
     pub(in crate::interpreter) fn vm_small_args(
         &self,
         fi: usize,
@@ -369,10 +367,10 @@ impl Interpreter {
         line: usize,
     ) -> IResult<EvaluatedArgs> {
         // Dense arg-position -> keyword-name table built once, so each
-        // argument resolves in O(1): O(args + keywords) overall instead
-        // of the previous per-argument linear scan O(args * keywords).
-        // First entry wins for a repeated position and out-of-range
-        // positions are ignored, matching the previous `find` exactly.
+        // argument resolves in O(1): O(args + keywords) overall,
+        // avoiding an O(args * keywords) per-argument scan. First entry
+        // wins for a repeated position and out-of-range positions are
+        // ignored.
         // The empty-keyword common case allocates no table. Evaluation
         // still happens once per argument in source order.
         let kw_at: Vec<Option<&str>> = if kw_specs.is_empty() {
@@ -404,8 +402,8 @@ impl Interpreter {
         self.vm_collect_args(fi, proto, &meta.args, &meta.keywords, line)
     }
 
-    /// Assigned module-global slot for `name` in this frame's module
-    /// (#145): one `global_index` lookup, `Some` only when the slot
+    /// Assigned module-global slot for `name` in this frame's module:
+    /// one `global_index` lookup, `Some` only when the slot
     /// currently holds a value — exactly the condition under which
     /// `vm_root_info` resolves a name as `RootKind::Global` (a
     /// declared but unassigned slot still falls through to

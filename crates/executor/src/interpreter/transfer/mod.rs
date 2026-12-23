@@ -1,6 +1,7 @@
 //! Reachable module-environment transfer for isolate spawns (SPEC 10.7,
-//! "Module environment transfer"): the executor-side machinery Wave 4's
-//! `std.isolate.spawn` runtime builds on. No OS threads are created here.
+//! "Module environment transfer"): snapshot/prepare in the source isolate
+//! and materialize into a fresh destination isolate (child thread or
+//! in-process destination).
 //!
 //! Model: `prepare_module_transfer` runs in the source isolate before any
 //! child exists. It computes the transfer closure (callable + arguments,
@@ -10,50 +11,43 @@
 //! `TransferSnapshot` universe: each included module's global slots and
 //! frozen exports, followed by the callable and arguments. One universe
 //! means identity/aliasing is preserved across the whole spawn graph
-//! (a function that is a module global, an export, an importer`s
+//! (a function that is a module global, an export, an importer's
 //! `from` binding and the callable itself materializes as one
 //! destination value; cells likewise copy once).
 //!
-//! `materialize_into` runs in (or for) the destination isolate. It
-//! allocates fresh destination module environments under the copied
-//! display/identity/global-slot layout (top-level statements are NOT
-//! re-executed), freshly initializes each referenced native module in
-//! the destination (init hook once per destination interpreter, lazily:
-//! only modules the graph references), materializes the snapshot with
-//! `DestResolver`, then rebuilds import/export wiring symbolically:
-//! namespace imports become fresh frozen namespace aliases over the
-//! destination copies, `from` imports read the destination dependency's
-//! copied exports (or its fresh native exports), and frozen exports
-//! keep their as-frozen values distinct from later global state.
+//! `materialize_into` runs in the destination isolate. It allocates fresh
+//! destination module environments under the copied display/identity/
+//! global-slot layout (top-level statements are NOT re-executed), freshly
+//! initializes each referenced native module in the destination (init hook
+//! once per destination interpreter, lazily: only modules the graph
+//! references), materializes the snapshot with `DestResolver`, then
+//! rebuilds import/export wiring symbolically: namespace imports become
+//! fresh frozen namespace aliases over the destination copies, `from`
+//! imports read the destination dependency's copied exports (or its fresh
+//! native exports), and frozen exports keep their as-frozen values distinct
+//! from later global state.
 //!
 //! Failure is atomic at the prepare step: any non-transferable value
-//! reachable through the callable, arguments, captures, or any
-//! included module environment (Local host value, task, or a module
-//! namespace used as data - exact SPEC messages from core) aborts
-//! before a snapshot exists and before any destination is touched.
-//! Prepare takes `&Interpreter` and mutates nothing; unrelated loaded
-//! modules are never inspected. Materialize failures return `Err` and
-//! the destination must be discarded (Wave 4 creates a fresh child per
-//! spawn and only starts it after materialization succeeds).
+//! reachable through the callable, arguments, captures, or any included
+//! module environment (Local host value, task, or a module namespace used
+//! as data - exact SPEC messages from core) aborts before a snapshot
+//! exists and before any destination is touched. Prepare takes
+//! `&Interpreter` and mutates nothing; unrelated loaded modules are never
+//! inspected. Materialize failures return `Err` and the destination must be
+//! discarded.
 //!
-//! Compiled program sharing: snapshot identities carry source
-//! `proto_id`s into the shared immutable program. `PreparedModuleTransfer`
-//! itself is `Send` (snapshot + plain metadata only; it holds no
-//! `Rc<Proto>`), but `Proto` currently embeds `Value` constants behind
-//! `Rc`, so proto tables cannot cross threads yet. The in-process
-//! bridge is `Interpreter::share_compiled_program_from`, used by
-//! `transfer_call_to_fresh_interpreter`. Wave 4 must close this gap
-//! (e.g. move protos to a shared `Arc` program once `Value` constants
-//! are thread-shareable, or recompile retained module statements on
-//! the child thread and verify proto ids) before moving a prepared
-//! transfer to a child thread; `materialize_into` verifies the
-//! destination shares a program of the recorded length.
+//! Compiled program sharing: snapshot identities carry source `proto_id`s
+//! into the shared immutable program. The child isolate receives plain
+//! `SharedProto` snapshots and rebuilds local protos on its thread;
+//! `PreparedModuleTransfer` itself is `Send` (snapshot + plain metadata
+//! only) and `materialize_into` verifies the destination shares a program
+//! of the recorded length.
 
 
 use resolver::DestResolver;
 use walk::*;
 use super::{Interpreter, ModuleEnv};
-use levitas_core::host::{validate_exports, HostError, NativeExport, NativeFnVal};
+use levitas_core::host::{HostError, NativeExport, NativeFnVal};
 use levitas_core::transfer::{
     DefaultTransferResolver, NativeFunctionIdentity, TransferNode, TransferResolver,
     TransferSnapshot, VmFunctionIdentity,
@@ -62,14 +56,16 @@ use levitas_core::value::{Captures, Value, VmFunctionVal};
 use levitas_core::{register_snapshot_internal_edges, release_snapshot_internal_edges};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
 use std::rc::Rc;
 
 mod materialize;
 mod resolver;
 mod walk;
 
-pub(crate) use resolver::ChannelTransferResolver;
+pub(crate) use resolver::{
+    named_module_binding, native_export_or_missing, resolve_enum_type_in,
+    resolve_record_type_in, vm_function_value, ChannelTransferResolver,
+};
 
 /// One symbolic import binding of an included module, rebuilt in the
 /// destination by module/export identity (never copied as a value).
@@ -91,7 +87,6 @@ struct ModuleEntry {
     source_id: usize,
     display: String,
     identity: String,
-    canonical: Option<PathBuf>,
     global_names: Vec<String>,
     /// Root index into the snapshot per global slot (`None` = the slot
     /// was uninitialized in the source and stays uninitialized).
@@ -151,10 +146,10 @@ pub struct MaterializedModuleTransfer {
     displays: Vec<(usize, String)>,
 }
 
-/// A fresh destination interpreter plus its materialized transfer,
-/// from `Interpreter::transfer_call_to_fresh_interpreter` (the
-/// in-process simulation of a child isolate; Wave 4 replaces the
-/// fresh-interpreter creation with its threaded child factory).
+/// A fresh in-process destination interpreter plus its materialized
+/// transfer, from `Interpreter::transfer_call_to_fresh_interpreter`:
+/// a test/embedding harness using the same preparation and
+/// materialization pipeline as threaded isolate spawns.
 pub struct FreshInterpreterTransfer {
     interpreter: Interpreter,
     transfer: MaterializedModuleTransfer,
@@ -235,8 +230,7 @@ impl PreparedModuleTransfer {
     pub fn proto_count(&self) -> usize {
         self.proto_count
     }
-    /// The underlying isolate-neutral snapshot (Wave 4 may hand this
-    /// to the child thread once program sharing is thread-safe).
+    /// The underlying isolate-neutral snapshot.
     pub fn snapshot(&self) -> &TransferSnapshot {
         &self.snapshot
     }
@@ -371,7 +365,6 @@ impl Interpreter {
                 display: env.display.clone(),
                 // ModuleEntry stays plain String (PreparedModuleTransfer is Send to a child thread); convert the shared Rc<str> once per spawn here.
                 identity: env.identity.to_string(),
-                canonical: env.canonical.clone(),
                 global_names: env.global_names.clone(),
                 global_roots,
                 export_roots,
@@ -448,9 +441,8 @@ impl Interpreter {
     }
 
     /// Install this interpreter's compiled program table from `source`
-    /// (the in-process child-isolate bridge for `Rc` protos; see the
-    /// module docs for the Wave 4 thread-safety caveat). Idempotent
-    /// when the same program is already installed.
+    /// for an in-process destination. Idempotent when the same program is
+    /// already installed.
     pub fn share_compiled_program_from(&mut self, source: &Interpreter) -> Result<(), HostError> {
         if self.vm_protos.is_empty() {
             self.vm_protos = source.vm_protos.clone();
@@ -476,9 +468,8 @@ impl Interpreter {
     /// destination interpreter sharing the compiled program, run
     /// `configure` on it (child factory configuration: native module
     /// descriptors, script args, stdio, project root), and materialize
-    /// the transfer into it. Wave 4's isolate runtime replaces the
-    /// fresh-interpreter step with a threaded child using the same
-    /// configuration; the preparation itself is identical.
+    /// the transfer into it. Threaded isolate spawns use the same
+    /// preparation and materialization with a child-thread interpreter.
     pub fn transfer_call_to_fresh_interpreter(
         &self,
         callable: &Value,
@@ -520,58 +511,7 @@ impl Interpreter {
                 dotted
             )));
         };
-        let declared: Vec<NativeExport> = match module.init_hook() {
-            Some(hook) => {
-                let mut ctx = self.host_context(0);
-                let produced = hook(&mut ctx)?;
-                validate_exports(dotted, &produced).map_err(HostError::host)?;
-                produced
-            }
-            None => module.exports().to_vec(),
-        };
-        let mut exports: levitas_core::fast_hash::FastHashMap<String, Value> =
-            levitas_core::fast_hash::FastHashMap::default();
-        for export in declared {
-            match export {
-                NativeExport::Function { name, arity, func } => {
-                    let value = Value::NativeFunction(Rc::new(NativeFnVal::new_sync(
-                        dotted.to_string(),
-                        name.clone(),
-                        arity,
-                        func,
-                        self.id,
-                    )));
-                    exports.insert(name, value);
-                }
-                // Async native values materialize as ordinary native
-                // function values, mirroring load_module_graph (SPEC 10.6).
-                NativeExport::AsyncFunction { name, arity, func } => {
-                    let value = Value::NativeFunction(Rc::new(NativeFnVal::new_async(
-                        dotted.to_string(),
-                        name.clone(),
-                        arity,
-                        func,
-                        self.id,
-                    )));
-                    exports.insert(name, value);
-                }
-                NativeExport::Constant { name, value } => {
-                    exports.insert(name, value);
-                }
-            }
-        }
-        for value in exports.values() {
-            self.register_cells_deep(value);
-        }
-        let id = self.loader.modules.len();
-        let mut env = ModuleEnv::new(dotted.to_string(), Rc::from(identity.as_str()), None);
-        env.exports = exports
-            .into_iter()
-            .filter(|(name, _)| !name.starts_with('_'))
-            .collect();
-        env.initialized = true;
-        self.loader.modules.push(env);
-        self.loader.module_cache.insert(identity, id);
-        Ok(id)
+        let exports = self.native_module_exports(dotted, &module)?;
+        Ok(self.install_native_module_env(dotted, identity, exports))
     }
 }

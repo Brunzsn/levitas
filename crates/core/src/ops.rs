@@ -34,8 +34,8 @@ pub fn arity_method(method: &str, args: &[Value], allowed: &[usize], line: usize
     arity(&format!("{}()", method), args, allowed, line)
 }
 
-/// Interned identity of a method name, resolved once at compile time
-/// (#144) so dispatch never repeats string comparisons per call.
+/// Interned identity of a method name, resolved once at compile time so
+/// dispatch never repeats string comparisons per call.
 /// Aliases (`append`/`push`, `strip`/`trim`, `contains`/`has`, map
 /// `pop`/`remove`) keep distinct ids: arity and other diagnostics must
 /// name the alias actually written, which callers pass separately.
@@ -210,18 +210,16 @@ impl MethodId {
     }
 }
 
-/// Receiver-independent dispatch flags precomputed from a
-/// [`MethodId`] at compile time and stored in method metadata
-/// (#144), so per-call dispatch reads tags instead of re-matching
-/// the method name string.
+/// Receiver-independent dispatch flags precomputed from a [`MethodId`] at
+/// compile time and stored in method metadata, so per-call dispatch reads
+/// tags instead of re-matching the method name string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct MethodFlags(u16);
 
 impl MethodFlags {
     pub const COPY: Self = Self(1 << 0);
     pub const SORT: Self = Self(1 << 1);
-    /// The name mutates at least one container kind (or is `sort`):
-    /// the former `is_mutating_method_name` set, preserved exactly.
+    /// The name mutates at least one container kind (or is `sort`).
     pub const MUTATING_NAME: Self = Self(1 << 2);
     /// Every receiver kind this name is valid on treats it as
     /// read-only (receiver-specific checks still decide place
@@ -256,11 +254,10 @@ fn str_byte_offset(s: &str, char_pos: usize) -> Option<usize> {
     }
 }
 
-/// The scalar at `char_pos` as a one-character string value (#146):
-/// ASCII scalars come from the bounded cached payload (no fresh
-/// Rc<StrVal> per index), non-ASCII scalars allocate their one
-/// inline box exactly as before. Returns None when `char_pos` is
-/// past the end.
+/// The scalar at `char_pos` as a one-character string value: ASCII
+/// scalars come from the bounded cached payload (no fresh Rc<StrVal> per
+/// index), non-ASCII scalars allocate their one inline box. Returns None
+/// when `char_pos` is past the end.
 fn str_char_value_at(s: &str, char_pos: usize) -> Option<Value> {
     let byte_idx = str_byte_offset(s, char_pos)?;
     let rest = s.get(byte_idx..)?;
@@ -280,8 +277,8 @@ fn prev_char_start(s: &str, end: usize) -> usize {
 }
 
 /// The scalar `back` positions from the end of s (0 is the last scalar)
-/// as a one-character string value (#146; see `str_char_value_at`),
-/// walking byte offsets backwards. Returns None when back is past the start.
+/// as a one-character string value (see `str_char_value_at`), walking
+/// byte offsets backwards. Returns None when back is past the start.
 fn str_char_value_from_end(s: &str, back: usize) -> Option<Value> {
     let mut end = s.len();
     for _ in 0..=back {
@@ -294,7 +291,7 @@ fn str_char_value_from_end(s: &str, back: usize) -> Option<Value> {
 }
 
 /// Slice bound resolution shared by strings, lists and bytes: negative
-/// bounds count from the end, then clamp exactly as before.
+/// bounds count from the end, then clamp to the resolved range.
 fn slice_bounds(len: i64, start: Option<&Value>, stop: Option<&Value>, step: i64, line: usize) -> IResult<(i64, i64)> {
     let bound = |value: Option<&Value>, default: i64, line: usize| -> IResult<i64> {
         match value {
@@ -321,7 +318,7 @@ fn slice_bounds(len: i64, start: Option<&Value>, stop: Option<&Value>, step: i64
 /// Exact number of elements the slice walk visits for resolved
 /// bounds `(lo, hi)` and `step`, computed arithmetically so output
 /// buffers can be pre-sized with no growth reallocations. Matches
-/// the push loops in `slice_str`/`index_slice`: for step > 0 the
+/// the `SliceIndexIter` walks in `slice_str`/`index_slice`: for step > 0 the
 /// visited indices are lo, lo+step, ... while < hi; for step < 0
 /// they are lo, lo+step, ... while > hi. Empty ranges give 0.
 /// All arithmetic is i128 so `step == i64::MIN` cannot overflow
@@ -339,14 +336,53 @@ fn slice_output_count(lo: i64, hi: i64, step: i64) -> usize {
     }
 }
 
-/// String slicing without collecting every char first (#45): ASCII strings
+/// Walks resolved slice indices in output order: `lo, lo + step, ...`
+/// while the index remains within the resolved bounds. `step` must be
+/// non-zero. Checked addition stops iteration on overflow: the current
+/// index is yielded and iteration ends.
+struct SliceIndexIter {
+    next: i64,
+    hi: i64,
+    step: i64,
+    done: bool,
+}
+
+impl SliceIndexIter {
+    fn new(lo: i64, hi: i64, step: i64) -> Self {
+        let done = if step > 0 { lo >= hi } else { lo <= hi };
+        Self { next: lo, hi, step, done }
+    }
+}
+
+impl Iterator for SliceIndexIter {
+    type Item = i64;
+
+    fn next(&mut self) -> Option<i64> {
+        if self.done {
+            return None;
+        }
+        let current = self.next;
+        match current.checked_add(self.step) {
+            Some(next) => {
+                self.next = next;
+                self.done = if self.step > 0 { next >= self.hi } else { next <= self.hi };
+            }
+            None => self.done = true,
+        }
+        Some(current)
+    }
+}
+
+/// String slicing without collecting every char first: ASCII strings
 /// slice by byte (bytes and scalars coincide); other strings walk scalar
-/// byte offsets forwards (step > 0) or backwards (step < 0), allocating
-/// only the output string. Bounds, clamping and errors match lists/bytes.
+/// byte offsets forwards (step > 0) or backwards (step < 0). No
+/// intermediate char buffer is built: allocation is only the output
+/// string storage plus the result `Rc<StrVal>` box. Bounds, clamping and
+/// errors match lists/bytes.
 fn slice_str(sval: &StrVal, start: Option<&Value>, stop: Option<&Value>, step: i64, line: usize) -> IResult<Value> {
     let s = sval.as_str();
-    // Cached metadata (#147): ASCII flag and scalar count are O(1)
-    // here instead of a fresh is_ascii/count scan per slice.
+    // Cached metadata: ASCII flag and scalar count are O(1) here instead
+    // of a fresh is_ascii/count scan per slice.
     let ascii = sval.is_ascii();
     let len: i64 = sval.char_len() as i64;
     let (lo, hi) = slice_bounds(len, start, stop, step, line)?;
@@ -360,14 +396,12 @@ fn slice_str(sval: &StrVal, start: Option<&Value>, stop: Option<&Value>, step: i
             return Ok(Value::str(out));
         }
         // ASCII: each selected char is exactly 1 byte, so the exact
-        // selected count is the output byte length -- one allocation.
+        // selected count is the output byte length; the builder buffer is
+        // pre-sized once, then Value::str_owned moves it for heap results
+        // or copies short results inline into the Rc<StrVal> box.
         let mut out = String::with_capacity(slice_output_count(lo, hi, step));
-        let mut i = lo;
-        loop {
-            let cont = if step > 0 { i < hi } else { i > hi };
-            if !cont { break; }
+        for i in SliceIndexIter::new(lo, hi, step) {
             out.push(bytes[i as usize] as char);
-            match i.checked_add(step) { Some(next) => i = next, None => break }
         }
         return Ok(Value::str_owned(out));
     }
@@ -385,53 +419,44 @@ fn slice_str(sval: &StrVal, start: Option<&Value>, stop: Option<&Value>, step: i
         // byte_hi), so output bytes <= min(count * 4, span) and the
         // buffer never grows. Spare capacity (1-byte scalars picked
         // sparsely) is retained by the heap StrVal buffer for long
-        // results (#147); semantics are unaffected (only len/text
-        // are observable).
+        // results; semantics are unaffected (only len/text observable).
         let capacity = slice_output_count(lo, hi, step).saturating_mul(4).min(byte_hi - byte_lo);
         let mut out = String::with_capacity(capacity);
         let mut byte_idx = byte_lo;
-        let mut i = lo;
-        loop {
-            if i >= hi { break; }
+        let mut current = lo;
+        for i in SliceIndexIter::new(lo, hi, step) {
+            while current < i {
+                let skipped = s.get(byte_idx..).and_then(|rest| rest.chars().next()).expect("validated slice bounds");
+                byte_idx += skipped.len_utf8();
+                current += 1;
+            }
             let ch = s.get(byte_idx..).and_then(|rest| rest.chars().next()).expect("validated slice bounds");
             out.push(ch);
             byte_idx += ch.len_utf8();
-            let next = match i.checked_add(step) { Some(next) => next, None => break };
-            i = next;
-            if i < hi {
-                // next < hi <= len here, so step - 1 fits inside the scalar range.
-                for _ in 0..(step - 1) as usize {
-                    let skipped = s.get(byte_idx..).and_then(|rest| rest.chars().next()).expect("validated slice bounds");
-                    byte_idx += skipped.len_utf8();
-                }
-            }
+            current += 1;
         }
         return Ok(Value::str_owned(out));
     }
     // step < 0: walk backwards by byte offset (end is the exclusive end of scalar i).
     let mut end = str_byte_offset(s, (lo + 1) as usize).expect("validated slice bounds");
-    // Same capacity bound as the forward walk: selected scalars lie
-    // in [range_lo, end) and each is at most 4 bytes, so output bytes
+    // Same capacity bound as the forward walk: selected scalars lie in
+    // [range_lo, end) and each is at most 4 bytes, so output bytes
     // <= min(count * 4, span); any spare capacity is retained by the
-    // heap StrVal buffer for long results (#147).
+    // heap StrVal buffer for long results.
     let range_lo = str_byte_offset(s, (hi + 1) as usize).expect("validated slice bounds");
     let capacity = slice_output_count(lo, hi, step).saturating_mul(4).min(end - range_lo);
     let mut out = String::with_capacity(capacity);
-    let mut i = lo;
-    loop {
-        if i <= hi { break; }
+    let mut current = lo;
+    for i in SliceIndexIter::new(lo, hi, step) {
+        while current > i {
+            end = prev_char_start(s, end);
+            current -= 1;
+        }
         let start = prev_char_start(s, end);
         let ch = s.get(start..end).expect("validated char boundaries").chars().next().expect("validated slice bounds");
         out.push(ch);
-        let next = match i.checked_add(step) { Some(next) => next, None => break };
-        if next <= hi { break; }
-        // next > hi >= -1 and i is clamped in range, so this cannot overflow.
-        let stepped = i - next;
-        i = next;
         end = start;
-        for _ in 0..(stepped - 1) as usize {
-            end = prev_char_start(s, end);
-        }
+        current -= 1;
     }
     Ok(Value::str_owned(out))
 }
@@ -445,48 +470,30 @@ pub fn index_slice(base: &Value, start: Option<&Value>, stop: Option<&Value>, st
         return slice_str(s, start, stop, step, line);
     }
 
-    // Collect the elements to be sliced (strings are handled above).
-    enum Elems<'a> { List(&'a Vec<Value>), Bytes(&'a Vec<u8>) }
-    let elems = match base {
-        Value::List(items) => Elems::List(items),
-        Value::Bytes(data) => Elems::Bytes(data),
+    let len = match base {
+        Value::List(items) => items.len(),
+        Value::Bytes(data) => data.len(),
         other => return Err(err_kind(line, "type", format!("cannot slice {} (type {})", other.repr(), other.type_name()))),
-    };
-    let len = match &elems { Elems::List(items) => items.len(), Elems::Bytes(data) => data.len() } as i64;
+    } as i64;
     let (lo, hi) = slice_bounds(len, start, stop, step, line)?;
-
-    if let Elems::Bytes(data) = &elems {
-        let mut out: Vec<u8> = Vec::with_capacity(slice_output_count(lo, hi, step));
-        if step > 0 {
-            let mut i = lo;
-            while i < hi {
-                out.push(data[i as usize]);
-                match i.checked_add(step) {
-                    Some(next) => i = next,
-                    None => break,
-                }
+    let count = slice_output_count(lo, hi, step);
+    match base {
+        Value::List(items) => {
+            let mut out = Vec::with_capacity(count);
+            for i in SliceIndexIter::new(lo, hi, step) {
+                out.push(items[i as usize].clone());
             }
-        } else {
-            let mut i = lo;
-            while i > hi {
-                out.push(data[i as usize]);
-                match i.checked_add(step) {
-                    Some(next) => i = next,
-                    None => break,
-                }
-            }
+            Ok(Value::list(out))
         }
-        return Ok(Value::bytes(out));
+        Value::Bytes(data) => {
+            let mut out: Vec<u8> = Vec::with_capacity(count);
+            for i in SliceIndexIter::new(lo, hi, step) {
+                out.push(data[i as usize]);
+            }
+            Ok(Value::bytes(out))
+        }
+        _ => unreachable!("strings and non-sliceable types were handled above"),
     }
-    let mut out = Vec::with_capacity(slice_output_count(lo, hi, step));
-    let mut i = lo;
-    loop {
-        let cont = if step > 0 { i < hi } else { i > hi };
-        if !cont { break; }
-        if let Elems::List(items) = &elems { out.push(items[i as usize].clone()); }
-        match i.checked_add(step) { Some(next) => i = next, None => break }
-    }
-    Ok(Value::list(out))
 }
 
 pub fn index_value(base: &Value, key: &Value, line: usize) -> IResult<Value> {
@@ -499,22 +506,22 @@ pub fn index_value(base: &Value, key: &Value, line: usize) -> IResult<Value> {
             let i = to_i64(key, line, "index")?;
             let text = s.as_str();
             if s.is_ascii() {
-                // ASCII fast path (#147): the cached flag makes byte
-                // and scalar indices coincide for the whole string, so
-                // indexing is O(1) with no prefix scan. resolve_index
-                // (byte length == scalar length here) gives the exact
-                // bounds/error semantics, negatives included.
+                // ASCII fast path: the cached flag makes byte and scalar
+                // indices coincide for the whole string, so indexing is
+                // O(1) with no prefix scan. resolve_index (byte length ==
+                // scalar length here) gives the exact bounds/error
+                // semantics, negatives included.
                 let pos = resolve_index(key, text.len(), line)?;
-                // #146: the cached ASCII payload, no fresh box per index.
+                // Cached ASCII payload: no fresh box per index.
                 return Ok(Value::char_str(text.as_bytes()[pos] as char));
             }
             if i >= 0 {
                 // Non-ASCII: walk scalars to the wanted position. The
                 // walk itself is expected without a scalar index, and
-                // it preserves the former semantics for strings like
-                // "éa"[2] (byte 2 is an ASCII 'a', but scalar 2 does
-                // not exist): the walk finds nothing and the cached
-                // scalar length below reports the exact error.
+                // handles strings like "éa"[2] (byte 2 is an ASCII 'a',
+                // but scalar 2 does not exist): the walk finds nothing
+                // and the cached scalar length below reports the exact
+                // error.
                 if let Ok(pos) = usize::try_from(i) {
                     if let Some(value) = str_char_value_at(text, pos) {
                         return Ok(value);
@@ -528,9 +535,9 @@ pub fn index_value(base: &Value, key: &Value, line: usize) -> IResult<Value> {
                 }
             }
             // Out of bounds: only now is the scalar length needed, for
-            // the exact resolve_index message. It comes from the
-            // payload cache (#147): counted once per string payload,
-            // never rescanned per failed index.
+            // the exact resolve_index message. It comes from the payload
+            // cache: counted once per string payload, never rescanned
+            // per failed index.
             let pos = resolve_index(key, s.char_len(), line)?;
             Ok(str_char_value_at(text, pos).expect("resolve_index validated the position"))
         }
@@ -582,9 +589,9 @@ pub fn to_byte(value: &Value, line: usize) -> IResult<u8> {
 /// matched length falls back through the prefix function instead of
 /// rescanning, so repetitive partial matches (for example a long run of
 /// one byte against the same run plus a different byte) stay linear
-/// overall rather than O(haystack * needle). The first match is returned,
-/// preserving the previous semantics exactly (empty needle gives Some(0),
-/// needle longer than haystack gives None). Tiny needles use a stack
+/// overall rather than O(haystack * needle). The first match is returned
+/// (empty needle gives Some(0), needle longer than haystack gives None).
+/// Tiny needles use a stack
 /// prefix table and no allocation; only larger needles allocate
 /// O(needle) for the table.
 pub fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -739,8 +746,8 @@ pub fn apply_binary(op: BinaryOp, l: &Value, r: &Value, line: usize) -> IResult<
             (Value::Str(a), Value::Str(b)) => {
                 // Each operand length already fits in a live allocation
                 // (<= isize::MAX bytes), so a.len() + b.len() fits usize;
-                // with_capacity panics only where the former growth path
-                // would have failed allocation likewise.
+                // with_capacity panics only where growth would likewise
+                // fail allocation.
                 let mut out = String::with_capacity(a.len() + b.len());
                 out.push_str(a);
                 out.push_str(b);
@@ -875,9 +882,9 @@ mod tests {
 
     #[test]
     fn method_id_and_flags_are_interned_at_compile_time() {
-        // #144: aliases keep distinct ids (diagnostics name the alias
-        // written) but share the same dispatch flags; unknown names
-        // (module/host methods) stay `Unknown` with no flags.
+        // Aliases keep distinct ids (diagnostics name the alias written)
+        // but share the same dispatch flags; unknown names (module/host
+        // methods) stay `Unknown` with no flags.
         for (append, push) in [("append", "push")] {
             assert_eq!(MethodId::from_name(append), MethodId::Append);
             assert_eq!(MethodId::from_name(push), MethodId::Push);
@@ -901,8 +908,8 @@ mod tests {
 
     #[test]
     fn method_id_receiver_mutating_table() {
-        // The single receiver-dependent table (#144): containers mutate
-        // through a place, shared handles and strings never do.
+        // The single receiver-dependent table: containers mutate through
+        // a place, shared handles and strings never do.
         let list = Value::list(vec![]);
         let map = Value::map(vec![]).unwrap();
         let bytes = Value::bytes(vec![]);
@@ -925,7 +932,7 @@ mod tests {
 
     #[test]
     fn arity_method_matches_arity_with_formatted_label_exactly() {
-        // #87: arity_method(method) must be byte-identical to the old
+        // arity_method(method) must be byte-identical to
         // arity(&format!("{}()", method), ...) on failure (kind, message,
         // line) and succeed for every allowed count -- the caller never
         // needs to format a label.
@@ -1060,8 +1067,8 @@ mod tests {
 
     #[test]
     fn string_metadata_paths_long_ascii_and_non_ascii() {
-        // #147: heap-sized (>16 byte) strings take the cached-metadata
-        // paths without changing semantics or error messages.
+        // Heap-sized (>16 byte) strings take the cached-metadata paths
+        // without changing semantics or error messages.
         let ascii = Value::str_owned("abcd".repeat(64));
         assert_eq!(str_index(ascii.as_str().unwrap(), 255), Value::str("d"));
         assert_eq!(str_index(ascii.as_str().unwrap(), -256), Value::str("a"));
@@ -1084,10 +1091,10 @@ mod tests {
 
     #[test]
     fn string_index_loop_over_ascii_and_utf8_at_scale() {
-        // The #45 loop shape: index every position once. This drives the
-        // allocation-free paths (no per-operation Vec<char> build) on both
-        // ASCII and multi-byte scalars and checks every scalar/position,
-        // including negative positions counted back from the end.
+        // Index every position once. This drives the scalar index paths
+        // (no per-operation Vec<char> build) on both ASCII and multi-byte
+        // scalars and checks every scalar/position, including negative
+        // positions counted back from the end.
         let ascii = Value::str_owned("abcd".repeat(1024));
         let ascii_pat = ['a', 'b', 'c', 'd'];
         for i in 0..4096i64 {
@@ -1150,7 +1157,7 @@ mod tests {
     }
 
     #[test]
-    fn concat_and_repeat_results_match_former_semantics() {
+    fn concat_and_repeat_results_match_semantics() {
         // List concat: contents, empty sides, and input independence
         // (mutating the fresh result buffer never touches the inputs).
         let a = Value::list(vec![Value::int(1), Value::int(2)]);
@@ -1306,15 +1313,12 @@ mod tests {
 
     #[test]
     fn bytes_find_arg_wrong_type_message_is_lazy() {
-        // Structural allocation proof for #83: the wrong-type closure is
-        // the only place the `in`/`contains`/`find` call sites format a
-        // message or call `type_name()`. If it is never invoked on valid
-        // (and byte-range-error) paths, those paths build no error string;
-        // the remaining work (`find_bytes` stack-table KMP for a small
-        // needle / `position` scan, `to_byte`, `Value::Bool`) allocates
-        // nothing. A counting-allocator own binary measured the same
-        // `apply_binary(In, ...)` calls at 0 allocs/iter after the fix
-        // (was 2/iter), matching the bench `lang_bytes/in_membership` shape.
+        // The wrong-type closure is the only place the `in`/`contains`/
+        // `find` call sites format a message or call `type_name()`. If it
+        // is never invoked on valid (and byte-range-error) paths, those
+        // paths build no error string; the remaining work (`find_bytes`
+        // stack-table KMP for a small needle / `position` scan, `to_byte`,
+        // `Value::Bool`) allocates nothing.
         use std::cell::Cell;
         let haystack = [1u8, 2, 3, 2];
         let built = Cell::new(false);
@@ -1341,8 +1345,8 @@ mod tests {
         // The classic quadratic trigger for naive windows(): a haystack of
         // one repeated byte against the same run plus a different byte, so
         // almost every position partially matches for the full needle
-        // length. Under the old O(H * N) search these shapes need on the
-        // order of 1e10 byte comparisons; KMP scans each input once. No
+        // length. A quadratic search would need on the order of 1e10 byte
+        // comparisons; KMP scans each input once. No
         // timing assertion -- the case simply completes (the test harness
         // would time out under a quadratic search) with the right answer.
         let haystack = vec![b'a'; 1_000_000];

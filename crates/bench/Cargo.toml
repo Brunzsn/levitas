@@ -40,5 +40,6 @@ levitas-syntax = { workspace = true }
 
 [dev-dependencies]
 levitas = { workspace = true }
+levitas-plugin-test-support = { workspace = true }
 criterion = "0.8"
 stats_alloc = "0.1.10"

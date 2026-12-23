@@ -8,45 +8,9 @@
 use levitas_core::Value;
 use levitas_executor::Interpreter;
 use levitas_syntax::{lexer, parser};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-static COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-struct TempProject {
-    dir: PathBuf,
-}
-
-impl TempProject {
-    fn new(name: &str) -> TempProject {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "levitas-stdprocess-{}-{}-{}",
-            std::process::id(),
-            name,
-            n
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp project");
-        TempProject { dir }
-    }
-    fn write(&self, rel: &str, contents: &str) {
-        let path = self.dir.join(rel);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).expect("create parent");
-        }
-        std::fs::write(&path, contents).expect("write file");
-    }
-    fn entry(&self) -> PathBuf {
-        self.dir.join("main.lv")
-    }
-}
-
-impl Drop for TempProject {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
+pub mod common;
+use common::TempProject;
 
 fn parse(src: &str) -> Vec<levitas_syntax::ast::Stmt> {
     let tokens = lexer::lex(src).expect("lex");
@@ -65,11 +29,6 @@ fn eval(interp: &mut Interpreter, src: &str) -> Value {
         .run_repl(&stmts)
         .expect("script should run")
         .expect("expected trailing value")
-}
-
-fn run_ok(interp: &mut Interpreter, src: &str) {
-    let stmts = parse(src);
-    interp.run_repl(&stmts).expect("script should run");
 }
 
 fn lv_string(text: &str) -> String {
@@ -179,38 +138,11 @@ fn lines_command() -> (String, Vec<String>) {
 }
 
 fn run_errors(header: &str, snippets: &[&str]) -> Vec<(String, String)> {
-    let mut interp = fresh_interp();
-    run_ok(&mut interp, header);
-    let mut src = String::from("seen = []\n");
-    for snippet in snippets {
-        src.push_str(&format!(
-            "try {{ {snippet} }} catch e {{ seen.append([e.kind, e.message]) }}\n"
-        ));
-    }
-    src.push_str("seen\n");
-    let value = eval(&mut interp, &src);
-    match value {
-        Value::List(items) => items
-            .iter()
-            .map(|item| match item {
-                Value::List(pair) => match (pair.first(), pair.get(1)) {
-                    (Some(Value::Str(k)), Some(Value::Str(m))) => {
-                        ((**k).to_owned(), (**m).to_owned())
-                    }
-                    _ => panic!("expected [kind, message], got {}", item.repr()),
-                },
-                _ => panic!("expected pair, got {}", item.repr()),
-            })
-            .collect(),
-        other => panic!("expected list, got {}", other.repr()),
-    }
+    common::run_errors(&mut fresh_interp(), header, snippets)
 }
 
 fn kinds_and_messages(pairs: &[(String, String)]) -> Vec<(&str, &str)> {
-    pairs
-        .iter()
-        .map(|(k, m)| (k.as_str(), m.as_str()))
-        .collect()
+    common::kinds_and_messages(pairs)
 }
 
 #[test]
@@ -429,7 +361,7 @@ fn shell_opt_in_and_timeout_kill() {
     #[cfg(not(windows))]
     let (command, expected_out, expected_err, code) =
         ("printf hi; printf oops >&2; exit 5", "hi", "oops", 5);
-    let mut src = format!(
+    let src = format!(
         "import std.process\nr = process.shell({})\n[r.exit_code, r.success, r.timed_out, r.stdout.decode(), r.stderr.decode()]\n",
         lv_string(command)
     );
@@ -463,7 +395,6 @@ fn shell_opt_in_and_timeout_kill() {
         }
         other => panic!("expected list, got {}", other.repr()),
     }
-    src.clear();
 }
 
 #[test]
@@ -540,7 +471,7 @@ fn spawn_streaming_wait_and_wait_with_output() {
     // Explicitly piping stdout and stderr to inherited/null modes yields
     // none for those stream properties.
     let (exit_program, exit_args) = exit_command(0);
-    let mut src3 = format!(
+    let src3 = format!(
         "import std.process\np = process.spawn({}, {}, {{\"stdin\": \"null\", \"stdout\": \"null\", \"stderr\": \"null\"}})\nst = p.wait()\n[p.stdin, p.stdout, p.stderr, st.exit_code, st.success]\n",
         lv_string(&exit_program),
         lv_list(&exit_args.iter().map(|s| s.as_str()).collect::<Vec<_>>())
@@ -548,7 +479,6 @@ fn spawn_streaming_wait_and_wait_with_output() {
     let mut interp3 = fresh_interp();
     let value3 = eval(&mut interp3, &src3);
     assert_eq!(value3.repr(), "[none, none, none, 0, true]");
-    src3.clear();
 }
 
 #[test]
@@ -572,7 +502,7 @@ fn spawn_kill_wait_timeout_and_closed_handles() {
     }
 
     // wait(timeout_ms) kills and reports timed_out.
-    let mut src2 = format!(
+    let src2 = format!(
         "import std.process\nt0 = now()\np = process.spawn({}, {})\nst = p.wait(80)\nt1 = now()\n[st.timed_out, st.success, st.exit_code, t1 - t0 < 4000]\n",
         lv_string(&program),
         lv_list(&args.iter().map(|s| s.as_str()).collect::<Vec<_>>())
@@ -588,11 +518,10 @@ fn spawn_kill_wait_timeout_and_closed_handles() {
         }
         other => panic!("expected list, got {}", other.repr()),
     }
-    src2.clear();
 
     // Operations on a closed stream handle raise kind "host"; close is idempotent.
     let (exit_program, exit_args) = exit_command(0);
-    let mut src3 = format!(
+    let src3 = format!(
         "import std.process\np = process.spawn({}, {})\ninp = p.stdin\nout = p.stdout\nout.close()\ninp.close()\ninp.close()\nseen = []\ntry {{ out.read_text() }} catch e {{ seen.append([e.kind, string(e)]) }}\ntry {{ inp.write_text(\"x\") }} catch e {{ seen.append([e.kind, string(e)]) }}\nseen\n",
         lv_string(&exit_program),
         lv_list(&exit_args.iter().map(|s| s.as_str()).collect::<Vec<_>>())
@@ -614,7 +543,6 @@ fn spawn_kill_wait_timeout_and_closed_handles() {
         }
         other => panic!("expected list, got {}", other.repr()),
     }
-    src3.clear();
 }
 
 #[test]

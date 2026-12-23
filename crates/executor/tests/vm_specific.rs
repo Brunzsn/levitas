@@ -65,22 +65,6 @@ fn compiled_functions_are_vm_closures_not_ast_functions() {
 }
 
 #[test]
-fn cell_capturing_closure_cycle_is_collected() {
-    // Covered by the cell integration suite; this also asserts the VM
-    // itself can create and retain the closure/cell cycle.
-    let mut vm = Interpreter::new();
-    vm.register_bundled_modules().expect("modules");
-    vm.run_repl(&parsed(
-        "from std.cell import cell\nfunction make(){ cc = cell(0)\n f = () => cc\n cc.set(f) }",
-    ))
-    .expect("define");
-    vm.run_repl(&parsed("make()")).expect("run");
-    assert_eq!(vm.live_cell_count(), 1);
-    assert_eq!(vm.collect_cell_cycles(), 1);
-    assert_eq!(vm.live_cell_count(), 0);
-}
-
-#[test]
 fn entry_module_range_loops_and_snapshots() {
     let src = r#"
 function collect() {

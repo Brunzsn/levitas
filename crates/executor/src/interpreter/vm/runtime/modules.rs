@@ -18,7 +18,7 @@ pub(in crate::interpreter) struct ModuleInitProgress {
     pub loaded: Vec<crate::interpreter::LoadedModule>,
     /// `id -> position in loaded`, built once when the drive starts so
     /// each Run step resolves its module in O(1) (first entry wins, as
-    /// the former linear `find` did); `loaded` keeps load order.
+    /// first-match linear semantics); `loaded` keeps load order.
     pub loaded_by_id: HashMap<usize, usize>,
     pub steps: Vec<InitStep>,
     pub pos: usize,
@@ -82,7 +82,7 @@ impl Interpreter {
         {
             let runtime = self.vm_task_runtime(key);
             runtime.borrow_mut().init = Some(ModuleInitProgress { loaded, loaded_by_id, steps, pos: 0, frame_started: false, result: Value::None });
-            // Reuse the just-fetched handle for the enqueue (#157).
+            // Reuse the just-fetched handle for the enqueue.
             self.vm_enqueue_runtime(key, &runtime);
         }
         self.vm_drive_scheduler(key)

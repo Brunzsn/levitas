@@ -1,7 +1,8 @@
 use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
 use levitas_analysis::{analyze, collect_bindings};
 use levitas_bench::{
-    frontend_sources, parse_program, quiet_interpreter, quiet_plugin_interpreter, script_cases,
+    frontend_sources, parse_program, plugin_script_cases, quiet_interpreter,
+    quiet_plugin_interpreter, script_cases,
 };
 use levitas_core::ops::{
     apply_binary, apply_unary, compare_values, index_slice, index_value, to_byte, to_i64,
@@ -56,20 +57,20 @@ fn frontend_benches(c: &mut Criterion) {
 
     let mut group = c.benchmark_group("frontend_lexer");
     for (name, source) in samples {
-        group.bench_function(format!("runtime/{name}"), |b| {
+        group.bench_function(format!("lex/{name}"), |b| {
             b.iter(|| black_box(lexer::lex(source).expect("lex")))
         });
     }
-    group.bench_function("runtime/comments", |b| {
+    group.bench_function("lex/comments", |b| {
         b.iter(|| black_box(lexer::lex(&src.comments).expect("lex")))
     });
-    group.bench_function("runtime/literals", |b| {
+    group.bench_function("lex/literals", |b| {
         b.iter(|| black_box(lexer::lex(&src.literals).expect("lex")))
     });
-    group.bench_function("tool/comments_trivia", |b| {
+    group.bench_function("lex_with_trivia/comments", |b| {
         b.iter(|| black_box(lexer::lex_with_trivia(&src.comments).expect("lex with trivia")))
     });
-    group.bench_function("tool/medium_trivia", |b| {
+    group.bench_function("lex_with_trivia/medium", |b| {
         b.iter(|| black_box(lexer::lex_with_trivia(&src.medium).expect("lex with trivia")))
     });
     group.finish();
@@ -674,29 +675,18 @@ fn script_benches(c: &mut Criterion) {
 
 fn plugin_benches(c: &mut Criterion) {
     // Ensure the cdylib fixture exists before starting the measured region.
-    let _ = levitas_bench::plugin_fixture_library();
-    let cases: [(&str, &str); 11] = [
-        ("native_fn_call", include_str!("../fixtures/scripts/lang_plugin/native_fn_call.lv")),
-        ("imported_native_fn", include_str!("../fixtures/scripts/lang_plugin/imported_native_fn.lv")),
-        ("local_fn_call", include_str!("../fixtures/scripts/lang_plugin/local_fn_call.lv")),
-        ("host_method_get", include_str!("../fixtures/scripts/lang_plugin/host_method_get.lv")),
-        ("host_method_add", include_str!("../fixtures/scripts/lang_plugin/host_method_add.lv")),
-        ("host_property", include_str!("../fixtures/scripts/lang_plugin/host_property.lv")),
-        ("host_iterator", include_str!("../fixtures/scripts/lang_plugin/host_iterator.lv")),
-        ("host_callback", include_str!("../fixtures/scripts/lang_plugin/host_callback.lv")),
-        ("host_callback_closure", include_str!("../fixtures/scripts/lang_plugin/host_callback_closure.lv")),
-        ("host_error_catch", include_str!("../fixtures/scripts/lang_plugin/host_error_catch.lv")),
-        ("list_sum", include_str!("../fixtures/scripts/lang_plugin/list_sum.lv")),
-    ];
+    let fixture = levitas_plugin_test_support::fixture_library()
+        .expect("build lvtestplugin fixture for plugin benchmarks");
+    let cases = plugin_script_cases();
     let mut group = c.benchmark_group("lang_plugin");
-    for (name, source) in cases {
-        let stmts = parse_program(source);
-        group.bench_function(name, |b| {
+    for case in &cases {
+        let stmts = parse_program(case.source);
+        group.bench_function(case.name, |b| {
             b.iter_batched(
-                quiet_plugin_interpreter,
+                || quiet_plugin_interpreter(&fixture),
                 |mut interp| {
                     interp
-                        .run_parsed_source(&stmts, name)
+                        .run_parsed_source(&stmts, case.name)
                         .expect("plugin benchmark script must run");
                     black_box(());
                 },

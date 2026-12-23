@@ -2,45 +2,42 @@
 
 use super::*;
 
-/// Inline byte capacity of a short `StrVal` (#147): strings up to
-/// this many bytes live inside the `Rc<StrVal>` allocation itself,
-/// so constructing them (the common case: literals, identifiers,
-/// map keys, single indexed chars, split pieces, short slices)
-/// stays exactly one allocation, as it was under `Rc<str>` (#91).
+/// Inline byte capacity of a short `StrVal`: strings up to this many
+/// bytes live inside the `Rc<StrVal>` allocation itself, so constructing
+/// them from borrowed slices (literals, identifiers, map keys, single
+/// indexed chars, split pieces, short slices) stays exactly one allocation.
 /// Longer strings keep their bytes in one heap `String` buffer.
 const STR_INLINE_CAP: usize = 16;
 
-/// Text storage of a `StrVal` (#147): inline bytes for short strings,
-/// one heap `String` for longer ones. The heap buffer is moved, never
-/// copied or shrunk, when an owned `String` becomes a string value,
-/// so `Value::str_owned` construction counts do not regress.
+/// Text storage of a `StrVal`: inline bytes for short strings, one heap
+/// `String` for longer ones. The heap buffer is moved, never copied or
+/// shrunk, when an owned `String` becomes a string value, so
+/// `Value::str_owned` construction counts do not regress.
 pub(super) enum StrText {
     Inline { buf: [u8; STR_INLINE_CAP], len: u8 },
     Heap(String),
 }
 
-/// Packed-metadata flag (#147): the top bit of `StrVal::meta` is set
-/// iff the text is ASCII. Byte and scalar lengths can never reach
-/// the top bit (each scalar is at least one byte of a real
-/// allocation), so the remaining bits safely hold a cached scalar
-/// count for non-ASCII text.
+/// Packed-metadata flag: the top bit of `StrVal::meta` is set iff the text
+/// is ASCII. Byte and scalar lengths can never reach the top bit (each
+/// scalar is at least one byte of a real allocation), so the remaining
+/// bits safely hold a cached scalar count for non-ASCII text.
 const STR_ASCII_BIT: usize = 1 << (usize::BITS - 1);
 
-/// String payload with cached metadata (#147): `is_ascii` is computed
-/// once at construction and the Unicode scalar count is cached
-/// lazily on first use, so ASCII indexing is O(1) per access,
-/// `length` is O(1) for ASCII strings and amortized O(1) (one
-/// counting pass, then cached in the shared payload) for non-ASCII
-/// strings, and ASCII slicing/`find` never rescan a prefix to
-/// convert byte offsets to scalar offsets. The payload is immutable
-/// text plus this interior cache; every clone shares one cache.
+/// String payload with cached metadata: `is_ascii` is computed once at
+/// construction and the Unicode scalar count is cached lazily on first
+/// use, so ASCII indexing is O(1) per access, `length` is O(1) for ASCII
+/// strings and amortized O(1) (one counting pass, then cached in the
+/// shared payload) for non-ASCII strings, and ASCII slicing/`find` never
+/// rescan a prefix to convert byte offsets to scalar offsets. The payload
+/// is immutable text plus this interior cache; every clone shares one
+/// cache.
 ///
-/// `Deref<Target = str>` keeps the former `Rc<str>` access patterns
-/// (`&**s`, `s.len()` = byte length, `s.as_bytes()`, ...) working
-/// unchanged at call sites. For #146 (per-char caching): a cached
-/// character is a cloned `Rc<StrVal>` built once via
-/// `StrVal::from_borrowed` -- `Value::Str(cached.clone())` then
-/// allocates nothing per indexed char.
+/// `Deref<Target = str>` supports `&**s` and `str` methods such as
+/// `s.len()` (byte length). `as_bytes()` and `eq_str(...)` are inherent
+/// methods on `StrVal` (byte-wise access/comparison). A cached character
+/// is a cloned `Rc<StrVal>` built once via `StrVal::from_borrowed` --
+/// `Value::Str(cached.clone())` then allocates nothing per indexed char.
 pub struct StrVal {
     pub(super) text: StrText,
     pub(super) meta: StdCell<usize>,
@@ -107,7 +104,7 @@ impl StrVal {
         }
     }
 
-    /// Whether every byte is ASCII, cached at construction (#147).
+    /// Whether every byte is ASCII, cached at construction.
     pub fn is_ascii(&self) -> bool {
         self.meta.get() & STR_ASCII_BIT != 0
     }
@@ -158,8 +155,8 @@ impl PartialEq for StrVal {
     }
 }
 
-/// Lets the former `Rc<str>` comparison patterns (`&**s == "x"`,
-/// `&**s == key`) keep compiling against the new payload type.
+/// Content comparison against a borrowed slice (`&**s == "x"`,
+/// `&**s == key`).
 impl PartialEq<str> for StrVal {
     fn eq(&self, other: &str) -> bool {
         self.as_bytes() == other.as_bytes()

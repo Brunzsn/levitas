@@ -38,9 +38,7 @@ impl<'a> FunctionBuilder<'a> {
             }
             let rhs = self.alloc_temp();
             self.compile_expr(shared, value, rhs)?;
-            let temp_before = self.next_reg;
             self.compile_bind_list_inline(shared, target, rhs, line)?;
-            self.next_reg = temp_before; // inline bind uses no persistent temps
             self.release_to(mark);
             return Ok(());
         }
@@ -85,13 +83,13 @@ impl<'a> FunctionBuilder<'a> {
                 self.release_to(mark);
                 return Ok(());
             }
-            // Plain self-assignment to a module global (#155): the local
+            // Plain self-assignment to a module global: the local
             // path fuses the analogous form into one in-place arithmetic
             // instruction, so mirror it with the fused compound-global
             // instruction when the rhs is a pure deferred read
             // (const/local/capture/global/import). Evaluation order is
             // encoded in the meta (rhs_first=false): the lhs global is
-            // read before the rhs read, exactly matching the former
+            // read before the rhs read, matching the
             // BINARY_SRC + STORE_GLOBAL pair for these pure operands,
             // and apply errors keep the binary expression line via the
             // emitted instruction line. A complex rhs (call, index,
@@ -158,13 +156,13 @@ impl<'a> FunctionBuilder<'a> {
             }
             if let Some(bop) = op.binary() {
                 if let BindingTarget::Global(slot) = shared.bound_target(name)? {
-                    // Pure deferred reads (#155) ride inside the fused
+                    // Pure deferred reads ride inside the fused
                     // instruction (rhs_first=true), preserving the
-                    // former temp-load evaluation order and error
+                    // temp-load evaluation order and error
                     // precedence; a direct local read keeps the temp
                     // path so its LOAD_LOCAL uninitialized error is
                     // unchanged. Everything else is evaluated into a
-                    // temp first, exactly as before.
+                    // temp first.
                     let rhs = if let Some(rhs_val) = try_const_eval(value) {
                         GlobalRhs::Const(self.add_const(rhs_val))
                     } else {
@@ -224,7 +222,7 @@ impl<'a> FunctionBuilder<'a> {
             return Ok(());
         }
         // Place target: RHS first, then index subexpressions left-to-right.
-        // Simple operands lower to metadata sources (#179) so no temp
+        // Simple operands lower to metadata sources so no temp
         // register, LOAD_*, or trailing CLEAR_TEMPS is emitted for them.
         let rhs = if let Some(src) = self.simple_assign_source(shared, value) {
             src
@@ -264,10 +262,6 @@ impl<'a> FunctionBuilder<'a> {
     }
 
     pub(crate) fn compile_bind_list_inline(&mut self, shared: &SharedCtx<'_>, target: &Expr, rhs: u16, line: usize) -> IResult<()> {
-        // Destructuring assignment/loop patterns are lowered to a nested
-        // PatternDesc list represented by an auxiliary pattern table shape.
-        // To keep PatternDesc unchanged, emit a sequence that calls the
-        // runtime destructure helper with a side table in proto.pattern_lists.
         let desc = self.build_bind_pattern(shared, target)?;
         let idx = self.push_pattern(desc);
         self.emit(OP_BIND_PATTERN, idx, rhs as u32, 0, line);

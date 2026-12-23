@@ -3,7 +3,59 @@
 use super::*;
 use std::rc::Weak;
 
-/// Per-type field-order indexes for record/enum construction (#43),
+pub(in crate::interpreter) fn enum_type_requires_variant(
+    line: usize,
+    decl: &EnumTypeVal,
+) -> RuntimeError {
+    let first = decl.variants().first().map(|v| v.name()).unwrap_or("Variant");
+    err_kind(
+        line,
+        "type",
+        format!(
+            "enum type {} requires a variant name (write {}.{} {{ ... }})",
+            decl.name(),
+            decl.name(),
+            first
+        ),
+    )
+}
+
+pub(in crate::interpreter) fn record_type_has_no_variants(
+    line: usize,
+    name: &str,
+) -> RuntimeError {
+    err_kind(line, "type", format!("record type {} has no variants", name))
+}
+
+pub(in crate::interpreter) fn cannot_construct_record(
+    line: usize,
+    value: &Value,
+) -> RuntimeError {
+    err_kind(
+        line,
+        "type",
+        format!("cannot construct record from {} (type {})", value.repr(), value.type_name()),
+    )
+}
+
+pub(in crate::interpreter) fn enum_has_no_variant(
+    line: usize,
+    enum_name: &str,
+    variant: &str,
+) -> RuntimeError {
+    err_kind(line, "type", format!("enum {} has no variant '{}'", enum_name, variant))
+}
+
+pub(in crate::interpreter) fn variant_has_no_field(
+    line: usize,
+    enum_name: &str,
+    variant: &str,
+    field: &str,
+) -> RuntimeError {
+    err_kind(line, "type", format!("variant {}.{} has no field '{}'", enum_name, variant, field))
+}
+
+/// Per-type field-order indexes for record/enum construction,
 /// cached on the interpreter so repeated constructions do not rescan
 /// the declared fields (or, for enums, the declared variants) on
 /// every execution.
@@ -23,8 +75,8 @@ pub(crate) struct ConstructIndexCache {
 /// Declared-field lookup for one record type: each field name maps to
 /// every declared slot carrying that name (exactly one for ordinary
 /// declarations; parser-built types cannot repeat a name, but filling
-/// every matching slot reproduces the previous per-declared find
-/// behavior for that degenerate case too).
+/// every matching slot matches the per-declared field lookup for that
+/// degenerate case too).
 #[derive(Debug)]
 pub(crate) struct RecordConstructIndex {
     pub(in crate::interpreter) slots_by_field: HashMap<String, Rc<[usize]>>,
@@ -111,7 +163,6 @@ impl ConstructIndexCache {
 
 impl Interpreter {
     pub(in crate::interpreter) fn vm_construct(&mut self, fi: usize, proto: &Proto, meta: &ConstructMeta, line: usize) -> IResult<Value> {
-        let _ = proto;
         match &meta.head {
             ConstructHead::Prepared { reg, variant, is_variant_reg } => {
                 let is_variant = self.reg_get(fi, *is_variant_reg as u32)?.truthy();
@@ -120,22 +171,20 @@ impl Interpreter {
                     let Value::EnumType(decl) = prefix else {
                         return Err(err_kind(line, "type", "internal error: prepared enum head"));
                     };
-                    self.vm_construct_enum_meta(&decl, variant, fi, &meta.fields, line)
+                    self.vm_construct_enum_meta(&decl, variant, fi, proto, &meta.fields, line)
                 } else {
                     let head = self.reg_get(fi, *reg as u32)?;
                     let Value::RecordType(rt) = head else {
                         return Err(err_kind(line, "type", "internal error: prepared record head"));
                     };
-                    self.vm_construct_record_meta(rt, fi, &meta.fields, line)
+                    self.vm_construct_record_meta(rt, fi, proto, &meta.fields, line)
                 }
             }
             ConstructHead::Prefix { reg, last } => {
                 let prefix = self.reg_get(fi, *reg as u32)?;
                 match prefix {
-                    Value::EnumType(decl) => self.vm_construct_enum_meta(&decl, last, fi, &meta.fields, line),
-                    Value::RecordType(rt) => {
-                        Err(err_kind(line, "type", format!("record type {} has no variants", rt.name())))
-                    }
+                    Value::EnumType(decl) => self.vm_construct_enum_meta(&decl, last, fi, proto, &meta.fields, line),
+                    Value::RecordType(rt) => Err(record_type_has_no_variants(line, rt.name())),
                     other => {
                         let head_value = match &other {
                             Value::Module(mv) => {
@@ -145,13 +194,13 @@ impl Interpreter {
                             Value::Host(_) => self.host_property(&other, last, line)?,
                             _ => get_attribute(&other, last, line)?,
                         };
-                        self.vm_construct_from_value_meta(head_value, fi, &meta.fields, line)
+                        self.vm_construct_from_value_meta(head_value, fi, proto, &meta.fields, line)
                     }
                 }
             }
             ConstructHead::Value(reg) => {
                 let head_value = self.reg_get(fi, *reg as u32)?;
-                self.vm_construct_from_value_meta(head_value, fi, &meta.fields, line)
+                self.vm_construct_from_value_meta(head_value, fi, proto, &meta.fields, line)
             }
         }
     }
@@ -160,27 +209,14 @@ impl Interpreter {
         &mut self,
         head_value: Value,
         fi: usize,
+        proto: &Proto,
         fields: &[(String, u16)],
         line: usize,
     ) -> IResult<Value> {
         match head_value {
-            Value::EnumType(decl) => {
-                let first = decl.variants().first().map(|v| v.name()).unwrap_or("Variant");
-                Err(err_kind(
-                    line,
-                    "type",
-                    format!(
-                        "enum type {} requires a variant name (write {}.{} {{ ... }})",
-                        decl.name(), decl.name(), first
-                    ),
-                ))
-            }
-            Value::RecordType(rt) => self.vm_construct_record_meta(rt, fi, fields, line),
-            other => Err(err_kind(
-                line,
-                "type",
-                format!("cannot construct record from {} (type {})", other.repr(), other.type_name()),
-            )),
+            Value::EnumType(decl) => Err(enum_type_requires_variant(line, &decl)),
+            Value::RecordType(rt) => self.vm_construct_record_meta(rt, fi, proto, fields, line),
+            other => Err(cannot_construct_record(line, &other)),
         }
     }
 
@@ -188,12 +224,13 @@ impl Interpreter {
         &mut self,
         record_type: Rc<RecordTypeVal>,
         fi: usize,
+        proto: &Proto,
         fields: &[(String, u16)],
         line: usize,
     ) -> IResult<Value> {
-        // #150: no per-literal slot_regs heap Vec at any field
-        // count, and no construct-index cache work for the common
-        // declaration-order literal form.
+        // No per-literal slot_regs heap Vec at any field count, and no
+        // construct-index cache work for the common declaration-order
+        // literal form.
         let declared = record_type.fields();
         // Fast path: supplied fields already appear in declaration
         // order and the declared names are unique, so supplied
@@ -210,18 +247,18 @@ impl Interpreter {
         {
             let mut values: Vec<Value> = Vec::with_capacity(declared.len());
             for (_name, reg) in fields {
-                values.push(self.vm_frames[fi].registers[*reg as usize].clone().unwrap_or(Value::None));
+                values.push(self.reg_get_named(fi, proto, *reg as u32, line)?);
             }
             return Ok(Value::Record(Rc::new(RecordVal { typ: record_type, fields: values })));
         }
         // General path: validation/reordering re-scans the
         // compile-time supplied list instead of tracking filled
-        // slots in a heap Vec (as the enum path does since #100).
-        // Precedence is unchanged: looping in supplied order,
+        // slots in a heap Vec. Precedence is unchanged: looping in
+        // supplied order,
         // duplicate before unknown for each name, then missing in
         // declaration order. A supplied name is a duplicate
         // exactly when an earlier supplied entry declared the same
-        // slots (the former filled-slot test over declared_slots);
+        // slots (the declared_slots fill test);
         // distinct declared names own disjoint slot sets because
         // each declared slot carries exactly one name, so slot
         // intersection is non-empty iff the earlier name is the
@@ -251,7 +288,7 @@ impl Interpreter {
                 .find(|(name, _)| name == decl)
                 .map(|(_, reg)| *reg)
                 .ok_or_else(|| err_kind(line, "value", format!("missing field '{}' for record {}", decl, record_type.name())))?;
-            values.push(self.vm_frames[fi].registers[reg as usize].clone().unwrap_or(Value::None));
+            values.push(self.reg_get_named(fi, proto, reg as u32, line)?);
         }
         Ok(Value::Record(Rc::new(RecordVal { typ: record_type, fields: values })))
     }
@@ -261,20 +298,21 @@ impl Interpreter {
         decl: &Rc<EnumTypeVal>,
         variant_name: &str,
         fi: usize,
+        proto: &Proto,
         fields: &[(String, u16)],
         line: usize,
     ) -> IResult<Value> {
-        // #43: variant and field lookup through the cached per-type
+        // Variant and field lookup goes through the cached per-type
         // index (no per-execution linear scan of variants or fields).
         // Precedence is unchanged: unknown variant first, then, looping
         // in supplied order, duplicate before unknown for each name,
         // then missing in declaration order.
         let index = self.construct_index_cache.enum_index(decl);
         let Some(variant_idx) = index.variant_index(variant_name) else {
-            return Err(err_kind(line, "type", format!("enum {} has no variant '{}'", decl.name(), variant_name)));
+            return Err(enum_has_no_variant(line, decl.name(), variant_name));
         };
         let vdecl = &decl.variants()[variant_idx];
-        // #100: no slot_regs Vec and no (name, value) buffer on this
+        // No slot_regs Vec and no (name, value) buffer on this
         // path — payload variants allocate only the declaration-order
         // values Vec and the Rc<EnumVal> box (2 total); a zero-field
         // variant reuses the declaration's weak-cached nullary value
@@ -283,8 +321,8 @@ impl Interpreter {
         // list instead of tracking filled slots in a heap Vec: a
         // supplied name is a duplicate when its declared slots
         // intersect any earlier supplied entry's slots (exactly the
-        // former filled-slot union, multi-slot declared names
-        // included), and a declared slot is missing when no supplied
+        // filled-slot union, multi-slot declared names included), and a
+        // declared slot is missing when no supplied
         // entry fills it. Error precedence is unchanged.
         let fills_slot = |name: &str, slot: usize| {
             index
@@ -293,11 +331,7 @@ impl Interpreter {
         };
         for (supplied_idx, (name, _reg)) in fields.iter().enumerate() {
             let Some(slots) = index.declared_slots(variant_idx, name) else {
-                return Err(err_kind(
-                    line,
-                    "type",
-                    format!("variant {}.{} has no field '{}'", decl.name(), variant_name, name),
-                ));
+                return Err(variant_has_no_field(line, decl.name(), variant_name, name));
             };
             let duplicate = fields[..supplied_idx].iter().any(|(prev_name, _)| {
                 index
@@ -333,9 +367,65 @@ impl Interpreter {
                 .find(|(name, _)| fills_slot(name, slot))
                 .map(|(_, reg)| *reg)
                 .expect("missing checked");
-            let value = self.vm_frames[fi].registers[reg as usize].clone().unwrap_or(Value::None);
+            let value = self.reg_get_named(fi, proto, reg as u32, line)?;
             values.push(value);
         }
         Ok(Value::EnumValue(Rc::new(EnumVal::new_declared(decl.clone(), variant_idx, values))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::interpreter::vm::Frame;
+    use levitas_core::value::{Captures, RecordTypeVal};
+
+    #[test]
+    fn unset_construct_field_register_reports_uninitialized_local() {
+        let stmts = levitas_syntax::parse_source(
+            "function f(first, second) { return first + second }\n",
+        )
+        .expect("parse");
+        let (protos, _) =
+            crate::interpreter::vm::disasm::compile_for_disassembly(&stmts).expect("compile");
+        let proto = protos
+            .iter()
+            .find(|p| p.local_count >= 2 && p.local_names.len() >= 2)
+            .expect("function proto");
+        let mut interp = Interpreter::new();
+        interp.vm_frames.push(Frame {
+            proto_id: 0,
+            module_id: 0,
+            ip: 0,
+            last_ip: 0,
+            registers: vec![None; proto.local_count as usize],
+            loop_states: Vec::new(),
+            captures: Captures::Empty,
+            bound_params: Vec::new(),
+            try_states: Vec::new(),
+            caught_error: None,
+            return_reg: None,
+            call_line: 0,
+            is_external_root: false,
+        });
+        let typ = Rc::new(RecordTypeVal::new("P", vec!["x".to_string()]));
+        let err = interp
+            .vm_construct_record_meta(
+                typ,
+                0,
+                proto,
+                &[("x".to_string(), 1)],
+                5,
+            )
+            .expect_err("unset field register must be an error");
+        assert_eq!(err.kind(), "undefined");
+        assert_eq!(
+            err.msg(),
+            format!(
+                "local variable '{}' is used before assignment",
+                proto.local_names[1]
+            )
+        );
+        assert_eq!(err.line(), 5);
     }
 }

@@ -185,6 +185,3 @@ impl Drop for ExternalWakeQueue {
         self.release_queued_snapshot_edges();
     }
 }
-
-// ---- native descriptor sharing ----------------------------------------------
-

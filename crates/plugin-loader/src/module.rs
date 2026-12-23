@@ -55,11 +55,6 @@ pub fn library_filename(module_name: &str) -> String {
     {
         format!("lib{module_name}.so")
     }
-    #[cfg(not(any(windows, unix)))]
-    {
-        let _ = module_name;
-        String::new()
-    }
 }
 
 /// One materialized export for an interpreter instance.
@@ -125,14 +120,11 @@ pub(crate) struct HostTypeDef {
 
 pub(crate) struct HostTypeRuntime {
     pub(crate) type_id: u64,
-    #[allow(dead_code)]
-    pub(crate) name: String,
     pub(crate) template: Arc<HostDescriptor>,
 }
 
 pub(crate) struct PluginModuleInner {
     pub(crate) module_id: u64,
-    #[allow(dead_code)]
     _library: Arc<Library>,
     pub(crate) name: String,
     pub(crate) exports: Vec<PluginExportDef>,
@@ -205,31 +197,7 @@ fn arity_from_abi(
     export_name: &str,
     arity: LvArity,
 ) -> Result<Arity, PluginLoadError> {
-    if !arity.is_valid() {
-        return Err(PluginLoadError::new(
-            "host",
-            format!(
-                "native module '{}' has invalid arity for export '{}'",
-                module_name, export_name
-            ),
-        ));
-    }
-    let converted = match arity.kind {
-        LV_ARITY_EXACT => Arity::Exact(arity.min),
-        LV_ARITY_RANGE if arity.unbounded != 0 => Arity::Range(arity.min, None),
-        LV_ARITY_RANGE => Arity::Range(arity.min, Some(arity.max)),
-        LV_ARITY_ANY => Arity::Any,
-        _ => {
-            return Err(PluginLoadError::new(
-                "host",
-                format!(
-                    "native module '{}' has invalid arity for export '{}'",
-                    module_name, export_name
-                ),
-            ));
-        }
-    };
-    converted.validate().map_err(|_| {
+    let invalid = || {
         PluginLoadError::new(
             "host",
             format!(
@@ -237,8 +205,17 @@ fn arity_from_abi(
                 module_name, export_name
             ),
         )
-    })?;
-    Ok(converted)
+    };
+    if !arity.is_valid() {
+        return Err(invalid());
+    }
+    match arity.kind {
+        LV_ARITY_EXACT => Ok(Arity::Exact(arity.min)),
+        LV_ARITY_RANGE if arity.unbounded != 0 => Ok(Arity::Range(arity.min, None)),
+        LV_ARITY_RANGE => Ok(Arity::Range(arity.min, Some(arity.max))),
+        LV_ARITY_ANY => Ok(Arity::Any),
+        _ => Err(invalid()),
+    }
 }
 
 fn read_host_type_def(
@@ -257,14 +234,17 @@ fn read_host_type_def(
             format!("native module '{}' declares a host type with an empty name", module_name),
         ));
     }
-    if raw.policy > LV_HOST_POLICY_SHARED {
-        return Err(PluginLoadError::new(
-            "host",
-            format!(
-                "native module '{}' host type '{}' has invalid transfer policy {}",
-                module_name, type_name, raw.policy
-            ),
-        ));
+    match raw.policy {
+        LV_HOST_POLICY_TRANSFER | LV_HOST_POLICY_LOCAL | LV_HOST_POLICY_SHARED => {}
+        other => {
+            return Err(PluginLoadError::new(
+                "host",
+                format!(
+                    "native module '{}' host type '{}' has invalid transfer policy {}",
+                    module_name, type_name, other
+                ),
+            ));
+        }
     }
     let mut methods = Vec::new();
     if raw.methods_len > 0 {
@@ -383,7 +363,7 @@ fn read_host_type_def(
                 ));
             }
         }
-        _ => {}
+        _ => unreachable!("transfer policy was validated above"),
     }
     Ok(HostTypeDef {
         type_id: raw.type_id,

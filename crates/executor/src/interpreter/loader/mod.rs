@@ -16,8 +16,9 @@ pub(in crate::interpreter) use paths::{
 };
 pub(in crate::interpreter) use registry::ModuleEnv;
 
+use crate::interpreter::Interpreter;
 use levitas_core::error::{err_kind, IResult};
-use levitas_core::host::NativeModule;
+use levitas_core::host::{validate_exports, HostError, NativeExport, NativeFnVal, NativeModule};
 use levitas_core::value::ModuleVal;
 use levitas_core::Value;
 use std::collections::{HashMap, HashSet};
@@ -29,6 +30,8 @@ pub(in crate::interpreter) struct ModuleLoader {
     pub(in crate::interpreter) module_cache: HashMap<String, usize>,
     pub(in crate::interpreter) native_modules: HashMap<String, NativeModule>,
     pub(in crate::interpreter) project_root: PathBuf,
+    /// Base project root restored when an explicit override is cleared.
+    pub(in crate::interpreter) base_project_root: PathBuf,
     pub(in crate::interpreter) project_root_override: Option<PathBuf>,
     /// Whether dynamic native plugin resolution is enabled (SPEC 10.8).
     /// Disabled by default for embedded interpreters; the CLI opts in.
@@ -40,12 +43,14 @@ pub(in crate::interpreter) struct ModuleLoader {
 
 impl ModuleLoader {
     pub(in crate::interpreter) fn new() -> Self {
-        let root = ModuleEnv::new("main".to_string(), Rc::from("repl:root"), None);
+        let root = ModuleEnv::new("main".to_string(), Rc::from("repl:root"));
+        let base_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         ModuleLoader {
             modules: vec![root],
             module_cache: HashMap::new(),
             native_modules: HashMap::new(),
-            project_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            project_root: base_root.clone(),
+            base_project_root: base_root,
             project_root_override: None,
             dynamic_plugins: false,
             plugin_search_dirs: Vec::new(),
@@ -66,12 +71,24 @@ impl ModuleLoader {
 
     pub(in crate::interpreter) fn set_project_root(&mut self, root: PathBuf) {
         let root = absolutize_path(&root);
+        self.base_project_root = root.clone();
         self.project_root_override = Some(root.clone());
         self.project_root = root;
     }
 
     pub(in crate::interpreter) fn set_project_root_override(&mut self, root: Option<PathBuf>) {
-        if let Some(root) = root { self.set_project_root(root); }
+        match root {
+            Some(root) => {
+                let root = absolutize_path(&root);
+                self.project_root_override = Some(root.clone());
+                self.project_root = root;
+            }
+            None => {
+                if self.project_root_override.take().is_some() {
+                    self.project_root = self.base_project_root.clone();
+                }
+            }
+        }
     }
 
     pub(in crate::interpreter) fn project_root(&self) -> &Path { &self.project_root }
@@ -268,5 +285,81 @@ impl ModuleLoader {
         for key in stale {
             self.module_cache.remove(&key);
         }
+    }
+}
+
+impl Interpreter {
+    /// Materialize the declared exports of one native module descriptor for
+    /// this interpreter (running its init hook once if present).
+    pub(in crate::interpreter) fn native_module_exports(
+        &mut self,
+        dotted: &str,
+        module: &NativeModule,
+    ) -> Result<levitas_core::fast_hash::FastHashMap<String, Value>, HostError> {
+        let declared: Vec<NativeExport> = match module.init_hook() {
+            Some(hook) => {
+                let mut ctx = self.host_context(0);
+                let produced = hook(&mut ctx)?;
+                validate_exports(dotted, &produced).map_err(HostError::host)?;
+                produced
+            }
+            None => module.exports().to_vec(),
+        };
+        let mut exports: levitas_core::fast_hash::FastHashMap<String, Value> =
+            levitas_core::fast_hash::FastHashMap::default();
+        for export in declared {
+            match export {
+                NativeExport::Function { name, arity, func } => {
+                    let value = Value::NativeFunction(Rc::new(NativeFnVal::new_sync(
+                        dotted.to_string(),
+                        name.clone(),
+                        arity,
+                        func,
+                        self.id,
+                    )));
+                    exports.insert(name, value);
+                }
+                // Async native values materialize as ordinary native function
+                // values (SPEC 10.6); calling them returns a lazy task via the
+                // executor bridge.
+                NativeExport::AsyncFunction { name, arity, func } => {
+                    let value = Value::NativeFunction(Rc::new(NativeFnVal::new_async(
+                        dotted.to_string(),
+                        name.clone(),
+                        arity,
+                        func,
+                        self.id,
+                    )));
+                    exports.insert(name, value);
+                }
+                NativeExport::Constant { name, value } => {
+                    exports.insert(name, value);
+                }
+            }
+        }
+        Ok(exports)
+    }
+
+    /// Register a freshly materialized native module environment and its
+    /// cache entry, registering any returned cells deeply first.
+    pub(in crate::interpreter) fn install_native_module_env(
+        &mut self,
+        dotted: &str,
+        identity: String,
+        exports: levitas_core::fast_hash::FastHashMap<String, Value>,
+    ) -> usize {
+        for value in exports.values() {
+            self.register_cells_deep(value);
+        }
+        let id = self.loader.modules.len();
+        let mut env = ModuleEnv::new(dotted.to_string(), Rc::from(identity.as_str()));
+        env.exports = exports
+            .into_iter()
+            .filter(|(name, _)| !name.starts_with('_'))
+            .collect();
+        env.initialized = true;
+        self.loader.modules.push(env);
+        self.loader.module_cache.insert(identity, id);
+        id
     }
 }

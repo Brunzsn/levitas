@@ -4,7 +4,8 @@
 //! path helpers, text/binary whole-file operations, directory operations,
 //! local file handles, streaming line/chunk iterator host values, and the
 //! standard-error output gap. Every filesystem failure is an ordinary
-//! catchable error (kind `"io"`); argument errors follow the host API's
+//! catchable error (kind `"io"`); operating on a closed file handle raises
+//! kind `"host"` (SPEC 10.5), and argument errors follow the host API's
 //! checked-conversion rules (kind `"type"`/`"value"`). File handles and
 //! their iterators are local host values (not transferable across
 //! isolates/channels, SPEC 10.6) and release their OS file when the last
@@ -13,11 +14,15 @@
 use levitas_core::host::{
     Arity, HostContext, HostDescriptor, HostError, HostType, NativeModule, NativeResult,
 };
-use levitas_core::value::{Number, Value};
+use levitas_core::value::Value;
+use levitas_std_util::{
+    bytes_arg, cached_descriptor, integer_arg, string_arg, MissingReader,
+};
 use std::cell::RefCell;
 use std::ffi::{OsStr, OsString};
+use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
@@ -29,83 +34,14 @@ fn closed_file_error(path: &str) -> HostError {
     HostError::host(format!("file '{}' is closed", path))
 }
 
-fn string_arg<'a>(value: &'a Value, func: &str, what: &str) -> Result<&'a str, HostError> {
-    match value {
-        Value::Str(s) => Ok(&**s),
-        other => Err(HostError::type_error(format!(
-            "{}() {} must be a string, got {}",
-            func,
-            what,
-            other.type_name()
-        ))),
-    }
-}
-
-fn bytes_arg<'a>(value: &'a Value, func: &str, what: &str) -> Result<&'a [u8], HostError> {
-    match value {
-        Value::Bytes(data) => Ok(data.as_slice()),
-        other => Err(HostError::type_error(format!(
-            "{}() {} must be bytes, got {}",
-            func,
-            what,
-            other.type_name()
-        ))),
-    }
-}
-
-/// Convert a value under the integer rule (SPEC 5.7): exact integers over
-/// the full i64 range and finite integral floats are accepted; other
-/// numbers fail `must be an integer`, non-numbers fail
-/// `must be a number, got TYPE`. The result must be >= `minimum` and fit
-/// in usize.
-fn integer_arg(
-    value: &Value,
-    func: &str,
-    what: &str,
-    minimum: i64,
-) -> Result<usize, HostError> {
-    let n = match value {
-        Value::Number(Number::Int(i)) => *i,
-        Value::Number(Number::Float(f)) => {
-            if !f.is_finite()
-                || f.fract() != 0.0
-                || *f < -9223372036854775808.0
-                || *f >= 9223372036854775808.0
-            {
-                return Err(HostError::type_error(format!(
-                    "{}() {} must be an integer",
-                    func, what
-                )));
-            }
-            *f as i64
-        }
-        other => {
-            return Err(HostError::type_error(format!(
-                "{}() {} must be a number, got {}",
-                func,
-                what,
-                other.type_name()
-            )));
-        }
-    };
-    if n < minimum {
-        let msg = if minimum > 0 {
-            format!("{}() {} must be positive", func, what)
-        } else {
-            format!("{}() {} must not be negative", func, what)
-        };
-        return Err(HostError::value(msg));
-    }
-    usize::try_from(n).map_err(|_| HostError::value(format!("{}() {} is too large", func, what)))
-}
-
 // ---- path helpers ---------------------------------------------------------
 
-/// Valid UTF-8 borrows the caller's slice and copies it once into the
-/// result String moved into Value::str; the lossy conversion (one
-/// owned String) runs only for non-UTF-8 OS strings. Path components
-/// and extensions returned by std borrow the input path, so no
-/// intermediate String/Cow copy is needed on the valid path.
+/// Valid UTF-8 borrows the caller's slice and builds the result with
+/// `Value::str`: results of at most 16 bytes copy into the inline
+/// `Rc<StrVal>` payload, while longer ones allocate a heap `String`
+/// buffer plus that payload allocation. Non-UTF-8 OS strings take the
+/// lossy fallback through `Value::str_owned`, which moves long buffers
+/// as-is and inlines short ones.
 fn os_str_value(part: &OsStr) -> Value {
     match part.to_str() {
         Some(text) => Value::str(text),
@@ -115,7 +51,7 @@ fn os_str_value(part: &OsStr) -> Value {
 
 fn join_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
     // One argument: PathBuf::from(arg) round-trips to the identical
-    // string, so share the caller's Rc<str> with no allocation.
+    // string, so share the caller's string Value with no allocation.
     if args.len() == 1 {
         string_arg(&args[0], "join", "argument")?;
         return Ok(args[0].clone());
@@ -124,11 +60,13 @@ fn join_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
     // bytes plus one separator byte per push. A push adds at most one
     // separator; an absolute (or Windows prefixed/rooted) component
     // replaces the prefix but its bytes are already counted, so the
-    // buffer never reallocates. All pushes keep PathBuf::push
-    // semantics exactly (no hand-built joining).
+    // buffer never reallocates. All pushes keep PathBuf::push semantics
+    // exactly (no hand-built joining).
     let mut capacity = args.len().saturating_sub(1);
     for arg in args {
-        capacity = capacity.saturating_add(string_arg(arg, "join", "argument")?.len());
+        if let Value::Str(s) = arg {
+            capacity = capacity.saturating_add(s.len());
+        }
     }
     let mut initial = OsString::with_capacity(capacity);
     initial.push(string_arg(&args[0], "join", "argument")?);
@@ -138,11 +76,13 @@ fn join_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
     }
     // Every input is a valid-UTF-8 &str and push adds only
     // separators, so into_string succeeds and reuses the PathBuf
-    // buffer as a temporary String, which str_owned then copies
-    // into the exact-fit Rc<str> box (buffer + box = 2 allocations
-    // in total, with no PathBuf growth). The lossy arm is
-    // unreachable from &str inputs but preserves the previous
-    // lossy behaviour for any non-UTF-8 OS string.
+    // buffer as a temporary String. Value::str_owned moves strings
+    // longer than 16 bytes into the heap variant without copying or
+    // reallocating that buffer, and copies shorter strings inline
+    // while dropping the buffer; the OsString/PathBuf buffer plus the
+    // Rc<StrVal> payload box is 2 allocations in total, with no
+    // PathBuf growth. The lossy arm is unreachable from &str inputs;
+    // it keeps lossy conversion for any non-UTF-8 OS string.
     match out.into_os_string().into_string() {
         Ok(text) => Ok(Value::str_owned(text)),
         Err(os) => Ok(Value::str_owned(os.to_string_lossy().into_owned())),
@@ -313,8 +253,7 @@ fn mkdir_all_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
 fn cwd_fn(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
     let dir = std::env::current_dir()
         .map_err(|e| HostError::io(format!("cannot get current directory: {}", e)))?;
-    // Reuse the current_dir buffer as the result String; the
-    // non-UTF-8 error (kind and message) is unchanged.
+    // Reuse the current_dir buffer as the result String.
     match dir.into_os_string().into_string() {
         Ok(text) => Ok(Value::str_owned(text)),
         Err(_) => Err(HostError::io("current directory is not valid UTF-8")),
@@ -324,8 +263,13 @@ fn cwd_fn(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
 // ---- standard error -------------------------------------------------------
 
 fn stderr_fn(ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
-    let parts: Vec<String> = args.iter().map(|a| format!("{}", a)).collect();
-    let mut text = parts.join(" ");
+    let mut text = String::with_capacity(args.len().saturating_add(1));
+    for (i, arg) in args.iter().enumerate() {
+        if i > 0 {
+            text.push(' ');
+        }
+        write!(&mut text, "{}", arg).expect("writing into a String cannot fail");
+    }
     text.push('\n');
     ctx.write_stderr(&text)?;
     ctx.flush_stderr()?;
@@ -407,43 +351,14 @@ impl FileState {
         if !self.readable {
             return Err(HostError::io(format!("file '{}' is not open for reading", path)));
         }
-        let mut line = Vec::new();
-        loop {
-            if self.pos >= self.buf.len() {
-                self.buf.clear();
-                self.pos = 0;
-                let mut chunk = [0u8; 8192];
-                let n = match self.file.as_mut() {
-                    Some(file) => file
-                        .read(&mut chunk)
-                        .map_err(|e| io_error("cannot read", path, e))?,
-                    None => return Err(closed_file_error(path)),
-                };
-                if n == 0 {
-                    if line.is_empty() {
-                        return Ok(None);
-                    }
-                    break;
-                }
-                self.buf.extend_from_slice(&chunk[..n]);
-            }
-            let start = self.pos;
-            if let Some(i) = self.buf[start..].iter().position(|&b| b == b'\n') {
-                line.extend_from_slice(&self.buf[start..start + i + 1]);
-                self.pos = start + i + 1;
-                break;
-            } else {
-                line.extend_from_slice(&self.buf[start..]);
-                self.pos = self.buf.len();
-            }
-        }
-        if line.last() == Some(&b'\n') {
-            line.pop();
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-        }
-        Ok(Some(line))
+        levitas_std_util::read_line_bytes(
+            &mut self.file,
+            &mut self.buf,
+            &mut self.pos,
+            MissingReader::Error,
+            |e| io_error("cannot read", path, e),
+            || closed_file_error(path),
+        )
     }
 
     fn read_up_to(&mut self, path: &str, max: Option<usize>) -> Result<Vec<u8>, HostError> {
@@ -453,54 +368,15 @@ impl FileState {
         if !self.readable {
             return Err(HostError::io(format!("file '{}' is not open for reading", path)));
         }
-        let mut out = Vec::new();
-        if self.pos < self.buf.len() {
-            let available = self.buf.len() - self.pos;
-            let take = match max {
-                Some(m) => m.min(available),
-                None => available,
-            };
-            out.extend_from_slice(&self.buf[self.pos..self.pos + take]);
-            self.pos += take;
-            if self.pos == self.buf.len() {
-                self.buf.clear();
-                self.pos = 0;
-            }
-        }
-        if let Some(m) = max {
-            if out.len() >= m {
-                return Ok(out);
-            }
-        }
-        let want = max.map(|m| m - out.len());
-        if want == Some(0) {
-            return Ok(out);
-        }
-        let file = match self.file.as_mut() {
-            Some(file) => file,
-            None => return Err(closed_file_error(path)),
-        };
-        match want {
-            None => {
-                file.read_to_end(&mut out)
-                    .map_err(|e| io_error("cannot read", path, e))?;
-            }
-            Some(mut left) => {
-                let mut chunk = [0u8; 8192];
-                while left > 0 {
-                    let want_now = left.min(chunk.len());
-                    let n = file
-                        .read(&mut chunk[..want_now])
-                        .map_err(|e| io_error("cannot read", path, e))?;
-                    if n == 0 {
-                        break;
-                    }
-                    out.extend_from_slice(&chunk[..n]);
-                    left -= n;
-                }
-            }
-        }
-        Ok(out)
+        levitas_std_util::read_up_to(
+            &mut self.file,
+            &mut self.buf,
+            &mut self.pos,
+            max,
+            MissingReader::Error,
+            |e| io_error("cannot read", path, e),
+            || closed_file_error(path),
+        )
     }
 
     fn write_all_bytes(&mut self, path: &str, data: &[u8]) -> Result<(), HostError> {
@@ -564,11 +440,20 @@ fn file_display(file: &FileHandle) -> String {
     format!("<file {}>", file.inner.path)
 }
 
+fn ensure_open(file: &FileHandle) -> Result<(), HostError> {
+    if file.inner.state.borrow().file.is_none() {
+        return Err(closed_file_error(&file.inner.path));
+    }
+    Ok(())
+}
+
 fn file_path_prop(_ctx: &mut dyn HostContext, file: &FileHandle) -> NativeResult {
+    ensure_open(file)?;
     Ok(Value::str(&file.inner.path))
 }
 
 fn file_read(_ctx: &mut dyn HostContext, file: &FileHandle, args: &[Value]) -> NativeResult {
+    ensure_open(file)?;
     let max = if args.is_empty() {
         None
     } else {
@@ -581,6 +466,7 @@ fn file_read(_ctx: &mut dyn HostContext, file: &FileHandle, args: &[Value]) -> N
 }
 
 fn file_read_text(_ctx: &mut dyn HostContext, file: &FileHandle, _args: &[Value]) -> NativeResult {
+    ensure_open(file)?;
     let mut state = file.inner.state.borrow_mut();
     let bytes = state.read_up_to(&file.inner.path, None)?;
     drop(state);
@@ -589,6 +475,7 @@ fn file_read_text(_ctx: &mut dyn HostContext, file: &FileHandle, _args: &[Value]
 }
 
 fn file_read_bytes(_ctx: &mut dyn HostContext, file: &FileHandle, _args: &[Value]) -> NativeResult {
+    ensure_open(file)?;
     let mut state = file.inner.state.borrow_mut();
     let bytes = state.read_up_to(&file.inner.path, None)?;
     drop(state);
@@ -596,6 +483,7 @@ fn file_read_bytes(_ctx: &mut dyn HostContext, file: &FileHandle, _args: &[Value
 }
 
 fn file_read_line(_ctx: &mut dyn HostContext, file: &FileHandle, _args: &[Value]) -> NativeResult {
+    ensure_open(file)?;
     let mut state = file.inner.state.borrow_mut();
     let line = state.read_line_bytes(&file.inner.path)?;
     drop(state);
@@ -606,6 +494,7 @@ fn file_read_line(_ctx: &mut dyn HostContext, file: &FileHandle, _args: &[Value]
 }
 
 fn file_write_text(_ctx: &mut dyn HostContext, file: &FileHandle, args: &[Value]) -> NativeResult {
+    ensure_open(file)?;
     let text = string_arg(&args[0], "write_text", "argument")?;
     let mut state = file.inner.state.borrow_mut();
     state.write_all_bytes(&file.inner.path, text.as_bytes())?;
@@ -613,25 +502,29 @@ fn file_write_text(_ctx: &mut dyn HostContext, file: &FileHandle, args: &[Value]
 }
 
 fn file_write_bytes(_ctx: &mut dyn HostContext, file: &FileHandle, args: &[Value]) -> NativeResult {
-    let data = bytes_arg(&args[0], "write_bytes", "argument")?.to_vec();
+    ensure_open(file)?;
+    let data = bytes_arg(&args[0], "write_bytes", "argument")?;
     let mut state = file.inner.state.borrow_mut();
-    state.write_all_bytes(&file.inner.path, &data)?;
+    state.write_all_bytes(&file.inner.path, data)?;
     Ok(Value::None)
 }
 
 fn file_flush(_ctx: &mut dyn HostContext, file: &FileHandle, _args: &[Value]) -> NativeResult {
+    ensure_open(file)?;
     let mut state = file.inner.state.borrow_mut();
     state.flush_file(&file.inner.path)?;
     Ok(Value::None)
 }
 
 fn file_lines(_ctx: &mut dyn HostContext, file: &FileHandle, _args: &[Value]) -> NativeResult {
+    ensure_open(file)?;
     lines_descriptor()?.wrap(LinesIter {
         inner: file.inner.clone(),
     })
 }
 
 fn file_chunks(_ctx: &mut dyn HostContext, file: &FileHandle, args: &[Value]) -> NativeResult {
+    ensure_open(file)?;
     let size = integer_arg(&args[0], "chunks", "size", 1)?;
     chunks_descriptor()?.wrap(ChunksIter {
         inner: file.inner.clone(),
@@ -726,21 +619,6 @@ thread_local! {
     static CHUNKS_DESCRIPTOR: RefCell<Option<Rc<HostDescriptor>>> = const { RefCell::new(None) };
 }
 
-fn cached_descriptor(
-    slot: &'static std::thread::LocalKey<RefCell<Option<Rc<HostDescriptor>>>>,
-    build: fn() -> Result<Rc<HostDescriptor>, HostError>,
-) -> Result<Rc<HostDescriptor>, HostError> {
-    slot.with(|slot| {
-        let cached = slot.borrow().clone();
-        if let Some(descriptor) = cached {
-            return Ok(descriptor);
-        }
-        let descriptor = build()?;
-        *slot.borrow_mut() = Some(descriptor.clone());
-        Ok(descriptor)
-    })
-}
-
 fn file_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
     cached_descriptor(&FILE_DESCRIPTOR, build_file_descriptor)
 }
@@ -810,4 +688,116 @@ pub fn std_fs_module() -> NativeModule {
         .host_type(file_desc)
         .host_type(lines_desc)
         .host_type(chunks_desc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestCtx;
+
+    impl HostContext for TestCtx {
+        fn call(&mut self, _callee: &Value, _args: &[Value]) -> NativeResult {
+            Err(HostError::host("unused"))
+        }
+        fn callback(&mut self, _callee: &Value) -> levitas_core::Callback {
+            panic!("unused callback")
+        }
+        fn invoke(&mut self, _callback: &levitas_core::Callback, _args: &[Value]) -> NativeResult {
+            Err(HostError::host("unused"))
+        }
+        fn interpreter_id(&self) -> u64 {
+            1
+        }
+    }
+
+    fn temp_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "levitas_std_fs_closed_test_{}_{}.txt",
+            std::process::id(),
+            tag
+        ))
+    }
+
+    fn assert_closed(err: HostError) {
+        assert_eq!(err.kind(), "host");
+        assert!(err.message().contains("closed"), "{}", err.message());
+    }
+
+    #[test]
+    fn closed_underlying_file_rejects_path_and_iterator_methods() {
+        let path = temp_path("alias");
+        let path_text = path.to_string_lossy().into_owned();
+        std::fs::write(&path, b"one\ntwo\n").unwrap();
+        let inner = FileInner::open(&path_text, "r").unwrap();
+        let handle = FileHandle { inner };
+        let mut ctx = TestCtx;
+
+        assert_eq!(
+            file_path_prop(&mut ctx, &handle).unwrap(),
+            Value::str(&path_text)
+        );
+        assert!(file_lines(&mut ctx, &handle, &[]).is_ok());
+        assert!(file_chunks(&mut ctx, &handle, &[Value::int(4)]).is_ok());
+
+        // Closing through an iterator alias closes the shared FileInner,
+        // so the file handle's property and methods must reject the closed
+        // handle even though the host handle was never closed. The closed
+        // check precedes argument validation for methods that take args.
+        let alias = LinesIter {
+            inner: handle.inner.clone(),
+        };
+        lines_close(&alias).unwrap();
+        for err in [
+            file_path_prop(&mut ctx, &handle).unwrap_err(),
+            file_lines(&mut ctx, &handle, &[]).unwrap_err(),
+            file_chunks(&mut ctx, &handle, &[Value::int(4)]).unwrap_err(),
+            file_chunks(&mut ctx, &handle, &[Value::int(0)]).unwrap_err(),
+            file_chunks(&mut ctx, &handle, &[Value::str("bad")]).unwrap_err(),
+            file_read(&mut ctx, &handle, &[]).unwrap_err(),
+            file_read(&mut ctx, &handle, &[Value::str("bad")]).unwrap_err(),
+            file_read_text(&mut ctx, &handle, &[]).unwrap_err(),
+            file_read_bytes(&mut ctx, &handle, &[]).unwrap_err(),
+            file_read_line(&mut ctx, &handle, &[]).unwrap_err(),
+            file_write_text(&mut ctx, &handle, &[Value::int(1)]).unwrap_err(),
+            file_write_bytes(&mut ctx, &handle, &[Value::str("bad")]).unwrap_err(),
+            file_flush(&mut ctx, &handle, &[]).unwrap_err(),
+        ] {
+            assert_closed(err);
+        }
+
+        std::fs::remove_file(&path).expect("remove temp file");
+    }
+
+    #[test]
+    fn close_is_idempotent_and_rejects_subsequent_property_reads() {
+        let path = temp_path("direct");
+        let path_text = path.to_string_lossy().into_owned();
+        std::fs::write(&path, b"x").unwrap();
+        let inner = FileInner::open(&path_text, "r").unwrap();
+        let handle = FileHandle { inner };
+        let mut ctx = TestCtx;
+
+        assert!(file_close(&handle).is_ok());
+        assert!(file_close(&handle).is_ok());
+        assert_closed(file_path_prop(&mut ctx, &handle).unwrap_err());
+        assert_closed(file_lines(&mut ctx, &handle, &[]).unwrap_err());
+        assert_closed(
+            file_chunks(&mut ctx, &handle, &[Value::int(3)]).unwrap_err(),
+        );
+        assert_closed(
+            file_chunks(&mut ctx, &handle, &[Value::int(0)]).unwrap_err(),
+        );
+        assert_closed(
+            file_read(&mut ctx, &handle, &[Value::str("bad")]).unwrap_err(),
+        );
+        assert_closed(
+            file_write_text(&mut ctx, &handle, &[Value::int(1)]).unwrap_err(),
+        );
+        assert_closed(
+            file_write_bytes(&mut ctx, &handle, &[Value::str("bad")]).unwrap_err(),
+        );
+
+        std::fs::remove_file(&path).expect("remove temp file");
+    }
 }

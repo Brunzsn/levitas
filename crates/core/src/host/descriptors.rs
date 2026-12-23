@@ -54,7 +54,6 @@ impl TransferPolicy {
 
 pub type HostMethodFn<T> = fn(&mut dyn HostContext, &T, &[Value]) -> NativeResult;
 
-/// (Async producer shape: see `AsyncHostMethodFn` above.)
 pub type HostPropertyFn<T> = fn(&mut dyn HostContext, &T) -> NativeResult;
 
 pub type HostDisplayFn<T> = fn(&T) -> String;
@@ -165,7 +164,6 @@ impl HostDescriptor {
     pub fn name(&self) -> &str { &self.name }
     pub fn is_iterator(&self) -> bool { self.step.is_some() }
     pub fn has_close(&self) -> bool { self.close.is_some() }
-    pub fn has_value_equality(&self) -> bool { self.eq.is_some() }
     // Indexed method lookup returning a reference (no String clone
     // on the hot path); None when undeclared.
     fn method_entry(&self, name: &str) -> Option<&ErasedMethod> {
@@ -331,13 +329,13 @@ impl SharedHostHandle {
         self.inner.state.as_any().downcast_ref::<SharedStateBox<T>>().map(|b| b.value.clone())
     }
     pub fn to_value(&self) -> Value {
-        Value::Host(Rc::new(HostValue::from_shared(Rc::new((*self.inner.descriptor).clone()), self.clone())))
+        Value::Host(self.host_value())
     }
     pub fn to_value_with_descriptor(&self, descriptor: Rc<HostDescriptor>) -> Value {
         Value::Host(Rc::new(HostValue::from_shared(descriptor, self.clone())))
     }
     fn host_value(&self) -> Rc<HostValue> {
-        Rc::new(HostValue::from_shared(Rc::new((*self.inner.descriptor).clone()), self.clone()))
+        Rc::new(HostValue::from_shared_arc(self.inner.descriptor.clone(), self.clone()))
     }
     pub fn call_method(&self, ctx: &mut dyn HostContext, method: &str, args: &[Value]) -> NativeResult {
         self.host_value().call_method(ctx, method, args)
@@ -352,14 +350,33 @@ impl SharedHostHandle {
 
 enum HostValueKind {
     // Local host values are Rc-owned isolate-local state (HostValue is not
-    // Send/Sync because the descriptor is Rc), so their flags need no atomic
-    // operations or extra Arc allocation.
+    // Send/Sync because local descriptors/state are Rc/Box/Cell-based), so
+    // their flags need no atomic operations or extra Arc allocation.
     Local { state: Box<dyn Any>, closed: Cell<bool>, exhausted: Cell<bool> },
     Shared(SharedHostHandle),
 }
 
+/// Descriptor ownership for a host value: local descriptors (including a
+/// `wrap_shared_arc` source value and a registry-supplied shared descriptor)
+/// borrow an `Rc`; conversions from a `SharedHostHandle` share its
+/// thread-safe `Arc` descriptor (no deep descriptor clone per conversion).
+enum HostDescriptorHandle {
+    Local(Rc<HostDescriptor>),
+    Shared(Arc<HostDescriptor>),
+}
+
+impl std::ops::Deref for HostDescriptorHandle {
+    type Target = HostDescriptor;
+    fn deref(&self) -> &HostDescriptor {
+        match self {
+            HostDescriptorHandle::Local(descriptor) => descriptor,
+            HostDescriptorHandle::Shared(descriptor) => descriptor,
+        }
+    }
+}
+
 pub struct HostValue {
-    descriptor: Rc<HostDescriptor>,
+    descriptor: HostDescriptorHandle,
     kind: HostValueKind,
 }
 
@@ -376,7 +393,7 @@ impl std::fmt::Debug for HostValue {
 impl HostValue {
     pub(crate) fn local(descriptor: Rc<HostDescriptor>, state: Box<dyn Any>) -> Self {
         HostValue {
-            descriptor,
+            descriptor: HostDescriptorHandle::Local(descriptor),
             kind: HostValueKind::Local {
                 state,
                 closed: Cell::new(false),
@@ -385,9 +402,18 @@ impl HostValue {
         }
     }
     pub(crate) fn from_shared(descriptor: Rc<HostDescriptor>, handle: SharedHostHandle) -> Self {
-        HostValue { descriptor, kind: HostValueKind::Shared(handle) }
+        HostValue {
+            descriptor: HostDescriptorHandle::Local(descriptor),
+            kind: HostValueKind::Shared(handle),
+        }
     }
-    pub fn descriptor(&self) -> &Rc<HostDescriptor> { &self.descriptor }
+    pub(crate) fn from_shared_arc(descriptor: Arc<HostDescriptor>, handle: SharedHostHandle) -> Self {
+        HostValue {
+            descriptor: HostDescriptorHandle::Shared(descriptor),
+            kind: HostValueKind::Shared(handle),
+        }
+    }
+    pub fn descriptor(&self) -> &HostDescriptor { &self.descriptor }
     pub fn descriptor_type_id(&self) -> TypeId { self.descriptor.type_id }
     pub fn type_name(&self) -> &str { &self.descriptor.name }
     pub fn transfer_policy(&self) -> TransferPolicy { self.descriptor.transfer_policy }
@@ -457,32 +483,67 @@ impl HostValue {
         }
         self.descriptor.transfer_state(self.state_any())
     }
-    pub fn call_method(&self, ctx: &mut dyn HostContext, method: &str, args: &[Value]) -> NativeResult {
-        let desc = &self.descriptor;
-        if method == "close" && desc.has_close() {
-            Arity::Exact(0).check("close", args.len())?;
-            if self.is_closed() { return Ok(Value::None); }
-            let result = match &desc.close {
-                Some(f) => f(self.state_any()),
-                None => unreachable!("has_close checked above"),
-            };
-            self.mark_closed();
-            return result.map(|_| Value::None);
-        }
-        if method == "next" && desc.is_iterator() {
-            Arity::Exact(0).check("next", args.len())?;
-            return match self.step()? {
-                Some(v) => Ok(Value::list(vec![Value::Bool(true), v])),
-                None => Ok(Value::list(vec![Value::Bool(false), Value::None])),
-            };
-        }
-        let Some(m) = desc.method_entry(method) else {
-            return Err(HostError::type_error(format!("host has no method '{}'", method)));
-        };
-        m.arity.check(method, args.len())?;
+    fn lookup_method(&self, method: &str) -> Result<&ErasedMethod, HostError> {
+        self.descriptor
+            .method_entry(method)
+            .ok_or_else(|| HostError::type_error(format!("host has no method '{}'", method)))
+    }
+    fn validate_method_call(
+        &self,
+        method: &str,
+        m: &ErasedMethod,
+        arg_count: usize,
+    ) -> Result<(), HostError> {
+        m.arity.check(method, arg_count)?;
         if self.is_closed() {
             return Err(self.closed_error());
         }
+        Ok(())
+    }
+    fn not_async_error(&self, method: &str) -> HostError {
+        HostError::host(format!(
+            "host method '{}' on '{}' is not async; use call_method",
+            method, self.descriptor.name
+        ))
+    }
+    fn invoke_close(&self, args: &[Value]) -> Result<Value, HostError> {
+        Arity::Exact(0).check("close", args.len())?;
+        if self.is_closed() {
+            return Ok(Value::None);
+        }
+        let result = match &self.descriptor.close {
+            Some(f) => f(self.state_any()),
+            None => unreachable!("has_close checked above"),
+        };
+        self.mark_closed();
+        result.map(|_| Value::None)
+    }
+    fn invoke_next(&self) -> Result<Value, HostError> {
+        Ok(match self.step()? {
+            Some(v) => Value::list(vec![Value::Bool(true), v]),
+            None => Value::list(vec![Value::Bool(false), Value::None]),
+        })
+    }
+    fn dispatch_sync_method(
+        &self,
+        ctx: &mut dyn HostContext,
+        method: &str,
+        args: &[Value],
+        entry: Option<&ErasedMethod>,
+    ) -> Result<HostMethodDispatch, HostError> {
+        let desc = &self.descriptor;
+        if method == "close" && desc.has_close() {
+            return self.invoke_close(args).map(HostMethodDispatch::Value);
+        }
+        if method == "next" && desc.is_iterator() {
+            Arity::Exact(0).check("next", args.len())?;
+            return self.invoke_next().map(HostMethodDispatch::Value);
+        }
+        let m = match entry {
+            Some(m) => m,
+            None => self.lookup_method(method)?,
+        };
+        self.validate_method_call(method, m, args.len())?;
         if m.kind.is_async() {
             return Err(HostError::host(format!(
                 "async host method '{}' on '{}' cannot be called synchronously: the executor bridge starts it as a lazy task (use start_async_method)",
@@ -490,11 +551,17 @@ impl HostValue {
             )));
         }
         match &m.func {
-            Some(f) => f(ctx, self.state_any(), args),
+            Some(f) => f(ctx, self.state_any(), args).map(HostMethodDispatch::Value),
             None => Err(HostError::host(format!(
                 "host method '{}' on '{}' has no synchronous producer",
                 method, desc.name
             ))),
+        }
+    }
+    pub fn call_method(&self, ctx: &mut dyn HostContext, method: &str, args: &[Value]) -> NativeResult {
+        match self.dispatch_sync_method(ctx, method, args, None)? {
+            HostMethodDispatch::Value(value) => Ok(value),
+            HostMethodDispatch::Async => unreachable!("synchronous dispatch never returns Async"),
         }
     }
     /// True when `method` is declared async on this value's descriptor.
@@ -507,19 +574,10 @@ impl HostValue {
     /// immediately when the method is called, before returning the
     /// unstarted lazy task; the producer is NOT invoked here.
     pub fn check_async_method_call(&self, method: &str, arg_count: usize) -> Result<(), HostError> {
-        let desc = &self.descriptor;
-        let Some(m) = desc.method_entry(method) else {
-            return Err(HostError::type_error(format!("host has no method '{}'", method)));
-        };
-        m.arity.check(method, arg_count)?;
-        if self.is_closed() {
-            return Err(self.closed_error());
-        }
+        let m = self.lookup_method(method)?;
+        self.validate_method_call(method, m, arg_count)?;
         if !m.kind.is_async() {
-            return Err(HostError::host(format!(
-                "host method '{}' on '{}' is not async; use call_method",
-                method, desc.name
-            )));
+            return Err(self.not_async_error(method));
         }
         Ok(())
     }
@@ -538,17 +596,13 @@ impl HostValue {
         method: &str,
         arg_count: usize,
     ) -> Result<bool, HostError> {
-        let desc = &self.descriptor;
-        let Some(m) = desc.method_entry(method) else {
+        let Some(m) = self.descriptor.method_entry(method) else {
             return Ok(false);
         };
         if !m.kind.is_async() {
             return Ok(false);
         }
-        m.arity.check(method, arg_count)?;
-        if self.is_closed() {
-            return Err(self.closed_error());
-        }
+        self.validate_method_call(method, m, arg_count)?;
         Ok(true)
     }
     /// Start an async host method (SPEC 10.6): the executor bridge
@@ -565,18 +619,10 @@ impl HostValue {
         args: &[Value],
     ) -> Result<AsyncNativeStart, HostError> {
         let desc = &self.descriptor;
-        let Some(m) = desc.method_entry(method) else {
-            return Err(HostError::type_error(format!("host has no method '{}'", method)));
-        };
-        m.arity.check(method, args.len())?;
-        if self.is_closed() {
-            return Err(self.closed_error());
-        }
+        let m = self.lookup_method(method)?;
+        self.validate_method_call(method, m, args.len())?;
         if !m.kind.is_async() {
-            return Err(HostError::host(format!(
-                "host method '{}' on '{}' is not async; use call_method",
-                method, desc.name
-            )));
+            return Err(self.not_async_error(method));
         }
         match &m.async_func {
             Some(f) => f(ctx, self.state_any(), args),
@@ -608,11 +654,11 @@ impl HostValue {
         Ok(result)
     }
     /// Single-lookup synchronous/async host-method dispatch used by the
-    /// executor bridge. Combines the async classification check and the
-    /// synchronous method call so a host method performs one descriptor lookup
-    /// instead of two, while preserving the same validation order and error
-    /// kinds/messages as `check_async_method_call_if_async` followed by
-    /// `call_method`.
+    /// executor bridge. A declared async method is classified first (one
+    /// descriptor lookup, declared-arity check, then closed check), matching
+    /// `check_async_method_call_if_async`; all other methods share the
+    /// synchronous path below (`call_method`), including protocol `close`/
+    /// `next` handling and exact validation order/error kinds/messages.
     pub fn dispatch_method(
         &self,
         ctx: &mut dyn HostContext,
@@ -623,50 +669,11 @@ impl HostValue {
         let entry = desc.method_entry(method);
         if let Some(m) = entry {
             if m.kind.is_async() {
-                m.arity.check(method, args.len())?;
-                if self.is_closed() {
-                    return Err(self.closed_error());
-                }
+                self.validate_method_call(method, m, args.len())?;
                 return Ok(HostMethodDispatch::Async);
             }
         }
-        if method == "close" && desc.has_close() {
-            Arity::Exact(0).check("close", args.len())?;
-            if self.is_closed() { return Ok(HostMethodDispatch::Value(Value::None)); }
-            let result = match &desc.close {
-                Some(f) => f(self.state_any()),
-                None => unreachable!("has_close checked above"),
-            };
-            self.mark_closed();
-            return result.map(|_| HostMethodDispatch::Value(Value::None));
-        }
-        if method == "next" && desc.is_iterator() {
-            Arity::Exact(0).check("next", args.len())?;
-            return match self.step()? {
-                Some(v) => Ok(HostMethodDispatch::Value(Value::list(vec![Value::Bool(true), v]))),
-                None => Ok(HostMethodDispatch::Value(Value::list(vec![Value::Bool(false), Value::None]))),
-            };
-        }
-        let Some(m) = entry else {
-            return Err(HostError::type_error(format!("host has no method '{}'", method)));
-        };
-        m.arity.check(method, args.len())?;
-        if self.is_closed() {
-            return Err(self.closed_error());
-        }
-        if m.kind.is_async() {
-            return Err(HostError::host(format!(
-                "async host method '{}' on '{}' cannot be called synchronously: the executor bridge starts it as a lazy task (use start_async_method)",
-                method, desc.name
-            )));
-        }
-        match &m.func {
-            Some(f) => f(ctx, self.state_any(), args).map(HostMethodDispatch::Value),
-            None => Err(HostError::host(format!(
-                "host method '{}' on '{}' has no synchronous producer",
-                method, desc.name
-            ))),
-        }
+        self.dispatch_sync_method(ctx, method, args, entry)
     }
 }
 

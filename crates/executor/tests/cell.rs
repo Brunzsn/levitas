@@ -7,18 +7,13 @@ use levitas_core::{Arity, RuntimeError, Value};
 use levitas_syntax::{lexer, parser};
 use levitas_executor::Interpreter;
 use std::cell::RefCell;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+
+pub mod common;
+use common::{serial_lock, TempProject};
 
 static DROPS: AtomicUsize = AtomicUsize::new(0);
-static COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-fn serial_lock() -> MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
-}
 
 struct DropBox {
     id: i64,
@@ -155,36 +150,6 @@ fn celltest_module() -> NativeModule {
         .function("big_list", Arity::Exact(0), big_list_fn)
         .host_type(dropbox_desc)
         .host_type(holder_desc)
-}
-
-struct TempProject {
-    dir: PathBuf,
-}
-
-impl TempProject {
-    fn new(name: &str) -> TempProject {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("levitas-cell-{}-{}-{}", std::process::id(), name, n));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp project");
-        TempProject { dir }
-    }
-    fn write(&self, rel: &str, contents: &str) {
-        let path = self.dir.join(rel);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).expect("create parent");
-        }
-        std::fs::write(&path, contents).expect("write file");
-    }
-    fn entry(&self) -> PathBuf {
-        self.dir.join("main.lv")
-    }
-}
-
-impl Drop for TempProject {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
 }
 
 fn parse(src: &str) -> Vec<levitas_syntax::ast::Stmt> {
@@ -756,7 +721,7 @@ fn entry_file_run_collects_unreachable_cycles_at_end() {
 
 #[test]
 fn unimported_std_cell_costs_nothing_and_other_std_modules_stay_missing() {
-    // Capability scoping (dev #16/#17 wiring): a bare interpreter has no
+    // Capability scoping: a bare interpreter has no
     // bundled modules enabled, so std.* imports are not-found until
     // register_bundled_modules() is called; registration alone runs no
     // sweep and creates no cells.

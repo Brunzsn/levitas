@@ -9,17 +9,19 @@ pub type NativeInitFn = fn(&mut dyn HostContext) -> Result<Vec<NativeExport>, Ho
 /// Owned Rust callable for a dynamically loaded native export (SPEC
 /// 10.8): captures the plugin export binding while presenting the same
 /// `HostContext`/`Value` call contract as a static `NativeFn`. Closures
-/// are per-interpreter values; isolate transfer rebinds them by
+/// are per-interpreter values. A transfer snapshot carries the thread-safe
+/// (`Send + Sync`) closure so the default same-process resolver can rebuild
+/// an equivalent callable, while executor resolvers normally rebind by
 /// module/export identity to fresh destination instances.
 #[derive(Clone)]
-pub struct NativeClosure(Rc<dyn Fn(&mut dyn HostContext, &[Value]) -> NativeResult>);
+pub struct NativeClosure(Arc<dyn Fn(&mut dyn HostContext, &[Value]) -> NativeResult + Send + Sync>);
 
 impl NativeClosure {
     pub fn new<F>(func: F) -> Self
     where
-        F: Fn(&mut dyn HostContext, &[Value]) -> NativeResult + 'static,
+        F: Fn(&mut dyn HostContext, &[Value]) -> NativeResult + Send + Sync + 'static,
     {
-        NativeClosure(Rc::new(func))
+        NativeClosure(Arc::new(func))
     }
     pub fn call(&self, ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
         (self.0)(ctx, args)
@@ -34,18 +36,19 @@ impl std::fmt::Debug for NativeClosure {
 
 /// Owned async producer for a dynamically loaded native export or host
 /// type method (SPEC 10.8): runs at lazy-task start and returns either an
-/// immediate result or a pending host operation.
+/// immediate result or a pending host operation. Like `NativeClosure`, the
+/// closure is thread-safe so transfer snapshots can carry and rebuild it.
 #[derive(Clone)]
 pub struct NativeAsyncClosure(
-    Rc<dyn Fn(&mut dyn HostContext, &[Value]) -> Result<AsyncNativeStart, HostError>>,
+    Arc<dyn Fn(&mut dyn HostContext, &[Value]) -> Result<AsyncNativeStart, HostError> + Send + Sync>,
 );
 
 impl NativeAsyncClosure {
     pub fn new<F>(func: F) -> Self
     where
-        F: Fn(&mut dyn HostContext, &[Value]) -> Result<AsyncNativeStart, HostError> + 'static,
+        F: Fn(&mut dyn HostContext, &[Value]) -> Result<AsyncNativeStart, HostError> + Send + Sync + 'static,
     {
-        NativeAsyncClosure(Rc::new(func))
+        NativeAsyncClosure(Arc::new(func))
     }
     pub fn call(
         &self,
@@ -73,18 +76,19 @@ pub struct NativeFnVal {
     pub module: String,
     pub name: String,
     pub arity: Arity,
-    /// Synchronous producer. For async values, or for closure-backed
-    /// dynamic exports, this is a stub: use `call` / `async_func`.
+    /// Synchronous static producer. For async values it is a stub and
+    /// `start_async` uses `async_func`/`async_closure`; for closure-backed
+    /// dynamic exports it is a stub and `call`/`start_async` use the closure.
     pub func: NativeFn,
     /// Closure implementation for dynamically loaded plugin exports
     /// (SPEC 10.8). `None` for ordinary static native functions.
     pub closure: Option<NativeClosure>,
-    /// Async producer, present exactly for async native values
-    /// (SPEC 10.6). `None` for ordinary synchronous functions or
-    /// closure-backed async exports.
+    /// Async producer, present for static async native values
+    /// (SPEC 10.6). `None` for synchronous functions or closure-backed
+    /// async exports.
     pub async_func: Option<AsyncNativeFn>,
     /// Closure-backed async producer for dynamically loaded plugin exports
-    /// (SPEC 10.8). `None` for static native functions.
+    /// (SPEC 10.8). `None` for static or synchronous native functions.
     pub async_closure: Option<NativeAsyncClosure>,
     pub interpreter_id: u64,
 }

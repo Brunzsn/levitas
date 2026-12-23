@@ -7,6 +7,16 @@ pub(crate) fn enum_cannot_access(field: &str, enum_name: &str, line: usize) -> l
     err_kind(line, "immutable", format!("cannot access '.{}' on enum {} (match the value to extract its fields)", field, enum_name))
 }
 
+fn record_field_position(
+    rec: &levitas_core::value::RecordVal,
+    name: &str,
+    line: usize,
+) -> IResult<usize> {
+    rec.typ.field_position(name).ok_or_else(|| {
+        err_kind(line, "key", format!("record {} has no field '{}'", rec.typ.name(), name))
+    })
+}
+
 /// Attribute read (`obj.name`, spec 5.5): map key, error `.message`/`.kind`,
 /// a nullary variant on an enum type value, or an error.
 pub(crate) fn get_attribute(base: &Value, name: &str, line: usize) -> IResult<Value> {
@@ -15,14 +25,14 @@ pub(crate) fn get_attribute(base: &Value, name: &str, line: usize) -> IResult<Va
             Some(v) => Ok(v.clone()),
             None => Err(err_kind(line, "key", format!("key not found: {:?}", name))),
         },
-        Value::Record(rec) => match rec.typ.field_position(name) {
-            Some(pos) => Ok(rec.fields[pos].clone()),
-            None => Err(err_kind(line, "key", format!("record {} has no field '{}'", rec.typ.name(), name))),
-        },
+        Value::Record(rec) => {
+            let pos = record_field_position(rec, name, line)?;
+            Ok(rec.fields[pos].clone())
+        }
         Value::Error(payload) if name == "message" => Ok(payload.message_value()),
         Value::Error(payload) if name == "kind" => Ok(payload.kind_value()),
         Value::EnumType(decl) => match decl.variant_position(name) {
-            // #100: index-based storage — no variant name String is
+            // Index-based storage: no variant name String is
             // allocated for a nullary variant evaluation.
             Some(variant_index) if decl.variants()[variant_index].fields().is_empty() => {
                 Ok(decl.nullary_value(variant_index))
@@ -35,15 +45,15 @@ pub(crate) fn get_attribute(base: &Value, name: &str, line: usize) -> IResult<Va
     }
 }
 
-/// If `expr` is a pure dotted name path (`a.b.c`, parens transparent),
-/// return its segments in order; otherwise None.
+/// Capped short representation: the first 40 Unicode scalars of `v`'s repr
+/// plus `...` when the repr is longer than 40 chars. The capped sink retains
+/// the first 41 chars -- enough to decide -- and aborts the walk beyond
+/// them, so the cost is bounded by the prefix, not the full repr.
 pub(crate) fn short(v: &Value) -> String {
     // Identical truncation semantics to building the full repr and
     // cutting it: if the repr has more than 40 chars, keep the first
     // 40 chars (Unicode scalars, never splitting one) plus "...";
-    // otherwise keep it whole. The capped sink retains the first 41
-    // chars -- enough to decide -- and aborts the walk beyond them,
-    // so the cost is bounded by the prefix, not the full repr (#64).
+    // otherwise keep it whole.
     let mut out = String::new();
     let truncated = {
         let mut sink = CappedReprSink { out: &mut out, chars: 0, limit: 41 };
@@ -60,7 +70,7 @@ pub(crate) fn short(v: &Value) -> String {
 }
 
 /// Descend one segment into a uniquely-owned container, path-copying
-/// through the COW `make_*_mut` helpers (#96).
+/// through the COW `make_*_mut` helpers.
 pub(crate) fn descend_mut<'a>(cur: &'a mut Value, seg: SegRef<'_>, line: usize) -> IResult<&'a mut Value> {
     match seg {
         SegRef::Index(key) => match cur {
@@ -72,7 +82,7 @@ pub(crate) fn descend_mut<'a>(cur: &'a mut Value, seg: SegRef<'_>, line: usize) 
             Value::Map(_) => {
                 validate_map_key(key, line)?;
                 // Resolve the position through the side-index before
-                // COW (#148); the clone preserves pair order, so the
+                // COW; the clone preserves pair order, so the
                 // position is valid in the uniquely-owned copy.
                 let pos = cur.map_position_for_mutation(key).ok_or_else(|| err_kind(line, "key", format!("key not found: {}", key.repr())))?;
                 let pairs = cur.make_map_mut().map_err(|e| err_kind(line, "type", e))?;
@@ -91,14 +101,8 @@ pub(crate) fn descend_mut<'a>(cur: &'a mut Value, seg: SegRef<'_>, line: usize) 
                 Ok(&mut pairs[pos].1)
             }
             Value::EnumValue(ev) => Err(enum_cannot_access(name, ev.enum_type().name(), line)),
-            Value::Record(_) => {
-                let pos = match cur.record_field_position(name) {
-                    Some(pos) => pos,
-                    None => {
-                        let typ_name = match &*cur { Value::Record(rec) => rec.typ.name(), _ => unreachable!() };
-                        return Err(err_kind(line, "key", format!("record {} has no field '{}'", typ_name, name)));
-                    }
-                };
+            Value::Record(rec) => {
+                let pos = record_field_position(rec, name, line)?;
                 let rec = cur.make_record_mut().map_err(|e| err_kind(line, "type", e))?;
                 Ok(&mut rec.fields[pos])
             }
@@ -141,14 +145,8 @@ pub(crate) fn set_final(parent: &mut Value, seg: SegRef<'_>, value: Value, line:
                 Ok(())
             }
             Value::EnumValue(ev) => Err(err_kind(line, "immutable", format!("cannot assign '.{}' on {} (enum values are immutable; construct a new value)", name, ev.enum_type().name()))),
-            Value::Record(_) => {
-                let pos = match parent.record_field_position(name) {
-                    Some(pos) => pos,
-                    None => {
-                        let typ_name = match &*parent { Value::Record(rec) => rec.typ.name(), _ => unreachable!() };
-                        return Err(err_kind(line, "key", format!("record {} has no field '{}'", typ_name, name)));
-                    }
-                };
+            Value::Record(rec) => {
+                let pos = record_field_position(rec, name, line)?;
                 let rec = parent.make_record_mut().map_err(|e| err_kind(line, "type", e))?;
                 rec.fields[pos] = value;
                 Ok(())

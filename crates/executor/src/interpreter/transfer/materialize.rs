@@ -14,19 +14,22 @@ impl PreparedModuleTransfer {
             .nodes()
             .iter()
             .any(|n| matches!(n, TransferNode::VmFunction { .. }));
-        if has_vm_function && dest.vm_protos.len() != self.proto_count {
-            return Err(HostError::host(format!(
-                "destination interpreter does not share the source compiled program ({} protos, expected {})",
-                dest.vm_protos.len(),
-                self.proto_count
-            )));
-        }
-        if !dest.vm_protos.is_empty() && dest.vm_protos.len() != self.proto_count {
-            return Err(HostError::host(format!(
-                "destination interpreter has an incompatible compiled program ({} protos, expected {})",
-                dest.vm_protos.len(),
-                self.proto_count
-            )));
+        let needs_shared_program = has_vm_function || !dest.vm_protos.is_empty();
+        if needs_shared_program && dest.vm_protos.len() != self.proto_count {
+            let message = if has_vm_function {
+                format!(
+                    "destination interpreter does not share the source compiled program ({} protos, expected {})",
+                    dest.vm_protos.len(),
+                    self.proto_count
+                )
+            } else {
+                format!(
+                    "destination interpreter has an incompatible compiled program ({} protos, expected {})",
+                    dest.vm_protos.len(),
+                    self.proto_count
+                )
+            };
+            return Err(HostError::host(message));
         }
         for entry in &self.modules {
             if dest.loader.module_cache.contains_key(&entry.identity) {
@@ -42,7 +45,7 @@ impl PreparedModuleTransfer {
         let mut module_map: HashMap<usize, usize> = HashMap::new();
         for entry in &self.modules {
             let dest_id = dest.loader.modules.len();
-            let mut env = ModuleEnv::new(entry.display.clone(), Rc::from(entry.identity.as_str()), entry.canonical.clone());
+            let mut env = ModuleEnv::new(entry.display.clone(), Rc::from(entry.identity.as_str()));
             for name in &entry.global_names {
                 env.ensure_global_slot(name);
             }
@@ -103,17 +106,7 @@ impl PreparedModuleTransfer {
                 // entry module spawning mid-execution): freeze the
                 // destination copy from its copied globals, exactly
                 // the snapshot a completed initialization would take.
-                let env = &dest.loader.modules[dest_id];
-                let mut exports: levitas_core::fast_hash::FastHashMap<String, Value> =
-                    levitas_core::fast_hash::FastHashMap::default();
-                for (idx, name) in entry.global_names.iter().enumerate() {
-                    if !name.starts_with('_') {
-                        if let Some(Some(value)) = env.global_slots.get(idx) {
-                            exports.insert(name.clone(), value.clone());
-                        }
-                    }
-                }
-                dest.loader.modules[dest_id].exports = exports;
+                dest.loader.freeze_exports(dest_id);
             }
         }
         // Second pass: symbolic import wiring, now that every
@@ -166,11 +159,11 @@ impl PreparedModuleTransfer {
         // snapshot's internal channel edges are released after the
         // external charges land (and by Drop on any error path).
         // One batch adoption across every root of this
-        // materialization (globals, exports, callable, args), in
-        // the same order as before: a single seen set means aliased
-        // roots sharing a large graph are scanned once, not once
-        // per root (#61). callable/args are clones of values
-        // entries, so rooting through values covers them too.
+        // materialization (globals, exports, callable, args) in root
+        // order: a single seen set means aliased roots sharing a large
+        // graph are scanned once, not once per root. callable/args are
+        // clones of values entries, so rooting through values covers
+        // them too.
         let mut root_indices: Vec<usize> = Vec::new();
         for entry in &self.modules {
             root_indices.extend(entry.global_roots.iter().flatten().copied());

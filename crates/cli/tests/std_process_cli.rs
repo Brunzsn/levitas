@@ -6,85 +6,24 @@
 //! pipes, wait/kill/drop, and executable lookup all run against the real
 //! `lv` executable as a cross-platform child process.
 
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::sync::atomic::{AtomicUsize, Ordering};
+mod common;
 
-static COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-struct TempProject {
-    dir: PathBuf,
-}
-
-impl TempProject {
-    fn new(name: &str) -> TempProject {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "levitas-stdprocess-cli-{}-{}-{}",
-            std::process::id(),
-            name,
-            n
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp project");
-        TempProject { dir }
-    }
-    fn write(&self, rel: &str, contents: &str) -> PathBuf {
-        let path = self.dir.join(rel);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).expect("create parent");
-        }
-        std::fs::write(&path, contents).expect("write file");
-        path
-    }
-}
-
-impl Drop for TempProject {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-fn lv_path(path: &Path) -> String {
-    let mut out = String::from("\"");
-    for ch in path.to_string_lossy().chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            other => out.push(other),
-        }
-    }
-    out.push('"');
-    out
-}
-
-fn run_cli(file: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_lv"))
-        .arg(file)
-        .output()
-        .expect("run lv")
-}
-
-fn run_cli_with_env(file: &Path, key: &str, value: &str) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_lv"))
-        .arg(file)
-        .env(key, value)
-        .output()
-        .expect("run lv")
-}
+use common::{
+    lv_path, lv_string, run_cli, run_cli_with_env, stderr as error_text,
+    stdout as output_text, TempProject,
+};
+use std::path::Path;
+use std::process::Output;
 
 fn assert_ok(out: &Output) -> String {
     assert!(
         out.status.success(),
         "lv exited with {:?}\nstdout={}\nstderr={}",
         out.status,
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+        output_text(out),
+        error_text(out)
     );
-    String::from_utf8_lossy(&out.stdout).into_owned()
+    output_text(out)
 }
 
 #[test]
@@ -108,7 +47,7 @@ print(r2.stdout.decode().trim())
             helper = lv_path(&helper)
         ),
     );
-    let out = run_cli(&entry);
+    let out = run_cli(&[entry.to_str().expect("path")], None);
     let stdout = assert_ok(&out);
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(
@@ -183,7 +122,11 @@ print(seen)
             sub = lv_path(&sub),
         ),
     );
-    let out = run_cli_with_env(&entry, "LEVITAS_PROC_SEED", "from-parent");
+    let out = run_cli_with_env(
+        &[entry.to_str().expect("path")],
+        &[("LEVITAS_PROC_SEED", "from-parent")],
+        &[],
+    );
     let stdout = assert_ok(&out);
     assert!(
         stdout.starts_with("[\"ProcessResult\", 7, none, false, false, \"bytes\", \"bytes\"]\n"),
@@ -224,7 +167,7 @@ print([type(r.stdout), r.stdout == bytes([255, 0, 254, 65]), r.stderr == bytes("
             producer = producer
         ),
     );
-    let out = run_cli(&entry);
+    let out = run_cli(&[entry.to_str().expect("path")], None);
     let stdout = assert_ok(&out);
     assert_eq!(stdout.trim(), "[\"bytes\", true, true, 0, true]");
 }
@@ -246,28 +189,13 @@ seen = []
 try {{ process.shell({command}, {{"check": true}}) }} catch e {{ seen.append([e.kind, string(e).contains("exited with status 5")]) }}
 print(seen)
 "#,
-            command = lv_path_string(command)
+            command = lv_string(command)
         ),
     );
-    let out = run_cli(&entry);
+    let out = run_cli(&[entry.to_str().expect("path")], None);
     let stdout = assert_ok(&out);
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines, ["[5, false, false, \"hi\", \"oops\"]", "[[\"process\", true]]"]);
-}
-
-fn lv_path_string(text: &str) -> String {
-    let mut out = String::from("\"");
-    for ch in text.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            other => out.push(other),
-        }
-    }
-    out.push('"');
-    out
 }
 
 #[test]
@@ -303,7 +231,7 @@ print([r4.timed_out, r4.success, r4.exit_code, r4.stdout == bytes(""), r4.stderr
             sleeper = lv_path(&sleeper)
         ),
     );
-    let out = run_cli(&entry);
+    let out = run_cli(&[entry.to_str().expect("path")], None);
     let stdout = assert_ok(&out);
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines[0], "[true, false, none, none, true, true]");
@@ -394,7 +322,7 @@ print([parts, st4.exit_code])
             lines_helper = lv_path(&lines_helper)
         ),
     );
-    let out = run_cli(&entry);
+    let out = run_cli(&[entry.to_str().expect("path")], None);
     let stdout = assert_ok(&out);
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(
@@ -436,10 +364,10 @@ try {{ process.run("x", [], {{"args": ["a"], "nope": 1}}) }} catch e {{ seen.app
 print(seen)
 "#,
             lv = lv_path(Path::new(lv)),
-            shell = lv_path_string(shell_name)
+            shell = lv_string(shell_name)
         ),
     );
-    let out = run_cli(&entry);
+    let out = run_cli(&[entry.to_str().expect("path")], None);
     let stdout = assert_ok(&out);
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines, ["[true, true, true, true]", "[\"type\", \"value\", \"value\"]"]);
@@ -469,7 +397,7 @@ print([r.exit_code, r.success, length(r.stdout), length(r.stderr), r.stdout == r
             helper = lv_path(&helper)
         ),
     );
-    let out = run_cli(&entry);
+    let out = run_cli(&[entry.to_str().expect("path")], None);
     let stdout = assert_ok(&out);
     assert_eq!(stdout.trim(), "[0, true, 189000, 189000, true]");
 }

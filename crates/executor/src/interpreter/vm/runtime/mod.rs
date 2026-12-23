@@ -1,5 +1,8 @@
-//! VM execution loop, instruction semantics, host bridge, and cycle-collector
-//! integration.
+//! Shared VM runtime prelude and submodule wiring.
+//!
+//! Instruction semantics, frame management, scheduling, and the host bridge
+//! live in the child modules; the imports below are the prelude those modules
+//! pull in through `use super::*;`.
 
 use super::bytecode::*;
 use super::compiler::{self, ModuleContext, RootOptions};
@@ -47,205 +50,25 @@ pub(super) mod modules;
 pub(super) mod scheduler;
 use scheduler::*;
 
-
-
-
-
-
-
-
-
-
-
-
-
-// ---- per-instruction fast path (#141) --------------------------------------
-//
-// The dispatch loop first tries these helpers for the common pure
-// register instructions. A helper returns Some only for a case whose
-// result is byte-identical to the slow apply_binary / apply_unary
-// arm in vm_step (no error, no frame transition, no safepoint, no
-// wide decode); every other case (unset or out-of-bounds registers,
-// non-integer operands it does not cover, overflow, division by
-// zero, shift-count errors, NaN comparisons, 'in') returns None
-// and the caller falls back to vm_step with the instruction pointer
-// reset to the instruction start, which recomputes the source line
-// and raises exactly the original error. Fast success therefore
-// never needs Proto::line_for, a BinaryOp remap, or an
-// IResult<Step> round-trip: the line lookup stays lazy (slow path
-// and error path only).
-
-
-
-
-
-/// Retained frame-pool budget (#97): a recycled frame is kept for
-/// reuse only while the pool stays within *all three* bounds below,
-/// replacing the previous flat 16-frame cap that forced every deeper
-/// recursive frame to allocate fresh register/bound-param Vecs on the
-/// next call chain.
+/// Retained frame-pool budget: a recycled frame is kept for
+/// reuse only while the pool stays within *all three* bounds below:
 ///
 /// - `VM_FRAME_POOL_MAX_FRAMES` bounds the number of pooled `Frame`
-///   structs themselves (and the pool Vec's capacity).
+/// structs themselves (and the pool Vec's capacity).
 /// - `VM_FRAME_POOL_MAX_REGISTER_SLOTS` bounds the summed
-///   `registers.capacity()` of pooled frames, so deep-but-narrow
-///   recursion (e.g. 200 frames x ~10 registers) is fully retained
-///   while a frame with a huge register window is never retained.
+/// `registers.capacity()` of pooled frames, so deep-but-narrow
+/// recursion (e.g. 200 frames x ~10 registers) is fully retained
+/// while a frame with a huge register window is never retained.
 /// - `VM_FRAME_POOL_MAX_RETAINED_BYTES` bounds the summed capacities
-///   of *all three* retained Vec buffers (registers, bound_params,
-///   try_states) in bytes, so capacities kept alive by pooling cannot
-///   grow retained memory without limit regardless of which Vec a
-///   large frame used.
+/// of *all four* retained Vec buffers (registers, loop_states,
+/// bound_params, try_states) in bytes, so capacities kept alive by
+/// pooling cannot grow retained memory without limit regardless of
+/// which Vec a large frame used.
 ///
 /// Worst-case retained memory per interpreter is therefore the byte
 /// budget plus O(max frames) frame structs / pool Vec capacity --
 /// bounded and stable across repeated runs, never growing with the
 /// number of runs.
-
-
-impl Interpreter {
-    // ---- compilation / entry points ---------------------------------------
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-    // ---- main loop ---------------------------------------------------------
-
-
-
-
-
-
-
-
-
-
-    // ---- task scheduler (SPEC 6.7, single-isolate FIFO executor) -----------
-
-
-
-
-
-
-
-
-
-
-
-
-
-    // The former `vm_current_unmasked_pending` key-based helper is
-    // gone (#157): its only caller (await resumption in
-    // `vm_run_slice`) now reads the running task's pending state
-    // from the slice's already-fetched runtime handle.
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-    // Slow/complex instruction path (#141): the tight dispatch loop
-    // handles common pure instructions inline (see try_fast_step),
-    // so this giant match is no longer #[inline(always)]-duplicated
-    // into every caller loop; it computes the source line once and
-    // implements full semantics (errors, safepoints, suspension).
-
-    // ---- shared VM helpers -------------------------------------------------
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-    // ---- construction / methods -------------------------------------------
-
-
-
-
-
-
-
-
-
-
-
-
-
-}
 
 #[cfg(test)]
 mod tests {
@@ -272,7 +95,6 @@ mod tests {
             return_reg: None,
             call_line: 0,
             is_external_root: false,
-            exit_line: 0,
         }
     }
 
@@ -298,15 +120,15 @@ mod tests {
         let mut interp = Interpreter::new();
 
         // A frame whose register window alone exceeds the budgets is
-        // dropped, never retained (#97).
+        // dropped, never retained.
         interp.vm_recycle_frame(pooled_frame(100_000, 1, 0));
         assert!(interp.vm_frame_pool.is_empty());
         assert_eq!(interp.vm_frame_pool_register_slots, 0);
         assert_eq!(interp.vm_frame_pool_retained_bytes, 0);
 
-        // Many medium frames: retention stops at a budget (still well
-        // beyond the old 16-frame cap), and the maintained counters
-        // always match the pooled capacities.
+        // Many medium frames: retention stops at a budget (well beyond
+        // 16 frames), and the maintained counters always match the
+        // pooled capacities.
         for _ in 0..600 {
             interp.vm_recycle_frame(pooled_frame(100, 4, 2));
         }
@@ -359,7 +181,6 @@ mod tests {
             None,
             0,
             false,
-            0,
         );
         assert_eq!(frame.registers.len(), 5);
         assert_eq!(frame.bound_params.len(), 1);
@@ -399,7 +220,7 @@ mod tests {
         assert!(pooled.registers.iter().all(Option::is_none));
         assert!(
             pooled.loop_states.iter().all(Option::is_none),
-            "raw loop state must not survive into the pool (#143)"
+            "raw loop state must not survive into the pool"
         );
         assert!(pooled.bound_params.is_empty());
         assert!(pooled.try_states.is_empty());
@@ -418,7 +239,6 @@ mod tests {
             None,
             0,
             false,
-            0,
         );
         assert_eq!(frame.registers.len(), 2);
         assert!(frame.registers.iter().all(Option::is_none));
@@ -427,13 +247,13 @@ mod tests {
         assert_eq!(frame.try_states.len(), 1);
     }
 
-    /// #157: ready-queue membership is the runtime `queued` flag.
+    /// Ready-queue membership is the runtime `queued` flag.
     /// Enqueue (by key or by already-fetched handle) dedups through
     /// the flag with no parallel set, the scheduler pop clears the
     /// flag before the slice runs (so a slice may requeue itself),
     /// and a completed task is never (re)queued. A stale queue entry
-    /// for a task completed while queued keeps its flag until the
-    /// pop that skips it, exactly as the former set entry behaved.
+    /// for a task completed while queued keeps its flag until the pop
+    /// that skips it.
     #[test]
     fn queued_flag_dedups_ready_queue_and_pop_clears_it_157() {
         let mut interp = Interpreter::new();

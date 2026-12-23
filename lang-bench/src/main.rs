@@ -17,6 +17,12 @@
 //! `warm_ms`, which excludes interpreter startup entirely.
 //! Stdout of every run is compared across runtimes; a disagreement or a
 //! non-zero exit makes the harness exit non-zero.
+//!
+//! Peak memory is sampled from PROCESS_MEMORY_COUNTERS_EX on Windows and is
+//! unavailable elsewhere (reported as `-` with an explicit note). On Windows
+//! the child process is polled every 2 ms while waiting, so process duration
+//! is quantized to roughly 2 ms and very short-lived memory spikes may be
+//! missed by the sampler; medians across repetitions reduce the effect.
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
@@ -169,10 +175,13 @@ fn execute(config: &Config) -> Result<i32, String> {
         return Err("no algorithms found (check --bench-dir / --filter)".to_string());
     }
 
+    let python = resolve_python(config)?;
+    let bun = resolve_bun(config)?;
+    let lv = resolve_lv(config, &bench_dir)?;
     let runtimes: Vec<(Runtime, PathBuf)> = [
-        (Runtime::Python, resolve_python(config)),
-        (Runtime::Bun, resolve_bun(config)),
-        (Runtime::Levitas, resolve_lv(config, &bench_dir)),
+        (Runtime::Python, python),
+        (Runtime::Bun, bun),
+        (Runtime::Levitas, lv),
     ]
     .into_iter()
     .filter_map(|(kind, exe)| exe.map(|p| (kind, p)))
@@ -185,6 +194,8 @@ fn execute(config: &Config) -> Result<i32, String> {
     if config.warm {
         println!("warm      : {} in-process warm run(s) per algorithm/runtime (script-internal median)", config.warm_runs);
     }
+    #[cfg(not(windows))]
+    println!("peak      : unavailable on this platform; peak(MiB) is reported as '-'");
     for (kind, exe) in &runtimes {
         println!("{:<10}: {}", kind.label(), display_path(exe));
     }
@@ -217,7 +228,21 @@ fn execute(config: &Config) -> Result<i32, String> {
         // Warm the OS loader/caches first; "cold" here means a fresh
         // interpreter process, not a cold operating-system cache.
         for _ in 0..config.warmup {
-            let _ = run_once(kind, exe, &script, &[]);
+            match run_once(kind, exe, &script, &[]) {
+                Ok(sample) if sample.success => {}
+                Ok(sample) => {
+                    startup_failed = true;
+                    eprintln!(
+                        "error: {} cold-start warmup exited unsuccessfully: {}",
+                        kind.label(),
+                        sample.stderr.trim()
+                    );
+                }
+                Err(e) => {
+                    startup_failed = true;
+                    eprintln!("error: {} cold-start warmup: {}", kind.label(), e);
+                }
+            }
         }
         let mut samples = Vec::new();
         for _ in 0..config.runs {
@@ -464,21 +489,30 @@ fn probe(exe: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn resolve_python(config: &Config) -> Option<PathBuf> {
-    if let Some(p) = &config.python {
-        return Some(p.clone());
+fn explicit_executable(flag: &str, path: &Path) -> Result<PathBuf, String> {
+    if probe(path) {
+        Ok(path.to_path_buf())
+    } else {
+        Err(format!("{} executable '{}' was not found or is not runnable", flag, display_path(path)))
     }
-    let candidates: &[&str] = if cfg!(windows) { &["python"] } else { &["python3", "python"] };
-    candidates.iter().map(PathBuf::from).find(|p| probe(p))
 }
 
-fn resolve_bun(config: &Config) -> Option<PathBuf> {
+fn resolve_python(config: &Config) -> Result<Option<PathBuf>, String> {
+    if let Some(p) = &config.python {
+        return explicit_executable("--python", p).map(Some);
+    }
+    let candidates: &[&str] = if cfg!(windows) { &["python"] } else { &["python3", "python"] };
+    Ok(candidates.iter().map(PathBuf::from).find(|p| probe(p)))
+}
+
+fn resolve_bun(config: &Config) -> Result<Option<PathBuf>, String> {
     if let Some(p) = &config.bun {
-        return Some(p.clone());
+        return explicit_executable("--bun", p).map(Some);
     }
     // On Windows `bun` is often an npm shim (.cmd/.ps1) that CreateProcess
-    // cannot run directly, so prefer a real bun.exe: on PATH first, then the
-    // usual install locations (npm global install, ~/.bun/bin).
+    // cannot execute directly, so only real executable files are probed:
+    // bun.exe on PATH first, then the usual install locations (npm global
+    // install, ~/.bun/bin).
     let mut candidates: Vec<PathBuf> = Vec::new();
     if cfg!(windows) {
         candidates.push(PathBuf::from("bun.exe"));
@@ -490,10 +524,7 @@ fn resolve_bun(config: &Config) -> Option<PathBuf> {
         candidates.push(PathBuf::from(home).join(".bun").join("bin").join(if cfg!(windows) { "bun.exe" } else { "bun" }));
     }
     candidates.push(PathBuf::from("bun"));
-    if cfg!(windows) {
-        candidates.push(PathBuf::from("bun.cmd"));
-    }
-    candidates.into_iter().find(|p| p.is_file() || probe(p))
+    Ok(candidates.into_iter().find(|p| p.is_file() || probe(p)))
 }
 
 fn display_path(path: &Path) -> String {
@@ -501,9 +532,9 @@ fn display_path(path: &Path) -> String {
     text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
 }
 
-fn resolve_lv(config: &Config, bench_dir: &Path) -> Option<PathBuf> {
+fn resolve_lv(config: &Config, bench_dir: &Path) -> Result<Option<PathBuf>, String> {
     if let Some(p) = &config.lv {
-        return Some(p.clone());
+        return explicit_executable("--lv", p).map(Some);
     }
     let exe_name = if cfg!(windows) { "lv.exe" } else { "lv" };
     let mut candidates: Vec<PathBuf> = Vec::new();
@@ -512,10 +543,10 @@ fn resolve_lv(config: &Config, bench_dir: &Path) -> Option<PathBuf> {
         candidates.push(dir.join("target").join("debug").join(exe_name));
     }
     if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
-        return Some(found);
+        return Ok(Some(found));
     }
     let p = PathBuf::from("lv");
-    if probe(&p) { Some(p) } else { None }
+    Ok(if probe(&p) { Some(p) } else { None })
 }
 
 struct Sample {
@@ -563,12 +594,16 @@ fn run_once(kind: &Runtime, exe: &Path, script: &Path, extra: &[&str]) -> Result
     };
     let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
 
-    let (stdout, first_output_ms) = stdout_reader
+    let stdout_result = stdout_reader
         .join()
         .map_err(|_| format!("stdout reader for {} panicked", program.display()))?;
-    let stderr = stderr_reader
+    let (stdout, first_output_ms) = stdout_result
+        .map_err(|e| format!("failed to read stdout for {}: {}", program.display(), e))?;
+    let stderr_result = stderr_reader
         .join()
         .map_err(|_| format!("stderr reader for {} panicked", program.display()))?;
+    let stderr = stderr_result
+        .map_err(|e| format!("failed to read stderr for {}: {}", program.display(), e))?;
 
     Ok(Sample {
         duration_ms,
@@ -580,45 +615,40 @@ fn run_once(kind: &Runtime, exe: &Path, script: &Path, extra: &[&str]) -> Result
     })
 }
 
-fn read_stdout(mut stream: impl Read, start: Instant) -> (String, Option<f64>) {
-    let mut data = Vec::new();
+fn read_stream(mut stream: impl Read, mut on_chunk: impl FnMut(&[u8])) -> Result<(), String> {
     let mut chunk = [0u8; 4096];
-    let mut first_output_ms = None;
     loop {
         match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                data.extend_from_slice(&chunk[..n]);
-                if first_output_ms.is_none() && chunk[..n].contains(&b'\n') {
-                    first_output_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
-                }
-            }
-            Err(_) => break,
+            Ok(0) => return Ok(()),
+            Ok(n) => on_chunk(&chunk[..n]),
+            Err(e) => return Err(e.to_string()),
         }
     }
-    (String::from_utf8_lossy(&data).into_owned(), first_output_ms)
 }
 
-fn read_to_string_lossy(mut stream: impl Read) -> String {
+fn read_stdout(stream: impl Read, start: Instant) -> Result<(String, Option<f64>), String> {
     let mut data = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                data.extend_from_slice(&chunk[..n]);
-            }
-            Err(_) => break,
+    let mut first_output_ms = None;
+    read_stream(stream, |bytes| {
+        data.extend_from_slice(bytes);
+        if first_output_ms.is_none() && bytes.contains(&b'\n') {
+            first_output_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
         }
-    }
-    String::from_utf8_lossy(&data).into_owned()
+    })?;
+    Ok((String::from_utf8_lossy(&data).into_owned(), first_output_ms))
+}
+
+fn read_to_string_lossy(stream: impl Read) -> Result<String, String> {
+    let mut data = Vec::new();
+    read_stream(stream, |bytes| data.extend_from_slice(bytes))?;
+    Ok(String::from_utf8_lossy(&data).into_owned())
 }
 
 fn median(mut values: Vec<f64>) -> Option<f64> {
     if values.is_empty() {
         return None;
     }
-    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    values.sort_by(|a, b| a.total_cmp(b));
     let mid = values.len() / 2;
     if values.len() % 2 == 1 {
         Some(values[mid])

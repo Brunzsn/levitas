@@ -1,17 +1,17 @@
-//! Targeted regression tests for #145 (place-resolution plumbing):
+//! Targeted regression tests for place-resolution plumbing:
 //! direct module-global slot paths for bare-receiver method calls
 //! and segmented place assignment, single segment-view resolution
 //! for local compound assignment, and the exact root/error
-//! precedence of the former generic paths (missing vs unassigned
+//! precedence of bare and segmented place paths (missing vs unassigned
 //! vs builtin-only globals, captured mutation, imported and
 //! module read-only errors, index/key errors, COW aliasing).
-
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use levitas_core::Value;
 use levitas_executor::Interpreter;
 use levitas_syntax::{lexer, parser};
+
+pub mod common;
+use common::TempProject;
 
 fn run_on(interp: &mut Interpreter, source: &str) -> Value {
     let tokens = lexer::lex(source).expect("lex");
@@ -45,37 +45,6 @@ fn err_of(source: &str) -> String {
     }
 }
 
-struct TempProject {
-    dir: PathBuf,
-}
-
-impl TempProject {
-    fn new(name: &str) -> TempProject {
-        static COUNTER: AtomicUsize = AtomicUsize::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("levitas-place-global-{}-{}-{}", std::process::id(), name, n));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp project");
-        TempProject { dir }
-    }
-    fn write(&self, rel: &str, contents: &str) {
-        let path = self.dir.join(rel);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).expect("create parent");
-        }
-        std::fs::write(&path, contents).expect("write file");
-    }
-    fn entry(&self) -> PathBuf {
-        self.dir.join("main.lv")
-    }
-}
-
-impl Drop for TempProject {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
 fn project_err(name: &str, main: &str) -> String {
     let project = TempProject::new(name);
     project.write("a.lv", "items = [1]\nx = 1\n");
@@ -89,7 +58,7 @@ fn project_err(name: &str, main: &str) -> String {
 
 #[test]
 fn global_empty_segment_method_read_write() {
-    // Mutating bare-receiver method on a module global (#145 fast path).
+    // Mutating bare-receiver method on a module global.
     assert_eq!(repr_of("xs = []\nfor i in range(5) { xs.append(i) }\nxs"), "[0, 1, 2, 3, 4]");
     // Non-mutating reads: length/copy run on one owned clone; the
     // global itself is untouched by copy().
@@ -121,7 +90,7 @@ fn global_segmented_assign_and_method() {
     assert_eq!(repr_of("m = {}\nm.k = 7\nm"), "{\"k\": 7}");
     // Segmented receiver method on a global root (generic inner path).
     assert_eq!(repr_of("g = [[1], [2]]\ng[0].append(9)\ng"), "[[1, 9], [2]]");
-    // COW through a segmented compound write: the alias keeps the old list.
+    // COW through a segmented compound write: the alias keeps the prior list.
     assert_eq!(repr_of("a = [[1]]\nb = a\nb[0] += [2]\n[a, b]"), "[[[1]], [[1, 2]]]");
     // Three-segment global method still resolves through the stack views.
     assert_eq!(
@@ -165,7 +134,7 @@ fn captured_place_mutation_errors() {
         err_of("function make() {\n  xs = [1]\n  f = function() { xs[0] = 9 }\n  return f()\n}\nmake()"),
         "err:immutable:cannot mutate captured binding 'xs' (captured by value; use a cell):3"
     );
-    // Segmented compound assignment: the old value is read and the
+    // Segmented compound assignment: the prior value is read and the
     // binary op applies, then the captured-mutation error fires.
     assert_eq!(
         err_of("function make() {\n  xs = [1]\n  f = function() { xs[0] += 9 }\n  return f()\n}\nmake()"),

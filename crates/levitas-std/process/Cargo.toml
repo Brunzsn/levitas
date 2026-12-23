@@ -8,3 +8,4 @@ doctest = false
 
 [dependencies]
 levitas-core.workspace = true
+levitas-std-util.workspace = true

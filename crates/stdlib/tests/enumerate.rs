@@ -1,7 +1,7 @@
-//! Exact-semantics tests for the `enumerate` builtin (#93): pair
-//! contents and order for every input kind, empty inputs, the exact
-//! wrong-type error, and independence of the returned pair lists from
-//! the source and from each other.
+//! Exact-semantics tests for the `enumerate` builtin: pair contents and
+//! order for every input kind, empty inputs, the exact wrong-type error,
+//! and independence of the returned pair lists from the source and from
+//! each other.
 
 use levitas_core::Value;
 use levitas_stdlib::call_builtin;

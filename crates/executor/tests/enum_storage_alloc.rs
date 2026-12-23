@@ -1,4 +1,4 @@
-//! Allocation regression test for enum value storage (#100).
+//! Allocation regression test for enum value storage.
 //!
 //! This binary is intentionally a counting-allocator test with a
 //! single test function: measurements run one script at a time, so
@@ -9,66 +9,33 @@
 //! (compile, frame/globals, construct-index cache) is identical in
 //! both runs and cancels out.
 //!
-//! Expected slopes after the #100 storage change (variant index +
-//! `Vec<Value>` in declaration order, no name Strings):
+//! Expected slopes (variant index + `Vec<Value>` in declaration order,
+//! no name Strings):
 //! - one/multi-field construction: 2 allocations per construction
-//!   (the exact-capacity fields buffer + the `Rc<EnumVal>` box);
-//!   the OP_CONSTRUCT_PREPARE variant name is an interned `Rc<str>`
-//!   clone (refcount bump, no allocation) and validation/build
-//!   re-scans compile-time metadata instead of allocating a
-//!   slot_regs Vec or (name, value) pairs.
+//! (the exact-capacity fields buffer + the `Rc<EnumVal>` box);
+//! the OP_CONSTRUCT_PREPARE variant name is an interned `Rc<str>`
+//! clone (refcount bump, no allocation) and validation/build
+//! re-scans compile-time metadata instead of allocating a
+//! slot_regs Vec or (name, value) pairs.
 //! - nullary variant evaluation/construction: 0 allocations after
-//!   the first construction (the declaration's weak-cached nullary
-//!   `Rc<EnumVal>` is reused while a live value exists).
+//! the first construction (the declaration's weak-cached nullary
+//! `Rc<EnumVal>` is reused while a live value exists).
 //! - pattern matching a pre-built value: 0 allocations (field
-//!   access is the declared-index lookup, bindings write directly).
+//! access is the declared-index lookup, bindings write directly).
 //!
-//! Before #100 a one-field construction allocated 5+ per iteration
-//! (prepare String clone, slot_regs Vec, ordered (String, Value)
-//! Vec, field-name String clone, variant String, Rc box) and a
-//! nullary evaluation allocated 2 (variant String + Rc box).
+//! These slopes rule out per-construction name Strings, prepared
+//! variant String clones, slot_regs Vecs, and ordered (String, Value)
+//! buffers.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 
 use levitas_core::Value;
 use levitas_executor::Interpreter;
 use levitas_syntax::{lexer, parser};
 
-static COUNTING: AtomicBool = AtomicBool::new(false);
-static ALLOCS: AtomicUsize = AtomicUsize::new(0);
-
-struct CountingAlloc;
-
-#[inline]
-fn bump() {
-    if COUNTING.load(Ordering::SeqCst) {
-        ALLOCS.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-// SAFETY: every method delegates to System with the same layout/pointer
-// arguments and only updates the atomic counter alongside.
-unsafe impl GlobalAlloc for CountingAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        bump();
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        bump();
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        bump();
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
+#[path = "common/alloc.rs"]
+mod common_alloc;
+use common_alloc::{CountingAlloc, ALLOCS, COUNTING};
 
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;

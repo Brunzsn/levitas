@@ -2,39 +2,8 @@
 
 use super::*;
 
-pub(crate) fn string_arg<'a>(value: &'a Value, func: &str, what: &str) -> Result<&'a str, HostError> {
-    match value {
-        Value::Str(s) => Ok(&**s),
-        other => Err(HostError::type_error(format!(
-            "{}() {} must be a string, got {}",
-            func,
-            what,
-            other.type_name()
-        ))),
-    }
-}
-
-pub(crate) fn bytes_arg<'a>(value: &'a Value, func: &str, what: &str) -> Result<&'a [u8], HostError> {
-    match value {
-        Value::Bytes(data) => Ok(data.as_slice()),
-        other => Err(HostError::type_error(format!(
-            "{}() {} must be bytes, got {}",
-            func,
-            what,
-            other.type_name()
-        ))),
-    }
-}
-
-pub(crate) fn validate_no_nul(text: &str, func: &str, what: &str) -> Result<(), HostError> {
-    if text.contains('\0') {
-        return Err(HostError::value(format!(
-            "{}() {} must not contain a NUL character",
-            func, what
-        )));
-    }
-    Ok(())
-}
+pub(crate) use levitas_std_util::{bytes_arg, integer_arg, string_arg, timeout_arg};
+use levitas_std_util::{validate_name, validate_no_nul, validate_value};
 
 pub(crate) fn program_arg<'a>(value: &'a Value, func: &str, what: &str) -> Result<&'a str, HostError> {
     let program = string_arg(value, func, what)?;
@@ -48,113 +17,12 @@ pub(crate) fn program_arg<'a>(value: &'a Value, func: &str, what: &str) -> Resul
     Ok(program)
 }
 
-/// Convert a value under the integer rule (SPEC 5.7): exact integers over
-/// the full i64 range and finite integral floats are accepted. The result
-/// must be >= `minimum` and fit in usize.
-pub(crate) fn integer_arg(
-    value: &Value,
-    func: &str,
-    what: &str,
-    minimum: i64,
-) -> Result<usize, HostError> {
-    let n = match value {
-        Value::Number(Number::Int(i)) => *i,
-        Value::Number(Number::Float(f)) => {
-            if !f.is_finite()
-                || f.fract() != 0.0
-                || *f < -9223372036854775808.0
-                || *f >= 9223372036854775808.0
-            {
-                return Err(HostError::type_error(format!(
-                    "{}() {} must be an integer",
-                    func, what
-                )));
-            }
-            *f as i64
-        }
-        other => {
-            return Err(HostError::type_error(format!(
-                "{}() {} must be a number, got {}",
-                func,
-                what,
-                other.type_name()
-            )));
-        }
-    };
-    if n < minimum {
-        let msg = if minimum > 0 {
-            format!("{}() {} must be positive", func, what)
-        } else {
-            format!("{}() {} must not be negative", func, what)
-        };
-        return Err(HostError::value(msg));
-    }
-    usize::try_from(n).map_err(|_| HostError::value(format!("{}() {} is too large", func, what)))
-}
-
-pub(crate) fn timeout_arg(value: &Value, func: &str) -> Result<u64, HostError> {
-    let ms = match value {
-        Value::Number(Number::Int(i)) => *i,
-        Value::Number(Number::Float(f)) => {
-            if !f.is_finite()
-                || f.fract() != 0.0
-                || *f < -9223372036854775808.0
-                || *f >= 9223372036854775808.0
-            {
-                return Err(HostError::type_error(format!(
-                    "{}() timeout_ms must be an integer",
-                    func
-                )));
-            }
-            *f as i64
-        }
-        other => {
-            return Err(HostError::type_error(format!(
-                "{}() timeout_ms must be a number, got {}",
-                func,
-                other.type_name()
-            )));
-        }
-    };
-    if ms < 0 {
-        return Err(HostError::value(format!(
-            "{}() timeout_ms must not be negative",
-            func
-        )));
-    }
-    Ok(ms as u64)
-}
-
 pub(crate) fn validate_env_name(name: &str, func: &str) -> Result<(), HostError> {
-    if name.is_empty() {
-        return Err(HostError::value(format!(
-            "{}() option 'env' name must not be empty",
-            func
-        )));
-    }
-    if name.contains('=') {
-        return Err(HostError::value(format!(
-            "{}() option 'env' name must not contain '='",
-            func
-        )));
-    }
-    if name.contains('\0') {
-        return Err(HostError::value(format!(
-            "{}() option 'env' name must not contain a NUL character",
-            func
-        )));
-    }
-    Ok(())
+    validate_name(name, func, "option 'env' name")
 }
 
 pub(crate) fn validate_env_value(value: &str, func: &str) -> Result<(), HostError> {
-    if value.contains('\0') {
-        return Err(HostError::value(format!(
-            "{}() option 'env' value must not contain a NUL character",
-            func
-        )));
-    }
-    Ok(())
+    validate_value(value, func, "option 'env' value")
 }
 
 #[derive(Debug, Default)]

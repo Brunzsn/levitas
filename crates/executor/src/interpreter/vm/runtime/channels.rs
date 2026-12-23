@@ -37,7 +37,7 @@ impl Interpreter {
     /// atomic registration commits, closes, or suspends FIFO.
     pub(in crate::interpreter) fn vm_execute_channel_send(&mut self, runtime: &Rc<RefCell<TaskRuntime>>, channel: &Arc<ChannelShared>, value: Value, line: usize) -> ChannelStart {
         // Cancellation checks read the caller's already-fetched
-        // handle (#157), re-read after each external-cancel
+        // handle, re-read after each external-cancel
         // application exactly as the key-based checks did.
         self.apply_external_cancel();
         if Self::vm_runtime_unmasked_pending(runtime) {

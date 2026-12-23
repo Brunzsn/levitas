@@ -155,7 +155,7 @@ mod tests {
 
     #[test]
     fn method_meta_interns_id_and_flags_but_keeps_original_name() {
-        // #144: compile-time tags replace per-call string matching,
+        // Compile-time tags replace per-call string matching,
         // while the written name (incl. aliases) is preserved verbatim
         // for arity / "has no method" diagnostics.
         let protos = compile_source(
@@ -216,7 +216,7 @@ mod tests {
         // Nested NaN containers are excluded: `Value` equality never matches
         // them (NaN != NaN), so no canonical key represents them; there
         // `add_const`'s `same_constant` check on a key hit falls through and
-        // appends a fresh entry, preserving the old scan behavior.
+        // appends a fresh entry, preserving the scan behavior.
         let corpus: Vec<Value> = vec![
             Value::None,
             Value::Bool(true),
@@ -301,8 +301,9 @@ mod tests {
         // Distinct string/int/float literals and identifiers in straight-line
         // statements (a single giant list literal would overflow the u16
         // temp registers), then a short repeat of the first entries to
-        // exercise index hits. Strings share a long common prefix, so the
-        // old linear pool scan paid that prefix comparison on every probe.
+        // exercise index hits. Strings share a long common prefix; the
+        // hash-based const index resolves each probe without comparing that
+        // prefix against every existing pool entry.
         let mut source = String::new();
         fn emit(source: &mut String, i: usize) {
             source.push_str(&format!(
@@ -443,9 +444,7 @@ mod tests {
         // bound storage, the missing scan, and self materialization.
         let protos = compile_source("function plain(a, b) { return a + b }\n");
         let proto = protos.iter().find(|p| p.name.as_deref() == Some("plain")).expect("plain proto");
-        assert!(!proto.has_defaults);
         assert!(!proto.needs_bound_params);
-        assert_eq!(proto.required_count, 2);
         assert_eq!(proto.required_until, 2);
         assert!(!proto.reads_self);
 
@@ -463,15 +462,13 @@ mod tests {
         // Defaults: bound storage is required and nothing is required.
         let protos = compile_source("function d(a=1, b=2) { return a + b }\n");
         let proto = protos.iter().find(|p| p.name.as_deref() == Some("d")).expect("d proto");
-        assert!(proto.has_defaults);
         assert!(proto.needs_bound_params);
-        assert_eq!(proto.required_count, 0);
         assert_eq!(proto.required_until, 0);
         assert!(!proto.reads_self);
 
         // A parameter occupying the self slot stays conservative:
-        // self materialization is kept (it is overwritten by the
-        // parameter binding, exactly as before).
+        // self materialization is kept (the parameter binding overwrites
+        // the self slot).
         let protos = compile_source("function dup(dup) { return dup }\n");
         let proto = protos.iter().find(|p| p.name.as_deref() == Some("dup")).expect("dup proto");
         assert!(proto.reads_self);
@@ -538,7 +535,7 @@ mod tests {
 
         // No label at the code end (an unplaced label never blocks): the
         // second clear folds into the first as the union range —
-        // smallest base, largest exclusive end (#152).
+        // smallest base, largest exclusive end.
         {
             let mut c = bare_compiler(&graph, &module, &mut protos);
             let _unplaced = c.add_label();
@@ -591,8 +588,8 @@ mod tests {
             assert_eq!(c.code, vec![clear(5, 0)]);
         }
 
-        // Re-placing a label moves its position; the old position no
-        // longer blocks (it is no longer an entry in labels). The
+        // Re-placing a label moves its position and clears the
+        // vacated slot (labels has no entry there). The
         // intervening LOAD_NONE also ends trailing-clear tracking, so
         // a following clear appends instead of folding (the manual
         // pop below is test-only surgery; production never pops a
@@ -625,7 +622,7 @@ mod tests {
             assert_eq!(c.code, vec![clear(3, 0), clear(7, 0)]);
         }
 
-        // A WIDE clear (exclusive end above a byte, #152) never folds:
+        // A WIDE clear (exclusive end above a byte) never folds:
         // it takes the generic path and leaves no trailing compact
         // clear, so the next compact clear appends verbatim instead
         // of rewriting the WIDE instruction's tail word.
@@ -668,7 +665,7 @@ mod tests {
     fn for_bottom_clear_range_is_body_precise_and_skipped_when_temp_free() {
         // The fused bottom clear covers exactly the slots the loop
         // body (and header, via the enclosing-statement floor) could
-        // have written — not the frame-wide register count (#152).
+        // have written — not the frame-wide register count.
         fn bottom_clear(proto: &Proto) -> (Option<u16>, u16) {
             let m = proto
                 .for_metas
@@ -736,9 +733,9 @@ mod tests {
         const COUNT: usize = 20_000;
         // Each iteration emits one CLEAR_TEMPS (the if condition's
         // temp load, cleared at the if-statement boundary; the fused
-        // self-assignments of #155 allocate no temps) and two labels
-        // (else/end), so the old per-emit scan of every label was
-        // O(S*L) in the iteration count.
+        // self-assignments allocate no temps) and two labels
+        // (else/end); per-emit label tracking keeps compilation linear
+        // in emitted instructions (no scan of all labels per emit).
         let mut source = String::from("acc = 0\n");
         for i in 0..COUNT {
             source.push_str(&format!(
@@ -762,7 +759,7 @@ mod tests {
         // assign; if = temp load + cmp branch + fused assign + its
         // clear) + RETURN_NONE, exactly 1 + COUNT clears, and no
         // consecutive clears (fused assigns leave no then-branch
-        // clear to pair with the if-statement clear, #155).
+        // clear to pair with the if-statement clear).
         let code = &protos[0].code;
         let mut insns = 0usize;
         let mut clears = 0usize;

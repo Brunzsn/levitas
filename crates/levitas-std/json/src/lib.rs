@@ -21,6 +21,7 @@ pub fn json_module() -> NativeModule {
 }
 
 fn parse_native(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
+    // Guard direct invocations: NativeFnVal::call does not check arity.
     let Some(arg) = args.first() else {
         return Err(HostError::arity("parse() expects 1 argument(s), got 0"));
     };
@@ -34,6 +35,7 @@ fn parse_native(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
 }
 
 fn stringify_native(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
+    // Guard direct invocations: NativeFnVal::call does not check arity.
     let Some(arg) = args.first() else {
         return Err(HostError::arity("stringify() expects 1 argument(s), got 0"));
     };
@@ -74,10 +76,8 @@ pub fn stringify_json(value: &Value) -> Result<String, HostError> {
 /// JSON syntax characters are ASCII, so dispatch and scanning work
 /// on bytes; multi-byte decoding happens only in `peek` (escape
 /// chars, error messages) and `line_col` (error path only). Columns
-/// count chars since the last '\n', exactly as the former
-/// `Vec<char>` parser counted from a char index, so error
-/// positions — including inputs with multi-byte characters before
-/// the error — are byte-for-byte identical.
+/// count Unicode scalar values since the last '\n', one column per
+/// char, so multi-byte characters occupy one column.
 struct Parser<'a> {
     text: &'a str,
     pos: usize,
@@ -169,11 +169,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_array(&mut self, depth: usize) -> Result<Value, HostError> {
-        // The items buffer grows amortized (4, 8, ...): counting
-        // entries first would cost an extra scan of the array, so an
-        // array longer than 4 pays amortized reallocs (one for the
-        // 8-element root array in parse_medium; pinned honestly in
-        // tests/parse_alloc.rs).
+        // The items buffer grows amortized (4, 8, ...); counting entries
+        // first would cost an extra scan of the array, so an array longer
+        // than 4 pays amortized reallocs.
         let mut items = Vec::new();
         self.skip_ws();
         if self.peek_byte() == Some(b']') {
@@ -196,9 +194,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_object(&mut self, depth: usize) -> Result<Value, HostError> {
-        // Same amortized-growth tradeoff as parse_array: the pairs
-        // buffer is the single buffer Value::map folds in place
-        // (#84), so only its initial growth reallocs remain.
+        // Same amortized-growth tradeoff as parse_array: the pairs buffer
+        // is the single buffer Value::map folds in place, so only its
+        // initial growth reallocs remain.
         let mut pairs: Vec<(Value, Value)> = Vec::new();
         self.skip_ws();
         if self.peek_byte() == Some(b'}') {
@@ -218,14 +216,11 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             self.skip_ws();
             let value = self.parse_value(depth)?;
-            // Collect raw pairs; the single Value::map fold at '}'
-            // (below) handles duplicate keys (last value, first
-            // position). No per-entry validation happens here (the
-            // former map_insert could not fail either, and string keys
-            // can never be NaN keys), so deferring the fold cannot
-            // reorder anything: syntax errors later in the input are
-            // still reported first, in input order, and the collected
-            // pairs are simply discarded on error, as before.
+            // Collect raw pairs; the single Value::map fold at '}' (below)
+            // handles duplicate keys (last value, first position). String
+            // keys can never be NaN keys, so no per-entry validation is
+            // needed. Syntax errors later in the input are reported in
+            // input order; collected pairs are discarded on error.
             pairs.push((key, value));
             self.skip_ws();
             match self.peek_byte() {
@@ -248,21 +243,24 @@ impl<'a> Parser<'a> {
     /// control character. This is safe on bytes: quote, backslash and
     /// bytes < 0x20 can never appear inside a multi-byte UTF-8
     /// sequence (lead/continuation bytes are >= 0x80). Pass 1 never
-    /// reports errors, so error precedence stays exactly the former
-    /// loop's: the first error in input order, at the same position.
+    /// reports errors, so errors are reported at the first problem in
+    /// input order, at that position.
     ///
     /// No escapes and no controls: the content is a `&str` slice of
-    /// the input, copied exactly once by `Value::str` (the single
-    /// exact-fit `Rc<str>` allocation of #91, and no growth reallocs
-    /// for long strings). With escapes, `decode_string` walks the same bytes
-    /// copying plain ranges between escapes with `push_str` (memcpy)
-    /// into a buffer pre-sized to the raw content span, an upper
-    /// bound on the decoded length (every escape occupies at least 2
-    /// input bytes and produces at most 4 output bytes; `\uXXXX` is
-    /// 6 input bytes for at most 3 output bytes), so escaped strings
-    /// allocate once with no growth reallocs — the buffer's spare
-    /// capacity (up to the span) is dropped when it is copied into
-    /// the exact-fit resulting `Rc<str>` by `Value::str_owned` (#91).
+    /// the input passed to `Value::str`. Strings of at most 16 bytes are
+    /// copied into the inline `Rc<StrVal>` payload (1 allocation); longer
+    /// strings allocate a heap `String` buffer plus that payload allocation
+    /// (2 allocations), with no growth reallocs. With escapes,
+    /// `decode_string` walks the same bytes copying plain ranges between
+    /// escapes with `push_str` (memcpy) into a buffer pre-sized to the raw
+    /// content span, an upper bound on the decoded length (every escape
+    /// occupies at least 2 input bytes and produces at most 4 output bytes;
+    /// `\uXXXX` is 6 input bytes for at most 3 output bytes), so escaped
+    /// strings never grow that buffer. `Value::str_owned` then moves decoded
+    /// strings longer than 16 bytes into the heap variant without copying or
+    /// reallocating, while short decoded strings are copied inline and the
+    /// temporary buffer is dropped; in both cases the `Rc<StrVal>` payload
+    /// box is the only additional allocation.
     fn parse_string_value(&mut self) -> Result<Value, HostError> {
         let bytes = self.text.as_bytes();
         let total_len = bytes.len();
@@ -306,16 +304,13 @@ impl<'a> Parser<'a> {
             }
             None => {
                 // No closing quote: run the decode pass over the rest
-                // of the input so the first error in input order wins,
-                // exactly as the former loop did (invalid escape, bad
-                // hex digit, lone surrogate, unescaped control, then
-                // unterminated escape/string at EOF). The capacity is
-                // the remaining span; the buffer is discarded on error.
+                // of the input so the first error in input order wins
+                // (invalid escape, bad hex digit, lone surrogate,
+                // unescaped control, then unterminated escape/string
+                // at EOF). The buffer is discarded on error.
                 self.pos = content_start;
-                match self.decode_string(total_len - content_start) {
-                    Ok(_) => Err(self.err("unterminated string")),
-                    Err(e) => Err(e),
-                }
+                self.decode_string(total_len - content_start)?;
+                Err(self.err("unterminated string"))
             }
         }
     }
@@ -323,8 +318,6 @@ impl<'a> Parser<'a> {
     /// Decode a string whose content starts at `self.pos`, copying
     /// plain ranges between escapes as slices. `capacity`
     /// upper-bounds the decoded length (see `parse_string_value`).
-    /// Escape and surrogate handling — kinds, messages and positions
-    /// — is identical to the former char-by-char loop.
     fn decode_string(&mut self, capacity: usize) -> Result<String, HostError> {
         let mut out = String::with_capacity(capacity);
         let mut seg_start = self.pos;
@@ -597,11 +590,8 @@ fn estimated_len(value: &Value, depth: usize) -> usize {
     }
 }
 
-// The fallback arm is currently unreachable (every variant above is
-// explicit); it keeps any future value kind (e.g. a cell handle, which
-// per SPEC 10.5 also has no JSON form and is never traversed) an error
-// by construction instead of a compile-time surprise.
-#[allow(unreachable_patterns)]
+// Write the JSON form of value at the current writer depth. Every Value
+// variant is handled explicitly; unsupported kinds raise a value error.
 fn write_value(value: &Value, depth: usize, out: &mut String) -> Result<(), HostError> {
     match value {
         Value::None => out.push_str("null"),
@@ -618,11 +608,9 @@ fn write_value(value: &Value, depth: usize, out: &mut String) -> Result<(), Host
             if f.is_infinite() {
                 return Err(HostError::value("cannot serialize infinity as JSON"));
             }
-            // Former format_float appended ".0" iff the {:?} text
-            // contained none of '.', 'e', 'E'. Writing Debug
-            // straight into out and scanning only the just-written
-            // segment reproduces that byte-for-byte (including the
-            // check's exact byte set) with no temporary String.
+            // Append ".0" iff the Debug spelling contains none of '.',
+            // 'e', 'E'; scanning only the just-written segment avoids a
+            // temporary String.
             let start = out.len();
             write!(out, "{:?}", f).expect("writing a number into a String cannot fail");
             if !out[start..]
@@ -682,7 +670,10 @@ fn write_value(value: &Value, depth: usize, out: &mut String) -> Result<(), Host
             out.push('}');
         }
         Value::Error(_) => return Err(HostError::value("cannot serialize error as JSON")),
-        Value::NativeFunction(_) | Value::Builtin(_) => {
+        Value::VmFunction(_)
+        | Value::NativeFunction(_)
+        | Value::Builtin(_)
+        | Value::BuiltinRef(_) => {
             return Err(HostError::value("cannot serialize function as JSON"));
         }
         Value::RecordType(_) => {
@@ -692,15 +683,10 @@ fn write_value(value: &Value, depth: usize, out: &mut String) -> Result<(), Host
         Value::EnumType(_) => return Err(HostError::value("cannot serialize enum type as JSON")),
         Value::Bytes(_) => return Err(HostError::value("cannot serialize bytes as JSON")),
         Value::Host(_) => return Err(HostError::value("cannot serialize host as JSON")),
+        Value::Cell(_) => return Err(HostError::value("cannot serialize cell as JSON")),
         Value::Task(_) => return Err(HostError::value("cannot serialize task as JSON")),
         Value::Channel(_) => return Err(HostError::value("cannot serialize channel as JSON")),
         Value::Module(_) => return Err(HostError::value("cannot serialize module as JSON")),
-        other => {
-            return Err(HostError::value(format!(
-                "cannot serialize {} as JSON",
-                other.type_name()
-            )));
-        }
     }
     Ok(())
 }
@@ -709,12 +695,10 @@ fn write_value(value: &Value, depth: usize, out: &mut String) -> Result<(), Host
 // bytes are copied verbatim with one push_str (memcpy), so
 // multi-byte UTF-8 needs no decoding (special bytes are ASCII
 // and can never occur inside a multi-byte sequence, keeping every
-// slice on a char boundary). Escapes match the former char loop
-// byte-for-byte: quote/backslash and the short forms \b \f \n
-// \r \t are 2 bytes written directly; any other control < 0x20
-// becomes \u00XX via two lowercase hex nibble pushes — no
-// format! temporary String. DEL (0x7F) and all other bytes pass
-// through verbatim inside the plain segments.
+// slice on a char boundary). Quote/backslash and the short forms
+// \b \f \n \r \t are 2 bytes written directly; any other control
+// < 0x20 becomes \u00XX via two lowercase hex nibble pushes. DEL
+// (0x7F) and all other bytes pass through verbatim.
 fn write_json_string(s: &str, out: &mut String) {
     out.push('"');
     let bytes = s.as_bytes();
@@ -906,7 +890,7 @@ mod tests {
         // Duplicate keys are only folded by the final Value::map
         // after the closing brace; a syntax error anywhere later in
         // the object is still a parse error (never swallowed or
-        // replaced by construction), exactly as before.
+        // replaced by construction).
         for (text, needle) in [
             (r#"{"a":1,"b":2,"a":3,}"#, "expected string key in object"),
             (r#"{"a":1,"a":tru}"#, "invalid literal, expected 'true'"),
@@ -1035,9 +1019,8 @@ mod tests {
 
     #[test]
     fn parse_error_positions_count_chars_not_bytes() {
-        // Columns count CHARS since the last newline (the former
-        // Vec<char> index semantics), never bytes: every multi-byte
-        // character below occupies exactly one column.
+        // Columns count chars since the last newline, never bytes:
+        // every multi-byte character below occupies exactly one column.
         // ["éé", @] — '@' is char index 7 (bytes would give col 10).
         let e = parse_err("[\"éé\", @]");
         assert!(
@@ -1133,9 +1116,9 @@ mod tests {
 
     #[test]
     fn parse_long_strings_and_large_arrays() {
-        // Long no-escape string: the slice path copies it exactly
-        // once into the exact-fit Rc<str> box (#91; no growth-doubling
-        // slack, no reallocs while parsing) — length equals content.
+        // Long no-escape string: Value::str allocates a heap String
+        // buffer plus the Rc<StrVal> payload box (2 allocations; no
+        // growth reallocs while parsing); length equals content.
         let plain = "a".repeat(512);
         let text = format!("\"{plain}\"");
         let v = parse_ok(&text);
@@ -1144,8 +1127,9 @@ mod tests {
         assert_eq!(s.len(), 512);
         // Long escaped string: decoded length is half the raw span
         // here; the decode buffer is pre-sized to the span (the
-        // documented upper bound) and never grows; its spare
-        // capacity is dropped in the exact-fit Rc<str> box (#91).
+        // documented upper bound) and never grows; Value::str_owned
+        // moves that buffer into the heap variant and allocates the
+        // Rc<StrVal> payload box without copying or shrinking it.
         let raw = "\\n".repeat(256);
         let text = format!("\"{raw}\"");
         let v = parse_ok(&text);
@@ -1153,8 +1137,7 @@ mod tests {
         assert_eq!(v, Value::str(expected.as_str()));
         let Value::Str(s) = &v else { panic!("expected string") };
         assert_eq!(s.len(), 256);
-        // Mixed plain/escaped segments decode identically to the
-        // former char-by-char loop.
+        // Mixed plain/escaped segments decode to the same bytes.
         assert_eq!(
             parse_ok(r#""ab\ncd\u00e9\uD83D\uDE00xyz""#),
             Value::str("ab\ncdé\u{1F600}xyz")
@@ -1553,8 +1536,8 @@ mod tests {
 
     #[test]
     fn stringify_unrepresentable_vm_function_builtin_ref_and_cell() {
-        // These kinds fall through write_value's explicit arms to
-        // the generic arm, which names them via type_name().
+        // VmFunction, BuiltinRef and Cell have explicit write_value arms
+        // with the function/cell error messages.
         let vm_fn = Value::VmFunction(Rc::new(VmFunctionVal {
             name: Some(Rc::from("f")),
             proto_id: 0,
@@ -1679,11 +1662,15 @@ mod tests {
         assert_eq!(e.message(), "parse() argument must be a string, got list");
         let e = parse_native(&mut ctx, &[]).expect_err("arity guard must stay safe");
         assert_eq!(e.kind(), "arity");
+        assert_eq!(e.message(), "parse() expects 1 argument(s), got 0");
         assert!(parse_native(&mut ctx, &[Value::str("[1]")]).is_ok());
         assert_eq!(
             stringify_native(&mut ctx, &[Value::int(1)]).expect("stringify int"),
             Value::str("1")
         );
+        let e = stringify_native(&mut ctx, &[]).expect_err("arity guard must stay safe");
+        assert_eq!(e.kind(), "arity");
+        assert_eq!(e.message(), "stringify() expects 1 argument(s), got 0");
         let module = json_module();
         assert_eq!(module.name(), "std.json");
         let names: Vec<&str> = module.exports().iter().map(|e| e.name()).collect();

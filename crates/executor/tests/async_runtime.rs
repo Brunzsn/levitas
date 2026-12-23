@@ -11,8 +11,9 @@ use levitas_core::host::{HostContext, NativeModule, NativeResult};
 use levitas_core::{Arity, RuntimeError, Value};
 use levitas_executor::Interpreter;
 use levitas_syntax::{lexer, parser};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub mod common;
+use common::TempProject;
 
 fn call1_fn(ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
     ctx.call(&args[0], &[args[1].clone()])
@@ -32,43 +33,6 @@ fn rt_module() -> NativeModule {
         .function("call1", Arity::Exact(2), call1_fn)
         .function("call0", Arity::Exact(1), call0_fn)
         .function("apply_cb", Arity::Exact(2), apply_cb_fn)
-}
-
-static COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-struct TempProject {
-    dir: PathBuf,
-}
-
-impl TempProject {
-    fn new(name: &str) -> TempProject {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "levitas-async-{}-{}-{}",
-            std::process::id(),
-            name,
-            n
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp project");
-        TempProject { dir }
-    }
-    fn write(&self, rel: &str, contents: &str) {
-        let path = self.dir.join(rel);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).expect("create parent");
-        }
-        std::fs::write(&path, contents).expect("write file");
-    }
-    fn entry(&self) -> PathBuf {
-        self.dir.join("main.lv")
-    }
-}
-
-impl Drop for TempProject {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
 }
 
 fn parse(src: &str) -> Vec<levitas_syntax::ast::Stmt> {
@@ -357,7 +321,7 @@ await main()
 
 #[test]
 fn many_waiters_on_one_blocker_wake_fifo_53() {
-    // #53 scaling: W tasks await one incomplete blocker. Each
+    // Scaling: W tasks await one incomplete blocker. Each
     // registration is hash membership + tail append (no scan of the
     // existing waiters), and completion drains the waiters in
     // registration order. Each waiter also awaits the same target a
@@ -408,7 +372,7 @@ await main()
 
 #[test]
 fn scope_adoption_and_await_waiters_share_one_blocker_53() {
-    // #53: the adoption registration path (scope wrapper adopting the
+    // The adoption registration path (scope wrapper adopting the
     // shared task) and the plain await path register on the same
     // incomplete target; one completion wakes both, in registration
     // order, with the same cached outcome.
@@ -553,16 +517,25 @@ await main()
 }
 
 #[test]
-fn cancellation_slice_apis_are_registered() {
+fn cancellation_slice_apis_work() {
     let mut interp = repl_interp();
     let v = eval_repr(
         &mut interp,
         r#"
 import std.task
-[type(task.scope), type(task.shield), type(task.cancel), type(task.spawn), type(task.yield_now)]
+async function work() { return 7 }
+async function double(x) { return x * 2 }
+async function main() {
+    t = task.spawn(work())
+    v = await t
+    scoped = await task.scope(double, 21)
+    shielded = await task.shield(work)
+    return [v, scoped, shielded]
+}
+await main()
 "#,
     );
-    assert_eq!(v, "[\"function\", \"function\", \"function\", \"function\", \"function\"]");
+    assert_eq!(v, "[7, 42, 7]");
 }
 
 #[test]
@@ -735,10 +708,9 @@ out = await main()
 
 #[test]
 fn many_unawaited_children_under_one_owner_complete_38() {
-    // Issue #38 repro pattern, scaled in debug: thousands of
-    // unawaited trivial children under one owner, then a yield.
-    // The deterministic assertions are the completion count and the
-    // sum of every child index, which together prove every child ran
+    // Thousands of unawaited trivial children under one owner, then a
+    // yield. The deterministic assertions are the completion count and
+    // the sum of every child index, which together prove every child ran
     // exactly once, plus bounded live-task bookkeeping afterwards.
     for n in [2000usize, 8000] {
         // Fresh interpreter per size: re-running the same imports in
@@ -775,8 +747,8 @@ fn unobserved_error_chosen_by_attachment_not_completion_order_38() {
     // Both error children complete while the owner body is still
     // suspended (on the gate), the second-attached one first. When
     // the body then finishes, scope close must report the error of
-    // the first-attached child, not the first to complete (#38
-    // indexed selection preserves attachment order).
+    // the first-attached child, not the first to complete; indexed
+    // selection preserves attachment order.
     let mut interp = repl_interp();
     let v = eval_repr(
         &mut interp,
@@ -846,7 +818,7 @@ fn cancelling_owner_with_many_children_cancels_them_all_38() {
     // every started child observes the cancellation at its yield
     // point, and the owner completes cancelled. Exercises the
     // indexed incomplete-children collection on the cancel path
-    // (#38) at scale.
+    // at scale.
     let mut interp = repl_interp();
     let v = eval_repr(
         &mut interp,
@@ -999,7 +971,7 @@ fn entry_script_top_level_await_without_modules() {
     assert_eq!(eval_repr(&mut interp, "result"), "7");
 }
 
-/// #157 regression: multiple waiters on one target wake in FIFO
+/// Multiple waiters on one target wake in FIFO
 /// registration order, and every waiter's cached outcome is the
 /// target's own (registry accuracy across aliases of one handle).
 /// The sole-target yield also forces every waiter through the
@@ -1043,7 +1015,7 @@ async function main() {
     assert_eq!(v, "[[42, 42, 42], [\"target\", 1, 2, 3]]");
 }
 
-/// #157/#143 regression: raw loop state (range + list iteration,
+/// Raw loop state (range + list iteration,
 /// nested loops) survives repeated await suspension/resumption,
 /// and a long yield_now loop keeps requeueing at the tail (the
 /// scheduler pop must clear queue membership or the second yield
@@ -1086,7 +1058,7 @@ await work()
     assert_eq!(v, "[75, 300]");
 }
 
-/// #157 regression: many spawned tasks keep distinct registry
+/// Many spawned tasks keep distinct registry
 /// entries/outcomes when awaited in reverse completion-request
 /// order, and the registry does not retain their runtimes once
 /// the owning frame (and with it every handle) is gone.

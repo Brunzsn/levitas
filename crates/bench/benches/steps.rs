@@ -6,11 +6,11 @@
 //! `steps.md` and `steps.json` next to the allocation report.
 
 #[cfg(feature = "vm-counters")]
-mod enabled {
-    use std::fmt::Write as _;
-    use std::fs;
-    use std::path::PathBuf;
+mod common;
 
+#[cfg(feature = "vm-counters")]
+mod enabled {
+    use crate::common::{json_array, json_escape, markdown_table, write_report_files};
     use levitas_bench::{parse_program, quiet_interpreter, script_cases};
     use levitas_executor::vm::bytecode::opcode_name;
     use levitas_executor::vm::ExecCounters;
@@ -23,20 +23,6 @@ mod enabled {
         method_calls: u64,
         awaits: u64,
         opcodes: Vec<(&'static str, u64)>,
-    }
-
-    fn report_dir() -> PathBuf {
-        if let Some(path) = std::env::var_os("CRITERION_HOME") {
-            return PathBuf::from(path);
-        }
-        if let Some(path) = std::env::var_os("CARGO_TARGET_DIR") {
-            return PathBuf::from(path).join("criterion");
-        }
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("target")
-            .join("criterion")
     }
 
     fn counters_for(
@@ -112,57 +98,47 @@ mod enabled {
             .join(", ")
     }
 
-    fn json_escape(text: &str) -> String {
-        text.replace('\\', "\\\\").replace('"', "\\\"")
-    }
-
     fn write_reports(rows: &[Row], unstable: &[&str]) {
-        let mut markdown = String::new();
-        markdown.push_str(
-            "| benchmark | steps | calls | method calls | awaits | top opcodes |\n",
+        let table_rows: Vec<Vec<String>> = rows
+            .iter()
+            .map(|row| {
+                vec![
+                    format!("`{}`", row.benchmark),
+                    row.steps.to_string(),
+                    row.calls.to_string(),
+                    row.method_calls.to_string(),
+                    row.awaits.to_string(),
+                    top_opcodes(row, 6),
+                ]
+            })
+            .collect();
+        let markdown = markdown_table(
+            &["benchmark", "steps", "calls", "method calls", "awaits", "top opcodes"],
+            &["---", "---:", "---:", "---:", "---:", "---"],
+            &table_rows,
         );
-        markdown.push_str("| --- | ---: | ---: | ---: | ---: | --- |\n");
-        for row in rows {
-            writeln!(
-                markdown,
-                "| `{}` | {} | {} | {} | {} | {} |",
-                row.benchmark,
-                row.steps,
-                row.calls,
-                row.method_calls,
-                row.awaits,
-                top_opcodes(row, 6)
-            )
-            .expect("format step row");
-        }
-
-        let mut json = String::from("[\n");
-        for (index, row) in rows.iter().enumerate() {
-            let comma = if index + 1 < rows.len() { "," } else { "" };
-            let opcodes = row
-                .opcodes
-                .iter()
-                .map(|(name, count)| format!("\"{}\": {}", json_escape(name), count))
-                .collect::<Vec<_>>()
-                .join(", ");
-            writeln!(
-                json,
-                "  {{\"benchmark\": \"{}\", \"steps\": {}, \"calls\": {}, \"method_calls\": {}, \"awaits\": {}, \"opcodes\": {{{}}}}}{comma}",
-                json_escape(&row.benchmark),
-                row.steps,
-                row.calls,
-                row.method_calls,
-                row.awaits,
-                opcodes
-            )
-            .expect("format step json");
-        }
-        json.push_str("]\n");
-
-        let directory = report_dir();
-        fs::create_dir_all(&directory).expect("create report directory");
-        fs::write(directory.join("steps.md"), &markdown).expect("write steps.md");
-        fs::write(directory.join("steps.json"), &json).expect("write steps.json");
+        let json_rows: Vec<String> = rows
+            .iter()
+            .map(|row| {
+                let opcodes = row
+                    .opcodes
+                    .iter()
+                    .map(|(name, count)| format!("\"{}\": {}", json_escape(name), count))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "{{\"benchmark\": \"{}\", \"steps\": {}, \"calls\": {}, \"method_calls\": {}, \"awaits\": {}, \"opcodes\": {{{}}}}}",
+                    json_escape(&row.benchmark),
+                    row.steps,
+                    row.calls,
+                    row.method_calls,
+                    row.awaits,
+                    opcodes
+                )
+            })
+            .collect();
+        let json = json_array(&json_rows);
+        write_report_files("steps", &markdown, &json);
 
         println!();
         println!("VM step report (deterministic instruction counts, one run per script)");

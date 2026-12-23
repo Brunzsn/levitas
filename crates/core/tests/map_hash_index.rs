@@ -1,4 +1,4 @@
-//! Public-API regression tests for the map hash side-index (#148):
+//! Public-API regression tests for the map hash side-index:
 //! at 64/256/1024 entries every maintained operation (get, position,
 //! insert-new, replace, remove, clear, string-key dot access) must
 //! agree exactly with the linear free-function scans over the

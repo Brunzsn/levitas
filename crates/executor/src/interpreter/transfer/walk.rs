@@ -47,8 +47,7 @@ pub(crate) fn walk_value(interp: &Interpreter, st: &mut WalkState, value: &Value
             } else {
                 queue_module(st, func.module_id);
             }
-            let captures: Vec<Option<Value>> = func.captures.iter().cloned().collect();
-            for capture in captures.iter().flatten() {
+            for capture in func.captures.iter().flatten() {
                 walk_value(interp, st, capture)?;
             }
             Ok(())
@@ -61,8 +60,7 @@ pub(crate) fn walk_value(interp: &Interpreter, st: &mut WalkState, value: &Value
             if !st.visited.insert(Rc::as_ptr(items) as usize) {
                 return Ok(());
             }
-            let items: Vec<Value> = items.iter().cloned().collect();
-            for item in &items {
+            for item in items.iter() {
                 walk_value(interp, st, item)?;
             }
             Ok(())
@@ -71,8 +69,7 @@ pub(crate) fn walk_value(interp: &Interpreter, st: &mut WalkState, value: &Value
             if !st.visited.insert(Rc::as_ptr(pairs) as usize) {
                 return Ok(());
             }
-            let pairs: Vec<(Value, Value)> = pairs.iter().cloned().collect();
-            for (key, val) in &pairs {
+            for (key, val) in pairs.pairs() {
                 walk_value(interp, st, key)?;
                 walk_value(interp, st, val)?;
             }
@@ -82,8 +79,7 @@ pub(crate) fn walk_value(interp: &Interpreter, st: &mut WalkState, value: &Value
             if !st.visited.insert(Rc::as_ptr(rec) as usize) {
                 return Ok(());
             }
-            let fields: Vec<Value> = rec.fields.clone();
-            for field in &fields {
+            for field in &rec.fields {
                 walk_value(interp, st, field)?;
             }
             Ok(())
@@ -92,8 +88,7 @@ pub(crate) fn walk_value(interp: &Interpreter, st: &mut WalkState, value: &Value
             if !st.visited.insert(Rc::as_ptr(ev) as usize) {
                 return Ok(());
             }
-            let fields: Vec<Value> = ev.iter_fields().map(|(_, v)| v.clone()).collect();
-            for field in &fields {
+            for (_, field) in ev.iter_fields() {
                 walk_value(interp, st, field)?;
             }
             Ok(())

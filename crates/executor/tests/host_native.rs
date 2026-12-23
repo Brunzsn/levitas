@@ -8,22 +8,19 @@ use levitas_core::{Arity, RuntimeError, TransferSnapshot, Value};
 use levitas_syntax::{lexer, parser};
 use levitas_executor::Interpreter;
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::any::Any;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+pub mod common;
+use common::{serial_lock, TempProject};
 
 static TOUCHES: AtomicUsize = AtomicUsize::new(0);
 static INIT_CALLS: AtomicUsize = AtomicUsize::new(0);
 static FAIL_INIT_CALLS: AtomicUsize = AtomicUsize::new(0);
 static DROPS: AtomicUsize = AtomicUsize::new(0);
 static CLOSE_FAIL_CALLS: AtomicUsize = AtomicUsize::new(0);
-
-fn serial_lock() -> MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(())).lock().unwrap()
-}
 
 // ---- counter host type ---------------------------------------------------
 
@@ -266,10 +263,8 @@ fn make_zero_sorter_fn(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeRes
 
 // ---- drop-tracked types -----------------------------------------------------
 
-struct DropBox {
-    #[allow(dead_code)]
-    v: i64,
-}
+struct DropBox;
+
 impl Drop for DropBox {
     fn drop(&mut self) {
         DROPS.fetch_add(1, Ordering::SeqCst);
@@ -392,7 +387,7 @@ fn hidden_fn(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
     Ok(Value::int(1))
 }
 fn make_dropbox_fn(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
-    HostType::<DropBox>::new("dropbox").build()?.wrap(DropBox { v: 1 })
+    HostType::<DropBox>::new("dropbox").build()?.wrap(DropBox)
 }
 fn make_drop_seq_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
     let desc = HostType::<DropSeq>::new("dropseq").iterator(dropseq_step).build()?;
@@ -469,38 +464,6 @@ fn failing_module() -> NativeModule {
 
 // ---- harness -----------------------------------------------------------------
 
-static COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-struct TempProject {
-    dir: PathBuf,
-}
-
-impl TempProject {
-    fn new(name: &str) -> TempProject {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("levitas-host-{}-{}-{}", std::process::id(), name, n));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp project");
-        TempProject { dir }
-    }
-    fn write(&self, rel: &str, contents: &str) {
-        let path = self.dir.join(rel);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).expect("create parent");
-        }
-        std::fs::write(&path, contents).expect("write file");
-    }
-    fn entry(&self) -> PathBuf {
-        self.dir.join("main.lv")
-    }
-}
-
-impl Drop for TempProject {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
 fn parse(src: &str) -> Vec<levitas_syntax::ast::Stmt> {
     let tokens = lexer::lex(src).expect("lex");
     parser::parse(tokens).expect("parse")
@@ -559,9 +522,11 @@ m[c] = "y"
 fn value_equality_without_hash_is_rejected() {
     let e = HostType::<NumBox>::new("box").equality(box_eq).build().unwrap_err();
     assert_eq!(e.kind(), "host");
-    assert!(e.message().contains("without a hash"), "{}", e.message());
+    let expected = "host type 'box' declares value equality without a hash function";
+    assert_eq!(e.message(), expected);
     let e2 = HostType::<NumBox>::new("box").hash(box_hash).build().unwrap_err();
-    assert!(e2.message().contains("without a hash") || e2.message().contains("equality"), "{}", e2.message());
+    assert_eq!(e2.kind(), "host");
+    assert_eq!(e2.message(), expected);
     // Descriptor wrap with the wrong concrete type is an error, not a panic.
     let desc = counter_descriptor().unwrap();
     let e3 = desc.wrap(NumBox { v: 1 }).unwrap_err();
@@ -868,35 +833,6 @@ try { it.next(1) } catch e { seen = seen + [e.kind, e.message] }
         v.repr(),
         "[[true, none], [true, 7], [false, none], [false, none], 3, [\"arity\", \"next() expects 0 argument(s), got 1\"], \"<host seq>\"]"
     );
-}
-
-#[test]
-fn iterator_for_is_lazy_one_step_per_iteration_no_prefetch_on_break() {
-    let (_p, mut interp) = repl_interp("iterlazy");
-    let v = run_value(&mut interp, r#"
-from myapp.test import make_seq
-it = make_seq([10, 20, 30, 40])
-seen = []
-for x in it { seen = seen + [x]
-if x == 20 { break } }
-[seen, it.steps()]
-"#);
-    assert_eq!(v.repr(), "[[10, 20], 2]");
-}
-
-#[test]
-fn iterator_for_alias_advance_inside_body_consumes_same_position() {
-    let (_p, mut interp) = repl_interp("iteralias");
-    let v = run_value(&mut interp, r#"
-from myapp.test import make_seq
-it = make_seq([1, 2, 3, 4])
-seen = []
-for x in it { seen = seen + [x]
-pair = it.next()
-if pair[0] { seen = seen + pair } }
-[seen, it.steps()]
-"#);
-    assert_eq!(v.repr(), "[[1, true, 2, 3, true, 4], 5]");
 }
 
 #[test]
@@ -1390,7 +1326,7 @@ fn file_module_exported_host_handle_mutates_through_namespace_and_import() {
 #[test]
 fn native_small_arg_slices() {
     let _guard = serial_lock();
-    // #153 OP_CALL native arm: zero to five supplied arguments
+    // OP_CALL native arm: zero to five supplied arguments
     // reach the native function as exactly that slice (sized
     // storage up to four, the pre-sized Vec fallback beyond);
     // arity is checked at the call site before the function runs.

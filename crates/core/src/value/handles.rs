@@ -55,9 +55,6 @@ impl CellVal {
     pub fn clear(&self) {
         *self.interior.borrow_mut() = None;
     }
-    pub fn is_cleared(&self) -> bool {
-        self.interior.borrow().is_none()
-    }
     pub fn with_interior<R>(&self, f: impl FnOnce(Option<&Value>) -> R) -> R {
         let borrowed = self.interior.borrow();
         f(borrowed.as_ref())
@@ -72,12 +69,11 @@ impl fmt::Debug for CellVal {
 }
 
 /// A cooperative task shared handle (SPEC 4.1/4.3/4.4/4.7, 6.7): one-shot
-/// task state shared by every alias. This is a lightweight shell for the
-/// value-model slice: it carries only the opaque `id` label later runtime
-/// slices can use to index scheduler state. Identity is the Rc allocation
-/// itself (`Rc::ptr_eq`), never `id` — two handles built with the same
-/// `id` are different tasks. Later slices extend this struct with
-/// state/frame/awaiter fields; the constructor signature stays stable.
+/// task state shared by every alias. Task identity is the `Rc<TaskVal>`
+/// allocation itself (`Rc::ptr_eq` / pointer address), never `id`: two
+/// handles built with the same `id` are different tasks, and the runtime
+/// keys its task map by the handle allocation address. `id` is only an
+/// opaque label.
 pub struct TaskVal {
     pub id: u64,
 }
@@ -116,9 +112,8 @@ pub struct ChannelShared {
 }
 
 impl ChannelShared {
-    /// New rendezvous channel (capacity `0`, as when `std.channel`
-    /// omits the capacity argument). Signature preserved from the
-    /// foundation slice.
+    /// New rendezvous channel (capacity `0`, the default when
+    /// `std.channel` omits the capacity argument).
     pub fn new(id: u64) -> Self {
         ChannelShared::new_with_capacity(id, 0)
     }
@@ -160,8 +155,7 @@ impl fmt::Debug for ChannelShared {
 /// keeps the isolate-local value representation (and `copy()`
 /// semantics) unchanged; the cross-isolate identity lives in the `Arc`.
 /// Capacity/queue/waiter state lives in `ChannelShared`'s inner
-/// (`crate::channel`); the original `new(id)` constructor signature
-/// stays stable and means rendezvous.
+/// (`crate::channel`); `new(id)` constructs a rendezvous channel.
 #[derive(Clone)]
 pub struct ChannelVal {
     pub id: u64,

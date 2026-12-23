@@ -361,9 +361,6 @@ pub(crate) fn unregister_token(token: &Arc<WaitInner>) -> UnregisterOutcome {
     }
 }
 
-// ----- snapshot channel-graph edges -----------------------------------
-
-
 pub(crate) enum RawKind {
     Send(TransferSnapshot),
     Receive,
@@ -951,6 +948,4 @@ pub fn try_receive_channel(
 ) -> Result<TryReceive, ChannelOpError> {
     channel.try_receive(cancelled)
 }
-
-// ----- ChannelShared operations ---------------------------------------
 

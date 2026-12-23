@@ -56,6 +56,7 @@ macro_rules! project_script_case {
 
 mod collections;
 mod core_lang;
+mod plugin;
 mod runtime;
 
 /// One Levitas microbenchmark script.
@@ -119,4 +120,9 @@ pub fn script_cases() -> Vec<ScriptCase> {
     cases.extend(collections::cases());
     cases.extend(runtime::cases());
     cases
+}
+
+/// Language scripts that call into the dynamic lvtestplugin fixture.
+pub fn plugin_script_cases() -> Vec<ScriptCase> {
+    plugin::cases()
 }

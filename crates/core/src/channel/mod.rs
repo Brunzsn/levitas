@@ -99,7 +99,7 @@ use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::task::Waker;
 
-/// Exact message for a send that can no longer commit (SPEC 10.7).
+/// Exact message for a send that cannot commit (SPEC 10.7).
 pub const SEND_ON_CLOSED_CHANNEL_MESSAGE: &str = "send on closed channel";
 /// Exact message for the cooperative-cancellation error (SPEC 6.7).
 pub const TASK_CANCELLED_MESSAGE: &str = "task cancelled";
@@ -115,10 +115,14 @@ fn atomic_inc(counter: &AtomicU64) -> u64 {
 }
 
 fn atomic_dec(counter: &AtomicU64) -> u64 {
-    let previous = counter
-        .try_update(SeqCst, SeqCst, |value| Some(value.saturating_sub(1)))
-        .unwrap_or(0);
-    previous.saturating_sub(1)
+    let mut current = counter.load(SeqCst);
+    loop {
+        let next = current.saturating_sub(1);
+        match counter.compare_exchange_weak(current, next, SeqCst, SeqCst) {
+            Ok(_) => return next,
+            Err(observed) => current = observed,
+        }
+    }
 }
 
 /// Errors a channel operation can report before it commits/registers
@@ -538,13 +542,13 @@ impl ChannelShared {
     /// snapshot, the internal->external conversion is undone
     /// (internal +1, external -1) with in-flight claims raised
     /// first and settled under each target's own lock, so the
-    /// guarded sweep stands down throughout and edge counts end
-    /// exactly as before delivery. The snapshot then pumps to any
+    /// guarded sweep stands down throughout and edge counts return
+    /// to their pre-delivery values. The snapshot then pumps to any
     /// waiting receivers FIFO. Used when a receiver materialized
     /// a popped snapshot and materialization failed: the message
     /// is neither lost nor reordered (it predates everything
     /// queued behind it; a transient over-capacity length is the
-    /// restored, previously delivered message itself).
+    /// restored message itself).
     pub fn requeue_received_snapshot(&self, snapshot: TransferSnapshot) {
         for target in snapshot.channel_handles() {
             atomic_inc(&target.inner.in_flight_edges);
@@ -591,9 +595,6 @@ impl ChannelShared {
         }
     }
 }
-
-// ----- channel graph registry -----------------------------------------
-
 
 #[cfg(test)]
 mod tests {

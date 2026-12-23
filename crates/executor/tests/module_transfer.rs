@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 
 //! Reachable module-environment transfer (SPEC 10.7) exercised through
-//! the in-process destination API: prepare in the source interpreter,
-//! materialize into a fresh destination interpreter (Wave 4 replaces
-//! the fresh interpreter with a threaded child isolate), and call the
-//! transferred callable there.
+//! the in-process destination API: prepare in the source interpreter
+//! and materialize into a fresh destination interpreter (the same
+//! preparation/materialization pipeline used by threaded isolate
+//! spawns), then call the transferred callable there.
 
 use levitas_core::host::{
     AsyncNativeStart, HostContext, HostDescriptor, HostError, HostType, NativeExport,
@@ -13,20 +13,16 @@ use levitas_core::host::{
 use levitas_core::{Arity, ChannelShared, HostError as CoreHostError, Value};
 use levitas_executor::{FreshInterpreterTransfer, Interpreter, PreparedModuleTransfer};
 use std::cell::RefCell;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex};
 
-static COUNTER: AtomicUsize = AtomicUsize::new(0);
+pub mod common;
+use common::{serial_lock, TempProject};
+
 static BOOT_CALLS: AtomicUsize = AtomicUsize::new(0);
 static STATE_INIT_CALLS: AtomicUsize = AtomicUsize::new(0);
 static UNUSED_INIT_CALLS: AtomicUsize = AtomicUsize::new(0);
-
-fn serial_lock() -> MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
-}
 
 // ---- native test modules ---------------------------------------------------
 
@@ -132,36 +128,6 @@ fn bad_consts_module() -> NativeModule {
     NativeModule::new("myapp.badconsts").constant("thing", thing)
 }
 // ---- harness ----------------------------------------------------------------
-
-struct TempProject {
-    dir: PathBuf,
-}
-
-impl TempProject {
-    fn new(name: &str) -> TempProject {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("levitas-modtransfer-{}-{}-{}", std::process::id(), name, n));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp project");
-        TempProject { dir }
-    }
-    fn write(&self, rel: &str, contents: &str) {
-        let path = self.dir.join(rel);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).expect("create parent");
-        }
-        std::fs::write(&path, contents).expect("write file");
-    }
-    fn entry(&self) -> PathBuf {
-        self.dir.join("main.lv")
-    }
-}
-
-impl Drop for TempProject {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
 
 fn run_project(name: &str, files: &[(&str, &str)], configure: impl Fn(&mut Interpreter)) -> (TempProject, Interpreter) {
     let project = TempProject::new(name);
@@ -434,7 +400,7 @@ fn reachable_module_with_local_host_value_fails_atomically() {
     let err = prepare_err(&source, &entry, &[host_value]);
     assert_eq!(err.message(), "cannot transfer host value across isolate boundary");
 
-    // Atomic: source behavior is exactly as before the failures.
+    // Atomic: failed preparations leave the source interpreter unchanged.
     assert_eq!(call(&mut source, &entry, &[]), Value::int(1));
     let bad_fn = source.module_export(&bad_ns, "bad_fn").expect("bad_fn");
     assert_eq!(call(&mut source, &bad_fn, &[]), Value::int(7));
@@ -587,8 +553,7 @@ fn native_module_fresh_init_per_destination_and_lazy_unreferenced() {
 
 #[test]
 fn callable_validation_task_rejection_program_check_and_builtin() {
-    fn assert_send<T: Send>() {}
-    assert_send::<PreparedModuleTransfer>();
+    common::assert_send::<PreparedModuleTransfer>();
 
     let (_project, mut source) = run_project(
         "validation",
@@ -621,10 +586,14 @@ fn callable_validation_task_rejection_program_check_and_builtin() {
 
     // Manual materialize path: destination must share the program.
     let prepared = source.prepare_module_transfer(&f, &[Value::int(41)]).expect("prepare f");
+    let expected_protos = prepared.proto_count();
     let mut dest = Interpreter::new();
     let err = prepared.materialize_into(&mut dest).expect_err("dest without program must fail");
     assert_eq!(err.kind(), "host");
-    assert!(err.message().contains("compiled program"), "{}", err.message());
+    assert_eq!(
+        err.message(),
+        format!("destination interpreter does not share the source compiled program (0 protos, expected {expected_protos})")
+    );
     dest.share_compiled_program_from(&source).expect("share program");
     let prepared = source.prepare_module_transfer(&f, &[Value::int(41)]).expect("prepare f again");
     let materialized = prepared.materialize_into(&mut dest).expect("materialize with shared program");
@@ -632,21 +601,47 @@ fn callable_validation_task_rejection_program_check_and_builtin() {
     assert_eq!(call(&mut dest, &callable, &args), Value::int(42));
 
     // Builtins transfer by name with no module closure.
+    let builtin_args = [Value::list(vec![Value::int(1), Value::int(2)])];
+    let builtin_prepared = source
+        .prepare_module_transfer(&Value::Builtin("length".to_string()), &builtin_args)
+        .expect("prepare builtin");
+    let expected_builtin_protos = builtin_prepared.proto_count();
     let mut fresh = source
-        .transfer_call_to_fresh_interpreter(&Value::Builtin("length".to_string()), &[Value::list(vec![Value::int(1), Value::int(2)])], |_| {})
+        .transfer_call_to_fresh_interpreter(&Value::Builtin("length".to_string()), &builtin_args, |_| {})
         .expect("transfer builtin");
     assert_eq!(
-        dest_call(&mut fresh, &[Value::list(vec![Value::int(1), Value::int(2)])]),
+        dest_call(&mut fresh, &builtin_args),
         Value::int(2)
+    );
+
+    // A snapshot with no VmFunction still rejects a non-empty destination
+    // program of a different size with the incompatible-program message.
+    let other_project = TempProject::new("otherprogram");
+    other_project.write(
+        "main.lv",
+        "function a() { return 1 }\nfunction b() { return 2 }\nfunction c() { return 3 }\nfunction d() { return 4 }\n",
+    );
+    let mut other_dest = Interpreter::new();
+    other_dest.run_entry_file(&other_project.entry()).expect("other program entry");
+    let other_f = global(&other_dest, "a");
+    let other_count = other_dest.prepare_module_transfer(&other_f, &[]).expect("prepare other").proto_count();
+    assert_ne!(other_count, expected_builtin_protos);
+    let err = builtin_prepared
+        .materialize_into(&mut other_dest)
+        .expect_err("mismatched non-empty program must fail");
+    assert_eq!(err.kind(), "host");
+    assert_eq!(
+        err.message(),
+        format!("destination interpreter has an incompatible compiled program ({other_count} protos, expected {expected_builtin_protos})")
     );
 }
 
-/// SPEC 10.7 blocker regression: a channel reachable only inside a
-/// bare cell (module global and spawn arg are both `cell(ch)`) must
-/// be adopt-charged and registered in the destination. Before the
-/// bare-cell interior scan, the destination never charged it, so
-/// the source release drove the external count to zero and a live
-/// destination channel was swept prematurely.
+/// SPEC 10.7 blocker: a channel reachable only inside a bare cell
+/// (module global and spawn arg are both `cell(ch)`) must be
+/// adopt-charged and registered in the destination. Without the
+/// bare-cell interior scan the destination would not charge it, so the
+/// source release would drive the external count to zero and sweep a
+/// live destination channel prematurely.
 #[test]
 fn cell_wrapped_channel_is_adopt_charged_in_destination() {
     let _serial = serial_lock();
@@ -702,7 +697,7 @@ fn cell_wrapped_channel_is_adopt_charged_in_destination() {
     assert!(shared.is_swept());
 }
 
-/// #61: many module global/export roots (plus the callable arg)
+/// Many module global/export roots (plus the callable arg)
 /// aliasing one large shared graph must be adopted with work
 /// linear in distinct nodes + roots — one shared seen set for the
 /// whole materialization — and the channel inside must be charged

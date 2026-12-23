@@ -8,39 +8,11 @@
 use levitas_core::Value;
 use levitas_executor::Interpreter;
 use levitas_syntax::{lexer, parser};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-static COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(name: &str) -> TempDir {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let path = std::env::temp_dir().join(format!(
-            "levitas-stdfs-{}-{}-{}",
-            std::process::id(),
-            name,
-            n
-        ));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).expect("create temp dir");
-        TempDir { path }
-    }
-    fn join(&self, rel: &str) -> PathBuf {
-        self.path.join(rel)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+pub mod common;
+use common::TempProject as TempDir;
 
 fn parse(src: &str) -> Vec<levitas_syntax::ast::Stmt> {
     let tokens = lexer::lex(src).expect("lex");
@@ -59,11 +31,6 @@ fn eval(interp: &mut Interpreter, src: &str) -> Value {
         .run_repl(&stmts)
         .expect("script should run")
         .expect("expected trailing value")
-}
-
-fn run_ok(interp: &mut Interpreter, src: &str) {
-    let stmts = parse(src);
-    interp.run_repl(&stmts).expect("script should run");
 }
 
 fn lv_path(path: &Path) -> String {
@@ -97,42 +64,17 @@ fn string_items(value: &Value) -> Vec<String> {
 }
 
 fn run_errors(header: &str, snippets: &[&str]) -> Vec<(String, String)> {
-    let mut interp = interp();
-    run_ok(&mut interp, header);
-    let mut src = String::from("seen = []\n");
-    for snippet in snippets {
-        src.push_str(&format!(
-            "try {{ {snippet} }} catch e {{ seen.append([e.kind, e.message]) }}\n"
-        ));
-    }
-    src.push_str("seen\n");
-    let value = eval(&mut interp, &src);
-    match value {
-        Value::List(items) => items
-            .iter()
-            .map(|item| match item {
-                Value::List(pair) => match (pair.first(), pair.get(1)) {
-                    (Some(Value::Str(k)), Some(Value::Str(m))) => ((**k).to_owned(), (**m).to_owned()),
-                    _ => panic!("expected [kind, message], got {}", item.repr()),
-                },
-                _ => panic!("expected pair, got {}", item.repr()),
-            })
-            .collect(),
-        other => panic!("expected list, got {}", other.repr()),
-    }
+    common::run_errors(&mut interp(), header, snippets)
 }
 
 fn kinds_and_messages(pairs: &[(String, String)]) -> Vec<(&str, &str)> {
-    pairs
-        .iter()
-        .map(|(k, m)| (k.as_str(), m.as_str()))
-        .collect()
+    common::kinds_and_messages(pairs)
 }
 
 #[test]
 fn path_helpers_and_namespace_are_frozen_and_stable() {
     let mut interp = interp();
-    let expected_join = Path::new("a").join("b").join("c");
+    let expected_join = if cfg!(windows) { "a\\b\\c" } else { "a/b/c" };
     let value = eval(
         &mut interp,
         r#"import std.fs
@@ -173,7 +115,7 @@ fn path_helpers_and_namespace_are_frozen_and_stable() {
             "".to_string(),
         ]
     );
-    assert_eq!(strs[12], expected_join.to_string_lossy());
+    assert_eq!(strs[12], expected_join);
     assert_eq!(strs[13], "solo");
 
     let pairs = run_errors(
@@ -280,11 +222,13 @@ fn path_helpers_portable_edge_outputs() {
     .iter()
     .map(|s| s.to_string())
     .collect();
-    // join("a", "b/") inserts the platform separator; it is pinned
-    // literally in the Windows test above and computed here.
     let mut items = string_items(&value);
-    let joined_trailing = items[4].clone();
-    assert_eq!(joined_trailing, Path::new("a").join("b/").to_string_lossy());
+    // join("a", "b/") inserts the platform separator while preserving the
+    // trailing slash; both platform spellings are pinned literally.
+    assert_eq!(
+        items[4],
+        if cfg!(windows) { "a\\b/" } else { "a/b/" }
+    );
     items.remove(4);
     assert_eq!(items, expected);
 }
@@ -295,10 +239,10 @@ fn list_dir_non_utf8_names_are_lossy() {
     use std::os::unix::ffi::OsStringExt;
     let dir = TempDir::new("lossy");
     let bad_name = std::ffi::OsString::from_vec(vec![0xff, b'x', b'.', b't', b'x', b't']);
-    let bad = dir.path.join(bad_name);
+    let bad = dir.dir.join(bad_name);
     std::fs::write(&bad, "x").unwrap();
     let mut interp = interp();
-    let src = format!("import std.fs\nfs.list_dir({})\n", lv_path(&dir.path));
+    let src = format!("import std.fs\nfs.list_dir({})\n", lv_path(&dir.dir));
     let value = eval(&mut interp, &src);
     assert_eq!(string_items(&value), vec!["\u{fffd}x.txt".to_string()]);
 }
@@ -393,7 +337,7 @@ fs.read_bytes({}).hex()
 #[test]
 fn directory_listing_mkdir_rename_remove_and_cwd() {
     let dir = TempDir::new("dirs");
-    let root = lv_path(&dir.path);
+    let root = lv_path(&dir.dir);
     let file_a = dir.join("nested").join("a.txt");
     let file_b = dir.join("nested").join("b.txt");
     let moved = dir.join("nested").join("c.txt");
@@ -427,7 +371,8 @@ exists_deep = fs.exists(fs.join(fs.join(root, "nested"), "deep"))
     assert_eq!(string_items(&items[2]), vec!["b.txt", "c.txt", "deep"]);
     assert_eq!(string_items(&items[3]), vec!["b.txt", "deep"]);
     assert_eq!(items[4].repr(), "false");
-    assert_eq!(items[5].repr(), Value::str_owned(std::env::current_dir().unwrap().to_string_lossy().into_owned()).repr());
+    let expected_cwd = Value::str_owned(std::env::current_dir().unwrap().to_string_lossy().into_owned());
+    assert_eq!(items[5], expected_cwd);
     assert_eq!(items[6].repr(), "true");
     assert_eq!(items[7].repr(), "\"string\"");
 
@@ -766,5 +711,6 @@ await ch.send(f)
     let error = interp
         .run_repl(&parse(&src))
         .expect_err("local host handle must not transfer");
-    assert!(error.msg().contains("host") || error.msg().contains("transfer"), "{}", error.msg());
+    assert_eq!(error.kind(), "value");
+    assert_eq!(error.msg(), "cannot transfer host value across isolate boundary");
 }
