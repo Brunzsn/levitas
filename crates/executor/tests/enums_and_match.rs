@@ -791,23 +791,34 @@ probe(C.V { y: 1 }, C)
     assert_eq!(err.msg(), "variant C.V has no field 'x'");
     assert_eq!(err.line(), 3);
 
-    // Construction plan cache reuse: first call builds the plan and
-    // reports the missing field; the second call hits the same
-    // (site, enum type) plan and must report identical kind/message/line.
-    let missing_field_construct = "enum E { V { x } }
+    // Construction plan cache reuse: define enum/function once, then
+    // invoke the failing construction twice in separate REPL chunks on
+    // the same interpreter so both calls genuinely execute. The first
+    // call builds and stores the (site, enum type) plan and reports the
+    // missing field; the second hits the cached plan and must report the
+    // identical RuntimeError kind/message/line.
+    let setup = "enum E { V { x } }
 function build_bad(H) { return H.V {} }
-build_bad(E)
-build_bad(E)
 ";
-    let tokens = lexer::lex(missing_field_construct).expect("lex");
+    let tokens = lexer::lex(setup).expect("lex");
     let stmts = parser::parse(tokens).expect("parse");
     let mut interp = Interpreter::new();
-    let err = interp
-        .run_repl(&stmts)
-        .expect_err("missing enum construction field");
-    assert_eq!(err.kind(), "value");
-    assert_eq!(err.msg(), "missing field 'x' for variant E.V");
-    assert_eq!(err.line(), 2);
+    interp.run_repl(&stmts).expect("setup should succeed");
+    let mut errors = Vec::new();
+    for _ in 0..2 {
+        let tokens = lexer::lex("build_bad(E)\n").expect("lex");
+        let stmts = parser::parse(tokens).expect("parse");
+        let err = interp
+            .run_repl(&stmts)
+            .expect_err("missing enum construction field");
+        errors.push((err.kind().to_owned(), err.msg().to_owned(), err.line()));
+    }
+    let expected = (
+        "value".to_owned(),
+        "missing field 'x' for variant E.V".to_owned(),
+        2,
+    );
+    assert_eq!(errors, vec![expected.clone(), expected]);
 }
 
 fn entry_err(name: &str, files: &[(&str, &str)]) -> String {
