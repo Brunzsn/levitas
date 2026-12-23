@@ -294,6 +294,29 @@ fn match_heads_resolved_before_any_arm() {
 }
 
 #[test]
+fn match_headers_resolve_before_guard_side_effects() {
+    // All head paths resolve before ANY arm test/guard runs: the later
+    // invalid enum head must fail first, and side() must never run.
+    let source = "enum E { V { x } }
+log = []
+function side() { log.append(\"guard\"); return true }
+match 1 { _ if side() => 0 E.Nope => 1 }
+";
+    let tokens = lexer::lex(source).expect("lex");
+    let stmts = parser::parse(tokens).expect("parse");
+    let mut interp = Interpreter::new();
+    let err = interp.run_repl(&stmts).expect_err("invalid later arm head must fail");
+    assert_eq!(err.kind(), "type");
+    assert_eq!(err.msg(), "enum E has no variant 'Nope'");
+    assert_eq!(err.line(), 4);
+    assert_eq!(
+        interp.get_global("log").expect("log global").repr(),
+        "[]",
+        "earlier arm guard must not have run before header resolution"
+    );
+}
+
+#[test]
 fn match_no_match_error() {
     assert!(err(&format!("{SHAPE}match (Shape.Circle {{ radius: -1 }}) {{ Shape.Rect {{ width, height }} => 0 }}")).contains("no match for value Shape.Circle { radius: -1 }"));
     assert!(err("enum Color { Red, Blue }\nmatch Color.Red { Color.Blue => 1 }").contains("no match for value Color.Red"));
@@ -729,28 +752,54 @@ p2 = build(P)
 
 #[test]
 fn enum_resolution_error_kind_message_and_line_survive_plan_cache_reuse() {
-    let source = "enum E { V { x } }
+    // Populate the dynamic-head match site's plan with valid enum A,
+    // then call the same site with enum B (missing variant) so the
+    // cache misses by type identity and OP_RESOLVE_VARIANT_HEAD reports
+    // its exact error kind/message/line on the match line.
+    let missing_variant = "enum A { V { x } }
+enum B { Other }
 function probe(v, H) { return match v { H.V { x } => x _ => 0 } }
-probe(E.V { x: 1 }, E)
-probe(E.V { x: 2 }, E)
-probe(E.W { x: 3 }, E)
+probe(A.V { x: 1 }, A)
+probe(B.Other, B)
 ";
-    let tokens = lexer::lex(source).expect("lex");
+    let tokens = lexer::lex(missing_variant).expect("lex");
     let stmts = parser::parse(tokens).expect("parse");
     let mut interp = Interpreter::new();
-    let err = interp.run_repl(&stmts).expect_err("enum E has no variant W");
+    let err = interp
+        .run_repl(&stmts)
+        .expect_err("enum B has no variant V");
     assert_eq!(err.kind(), "type");
-    assert_eq!(err.msg(), "enum E has no variant 'W'");
-    assert_eq!(err.line(), 5);
+    assert_eq!(err.msg(), "enum B has no variant 'V'");
+    assert_eq!(err.line(), 3);
 
-    let missing_field = "enum E { V { x } }
-function build() { return E.V { x: 1 } }
-build()
-build()
-function make_bad() { return E.V {} }
-make_bad()
+    // Same site already cached with A; enum C has variant V but not
+    // field x, so the fresh resolution must report the field error
+    // (a stale reused A plan would silently match C.V.y instead).
+    let missing_field = "enum A { V { x } }
+enum C { V { y } }
+function probe(v, H) { return match v { H.V { x } => x _ => 0 } }
+probe(A.V { x: 1 }, A)
+probe(C.V { y: 1 }, C)
 ";
     let tokens = lexer::lex(missing_field).expect("lex");
+    let stmts = parser::parse(tokens).expect("parse");
+    let mut interp = Interpreter::new();
+    let err = interp
+        .run_repl(&stmts)
+        .expect_err("variant C.V has no field x");
+    assert_eq!(err.kind(), "type");
+    assert_eq!(err.msg(), "variant C.V has no field 'x'");
+    assert_eq!(err.line(), 3);
+
+    // Construction plan cache reuse: first call builds the plan and
+    // reports the missing field; the second call hits the same
+    // (site, enum type) plan and must report identical kind/message/line.
+    let missing_field_construct = "enum E { V { x } }
+function build_bad(H) { return H.V {} }
+build_bad(E)
+build_bad(E)
+";
+    let tokens = lexer::lex(missing_field_construct).expect("lex");
     let stmts = parser::parse(tokens).expect("parse");
     let mut interp = Interpreter::new();
     let err = interp
@@ -758,7 +807,7 @@ make_bad()
         .expect_err("missing enum construction field");
     assert_eq!(err.kind(), "value");
     assert_eq!(err.msg(), "missing field 'x' for variant E.V");
-    assert_eq!(err.line(), 5);
+    assert_eq!(err.line(), 2);
 }
 
 fn entry_err(name: &str, files: &[(&str, &str)]) -> String {

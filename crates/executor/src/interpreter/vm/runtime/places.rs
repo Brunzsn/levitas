@@ -958,3 +958,93 @@ impl Interpreter {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::interpreter::vm::Frame;
+    use levitas_core::value::Captures;
+
+    fn test_frame(registers: usize) -> Frame {
+        Frame {
+            proto_id: 0,
+            module_id: 0,
+            ip: 0,
+            last_ip: 0,
+            registers: vec![None; registers],
+            loop_states: Vec::new(),
+            captures: Captures::Empty,
+            bound_params: Vec::new(),
+            try_states: Vec::new(),
+            caught_error: None,
+            return_reg: None,
+            call_line: 0,
+            is_external_root: false,
+        }
+    }
+
+    #[test]
+    fn pattern_scrutinee_unset_register_reports_exact_kind_line_and_message() {
+        let stmts = levitas_syntax::parse_source(
+            "function f(x) { return match x { _ => 1 } }\n",
+        )
+        .expect("parse");
+        let (protos, _) =
+            crate::interpreter::vm::disasm::compile_for_disassembly(&stmts).expect("compile");
+        let proto = protos
+            .iter()
+            .find(|p| p.is_function)
+            .expect("function proto");
+        let desc = proto.patterns.first().expect("pattern");
+        let local_slot = 0u32;
+        let mut interp = Interpreter::new();
+        interp
+            .vm_frames
+            .push(test_frame(proto.local_count.max(1) as usize));
+
+        // OP_TEST_PATTERN_JUMP style: a direct-local scrutinee read uses
+        // reg_ref_named, producing the standard uninitialized-local
+        // kind/message at the caller's read line.
+        let err = interp
+            .vm_test_pattern_reg(0, proto, desc, local_slot, 4, Some(7))
+            .expect_err("unset direct-local scrutinee");
+        assert_eq!(err.kind(), "undefined");
+        assert_eq!(
+            err.msg(),
+            format!(
+                "local variable '{}' is used before assignment",
+                proto.local_names[local_slot as usize]
+            )
+        );
+        assert_eq!(err.line(), 7);
+
+        // OP_TEST_PATTERN style (reg_ref): line-0 internal unset-register
+        // diagnostic, including an out-of-range register slot.
+        let absent_slot = proto.local_count as u32 + 1;
+        let err = interp
+            .vm_test_pattern_reg(0, proto, desc, absent_slot, 4, None)
+            .expect_err("unset internal scrutinee");
+        assert_eq!(err.kind(), "value");
+        assert_eq!(err.msg(), "internal error: read of unset VM register");
+        assert_eq!(err.line(), 0);
+
+        // The take-side helpers used by the binding pass keep the same
+        // diagnostics as their borrowed counterparts.
+        let err = interp.reg_take(0, absent_slot).expect_err("unset take");
+        assert_eq!(err.kind(), "value");
+        assert_eq!(err.msg(), "internal error: read of unset VM register");
+        assert_eq!(err.line(), 0);
+        let err = interp
+            .reg_take_named(0, proto, local_slot, 11)
+            .expect_err("unset named take");
+        assert_eq!(err.kind(), "undefined");
+        assert_eq!(
+            err.msg(),
+            format!(
+                "local variable '{}' is used before assignment",
+                proto.local_names[local_slot as usize]
+            )
+        );
+        assert_eq!(err.line(), 11);
+    }
+}
