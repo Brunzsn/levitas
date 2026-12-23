@@ -67,6 +67,7 @@ pub(crate) fn kill_process_tree(child: &mut Child) -> std::io::Result<()> {
             .and_then(|kill| {
                 Command::new(kill)
                     .arg("-KILL")
+                    .arg("--")
                     .arg(format!("-{}", pid))
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())

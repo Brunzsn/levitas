@@ -234,7 +234,13 @@ print([r4.timed_out, r4.success, r4.exit_code, r4.stdout == bytes(""), r4.stderr
     let out = run_cli(&["run", entry.to_str().expect("path")], None);
     let stdout = assert_ok(&out);
     let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines[0], "[true, false, none, none, true, true]");
+    // On Unix a timed-out child is killed by SIGKILL (signal 9); Windows
+    // reports no signal.
+    let timeout_signal = if cfg!(windows) { "none" } else { "9" };
+    assert_eq!(
+        lines[0],
+        format!("[true, false, none, {timeout_signal}, true, true]")
+    );
     assert_eq!(lines[1], "[[\"process\", true]]");
     assert_eq!(
         lines[2],
