@@ -98,7 +98,7 @@ Aggregate over all 41 probed scripts (15,530,634 instructions):
 - **Site monomorphism:** 200 sites had binary operand-pair observations; 199
   were monomorphic (single operand-kind pair), covering 8,454,294 / 8,464,294 =
   **99.88%** of pair evaluations. All 150 sites across the 7 algorithms were
-  monomorphic (70/70 in the four required algorithms). 159 script sites were
+  monomorphic (70/70 in the four required algorithms). 159 sites overall were
   strictly int/int-only (6,457,444 evaluations). The only polymorphic site was
   `lang_arith/compound_assign.lv` `DIV_CONST`: `int/int` on the first
   iteration (`d = 100000`), then `float/int` for the remaining 9,999
