@@ -22,8 +22,9 @@ impl<'a> FunctionBuilder<'a> {
     }
 
     /// Classify a simple place-assignment operand into an ArgSource.
-    /// Constants, locals, and captures carry their source line
-    /// so runtime resolution preserves exact error line/precedence.
+    /// Constants, locals, captures, module globals, and imports carry
+    /// their source line so runtime resolution preserves exact error
+    /// line/precedence. Unknown or dynamic names keep the temp fallback.
     pub(crate) fn simple_assign_source(&mut self, shared: &SharedCtx<'_>, expr: &Expr) -> Option<ArgSource> {
         if let Some(value) = try_const_eval(expr) {
             return Some(ArgSource::Const(self.add_const(value)));
@@ -31,10 +32,17 @@ impl<'a> FunctionBuilder<'a> {
         let e = strip_parens(expr);
         if let ExprKind::Var(name) = &e.kind {
             if let Some(slot) = shared.scope.local_slot(name) {
-                return Some(ArgSource::Local { slot, line: expr.line as u32 });
+                return Some(ArgSource::Local { slot, line: e.line as u32 });
             }
             if let Some(idx) = shared.scope.capture_map.get(name) {
-                return Some(ArgSource::Capture { idx: *idx, line: expr.line as u32 });
+                return Some(ArgSource::Capture { idx: *idx, line: e.line as u32 });
+            }
+            if shared.module.imports.contains(name) {
+                let name_idx = self.add_name(name);
+                return Some(ArgSource::Import { name: name_idx, line: e.line as u32 });
+            }
+            if let Some(slot) = shared.module.globals.get(name) {
+                return Some(ArgSource::Global { slot: *slot, line: e.line as u32 });
             }
         }
         None

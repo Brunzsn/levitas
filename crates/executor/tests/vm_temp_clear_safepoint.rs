@@ -281,6 +281,43 @@ fn finally_and_throw_paths_preserve_temp_drop_timing() {
 }
 
 #[test]
+fn place_assignment_operand_moves_preserve_drop_timing() {
+    let _guard = serial_lock();
+    DROPS.store(0, Ordering::SeqCst);
+    // A complex RHS temp is moved into the target slot (not cloned and
+    // left for the statement clear): it stays alive while an alias keeps
+    // it reachable and drops exactly when the last alias is overwritten.
+    check(
+        "complex_rhs_moves_into_place",
+        "from myapp.tempdrop import make_dropbox, drop_count\nfunction f() {\n xs = [none, none]\n xs[0] = make_dropbox(1)\n n0 = drop_count()\n xs[1] = xs[0]\n n1 = drop_count()\n xs[0] = none\n n2 = drop_count()\n xs[1] = none\n n3 = drop_count()\n return [n0, n1, n2, n3]\n}\nf()",
+        "ok:[0, 0, 0, 1]",
+    );
+    DROPS.store(0, Ordering::SeqCst);
+    // If the place write errors after the RHS evaluated, the moved value
+    // still drops by the time the catch body observes drop_count().
+    check(
+        "complex_rhs_error_drop",
+        "from myapp.tempdrop import make_dropbox, drop_count\nfunction f() {\n xs = [none]\n try { xs[5] = make_dropbox(2) } catch e { return drop_count() }\n}\nf()",
+        "ok:1",
+    );
+    DROPS.store(0, Ordering::SeqCst);
+    // Cycles held through a place-assignment RHS temp are still
+    // collected in-loop once the target slot is cleared.
+    let (mut vm, out) = run(
+        "from std.cell import cell\nfrom myapp.tempdrop import make_dropbox\nfunction make_cycle() {\n c = cell(make_dropbox())\n c.set([c])\n return c\n}\nfunction f() {\n xs = [none]\n for i in range(40) {\n  xs[0] = make_cycle()\n  xs[0] = none\n }\n return none\n}\nf()",
+    );
+    assert_eq!(out, "ok:none");
+    let dropped = DROPS.load(Ordering::SeqCst);
+    assert!(dropped >= 24, "automatic in-loop collection must bound garbage, dropped={dropped}");
+    let live = vm.live_cell_count();
+    assert!(live <= 16, "uncollected cycles must stay bounded, live={live}");
+    let reclaimed = vm.collect_scoped_cycles();
+    assert_eq!(reclaimed, live);
+    assert_eq!(DROPS.load(Ordering::SeqCst), 40, "every cycle dropbox drops exactly once");
+    assert_eq!(vm.live_cell_count(), 0);
+}
+
+#[test]
 fn temps_live_across_await_suspension_drop_after_resume() {
     let _guard = serial_lock();
     DROPS.store(0, Ordering::SeqCst);

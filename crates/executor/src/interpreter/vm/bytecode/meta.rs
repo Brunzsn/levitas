@@ -181,16 +181,19 @@ pub struct PairBranchMeta {
 }
 
 /// One argument value source: an already-evaluated register/temporary,
-/// a constant-pool entry, or (for the last argument only) a deferred direct
-/// read of a local/capture with its original evaluation line. Deferring a
-/// trailing local read cannot reorder side effects, and constants have no
-/// runtime work at all.
+/// a constant-pool entry, or a deferred direct read of a
+/// local/capture/global/import with its original evaluation line.
+/// Deferring a simple read cannot reorder side effects or error
+/// precedence when the consumer resolves sources left to right, and
+/// constants have no runtime work at all.
 #[derive(Debug, Clone, Copy)]
 pub enum ArgSource {
     Reg(u16),
     Const(u32),
     Local { slot: u16, line: u32 },
     Capture { idx: u16, line: u32 },
+    Global { slot: u16, line: u32 },
+    Import { name: u32, line: u32 },
 }
 
 #[derive(Debug, Clone)]

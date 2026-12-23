@@ -127,6 +127,109 @@ impl<'a> SegViews<'a> {
     }
 }
 
+/// Borrowed-or-owned outcome of a context-free place walk used for
+/// compound-assignment prior values. Pure list/map/record/index steps
+/// keep the final value borrowed from the root (no clone); steps that
+/// materialize a scalar or need interpreter context fall back to the
+/// existing owned walk.
+enum PurePlaceValue<'a> {
+    Borrowed(&'a Value),
+    Owned(Value),
+}
+
+impl PurePlaceValue<'_> {
+    #[inline]
+    fn as_value(&self) -> &Value {
+        match self {
+            PurePlaceValue::Borrowed(v) => v,
+            PurePlaceValue::Owned(v) => v,
+        }
+    }
+}
+
+enum PureKeyStep<'a> {
+    Value(PurePlaceValue<'a>),
+    NeedsCtx,
+}
+
+/// One index read that preserves `index_value`'s exact errors while
+/// borrowing list/map elements instead of cloning them.
+#[inline]
+fn pure_index_step<'a>(base: &'a Value, key: &Value, line: usize) -> IResult<PurePlaceValue<'a>> {
+    match base {
+        Value::List(items) => {
+            let pos = resolve_index(key, items.len(), line)?;
+            Ok(PurePlaceValue::Borrowed(&items[pos]))
+        }
+        Value::Map(_) => {
+            validate_map_key(key, line)?;
+            match base.map_get(key) {
+                Some(v) => Ok(PurePlaceValue::Borrowed(v)),
+                None => Err(err_kind(line, "key", format!("key not found: {}", key.repr()))),
+            }
+        }
+        _ => Ok(PurePlaceValue::Owned(index_value(base, key, line)?)),
+    }
+}
+
+/// One key/attribute read that preserves `get_attribute`'s exact errors
+/// while borrowing map/record fields. Module exports and host properties
+/// require interpreter context and signal fallback.
+#[inline]
+fn pure_key_step<'a>(base: &'a Value, name: &str, line: usize) -> IResult<PureKeyStep<'a>> {
+    match base {
+        Value::Module(_) | Value::Host(_) => Ok(PureKeyStep::NeedsCtx),
+        Value::Map(_) => match base.map_get_str(name) {
+            Some(v) => Ok(PureKeyStep::Value(PurePlaceValue::Borrowed(v))),
+            None => Err(err_kind(line, "key", format!("key not found: {:?}", name))),
+        },
+        Value::Record(rec) => {
+            let pos = rec.typ.field_position(name).ok_or_else(|| {
+                err_kind(
+                    line,
+                    "key",
+                    format!("record {} has no field '{}'", rec.typ.name(), name),
+                )
+            })?;
+            Ok(PureKeyStep::Value(PurePlaceValue::Borrowed(&rec.fields[pos])))
+        }
+        _ => Ok(PureKeyStep::Value(PurePlaceValue::Owned(get_attribute(
+            base, name, line,
+        )?))),
+    }
+}
+
+/// Walk a place without calling interpreter/host code. Returns `None`
+/// when a module/host key needs interpreter context so the caller can
+/// use the owned walk with its existing reentrancy semantics.
+fn walk_place_old_pure<'a>(
+    base: &'a Value,
+    segments: &SegViews<'_>,
+    line: usize,
+) -> IResult<Option<PurePlaceValue<'a>>> {
+    let mut cur = PurePlaceValue::Borrowed(base);
+    for i in 0..segments.len() {
+        let seg = segments.get(i).seg_ref();
+        cur = match cur {
+            PurePlaceValue::Borrowed(v) => match seg {
+                SegRef::Index(key) => pure_index_step(v, key, line)?,
+                SegRef::Key(name) => match pure_key_step(v, name, line)? {
+                    PureKeyStep::Value(value) => value,
+                    PureKeyStep::NeedsCtx => return Ok(None),
+                },
+            },
+            PurePlaceValue::Owned(owner) => match seg {
+                SegRef::Index(key) => PurePlaceValue::Owned(index_value(&owner, key, line)?),
+                SegRef::Key(name) => match &owner {
+                    Value::Module(_) | Value::Host(_) => return Ok(None),
+                    _ => PurePlaceValue::Owned(get_attribute(&owner, name, line)?),
+                },
+            },
+        };
+    }
+    Ok(Some(cur))
+}
+
 impl Interpreter {
     pub(in crate::interpreter) fn vm_root_info<'a>(&self, fi: usize, proto: &'a Proto, root: &'a RootRef) -> RootInfo<'a> {
         match root {
@@ -290,7 +393,7 @@ impl Interpreter {
     }
 
     pub(in crate::interpreter) fn vm_place_seg_view<'a>(
-        &self,
+        &mut self,
         fi: usize,
         proto: &Proto,
         seg: &'a SegmentDesc,
@@ -298,15 +401,17 @@ impl Interpreter {
     ) -> IResult<SegView<'a>> {
         Ok(match seg {
             SegmentDesc::Key(k) => SegView::Key(k.as_str()),
-            SegmentDesc::Index(r) => SegView::Index(self.reg_get(fi, *r as u32)?),
+            // Fallback temps are consumed once by this place operation:
+            // take the value instead of cloning it out of the register.
+            SegmentDesc::Index(r) => SegView::Index(self.vm_take_place_seg_temp(fi, proto, *r)?),
             SegmentDesc::IndexArg(src) => {
-                SegView::Index(self.vm_arg_value(fi, proto, src, line)?)
+                SegView::Index(self.vm_take_place_operand(fi, proto, src, line)?)
             }
         })
     }
 
     pub(in crate::interpreter) fn vm_place_seg_views<'a>(
-        &self,
+        &mut self,
         fi: usize,
         proto: &Proto,
         desc: &'a PlaceDesc,
@@ -463,8 +568,10 @@ impl Interpreter {
     pub(in crate::interpreter) fn vm_assign_place(&mut self, fi: usize, proto: &Proto, meta: &AssignMeta, line: usize) -> IResult<()> {
         // Resolve RHS and index operands in source order, before
         // any root resolution/take so lowered simple-source errors keep
-        // the original evaluation order and lines.
-        let rhs = self.vm_arg_value(fi, proto, &meta.rhs, line)?;
+        // the original evaluation order and lines. Fallback temporary
+        // operands are consumed (taken) instead of cloned; direct
+        // constant/binding sources resolve exactly once.
+        let rhs = self.vm_take_place_operand(fi, proto, &meta.rhs, line)?;
         let segments = self.vm_place_seg_views(fi, proto, &meta.place, line)?;
         // Fast path for local-rooted place updates: take the unique local
         // value, read/write its path without heap-allocated segment lists,
@@ -480,19 +587,20 @@ impl Interpreter {
                 }
             };
             let result = (|| -> IResult<()> {
-                // Compound updates: resolve the segment views
-                // once — index registers in order, after the
-                // uninitialized-local check above — walk the prior value
-                // from the borrowed root, apply, then descend/set
-                // reusing the same views instead of re-reading the
-                // index registers a second time. `old` is scoped to
-                // the computed block so no alias survives into the
-                // mutation. Plain updates follow the flow below
-                // (index registers read during descend, once).
+                // Compound updates resolve the segment views once
+                // and walk the prior value by reference through pure
+                // container steps (no old-value clone); context-needing
+                // module/host steps use the owned walk. `old` is scoped
+                // to the computed block so no alias survives into the
+                // mutation. Plain updates follow the flow below using
+                // the same once-resolved views and the owned RHS.
                 if let Some(bop) = meta.op {
-                    let computed = {
-                        let old = self.vm_walk_segments_ref(&root, &segments, line)?;
-                        apply_binary(bop, &old, &rhs, line)?
+                    let computed = match walk_place_old_pure(&root, &segments, line)? {
+                        Some(old) => apply_binary(bop, old.as_value(), &rhs, line)?,
+                        None => {
+                            let old = self.vm_walk_segments_ref(&root, &segments, line)?;
+                            apply_binary(bop, &old, &rhs, line)?
+                        }
                     };
                     if segments.is_empty() {
                         return Err(err_kind(line, "value", "invalid assignment target"));
@@ -522,24 +630,24 @@ impl Interpreter {
         // `vm_global_assigned_slot`; an unassigned/missing/imported/
         // builtin name falls through to the generic path below with
         // its exact errors). Segment views are built first (index
-        // registers in order), mirroring the generic path. Compound
-        // updates read the prior value from a single clone of the
-        // current slot, apply, then take the current slot value and
-        // mutate it — the same take-after-read flow as
-        // `vm_mutate_root`, so a value reassigned by a host getter
-        // during the read is the one mutated. Plain updates take the
-        // slot directly. Empty segments keep the generic
-        // invalid-target errors (after the compound read/apply,
-        // before any mutation).
+        // registers in order), mirroring the generic path. Pure
+        // container compound reads borrow the prior value directly;
+        // module/host key steps clone the slot value first, apply, then
+        // take the current slot value and mutate it — the same
+        // take-after-read flow as `vm_mutate_root`, so a value
+        // reassigned by a host getter during the read is the one
+        // mutated. Plain updates take the slot directly. Empty segments
+        // keep the generic invalid-target errors (after the compound
+        // read/apply, before any mutation).
         if let RootRef::Name(global_name) = &meta.place.root {
             if let Some(slot) = self.vm_global_assigned_slot(fi, global_name) {
                 let module_id = self.vm_frames[fi].module_id;
                 if let Some(bop) = meta.op {
-                    let computed = {
-                        let base = self.loader.modules[module_id]
+                    let pure = {
+                        let base_ref = self.loader.modules[module_id]
                             .global_slots
                             .get(slot)
-                            .and_then(|v| v.clone())
+                            .and_then(|v| v.as_ref())
                             .ok_or_else(|| {
                                 err_kind(
                                     line,
@@ -547,8 +655,32 @@ impl Interpreter {
                                     format!("undefined variable '{}'", global_name),
                                 )
                             })?;
-                        let old = self.vm_walk_segments_owned(base, &segments, line)?;
-                        apply_binary(bop, &old, &rhs, line)?
+                        match walk_place_old_pure(base_ref, &segments, line)? {
+                            Some(old) => Some(apply_binary(bop, old.as_value(), &rhs, line)?),
+                            None => None,
+                        }
+                    };
+                    let computed = match pure {
+                        Some(computed) => computed,
+                        None => {
+                            // A module/host key can re-enter the host during
+                            // the walk; clone the slot value first and take the
+                            // post-walk slot value for mutation, matching the
+                            // existing reentrancy semantics.
+                            let base = self.loader.modules[module_id]
+                                .global_slots
+                                .get(slot)
+                                .and_then(|v| v.clone())
+                                .ok_or_else(|| {
+                                    err_kind(
+                                        line,
+                                        "undefined",
+                                        format!("undefined variable '{}'", global_name),
+                                    )
+                                })?;
+                            let old = self.vm_walk_segments_owned(base, &segments, line)?;
+                            apply_binary(bop, &old, &rhs, line)?
+                        }
                     };
                     if segments.is_empty() {
                         return Err(err_kind(line, "value", "invalid assignment target"));
@@ -811,5 +943,89 @@ impl Interpreter {
                 Ok(())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::interpreter::vm::Frame;
+    use levitas_core::value::Captures;
+
+    fn test_proto() -> Rc<Proto> {
+        let stmts = levitas_syntax::parse_source("function f(a) { return a }\n").expect("parse");
+        let (protos, _) =
+            crate::interpreter::vm::disasm::compile_for_disassembly(&stmts).expect("compile");
+        protos
+            .into_iter()
+            .find(|p| p.is_function && p.local_count >= 1)
+            .expect("function proto")
+    }
+
+    fn interp_with_frame(registers: Vec<Option<Value>>) -> Interpreter {
+        let mut interp = Interpreter::new();
+        interp.vm_frames.push(Frame {
+            proto_id: 0,
+            module_id: 0,
+            ip: 0,
+            last_ip: 0,
+            registers,
+            loop_states: Vec::new(),
+            captures: Captures::Empty,
+            bound_params: Vec::new(),
+            try_states: Vec::new(),
+            caught_error: None,
+            return_reg: None,
+            call_line: 0,
+            is_external_root: false,
+        });
+        interp
+    }
+
+    #[test]
+    fn fallback_temp_unset_errors_keep_exact_kind_message_line() {
+        let proto = test_proto();
+        let local_count = proto.local_count as u16;
+        let temp = local_count;
+        let reg_count = proto.local_count as usize + 2;
+
+        // RHS fallback temp register: unset_reg_error at the instruction line.
+        let mut interp = interp_with_frame(vec![None; reg_count]);
+        let err = interp
+            .vm_take_place_operand(0, &proto, &ArgSource::Reg(temp), 9)
+            .expect_err("unset fallback RHS temp must error");
+        assert_eq!(err.kind(), "value");
+        assert_eq!(err.msg(), "internal error: unset VM register");
+        assert_eq!(err.line(), 9);
+
+        // Index fallback temp register: old reg_get error at line 0.
+        let mut interp = interp_with_frame(vec![None; reg_count]);
+        let err = interp
+            .vm_take_place_seg_temp(0, &proto, temp)
+            .expect_err("unset fallback index temp must error");
+        assert_eq!(err.kind(), "value");
+        assert_eq!(err.msg(), "internal error: read of unset VM register");
+        assert_eq!(err.line(), 0);
+
+        // A source Local still reports the regular uninitialized-local error
+        // at the operand line, not the fallback temp error.
+        let mut interp = interp_with_frame(vec![None; reg_count]);
+        let err = interp
+            .vm_take_place_operand(0, &proto, &ArgSource::Local { slot: 0, line: 4 }, 9)
+            .expect_err("unset local operand must error");
+        assert_eq!(err.kind(), "undefined");
+        assert_eq!(
+            err.msg(),
+            format!("local variable '{}' is used before assignment", proto.local_names[0])
+        );
+        assert_eq!(err.line(), 4);
+
+        // Taking a set fallback temp consumes it into the result.
+        let mut interp = interp_with_frame(vec![Some(Value::int(3)); reg_count]);
+        assert_eq!(
+            interp.vm_take_place_operand(0, &proto, &ArgSource::Reg(temp), 9).expect("set temp"),
+            Value::int(3)
+        );
+        assert!(interp.vm_frames[0].registers[temp as usize].is_none());
     }
 }

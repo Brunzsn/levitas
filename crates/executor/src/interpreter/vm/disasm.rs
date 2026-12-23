@@ -746,6 +746,8 @@ fn arg_source(proto: &Proto, src: &ArgSource) -> String {
         ArgSource::Const(k) => konst(proto, *k),
         ArgSource::Local { slot, .. } => local(proto, *slot as u32),
         ArgSource::Capture { idx, .. } => capture(proto, *idx as u32),
+        ArgSource::Global { slot, .. } => format!("global=g{slot}"),
+        ArgSource::Import { name, .. } => name_ref(proto, *name),
     }
 }
 
