@@ -52,6 +52,15 @@ fn measure<R>(f: impl FnOnce() -> R) -> (Counts, R) {
     GLOBAL.measure(f)
 }
 
+/// Repeatedly exercise one measured path before counting begins so any
+/// lazy one-time initialization in the runtime/std library has settled.
+fn warm(receiver: &Value, method: &str, args: &[Value]) {
+    for _ in 0..8 {
+        let mut recv = receiver.clone();
+        black_box(call_method_on_value(&mut recv, method, args, 1).unwrap());
+    }
+}
+
 fn check(name: &str, counts: &Counts, expected_allocs_per_call: usize, iterations: usize) {
     println!(
         "{name}: allocs={} reallocs={} over {iterations} calls",
@@ -78,20 +87,14 @@ fn string_method_result_allocation_counts() {
         Value::str("ccc"),
     ]);
 
-    // Warm up every measured path once so any one-time lazy state is
+    // Warm up every measured path repeatedly so one-time lazy state is
     // settled before counting starts.
-    let mut warm = sentence.clone();
-    black_box(call_method_on_value(&mut warm, "split", &[], 1).unwrap());
-    let mut warm = spaced.clone();
-    black_box(call_method_on_value(&mut warm, "lower", &[], 1).unwrap());
-    let mut warm = spaced.clone();
-    black_box(call_method_on_value(&mut warm, "upper", &[], 1).unwrap());
-    let mut warm = spaced.clone();
-    black_box(call_method_on_value(&mut warm, "strip", &[], 1).unwrap());
-    let mut warm = sentence.clone();
-    black_box(call_method_on_value(&mut warm, "replace", &[from.clone(), to.clone()], 1).unwrap());
-    let mut warm = sep.clone();
-    black_box(call_method_on_value(&mut warm, "join", &[words.clone()], 1).unwrap());
+    warm(&sentence, "split", &[]);
+    warm(&spaced, "lower", &[]);
+    warm(&spaced, "upper", &[]);
+    warm(&spaced, "strip", &[]);
+    warm(&sentence, "replace", &[from.clone(), to.clone()]);
+    warm(&sep, "join", &[words.clone()]);
 
     const ITERATIONS: usize = 1000;
 

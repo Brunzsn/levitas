@@ -222,34 +222,46 @@ impl<'a, 'i> FunctionBuilder<'a, 'i> {
             return Ok(());
         }
         // Place target: RHS first, then index subexpressions left-to-right.
-        // Simple operands lower to metadata sources so no temp
-        // register, LOAD_*, or trailing CLEAR_TEMPS is emitted for them.
-        let rhs = if let Some(src) = self.simple_assign_source(shared, value) {
-            src
-        } else {
-            let r = self.alloc_temp();
-            self.compile_expr(shared, value, r)?;
-            ArgSource::Reg(r)
-        };
+        // Direct operands lower to metadata sources only while preserving
+        // that exact runtime order against any fallback temporaries.
         let Some((root, raw_segments)) = decompose_place_target(target) else {
+            // Evaluate the RHS before reporting the invalid target so
+            // deferred RHS errors/side effects retain source precedence.
+            let rhs = self.alloc_temp();
+            self.compile_expr(shared, value, rhs)?;
             let idx = self.raises.len() as u32;
             self.raises.push(RaiseMeta { kind: "value".to_string(), message: "invalid assignment target".to_string() });
             self.emit(OP_RAISE, idx, 0, 0, line);
             self.release_to(mark);
             return Ok(());
         };
+        let mut operand_exprs: Vec<&Expr> = Vec::with_capacity(1 + raw_segments.len());
+        operand_exprs.push(value);
+        for seg in &raw_segments {
+            if let RawSeg::Index(e) = seg {
+                operand_exprs.push(e);
+            }
+        }
+        let mut sources = self.lower_place_operand_sources(shared, &operand_exprs, 1)?;
+        let rhs = match sources.remove(0) {
+            PlaceOperand::Arg(src) => src,
+            PlaceOperand::IndexComputed { .. } => unreachable!("RHS cannot be an index operand"),
+        };
+        let mut source_idx = 0usize;
         let mut segments = Vec::with_capacity(raw_segments.len());
         for seg in raw_segments {
             match seg {
                 RawSeg::Key(k) => segments.push(SegmentDesc::Key(k.to_string())),
-                RawSeg::Index(e) => {
-                    if let Some(src) = self.simple_assign_source(shared, e) {
-                        segments.push(SegmentDesc::IndexArg(src));
-                    } else {
-                        let r = self.alloc_temp();
-                        self.compile_expr(shared, e, r)?;
-                        segments.push(SegmentDesc::Index(r));
-                    }
+                RawSeg::Index(_) => {
+                    let src = sources[source_idx];
+                    source_idx += 1;
+                    segments.push(match src {
+                        PlaceOperand::Arg(ArgSource::Reg(r)) => SegmentDesc::Index(r),
+                        PlaceOperand::Arg(other) => SegmentDesc::IndexArg(other),
+                        PlaceOperand::IndexComputed { op, lhs, k, line } => {
+                            SegmentDesc::IndexComputed { op, lhs, k, line }
+                        }
+                    });
                 }
             }
         }

@@ -14,7 +14,7 @@ use super::super::{
 };
 use levitas_analysis::bindings::collect_bindings;
 use levitas_core::error::{IResult, RuntimeError};
-use levitas_core::ops::{apply_binary, apply_unary, arity, index_slice, index_value};
+use levitas_core::ops::{apply_binary, apply_unary, arity, index_slice, index_value, resolve_index};
 use levitas_core::host::{
     AsyncNativeStart, HostError, HostOpContext, HostWaker, NativeFnVal, NativeResult, Poll,
 };

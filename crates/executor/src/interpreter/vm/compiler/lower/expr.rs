@@ -69,8 +69,9 @@ impl<'a, 'i> FunctionBuilder<'a, 'i> {
     }
 
     /// Classify a simple place-assignment operand into an ArgSource.
-    /// Constants, locals, and captures carry their source line
-    /// so runtime resolution preserves exact error line/precedence.
+    /// Constants, locals, captures, module globals, and imports carry
+    /// their source line so runtime resolution preserves exact error
+    /// line/precedence. Unknown or dynamic names keep the temp fallback.
     pub(crate) fn simple_assign_source(&mut self, shared: &SharedCtx<'_>, expr: &Expr) -> Option<ArgSource> {
         if let Some(value) = try_const_eval(expr) {
             return Some(ArgSource::Const(self.add_const(value)));
@@ -78,13 +79,88 @@ impl<'a, 'i> FunctionBuilder<'a, 'i> {
         let e = strip_parens(expr);
         if let ExprKind::Var(name) = &e.kind {
             if let Some(slot) = shared.scope.local_slot(name) {
-                return Some(ArgSource::Local { slot, line: expr.line as u32 });
+                return Some(ArgSource::Local { slot, line: e.line as u32 });
             }
             if let Some(idx) = shared.scope.capture_map.get(name) {
-                return Some(ArgSource::Capture { idx: *idx, line: expr.line as u32 });
+                return Some(ArgSource::Capture { idx: *idx, line: e.line as u32 });
+            }
+            if shared.module.imports.contains(name) {
+                let name_idx = self.add_name(name);
+                let slot = shared.import_slot(name);
+                return Some(ArgSource::ImportSlot { slot, name: name_idx, line: e.line as u32 });
+            }
+            if let Some(slot) = shared.module.globals.get(name) {
+                return Some(ArgSource::Global { slot: *slot, line: e.line as u32 });
             }
         }
         None
+    }
+
+    /// Lower place-operand expressions already ordered by evaluation
+    /// (RHS first, then index segments left to right) into ArgSource
+    /// metadata while preserving runtime order. Direct sources are
+    /// deferred only until a later operand needs a temp fallback; pending
+    /// direct loads are then emitted in source order before compiling that
+    /// fallback. Constants remain direct because they have no runtime work,
+    /// errors, or side effects.
+    pub(crate) fn lower_place_operand_sources(
+        &mut self,
+        shared: &SharedCtx<'_>,
+        exprs: &[&Expr],
+        index_start: usize,
+    ) -> IResult<Vec<PlaceOperand>> {
+        let mut sources: Vec<PlaceOperand> = Vec::with_capacity(exprs.len());
+        let mut pending: Vec<usize> = Vec::new();
+        for (idx, &expr) in exprs.iter().enumerate() {
+            let direct = self.simple_assign_source(shared, expr).map(PlaceOperand::Arg);
+            let operand = if direct.is_some() {
+                direct
+            } else if idx >= index_start {
+                self.simple_computed_index(shared, expr)
+            } else {
+                None
+            };
+            if let Some(op) = operand {
+                let defer = !matches!(op, PlaceOperand::Arg(ArgSource::Const(_)));
+                if defer {
+                    pending.push(idx);
+                }
+                sources.push(op);
+            } else {
+                for pending_idx in pending.drain(..) {
+                    let temp = self.alloc_temp();
+                    self.compile_expr(shared, exprs[pending_idx], temp)?;
+                    sources[pending_idx] = PlaceOperand::Arg(ArgSource::Reg(temp));
+                }
+                let temp = self.alloc_temp();
+                self.compile_expr(shared, expr, temp)?;
+                sources.push(PlaceOperand::Arg(ArgSource::Reg(temp)));
+            }
+        }
+        Ok(sources)
+    }
+
+    /// Recognise a computed index operand `lhs op const` where the left
+    /// side is itself a simple direct source. Evaluation is deferred to
+    /// the consumer in segment order, preserving the binary expression's
+    /// line and avoiding a temp REM/op instruction.
+    fn simple_computed_index(&mut self, shared: &SharedCtx<'_>, expr: &Expr) -> Option<PlaceOperand> {
+        let e = strip_parens(expr);
+        let ExprKind::Binary(op, lhs, rhs) = &e.kind else {
+            return None;
+        };
+        if matches!(op, BinaryOp::And | BinaryOp::Or) {
+            return None;
+        }
+        let value = try_const_eval(rhs)?;
+        let lhs_src = self.simple_assign_source(shared, lhs)?;
+        let k = self.add_const(value);
+        Some(PlaceOperand::IndexComputed {
+            op: *op,
+            lhs: lhs_src,
+            k,
+            line: e.line as u32,
+        })
     }
 
     /// Classify a pure operand expression into a metadata value source

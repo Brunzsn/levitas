@@ -175,14 +175,28 @@ impl<'a, 'i> FunctionBuilder<'a, 'i> {
         };
         let (arg_sources, keywords) = self.compile_call_args(shared, args, simple_place_receiver)?;
         let receiver_meta = if let Some((root, raw)) = decomposed {
+            let mut operand_exprs: Vec<&Expr> = Vec::with_capacity(raw.len());
+            for seg in &raw {
+                if let RawSeg::Index(e) = seg {
+                    operand_exprs.push(e);
+                }
+            }
+            let sources = self.lower_place_operand_sources(shared, &operand_exprs, 0)?;
+            let mut source_idx = 0usize;
             let mut segments = Vec::with_capacity(raw.len());
             for seg in raw {
                 match seg {
                     RawSeg::Key(k) => segments.push(SegmentDesc::Key(k.to_string())),
-                    RawSeg::Index(e) => {
-                        let r = self.alloc_temp();
-                        self.compile_expr(shared, e, r)?;
-                        segments.push(SegmentDesc::Index(r));
+                    RawSeg::Index(_) => {
+                        let src = sources[source_idx];
+                        source_idx += 1;
+                        segments.push(match src {
+                            PlaceOperand::Arg(ArgSource::Reg(r)) => SegmentDesc::Index(r),
+                            PlaceOperand::Arg(other) => SegmentDesc::IndexArg(other),
+                            PlaceOperand::IndexComputed { op, lhs, k, line } => {
+                                SegmentDesc::IndexComputed { op, lhs, k, line }
+                            }
+                        });
                     }
                 }
             }

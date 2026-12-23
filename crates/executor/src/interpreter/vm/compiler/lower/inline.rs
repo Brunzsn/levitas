@@ -297,6 +297,13 @@ impl<'a, 'i> FunctionBuilder<'a, 'i> {
             ArgSource::Capture { idx, line } => {
                 self.emit(OP_LOAD_CAPTURE, dst as u32, *idx as u32, 0, *line as usize)
             }
+            ArgSource::Global { slot, line } => {
+                self.emit(OP_LOAD_GLOBAL, dst as u32, *slot as u32, 0, *line as usize)
+            }
+            ArgSource::ImportSlot { slot, name, line } => {
+                let slot = slot.unwrap_or(IMPORT_SLOT_NONE) as u32;
+                self.emit(OP_LOAD_IMPORT, dst as u32, slot, *name, *line as usize)
+            }
         }
     }
 }

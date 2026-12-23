@@ -732,6 +732,16 @@ fn place_ref(proto: &Proto, place: &PlaceDesc) -> String {
             SegmentDesc::IndexArg(src) => {
                 let _ = write!(s, "[{}]", arg_source(proto, src));
             }
+            SegmentDesc::IndexComputed { op, lhs, k, line } => {
+                let _ = write!(
+                    s,
+                    "[{} {} {}]@L{}",
+                    arg_source(proto, lhs),
+                    binary_op_text(*op),
+                    konst(proto, *k),
+                    line
+                );
+            }
         }
     }
     s
@@ -783,6 +793,8 @@ fn arg_source(proto: &Proto, src: &ArgSource) -> String {
         ArgSource::Const(k) => konst(proto, *k),
         ArgSource::Local { slot, .. } => local(proto, *slot as u32),
         ArgSource::Capture { idx, .. } => capture(proto, *idx as u32),
+        ArgSource::Global { slot, .. } => format!("global=g{slot}"),
+        ArgSource::ImportSlot { name, .. } => name_ref(proto, *name),
     }
 }
 
