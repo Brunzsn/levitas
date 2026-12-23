@@ -19,7 +19,7 @@ fn cli_both_import_forms_spec_example_and_native_precedence() {
         "main.lv",
         "import std.json\nfrom std.json import parse, stringify\nrecord Point { x, y }\ndata = parse('{\"name\": \"ada\", \"scores\": [1, 2.5, null]}')\nprint(data.name)\nprint(data.scores)\nprint(json.parse(\"true\"))\nprint(stringify(Point { x: 1, y: 2 }))\nprint(string(json))\n",
     );
-    let out = run_cli(&[project.entry().to_str().expect("path")], None);
+    let out = run_cli(&["run", project.entry().to_str().expect("path")], None);
     assert!(out.status.success(), "stderr={}", stderr(&out));
     assert_eq!(
         stdout(&out).lines().collect::<Vec<_>>(),
@@ -40,7 +40,7 @@ fn cli_try_catch_exposes_error_kinds() {
         "main.lv",
         "from std.json import parse, stringify\ntry { parse(\"[1,\") } catch e { print(e.kind); print(e.message) }\ntry { parse(42) } catch e { print(e.kind) }\ntry { stringify(b\"x\") } catch e { print(e.kind) }\ntry { parse() } catch e { print(e.kind + \": \" + e.message) }\ntry { stringify(v = 1) } catch e { print(e.kind + \": \" + e.message) }\nprint(\"done\")\n",
     );
-    let out = run_cli(&[project.entry().to_str().expect("path")], None);
+    let out = run_cli(&["run", project.entry().to_str().expect("path")], None);
     assert!(out.status.success(), "stderr={}", stderr(&out));
     let text = stdout(&out);
     let lines: Vec<&str> = text.lines().collect();
@@ -68,7 +68,7 @@ fn cli_uncaught_parse_error_exits_1_with_position() {
         "main.lv",
         "from std.json import parse\nx = parse(\"{bad\")\nprint(x)\n",
     );
-    let out = run_cli(&[project.entry().to_str().expect("path")], None);
+    let out = run_cli(&["run", project.entry().to_str().expect("path")], None);
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(stdout(&out), "");
     let err = stderr(&out);
@@ -83,7 +83,7 @@ fn cli_deep_nesting_is_catchable_never_a_crash() {
         "main.lv",
         "from std.json import parse, stringify\ns = \"\"\nfor i in range(300) { s = s + \"[\" }\ntry { parse(s) } catch e { print(e.kind + \": \" + e.message) }\nv = 0\nfor i in range(257) { v = [v] }\ntry { stringify(v) } catch e { print(e.kind + \": \" + e.message) }\nprint(\"done\")\n",
     );
-    let out = run_cli(&[project.entry().to_str().expect("path")], None);
+    let out = run_cli(&["run", project.entry().to_str().expect("path")], None);
     assert!(out.status.success(), "stderr={}", stderr(&out));
     let text = stdout(&out);
     assert!(

@@ -1,4 +1,4 @@
-use crate::number::Number;
+use levitas_core::Number;
 use levitas_diagnostics::Span;
 use std::fmt;
 
@@ -147,7 +147,7 @@ impl Lexed {
 pub fn describe(kind: &TokenKind) -> String {
     match kind {
         TokenKind::Ident(name) => format!("identifier '{}'", name),
-        TokenKind::Number(n) => format!("number '{}'", crate::number::format_number(*n)),
+        TokenKind::Number(n) => format!("number '{}'", n),
         TokenKind::Str(_) => "string".to_string(),
         TokenKind::Bytes(_) => "bytes".to_string(),
         TokenKind::FStr(_) => "formatted string".to_string(),

@@ -101,17 +101,3 @@ impl fmt::Display for Number {
         write_number(f, *self)
     }
 }
-
-/// Owned-string form of [`write_number`], preserved for existing callers
-/// (lexer diagnostics, benches). It builds its one String through the same
-/// writer, so its output is byte-for-byte `write_number`/`Display`.
-pub fn format_number(n: Number) -> String {
-    // Capacity is only an estimate (20 covers every i64 spelling; 32 covers
-    // typical floats): longer float spellings simply grow the buffer, which
-    // never affects the output bytes.
-    let capacity = match n { Number::Int(_) => 20, Number::Float(_) => 32 };
-    let mut out = String::with_capacity(capacity);
-    // Writing to a String is infallible.
-    let _ = write_number(&mut out, n);
-    out
-}

@@ -381,10 +381,5 @@ impl ChannelGraph {
         }
         report
     }
-
-    /// Alias for `sweep_unreachable`.
-    pub fn collect(&self) -> ChannelGraphSweepReport {
-        self.sweep_unreachable()
-    }
 }
 

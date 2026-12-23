@@ -8,8 +8,9 @@
 
 use crate::interpreter::vm::*;
 use crate::interpreter::vm::bytecode::*;
-use levitas_core::value::{Captures, Number, Value};
-use levitas_syntax::ast::BinaryOp;
+use levitas_core::Number;
+use levitas_core::value::{Captures, Value};
+use levitas_core::ops::BinaryOp;
 use std::rc::Rc;
 
 use super::{sign_extend16, sign_extend24};

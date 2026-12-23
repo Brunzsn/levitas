@@ -738,16 +738,12 @@ impl Interpreter {
                     .get(child_id)
                     .ok_or_else(|| err_kind(line, "value", "internal error: missing child proto"))?;
                 let module_id = self.vm_frames[fi].module_id;
-                // Lean capture construction: 0 captures finish
-                // as Empty with no collector or scan, 1 as One, 2..=8
-                // from an exact-size array, >8 from a pre-sized Vec;
-                // slot values (including None uninitialized markers),
-                // order, and cell host-compat appends are unchanged.
-                let captures = captures_from_sources(
-                    &self.vm_frames[fi],
-                    &child.capture_sources,
-                    proto.local_count as usize,
-                );
+                // Capture construction: 0 captures finish as Empty with
+                // no collector or scan, 1 as One, 2..=8 from an
+                // exact-size array, >8 from a pre-sized Vec; slot
+                // values (including None uninitialized markers) and
+                // order match the proto capture sources.
+                let captures = captures_from_sources(&self.vm_frames[fi], &child.capture_sources);
                 let module_identity = self.loader.modules.get(module_id).map(|env| env.identity.clone());
                 let func = VmFunctionVal {
                     name: child.name.clone(),

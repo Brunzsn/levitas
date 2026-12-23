@@ -53,10 +53,6 @@ impl Value {
         }
     }
     pub fn as_map(&self) -> Result<Vec<(Value, Value)>, HostError> { Ok(self.as_map_slice()?.to_vec()) }
-    /// Compatibility alias for [`Value::map`].
-    pub fn checked_map(pairs: Vec<(Value, Value)>) -> Result<Value, HostError> {
-        Value::map(pairs)
-    }
 }
 
 const KEYWORDS: &[&str] = &[

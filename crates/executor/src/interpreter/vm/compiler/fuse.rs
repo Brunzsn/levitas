@@ -459,7 +459,7 @@ impl<'a> FunctionBuilder<'a> {
         }
 
         // Both sides are pure metadata sources that can be deferred
-        // without changing the historical load shape: locals/constants,
+        // while keeping the direct-load shape: locals/constants,
         // index paths, and unshadowed length(). Globals/captures/imports
         // keep their explicit loads on the general fallback below.
         if let Some(lhs_src) = self.simple_value_source(shared, left) {

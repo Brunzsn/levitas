@@ -41,85 +41,6 @@ fn missing_required_error(line: usize, display_name: &str, missing: &[String]) -
     )
 }
 
-/// Spill collector for OP_MAKE_CLOSURE cell host-compat appends.
-///
-/// Ordinary closure creation never builds this collector: the lean
-/// builders below branch on the proto capture-source count first
-/// (0 sources -> Captures::Empty with no scan, 1 -> One, 2..=8 -> an
-/// exact-size stack array initializing only the slots actually
-/// captured, >8 -> a pre-sized Vec), so the 8-slot stack array (192
-/// bytes of None initialization) is never zeroed for an ordinary
-/// closure. This collector is seeded lazily -- only when a Cell
-/// capture actually requires appending a host local (see
-/// captures_from_sources) -- and then finishes zero/one inline,
-/// 2..=8 as one Rc<[Option<Value>]> box built from the stack array,
-/// and past 8 total by spilling once into a Vec pre-sized from the
-/// source count (capacity_hint) through Vec -> Rc::from. Seeding and
-/// the spill move handles with mem::take (no Value clones), and the
-/// fixed array needs no unsafe: both crates forbid unsafe_code, and
-/// drops stay correct on every path because capture evaluation is
-/// infallible register/capture reads.
-pub(in crate::interpreter) struct CaptureCollector {
-    small: [Option<Value>; 8],
-    len: usize,
-    capacity_hint: usize,
-    large: Option<Vec<Option<Value>>>,
-}
-
-impl CaptureCollector {
-    fn with_capacity_hint(hint: usize) -> Self {
-        CaptureCollector {
-            small: [None, None, None, None, None, None, None, None],
-            len: 0,
-            capacity_hint: hint,
-            large: None,
-        }
-    }
-
-    fn push(&mut self, value: Option<Value>) {
-        if let Some(captures) = &mut self.large {
-            captures.push(value);
-            return;
-        }
-        if self.len < self.small.len() {
-            self.small[self.len] = value;
-            self.len += 1;
-            return;
-        }
-        // Spill: move the stack slots into a Vec sized for the known
-        // capture count (host-compat appends past the hint may still
-        // grow it -- the documented rare fallback).
-        let mut captures = Vec::with_capacity(self.capacity_hint.max(16));
-        for slot in self.small.iter_mut() {
-            captures.push(std::mem::take(slot));
-        }
-        captures.push(value);
-        self.large = Some(captures);
-    }
-
-    fn as_slice(&self) -> &[Option<Value>] {
-        match &self.large {
-            Some(captures) => captures,
-            None => &self.small[..self.len],
-        }
-    }
-
-    fn into_captures(mut self) -> Captures {
-        match self.large.take() {
-            // Spilled Vecs hold at least 9 entries, never empty;
-            // Many converts the spill Vec into Rc via Rc::from.
-            Some(captures) => Captures::Many(Rc::from(captures)),
-            None => match self.len {
-                0 => Captures::Empty,
-                // mem::take moves the single slot out (no Value
-                // clone); the emptied stack slot drops as None.
-                1 => Captures::One(std::mem::take(&mut self.small[0])),
-                _ => Captures::Many(Rc::from(&self.small[..self.len])),
-            },
-        }
-    }
-}
-
 /// Positional argument storage for the OP_CALL and method-call fast
 /// paths. Each small arity owns exactly-sized slots, so a
 /// zero-, one-, two-, three-, or four-argument call initialises (and
@@ -168,136 +89,39 @@ pub(in crate::interpreter) fn eval_capture_source(frame: &Frame, source: &Captur
     }
 }
 
-/// Whether slots already holds this exact host allocation (the
-/// unchanged host-compat dedup: Rc identity, None markers skipped).
-pub(in crate::interpreter) fn slice_contains_host(slots: &[Option<Value>], host: &Rc<HostValue>) -> bool {
-    slots.iter().flatten().any(|v| matches!(v, Value::Host(x) if Rc::ptr_eq(x, host)))
-}
-
-/// Host values held in defining-frame locals 0..local_count, in
-/// ascending slot order. Each candidate is the register's Rc clone;
-/// the clone is dropped if unused because the slot was already
-/// captured.
-pub(in crate::interpreter) fn host_local_candidates(frame: &Frame, local_count: usize) -> impl Iterator<Item = Rc<HostValue>> + '_ {
-    (0..local_count).filter_map(move |slot| match frame.registers.get(slot).and_then(|v| v.as_ref()) {
-        Some(Value::Host(h)) => Some(h.clone()),
-        _ => None,
-    })
-}
-
-/// Lean capture construction for OP_MAKE_CLOSURE: branch on
-/// the proto capture-source count before evaluating anything, so
-/// the common 0/1/2-capture closures never touch a [Option<Value>; 8]
-/// array, and 2..=8 captures initialize only the exact slots used.
-///
-/// Cell host-compat (unchanged semantics): when a captured value is
-/// a Cell, keep host locals of the defining frame alive inside the
-/// closure's capture snapshot until the cycle is collected
-/// (by-value capture of the defining frame has this effect).
-/// Appended after the proto captures, in ascending slot order,
-/// skipping hosts already captured. Empty captures skip the scan
-/// entirely (no captured Cell can be present); the collector is
-/// seeded lazily only on the first real append, preserving the
-/// exact allocation counts on every path (inline One/Empty,
-/// one Rc captures box for 2..=8 total, Vec+Rc-copy spill past 8).
-pub(in crate::interpreter) fn captures_from_sources(frame: &Frame, sources: &[CaptureSource], local_count: usize) -> Captures {
+/// Capture construction for OP_MAKE_CLOSURE: branch on the proto
+/// capture-source count before evaluating anything, so the common
+/// 0/1/2-capture closures never touch a [Option<Value>; 8] array, and
+/// 2..=8 captures initialize only the exact slots used.
+pub(in crate::interpreter) fn captures_from_sources(frame: &Frame, sources: &[CaptureSource]) -> Captures {
     match sources.len() {
         0 => Captures::Empty,
-        1 => captures_one_source(frame, &sources[0], local_count),
-        2 => captures_small::<2>(frame, sources, local_count),
-        3 => captures_small::<3>(frame, sources, local_count),
-        4 => captures_small::<4>(frame, sources, local_count),
-        5 => captures_small::<5>(frame, sources, local_count),
-        6 => captures_small::<6>(frame, sources, local_count),
-        7 => captures_small::<7>(frame, sources, local_count),
-        8 => captures_small::<8>(frame, sources, local_count),
-        _ => captures_heap(frame, sources, local_count),
+        1 => Captures::One(eval_capture_source(frame, &sources[0])),
+        2 => captures_small::<2>(frame, sources),
+        3 => captures_small::<3>(frame, sources),
+        4 => captures_small::<4>(frame, sources),
+        5 => captures_small::<5>(frame, sources),
+        6 => captures_small::<6>(frame, sources),
+        7 => captures_small::<7>(frame, sources),
+        8 => captures_small::<8>(frame, sources),
+        _ => captures_heap(frame, sources),
     }
 }
 
-pub(in crate::interpreter) fn captures_one_source(frame: &Frame, source: &CaptureSource, local_count: usize) -> Captures {
-    let mut slot = eval_capture_source(frame, source);
-    if !matches!(&slot, Some(Value::Cell(_))) {
-        return Captures::One(slot);
-    }
-    // Cell capture: append distinct host locals, seeding the spill
-    // collector only if one is actually appended.
-    let mut collector: Option<CaptureCollector> = None;
-    for host in host_local_candidates(frame, local_count) {
-        let already = match &collector {
-            Some(c) => slice_contains_host(c.as_slice(), &host),
-            None => matches!(&slot, Some(Value::Host(x)) if Rc::ptr_eq(x, &host)),
-        };
-        if already {
-            continue;
-        }
-        collector
-            .get_or_insert_with(|| {
-                let mut c = CaptureCollector::with_capacity_hint(1);
-                c.push(std::mem::take(&mut slot));
-                c
-            })
-            .push(Some(Value::Host(host)));
-    }
-    match collector {
-        Some(c) => c.into_captures(),
-        None => Captures::One(slot),
-    }
-}
-
-pub(in crate::interpreter) fn captures_small<const N: usize>(frame: &Frame, sources: &[CaptureSource], local_count: usize) -> Captures {
+pub(in crate::interpreter) fn captures_small<const N: usize>(frame: &Frame, sources: &[CaptureSource]) -> Captures {
     debug_assert_eq!(sources.len(), N);
     // Exact-size array: from_fn evaluates the sources in order and
     // initializes only the N used slots.
-    let mut slots: [Option<Value>; N] = std::array::from_fn(|i| eval_capture_source(frame, &sources[i]));
-    if !slots.iter().flatten().any(|v| matches!(v, Value::Cell(_))) {
-        return Captures::Many(Rc::from(&slots[..]));
-    }
-    // Cell capture: append distinct host locals, seeding the spill
-    // collector only if one is actually appended.
-    let mut collector: Option<CaptureCollector> = None;
-    for host in host_local_candidates(frame, local_count) {
-        let already = match &collector {
-            Some(c) => slice_contains_host(c.as_slice(), &host),
-            None => slice_contains_host(&slots, &host),
-        };
-        if already {
-            continue;
-        }
-        collector
-            .get_or_insert_with(|| {
-                let mut c = CaptureCollector::with_capacity_hint(sources.len());
-                for slot in slots.iter_mut() {
-                    c.push(std::mem::take(slot));
-                }
-                c
-            })
-            .push(Some(Value::Host(host)));
-    }
-    match collector {
-        Some(c) => c.into_captures(),
-        None => Captures::Many(Rc::from(&slots[..])),
-    }
+    let slots: [Option<Value>; N] = std::array::from_fn(|i| eval_capture_source(frame, &sources[i]));
+    Captures::Many(Rc::from(&slots[..]))
 }
 
-pub(in crate::interpreter) fn captures_heap(frame: &Frame, sources: &[CaptureSource], local_count: usize) -> Captures {
+pub(in crate::interpreter) fn captures_heap(frame: &Frame, sources: &[CaptureSource]) -> Captures {
     // >8 sources use the spill Vec with capacity max(source count, 16)
     // and finish.
     let mut captures: Vec<Option<Value>> = Vec::with_capacity(sources.len().max(16));
-    let mut has_cell = false;
     for source in sources {
-        let value = eval_capture_source(frame, source);
-        if matches!(value, Some(Value::Cell(_))) {
-            has_cell = true;
-        }
-        captures.push(value);
-    }
-    if has_cell {
-        for host in host_local_candidates(frame, local_count) {
-            if !slice_contains_host(&captures, &host) {
-                captures.push(Some(Value::Host(host)));
-            }
-        }
+        captures.push(eval_capture_source(frame, source));
     }
     Captures::from(captures)
 }

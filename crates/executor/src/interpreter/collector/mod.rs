@@ -35,7 +35,7 @@ pub(crate) struct Collector {
     // scan; catches the first cell arriving nested inside a native/host
     // container without making cell-free calls scan repeatedly.
     pub(in crate::interpreter) cell_creation_epoch_seen: u64,
-    pub(in crate::interpreter) cell_sweep_count: u64,
+    pub(in crate::interpreter) scoped_sweep_count: u64,
     // Task creations since the last scoped sweep (same bounded trigger
     // policy as cells, SPEC 10.5/10.7): mere handle uses never count.
     pub(in crate::interpreter) task_creations_since_sweep: usize,
@@ -115,7 +115,7 @@ impl Collector {
             cell_creations_since_sweep: 0,
             cells_ever_existed: false,
             cell_creation_epoch_seen: 0,
-            cell_sweep_count: 0,
+            scoped_sweep_count: 0,
             task_creations_since_sweep: 0,
             user_task_registrations: 0,
             live_channels: HashMap::new(),
@@ -342,16 +342,10 @@ impl Collector {
         self.live_cells.len()
     }
 
-    /// How many Cell-rooted collection sweeps have actually run.
-    /// Cell-free scripts never run a sweep, so this stays 0 for them.
-    pub(in crate::interpreter) fn cell_sweep_count(&self) -> u64 {
-        self.cell_sweep_count
-    }
-
     /// How many nursery (young-generation) sweeps have run.
     /// Nursery sweeps only seed discovery from handles created
     /// since the last full sweep; full sweeps are counted by
-    /// cell_sweep_count / scoped_sweep_count.
+    /// scoped_sweep_count.
     pub(in crate::interpreter) fn nursery_sweep_count(&self) -> u64 {
         self.nursery_sweep_count
     }
@@ -385,10 +379,11 @@ impl Collector {
         self.nursery_evictable_owner_steps
     }
 
-    /// Alias naming the unified scoped sweep counter (cells + tasks).
-    /// Counts full sweeps only; nursery sweeps are counted
-    /// separately by nursery_sweep_count.
+    /// How many full scoped collector sweeps (cells + tasks + channels)
+    /// have actually run. Shared-handle-free scripts never run a sweep, so
+    /// this stays 0 for them. Nursery sweeps are counted separately by
+    /// nursery_sweep_count.
     pub(in crate::interpreter) fn scoped_sweep_count(&self) -> u64 {
-        self.cell_sweep_count
+        self.scoped_sweep_count
     }
 }

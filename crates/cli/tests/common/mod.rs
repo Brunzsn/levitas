@@ -38,7 +38,7 @@ impl TempProject {
         path
     }
 
-    #[allow(dead_code)] // Not every test binary uses the main.lv shorthand.
+    #[allow(dead_code)] // Not every test binary uses the default entry helper.
     pub fn entry(&self) -> PathBuf {
         self.dir.join("main.lv")
     }

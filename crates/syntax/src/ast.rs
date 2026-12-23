@@ -1,5 +1,5 @@
-use levitas_core::number::Number;
-pub use levitas_core::ops::{BinaryOp, UnaryOp};
+use levitas_core::Number;
+use levitas_core::ops::{BinaryOp, UnaryOp};
 
 #[derive(Debug, Clone)]
 pub enum FormattedPart {

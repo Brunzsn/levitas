@@ -5,16 +5,15 @@ use levitas_bench::{
     quiet_plugin_interpreter, script_cases,
 };
 use levitas_core::ops::{
-    apply_binary, apply_unary, compare_values, index_slice, index_value, to_byte, to_i64,
+    BinaryOp, UnaryOp, apply_binary, apply_unary, compare_values, index_slice, index_value, to_byte, to_i64,
 };
+use levitas_core::number::{numbers_cmp, numbers_eq};
 use levitas_core::value::{
-    contains_nan, map_get, map_insert, numbers_cmp, numbers_eq, EnumTypeVal, EnumVal,
-    EnumVariantVal, RecordTypeVal, RecordVal,
+    contains_nan, map_get, map_insert, EnumTypeVal, EnumVal, EnumVariantVal, RecordTypeVal, RecordVal,
 };
 use levitas_core::{Number, TransferSnapshot, Value};
 use levitas_executor::vm::compiler::{compile_program, ModuleContext, RootOptions};
 use levitas_stdlib::{call_builtin, call_method_on_value, is_builtin, parse_json, stringify_json};
-use levitas_syntax::ast::{BinaryOp, UnaryOp};
 use levitas_syntax::{lexer, parse_source, parse_tool, parser};
 use std::collections::HashMap;
 use std::hint::black_box;
@@ -503,10 +502,10 @@ fn core_ops_benches(c: &mut Criterion) {
 
     let mut group = c.benchmark_group("core_numbers");
     group.bench_function("format_int", |b| {
-        b.iter(|| black_box(levitas_core::value::format_number(Number::Int(1234567))))
+        b.iter(|| black_box(Number::Int(1234567).to_string()))
     });
     group.bench_function("format_float", |b| {
-        b.iter(|| black_box(levitas_core::value::format_number(Number::Float(3.14159))))
+        b.iter(|| black_box(Number::Float(3.14159).to_string()))
     });
     group.bench_function("numbers_eq_mixed", |b| {
         b.iter(|| black_box(numbers_eq(Number::Int(12345), Number::Float(12345.0))))

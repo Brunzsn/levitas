@@ -1,6 +1,6 @@
 //! Decoded instruction metadata objects shared by the compiler and VM.
 
-use levitas_syntax::ast::BinaryOp;
+use levitas_core::ops::BinaryOp;
 use levitas_core::ops::{MethodFlags, MethodId};
 use levitas_core::value::Value;
 

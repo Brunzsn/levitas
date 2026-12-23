@@ -501,6 +501,7 @@ await main()
         2,
         "cyclic snapshot cells survive (leaked) until a sweep after the loop finished"
     );
-    assert_eq!(interp.collect_cell_cycles(), 2);
+    let reclaimed = interp.collect_scoped_cycles();
+    assert!(reclaimed >= 2, "at least the two cyclic snapshot cells are reclaimed, got {reclaimed}");
     assert_eq!(interp.live_cell_count(), 0);
 }

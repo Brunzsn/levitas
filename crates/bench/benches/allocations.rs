@@ -10,7 +10,7 @@ use levitas_core::ops::{apply_binary, index_slice};
 use levitas_core::value::map_insert;
 use levitas_core::{TransferSnapshot, Value};
 use levitas_stdlib::{call_builtin, call_method_on_value, parse_json, stringify_json};
-use levitas_syntax::ast::BinaryOp;
+use levitas_core::ops::BinaryOp;
 use stats_alloc::{Region, Stats, StatsAlloc};
 
 /// Counting allocator extended with a live-bytes high-water mark.

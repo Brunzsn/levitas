@@ -487,62 +487,92 @@ fn collector_run(name: &str, src: &str) -> (TempProject, Interpreter) {
 #[test]
 fn collector_reclaims_self_list_map_record_enum_closure_and_mutual_cycles() {
     let _guard = serial_lock();
-    let shapes: &[(&str, &str, usize)] = &[
+    let shapes: &[(&str, &str, usize, usize)] = &[
         (
             "selfcycle",
             "from std.cell import cell\nfrom myapp.celltest import make_dropbox\nc = cell(make_dropbox())\nh = c.get()\nc.set([c, h])\nc = none\nh = none\n",
             1,
+            0,
         ),
         (
             "listcycle",
             "from std.cell import cell\nfrom myapp.celltest import make_dropbox\nc = cell(none)\nh = make_dropbox()\nb = [c, h]\nc.set(b)\nc = none\nb = none\nh = none\n",
             1,
+            0,
         ),
         (
             "mapcycle",
             "from std.cell import cell\nfrom myapp.celltest import make_dropbox\nc = cell(none)\nh = make_dropbox()\nc.set({\"self\": c, \"h\": h})\nc = none\nh = none\n",
             1,
+            0,
         ),
         (
             "recordcycle",
             "from std.cell import cell\nfrom myapp.celltest import make_dropbox\nrecord Node { next, tag }\nc = cell(none)\nh = make_dropbox()\nn = Node { next: c, tag: h }\nc.set(n)\nc = none\nn = none\nh = none\n",
             1,
+            0,
         ),
         (
             "enumcycle",
             "from std.cell import cell\nfrom myapp.celltest import make_dropbox\nenum Box { Wrap { c } }\nc = cell(none)\nh = make_dropbox()\nv = Box.Wrap { c: c }\nc.set([v, h])\nc = none\nv = none\nh = none\n",
             1,
+            0,
         ),
         (
             "closurecycle",
             "from std.cell import cell\nfrom myapp.celltest import make_dropbox\nfunction make() {\n    cc = cell(none)\n    h = make_dropbox()\n    f = function() { return cc }\n    cc.set(f)\n    return none\n}\nmake()\n",
+            1,
             1,
         ),
         (
             "mutualcycle",
             "from std.cell import cell\nfrom myapp.celltest import make_dropbox\na = cell(none)\nb = cell(none)\nh = make_dropbox()\na.set([b, h])\nb.set([a])\na = none\nb = none\nh = none\n",
             2,
+            0,
         ),
         (
             "mapkeycycle",
             "from std.cell import cell\nfrom myapp.celltest import make_dropbox\nc = cell(none)\nh = make_dropbox()\nm = {[c, h]: 1}\nc.set(m)\nc = none\nh = none\nm = none\n",
             1,
+            0,
         ),
         (
             "nestedcycle",
             "from std.cell import cell\nfrom myapp.celltest import make_dropbox\nrecord Node { next, tag }\nc = cell(none)\nh = make_dropbox()\nn = Node { next: c, tag: h }\ninner = [n, c]\nc.set(inner)\nc = none\nn = none\ninner = none\nh = none\n",
             1,
+            0,
         ),
     ];
-    for (name, src, expected_cells) in shapes {
+    for (name, src, expected_cells, expected_before) in shapes {
         DROPS.store(0, Ordering::SeqCst);
         let (_p, mut interp) = collector_run(name, src);
-        assert_eq!(DROPS.load(Ordering::SeqCst), 0, "{} must be garbage-but-not-yet-collected", name);
-        let reclaimed = interp.collect_cell_cycles();
+        assert_eq!(
+            DROPS.load(Ordering::SeqCst),
+            *expected_before,
+            "{} drop count before collection",
+            name
+        );
+        let reclaimed = interp.collect_scoped_cycles();
         assert_eq!(reclaimed, *expected_cells, "{} reclaimed count", name);
-        assert_eq!(DROPS.load(Ordering::SeqCst), 1, "{} host must drop on collection", name);
+        assert_eq!(DROPS.load(Ordering::SeqCst), 1, "{} host must be dropped once", name);
         assert_eq!(interp.live_cell_count(), 0, "{} live cells after collection", name);
     }
+}
+
+#[test]
+fn closure_captures_only_referenced_locals() {
+    // A closure capturing a cell must not retain unrelated host locals
+    // from its defining frame.
+    let _guard = serial_lock();
+    DROPS.store(0, Ordering::SeqCst);
+    let (_p, mut interp) = repl_interp("onlycaptured");
+    run_ok(
+        &mut interp,
+        "from std.cell import cell\nfrom myapp.celltest import make_dropbox\nfunction make() {\n    cc = cell(none)\n    h = make_dropbox()\n    f = function() { return cc }\n    cc.set(f)\n    return 1\n}\nmake()\n",
+    );
+    assert_eq!(DROPS.load(Ordering::SeqCst), 1, "unreferenced host local drops at frame exit");
+    assert_eq!(interp.collect_scoped_cycles(), 1);
+    assert_eq!(interp.live_cell_count(), 0);
 }
 
 #[test]
@@ -565,7 +595,7 @@ f = make()
 [c.get()[1], alias == c, box[0] == c, f()]
 "#);
     assert_eq!(v.repr(), "[42, true, true, true]");
-    assert_eq!(interp.collect_cell_cycles(), 0);
+    assert_eq!(interp.collect_scoped_cycles(), 0);
     let v = run_value(&mut interp, "[c.get()[1], alias.get()[0] == c, box[0].get()[1], f()]");
     assert_eq!(v.repr(), "[42, true, 42, true]");
 
@@ -579,12 +609,12 @@ function make() {
 }
 f = make()
 "#);
-    assert_eq!(interp2.collect_cell_cycles(), 0);
+    assert_eq!(interp2.collect_scoped_cycles(), 0);
     assert_eq!(run_value(&mut interp2, "f()"), Value::Bool(true));
 
     let (_p3, mut interp3) = repl_interp("boxreachable");
     run_ok(&mut interp3, "from std.cell import cell\nc = cell(none)\nb = [c]\nc.set(b)\nc = none\n");
-    assert_eq!(interp3.collect_cell_cycles(), 0);
+    assert_eq!(interp3.collect_scoped_cycles(), 0);
     assert_eq!(run_value(&mut interp3, "b[0].get() == b"), Value::Bool(true));
 }
 
@@ -597,7 +627,7 @@ c = cell(none)
 plain = [1, [2, 3], {"k": "v"}]
 c.set({"self": c, "plain": plain})
 "#);
-    assert_eq!(interp.collect_cell_cycles(), 0);
+    assert_eq!(interp.collect_scoped_cycles(), 0);
     let v = run_value(&mut interp, "[c.get()[\"plain\"], c.get()[\"self\"] == c]");
     assert_eq!(v.repr(), "[[1, [2, 3], {\"k\": \"v\"}], true]");
 }
@@ -615,7 +645,7 @@ h = make_holder(c)
 c.set([c])
 c = none
 "#);
-    assert_eq!(interp.collect_cell_cycles(), 0);
+    assert_eq!(interp.collect_scoped_cycles(), 0);
     assert_eq!(run_value(&mut interp, "h.held().get()[0] == h.held()"), Value::Bool(true));
     assert_eq!(interp.live_cell_count(), 1);
 }
@@ -628,7 +658,7 @@ fn collector_tracks_cells_returned_by_native_code_without_registration() {
         "rawcell",
         "from myapp.celltest import raw_cell, make_dropbox\nc = raw_cell(make_dropbox())\nh = c.get()\nc.set([c, h])\nc = none\nh = none\n",
     );
-    assert_eq!(interp.collect_cell_cycles(), 1);
+    assert_eq!(interp.collect_scoped_cycles(), 1);
     assert_eq!(DROPS.load(Ordering::SeqCst), 1);
 }
 
@@ -645,7 +675,7 @@ c = nested_cyclic()[0]
 c.set([c])
 c = none
 "#);
-    assert_eq!(interp.collect_cell_cycles(), 1);
+    assert_eq!(interp.collect_scoped_cycles(), 1);
     assert_eq!(DROPS.load(Ordering::SeqCst), 1);
     assert_eq!(interp.live_cell_count(), 0);
 }
@@ -661,7 +691,7 @@ fn collector_tracks_cells_passed_to_call_function() {
     let arg = Value::list(vec![cell]);
     interp.call_function(&install, &[arg.clone()]).expect("call install");
     drop(arg);
-    assert_eq!(interp.collect_cell_cycles(), 1);
+    assert_eq!(interp.collect_scoped_cycles(), 1);
     assert_eq!(interp.live_cell_count(), 0);
 }
 
@@ -681,7 +711,7 @@ for i in range(200) {
 "#);
     let dropped = DROPS.load(Ordering::SeqCst);
     assert!(dropped >= 180, "automatic periodic collection must bound garbage, dropped={}", dropped);
-    let _ = interp.collect_cell_cycles();
+    let _ = interp.collect_scoped_cycles();
     assert_eq!(DROPS.load(Ordering::SeqCst), 200);
     assert_eq!(interp.live_cell_count(), 0);
 }
@@ -691,14 +721,14 @@ fn cell_free_scripts_pay_zero_collector_cost() {
     let (_p, mut interp) = repl_interp("cellfree");
     let v = run_value(&mut interp, "xs = [1, 2, 3]\nxs.append(4)\nxs.length()");
     assert_eq!(v, Value::int(4));
-    assert_eq!(interp.cell_sweep_count(), 0);
+    assert_eq!(interp.scoped_sweep_count(), 0);
     assert_eq!(interp.live_cell_count(), 0);
-    assert_eq!(interp.collect_cell_cycles(), 0);
-    assert_eq!(interp.cell_sweep_count(), 0);
+    assert_eq!(interp.collect_scoped_cycles(), 0);
+    assert_eq!(interp.scoped_sweep_count(), 0);
 
     let (_p2, mut interp2) = repl_interp("importonly");
     run_ok(&mut interp2, "from std.cell import cell\nx = type(cell)\n");
-    assert_eq!(interp2.cell_sweep_count(), 0);
+    assert_eq!(interp2.scoped_sweep_count(), 0);
     assert_eq!(interp2.live_cell_count(), 0);
 }
 
@@ -729,7 +759,7 @@ fn unimported_std_cell_costs_nothing_and_other_std_modules_stay_missing() {
     let mut interp = Interpreter::new();
     interp.set_project_root(project.dir.clone());
     assert_eq!(run_value(&mut interp, "type(print)"), Value::str("function"));
-    assert_eq!(interp.cell_sweep_count(), 0);
+    assert_eq!(interp.scoped_sweep_count(), 0);
     let e = run_err(&mut interp, "import std.math");
     assert!(e.msg().contains("module 'std.math' not found"), "{}", e.msg());
     let e = run_err(&mut interp, "import std.cell");
@@ -739,7 +769,7 @@ fn unimported_std_cell_costs_nothing_and_other_std_modules_stay_missing() {
         .unwrap_err()
         .contains("'std' is reserved"));
     interp.register_bundled_modules().expect("register bundled modules");
-    assert_eq!(interp.cell_sweep_count(), 0);
+    assert_eq!(interp.scoped_sweep_count(), 0);
     assert_eq!(run_value(&mut interp, "from std.cell import cell\ntype(cell(1))"), Value::str("cell"));
 }
 #[test]
@@ -751,7 +781,7 @@ fn collector_reclaims_cells_arriving_via_host_property() {
         "from myapp.celltest import make_holder\nh = make_holder(0)\nc = h.manual\nc = none\nh = none\n",
     );
     assert_eq!(DROPS.load(Ordering::SeqCst), 0, "cycle must be leaked-but-not-yet-collected before the sweep");
-    assert_eq!(interp.collect_cell_cycles(), 1);
+    assert_eq!(interp.collect_scoped_cycles(), 1);
     assert_eq!(DROPS.load(Ordering::SeqCst), 1, "dropbox inside the property-returned manual cell must drop");
     assert_eq!(interp.live_cell_count(), 0);
 }
@@ -764,7 +794,7 @@ fn collector_reclaims_cells_arriving_via_iterator_step_and_next() {
         "iteratorcell",
         "from myapp.celltest import make_manual_seq\nit = make_manual_seq()\nfor x in it { }\nx = none\nit = none\n",
     );
-    assert_eq!(interp.collect_cell_cycles(), 1);
+    assert_eq!(interp.collect_scoped_cycles(), 1);
     assert_eq!(DROPS.load(Ordering::SeqCst), 1);
 
     DROPS.store(0, Ordering::SeqCst);
@@ -772,7 +802,7 @@ fn collector_reclaims_cells_arriving_via_iterator_step_and_next() {
         "nextcell",
         "from myapp.celltest import make_manual_seq\nit = make_manual_seq()\npair = it.next()\ngot = pair[1]\npair = none\ngot = none\nit = none\n",
     );
-    assert_eq!(interp2.collect_cell_cycles(), 1);
+    assert_eq!(interp2.collect_scoped_cycles(), 1);
     assert_eq!(DROPS.load(Ordering::SeqCst), 1);
 }
 
@@ -785,7 +815,7 @@ fn collector_reclaims_cells_arriving_via_callback_invoke_args() {
         "from std.cell import cell\nfrom myapp.celltest import make_invoker\nholder = cell(none)\ninv = make_invoker()\ninv.store_callback(function(v) { holder.set(v) })\ninv.fire()\ninv = none\nholder.set(none)\n",
     );
     assert_eq!(DROPS.load(Ordering::SeqCst), 0);
-    assert_eq!(interp.collect_cell_cycles(), 1);
+    assert_eq!(interp.collect_scoped_cycles(), 1);
     assert_eq!(DROPS.load(Ordering::SeqCst), 1);
 }
 
@@ -809,9 +839,9 @@ fn promoted_cycle_survives_nursery_then_forced_collect_reclaims_exactly_it() {
 fn repeated_get_on_large_cell_never_sweeps() {
     let (_p, mut interp) = repl_interp("bigget");
     run_ok(&mut interp, "from std.cell import cell\nc = cell(range(100000))\n");
-    let before = interp.cell_sweep_count();
+    let before = interp.scoped_sweep_count();
     run_ok(&mut interp, "for i in range(2000) { x = c.get() }\n");
-    assert_eq!(interp.cell_sweep_count(), before, "mere uses of a known cell must never trigger a sweep");
+    assert_eq!(interp.scoped_sweep_count(), before, "mere uses of a known cell must never trigger a sweep");
     assert_eq!(run_value(&mut interp, "length(c.get())"), Value::int(100000));
 }
 
@@ -828,8 +858,8 @@ for i in range(100) {
     total = total + h.held() + xs.length()
 }
 "#);
-    assert_eq!(interp.cell_sweep_count(), 0);
+    assert_eq!(interp.scoped_sweep_count(), 0);
     assert_eq!(interp.live_cell_count(), 0);
     assert_eq!(run_value(&mut interp, "length(big_list())"), Value::int(1000));
-    assert_eq!(interp.cell_sweep_count(), 0);
+    assert_eq!(interp.scoped_sweep_count(), 0);
 }

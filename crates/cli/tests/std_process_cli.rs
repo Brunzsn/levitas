@@ -35,19 +35,19 @@ fn cli_direct_argv_and_no_shell() {
         "main.lv",
         &format!(
             r#"import std.process
-r = process.run({lv}, [{helper}, "a b", "$HOME", "a&b", "", "two words"])
+r = process.run({lv}, ["run", {helper}, "a b", "$HOME", "a&b", "", "two words"])
 print(r.exit_code)
 print(r.success)
 print(r.stdout.decode().trim())
 print(r.stderr.decode() == "")
-r2 = process.run({lv}, {{"args": [{helper}, "map-option"]}})
+r2 = process.run({lv}, {{"args": ["run", {helper}, "map-option"]}})
 print(r2.stdout.decode().trim())
 "#,
             lv = lv_path(Path::new(lv)),
             helper = lv_path(&helper)
         ),
     );
-    let out = run_cli(&[entry.to_str().expect("path")], None);
+    let out = run_cli(&["run", entry.to_str().expect("path")], None);
     let stdout = assert_ok(&out);
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(
@@ -97,22 +97,22 @@ lv = {lv}
 io = {io_helper}
 stdin_helper = {stdin_helper}
 sub = {sub}
-r = process.run(lv, [io], {{"cwd": sub, "env": {{"LEVITAS_PROC_VAR": "overlay", "LEVITAS_PROC_SEED": "override"}}}})
+r = process.run(lv, ["run", io], {{"cwd": sub, "env": {{"LEVITAS_PROC_VAR": "overlay", "LEVITAS_PROC_SEED": "override"}}}})
 print([type(r), r.exit_code, r.signal, r.success, r.timed_out, type(r.stdout), type(r.stderr)])
 print(r.stdout.decode().trim())
 print(r.stderr.decode().trim())
-r2 = process.run(lv, [io], {{"cwd": sub, "clear_env": true, "env": {{"LEVITAS_PROC_VAR": "only"}}}})
+r2 = process.run(lv, ["run", io], {{"cwd": sub, "clear_env": true, "env": {{"LEVITAS_PROC_VAR": "only"}}}})
 print(r2.exit_code)
 print(r2.stdout.decode().trim())
-r3 = process.run(lv, [stdin_helper, "2"], {{"stdin": "alpha\nbeta\n"}})
+r3 = process.run(lv, ["run", stdin_helper, "2"], {{"stdin": "alpha\nbeta\n"}})
 print(r3.stdout.decode().trim())
-r4 = process.run(lv, [stdin_helper, "1"], {{"stdin": bytes("gamma\n")}})
+r4 = process.run(lv, ["run", stdin_helper, "1"], {{"stdin": bytes("gamma\n")}})
 print(r4.stdout.decode().trim())
-r5 = process.run(lv, [stdin_helper, "1"], {{"stdin": none}})
+r5 = process.run(lv, ["run", stdin_helper, "1"], {{"stdin": none}})
 print(r5.stdout.decode().trim())
 seen = []
 try {{ process.run("levitas-no-such-executable-9a1") }} catch e {{ seen.append(e.kind) }}
-try {{ process.run(lv, [io], {{"cwd": "definitely-missing-dir-xyz"}}) }} catch e {{ seen.append(e.kind) }}
+try {{ process.run(lv, ["run", io], {{"cwd": "definitely-missing-dir-xyz"}}) }} catch e {{ seen.append(e.kind) }}
 try {{ process.spawn("levitas-no-such-executable-9a1") }} catch e {{ seen.append(e.kind) }}
 print(seen)
 "#,
@@ -123,7 +123,7 @@ print(seen)
         ),
     );
     let out = run_cli_with_env(
-        &[entry.to_str().expect("path")],
+        &["run", entry.to_str().expect("path")],
         &[("LEVITAS_PROC_SEED", "from-parent")],
         &[],
     );
@@ -167,7 +167,7 @@ print([type(r.stdout), r.stdout == bytes([255, 0, 254, 65]), r.stderr == bytes("
             producer = producer
         ),
     );
-    let out = run_cli(&[entry.to_str().expect("path")], None);
+    let out = run_cli(&["run", entry.to_str().expect("path")], None);
     let stdout = assert_ok(&out);
     assert_eq!(stdout.trim(), "[\"bytes\", true, true, 0, true]");
 }
@@ -192,7 +192,7 @@ print(seen)
             command = lv_string(command)
         ),
     );
-    let out = run_cli(&[entry.to_str().expect("path")], None);
+    let out = run_cli(&["run", entry.to_str().expect("path")], None);
     let stdout = assert_ok(&out);
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines, ["[5, false, false, \"hi\", \"oops\"]", "[[\"process\", true]]"]);
@@ -209,21 +209,21 @@ fn cli_timeouts_kill_drop_and_spawn_wait_limits() {
             r#"import std.process
 lv = {lv}
 sleeper = {sleeper}
-r = process.run(lv, [sleeper], {{"timeout_ms": 80}})
+r = process.run(lv, ["run", sleeper], {{"timeout_ms": 80}})
 print([r.timed_out, r.success, r.exit_code, r.signal, r.stdout == bytes(""), r.stderr == bytes("")])
 seen = []
-try {{ process.run(lv, [sleeper], {{"timeout_ms": 80, "check": true}}) }} catch e {{ seen.append([e.kind, string(e).contains("timed out")]) }}
+try {{ process.run(lv, ["run", sleeper], {{"timeout_ms": 80, "check": true}}) }} catch e {{ seen.append([e.kind, string(e).contains("timed out")]) }}
 print(seen)
-p = process.spawn(lv, [sleeper])
+p = process.spawn(lv, ["run", sleeper])
 p.kill()
 st = p.wait()
-p2 = process.spawn(lv, [sleeper])
+p2 = process.spawn(lv, ["run", sleeper])
 p2 = none
 print([st.success, st.timed_out, st.exit_code])
-p3 = process.spawn(lv, [sleeper])
+p3 = process.spawn(lv, ["run", sleeper])
 st3 = p3.wait(80)
 print([st3.timed_out, st3.success, st3.exit_code])
-p4 = process.spawn(lv, [sleeper])
+p4 = process.spawn(lv, ["run", sleeper])
 r4 = p4.wait_with_output(80)
 print([r4.timed_out, r4.success, r4.exit_code, r4.stdout == bytes(""), r4.stderr == bytes("")])
 "#,
@@ -231,7 +231,7 @@ print([r4.timed_out, r4.success, r4.exit_code, r4.stdout == bytes(""), r4.stderr
             sleeper = lv_path(&sleeper)
         ),
     );
-    let out = run_cli(&[entry.to_str().expect("path")], None);
+    let out = run_cli(&["run", entry.to_str().expect("path")], None);
     let stdout = assert_ok(&out);
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines[0], "[true, false, none, none, true, true]");
@@ -274,7 +274,7 @@ exit(3)
 lv = {lv}
 inter = {interactive}
 lines = {lines_helper}
-p = process.spawn(lv, [inter])
+p = process.spawn(lv, ["run", inter])
 same = [type(p), string(p).starts_with("<process "), p == p.copy(), p.pid > 0, type(p.stdin), type(p.stdout), type(p.stderr), p.stdin == p.stdin, p.stdout == p.stdout]
 p.stdin.write_text("one\n")
 p.stdin.write_bytes(bytes("two\n"))
@@ -294,19 +294,19 @@ seen = []
 try {{ p.stdin.write_text("x") }} catch e {{ seen.append([e.kind, string(e).contains("stdin")]) }}
 try {{ p.stdout.read_text() }} catch e {{ seen.append([e.kind, string(e).contains("stdout")]) }}
 print(seen)
-p2 = process.spawn(lv, [inter])
+p2 = process.spawn(lv, ["run", inter])
 p2.stdin.write_text("x\n")
 p2.stdin.write_bytes(bytes("y\n"))
 r = p2.wait_with_output()
 print([type(r), r.exit_code, r.success, r.timed_out, r.stdout.decode().trim(), r.stderr.decode().trim()])
-p3 = process.spawn(lv, [lines])
+p3 = process.spawn(lv, ["run", lines])
 acc = []
 for line in p3.stdout.lines() {{
   acc.append(line)
 }}
 st3 = p3.wait()
 print([acc, st3.exit_code])
-p4 = process.spawn(lv, [lines])
+p4 = process.spawn(lv, ["run", lines])
 it = p4.stdout.chunks(4)
 parts = []
 while true {{
@@ -322,7 +322,7 @@ print([parts, st4.exit_code])
             lines_helper = lv_path(&lines_helper)
         ),
     );
-    let out = run_cli(&[entry.to_str().expect("path")], None);
+    let out = run_cli(&["run", entry.to_str().expect("path")], None);
     let stdout = assert_ok(&out);
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(
@@ -367,7 +367,7 @@ print(seen)
             shell = lv_string(shell_name)
         ),
     );
-    let out = run_cli(&[entry.to_str().expect("path")], None);
+    let out = run_cli(&["run", entry.to_str().expect("path")], None);
     let stdout = assert_ok(&out);
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines, ["[true, true, true, true]", "[\"type\", \"value\", \"value\"]"]);
@@ -390,14 +390,14 @@ for i in range(3000) {
         "main.lv",
         &format!(
             r#"import std.process
-r = process.run({lv}, [{helper}])
+r = process.run({lv}, ["run", {helper}])
 print([r.exit_code, r.success, length(r.stdout), length(r.stderr), r.stdout == r.stderr])
 "#,
             lv = lv_path(Path::new(lv)),
             helper = lv_path(&helper)
         ),
     );
-    let out = run_cli(&[entry.to_str().expect("path")], None);
+    let out = run_cli(&["run", entry.to_str().expect("path")], None);
     let stdout = assert_ok(&out);
     assert_eq!(stdout.trim(), "[0, true, 189000, 189000, true]");
 }

@@ -75,9 +75,7 @@ pub trait IsolateSpawner: Send + Sync {
         &self,
         job: Box<dyn FnOnce() + Send + 'static>,
     ) -> Result<IsolateJoinHandle, HostError>;
-    fn name(&self) -> &str {
-        "custom-isolate-spawner"
-    }
+    fn name(&self) -> &str;
 }
 
 /// The default spawner: one dedicated OS thread per live isolate,

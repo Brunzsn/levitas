@@ -289,15 +289,18 @@ fn state_module() -> NativeModule {
 struct FailSpawner {
     calls: Arc<AtomicUsize>,
 }
-impl IsolateSpawner for FailSpawner {
-    fn spawn_isolate_thread(
-        &self,
-        _job: Box<dyn FnOnce() + Send + 'static>,
-    ) -> Result<levitas_executor::IsolateJoinHandle, HostError> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        Err(HostError::host("failed to create isolate thread"))
+    impl IsolateSpawner for FailSpawner {
+        fn spawn_isolate_thread(
+            &self,
+            _job: Box<dyn FnOnce() + Send + 'static>,
+        ) -> Result<levitas_executor::IsolateJoinHandle, HostError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(HostError::host("failed to create isolate thread"))
+        }
+        fn name(&self) -> &str {
+            "fail-spawner"
+        }
     }
-}
 
 struct CountingSpawner {
     calls: Arc<AtomicUsize>,
@@ -309,6 +312,9 @@ impl IsolateSpawner for CountingSpawner {
     ) -> Result<levitas_executor::IsolateJoinHandle, HostError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         DedicatedThreadIsolateSpawner::new().spawn_isolate_thread(job)
+    }
+    fn name(&self) -> &str {
+        "counting-spawner"
     }
 }
 
@@ -349,6 +355,9 @@ impl IsolateSpawner for GatedSpawner {
             drop(open);
             job();
         }))
+    }
+    fn name(&self) -> &str {
+        "gated-spawner"
     }
 }
 
@@ -1309,6 +1318,14 @@ fn child_inherits_thread_safe_stdio_and_script_args() {
         fn flush(&mut self) -> Result<(), std::io::Error> {
             Ok(())
         }
+        fn write_stderr(&mut self, text: &str) -> Result<(), std::io::Error> {
+            use std::io::Write;
+            std::io::stderr().write_all(text.as_bytes())
+        }
+        fn flush_stderr(&mut self) -> Result<(), std::io::Error> {
+            use std::io::Write;
+            std::io::stderr().flush()
+        }
     }
     let out = Arc::new(Mutex::new(Vec::new()));
     let mut interp = repl_interp();
@@ -2180,6 +2197,14 @@ fn child_spawn_rejects_non_send_stdio_atomically() {
         }
         fn flush(&mut self) -> Result<(), std::io::Error> {
             Ok(())
+        }
+        fn write_stderr(&mut self, text: &str) -> Result<(), std::io::Error> {
+            use std::io::Write;
+            std::io::stderr().write_all(text.as_bytes())
+        }
+        fn flush_stderr(&mut self) -> Result<(), std::io::Error> {
+            use std::io::Write;
+            std::io::stderr().flush()
         }
     }
     // Rc-based stdio is !Send and cannot cross to the child thread;

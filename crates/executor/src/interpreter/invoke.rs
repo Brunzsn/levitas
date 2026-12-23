@@ -6,7 +6,7 @@ use super::*;
 impl Interpreter {
     pub fn run(&mut self, stmts: &[Stmt]) -> IResult<()> {
         let result = self.vm_run_stmts(stmts);
-        self.collect_cell_cycles();
+        self.collect_scoped_cycles();
         result
     }
 
@@ -22,7 +22,7 @@ impl Interpreter {
                 Ok(value)
             }
             Err(e) => {
-                self.collect_cell_cycles();
+                self.collect_scoped_cycles();
                 Err(e)
             }
         }
@@ -310,7 +310,7 @@ impl Interpreter {
         }
         let steps = self.module_init_steps(&mut loaded, 0);
         let result = self.vm_drive_module_init(loaded, steps).map(|_| ());
-        self.collect_cell_cycles();
+        self.collect_scoped_cycles();
         result
     }
 
@@ -346,7 +346,7 @@ impl Interpreter {
         // Forced full sweep on both arms, mirroring
         // run_entry_inner: module initialization may have created
         // and abandoned cycles whether it succeeded or failed.
-        self.collect_cell_cycles();
+        self.collect_scoped_cycles();
         match result {
             Ok(id) => Ok(self.namespace_value(id)),
             Err(e) => {

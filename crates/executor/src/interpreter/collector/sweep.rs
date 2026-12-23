@@ -279,16 +279,8 @@ impl Collector {
         self.maybe_collect_scoped_cycles(world);
     }
 
-    /// Run the scoped cycle collector now (SPEC 10.5/10.7) and return
-    /// how many unreachable shared handles (cells + tasks) were
-    /// reclaimed. Kept under its historical name; the sweep is unified.
-    pub(in crate::interpreter) fn collect_cell_cycles(&mut self, world: &mut SweepWorld<'_>) -> usize {
-        self.collect_scoped_cycles_inner_impl(true, world).0
-    }
-
     /// Unified scoped sweep: returns cells + user tasks reclaimed.
-    /// Internal root/wrapper tasks are evicted silently and never
-    /// counted, so historical cell-only counts are preserved.
+    /// Internal root/wrapper tasks are evicted silently and never counted.
     pub(in crate::interpreter) fn collect_scoped_cycles(&mut self, world: &mut SweepWorld<'_>) -> usize {
         let (cells, tasks) = self.collect_scoped_cycles_inner_impl(true, world);
         cells + tasks
@@ -387,7 +379,7 @@ impl Collector {
                 self.finish_full_sweep_pacing(world.tasks.len());
                 return (0, 0);
             }
-            self.cell_sweep_count += 1;
+            self.scoped_sweep_count += 1;
         } else {
             // Nursery sweep: nothing to discover when no handle
             // was created since the last full sweep. Channel-only

@@ -609,9 +609,9 @@ impl Interpreter {
         self.collector.live_cell_count()
     }
 
-    /// How many Cell-rooted collection sweeps have actually run.
-    pub fn cell_sweep_count(&self) -> u64 {
-        self.collector.cell_sweep_count()
+    /// How many full scoped collector sweeps have actually run.
+    pub fn scoped_sweep_count(&self) -> u64 {
+        self.collector.scoped_sweep_count()
     }
 
     /// How many nursery sweeps have run.
@@ -644,11 +644,6 @@ impl Interpreter {
         self.with_sweep_world(|collector, world| collector.live_task_count(world))
     }
 
-    /// Alias naming the unified scoped sweep counter (cells + tasks).
-    pub fn scoped_sweep_count(&self) -> u64 {
-        self.collector.scoped_sweep_count()
-    }
-
     fn maybe_collect_scoped_cycles(&mut self) {
         self.with_sweep_world(|collector, world| collector.maybe_collect_scoped_cycles(world));
     }
@@ -661,11 +656,6 @@ impl Interpreter {
     /// Safepoint hook after host/native operation returns.
     pub(crate) fn host_return_safepoint(&mut self) {
         self.with_sweep_world(|collector, world| collector.host_return_safepoint(world));
-    }
-
-    /// Run the scoped cycle collector now and return unreachable cells reclaimed.
-    pub fn collect_cell_cycles(&mut self) -> usize {
-        self.with_sweep_world(|collector, world| collector.collect_cell_cycles(world))
     }
 
     /// Unified scoped sweep: returns cells + user tasks reclaimed.
@@ -774,9 +764,10 @@ impl Interpreter {
 mod tests {
     use super::*;
     use super::loader::ImportKind;
-    use levitas_core::value::Number;
+    use levitas_core::Number;
     use levitas_core::RuntimeError;
     use levitas_syntax::{lexer, parser};
+    use std::time::Duration;
 
     fn run_source(source: &str) -> IResult<Option<Value>> {
         let tokens = lexer::lex(source).map_err(|e| RuntimeError::new(0, e.to_string()))?;
@@ -3342,7 +3333,7 @@ p
         let stmts = parser::parse(tokens).expect("parse");
         let value = interp.run_repl(&stmts).expect("run").expect("trailing value");
         assert_eq!(value, Value::int(4));
-        assert_eq!(interp.collector.cell_sweep_count(), 0);
+        assert_eq!(interp.collector.scoped_sweep_count(), 0);
         assert_eq!(interp.collector.nursery_sweep_count(), 0);
         assert_eq!(interp.scoped_collector_nodes_visited(), 0);
         assert!(interp.collector.nursery_cells.is_empty() && interp.collector.nursery_tasks.is_empty() && interp.collector.nursery_channels.is_empty());
@@ -3394,7 +3385,7 @@ p
         assert_eq!(interp.collector.task_creations_since_sweep, 15);
         assert!(!interp.collector.scoped_sweep_armed, "15 cells + 15 tasks must not arm");
         interp.maybe_collect_scoped_cycles();
-        assert_eq!(interp.collector.cell_sweep_count(), 0);
+        assert_eq!(interp.collector.scoped_sweep_count(), 0);
         assert_eq!(interp.collector.nursery_sweep_count(), 0);
         assert!(!interp.collector.scoped_sweep_armed);
         // The 16th cell arms; the safepoint sweep disarms and resets
@@ -5065,6 +5056,12 @@ try { getlist().append(x=mark(1)) } catch e { r = e.message }
         impl HostAsyncDriver for CountingDriver {
             fn name(&self) -> &str {
                 "counting-clear-driver"
+            }
+            fn register_waker(&self, _waker: &HostWaker) -> Result<(), HostError> {
+                Err(HostError::host("host async driver does not register wakers"))
+            }
+            fn schedule_wake(&self, _delay: Duration, _waker: HostWaker) -> Result<(), HostError> {
+                Err(HostError::host("host async driver does not schedule wakeups"))
             }
             fn unregister_waker(&self, waker: &HostWaker) {
                 self.unregisters.fetch_add(1, Ordering::SeqCst);

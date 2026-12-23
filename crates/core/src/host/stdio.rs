@@ -3,21 +3,13 @@
 /// Configurable standard I/O for a script run (SPEC 10.6): the handles
 /// behind the 'print'/'input' builtins, 'std.fs.stderr', and other
 /// standard-library I/O. The CLI uses the process handles; embedders may
-/// supply in-memory buffers or callbacks instead. The stderr methods have
-/// defaults that write to the process standard error so existing custom
-/// implementations keep compiling without change.
+/// supply in-memory buffers or callbacks instead.
 pub trait ScriptStdio {
     fn read_line(&mut self, buf: &mut String) -> Result<usize, std::io::Error>;
     fn write(&mut self, text: &str) -> Result<(), std::io::Error>;
     fn flush(&mut self) -> Result<(), std::io::Error>;
-    fn write_stderr(&mut self, text: &str) -> Result<(), std::io::Error> {
-        use std::io::Write;
-        std::io::stderr().write_all(text.as_bytes())
-    }
-    fn flush_stderr(&mut self) -> Result<(), std::io::Error> {
-        use std::io::Write;
-        std::io::stderr().flush()
-    }
+    fn write_stderr(&mut self, text: &str) -> Result<(), std::io::Error>;
+    fn flush_stderr(&mut self) -> Result<(), std::io::Error>;
 }
 
 /// 'ScriptStdio' backed by the process stdin/stdout/stderr (the CLI default).

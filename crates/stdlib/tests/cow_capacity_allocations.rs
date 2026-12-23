@@ -46,7 +46,7 @@ fn list64() -> Value {
 
 fn map64() -> Value {
     Value::map(ints(0..64).into_iter().map(|v| {
-        let n = match &v { Value::Number(levitas_core::value::Number::Int(i)) => *i, _ => unreachable!() };
+        let n = match &v { Value::Number(levitas_core::Number::Int(i)) => *i, _ => unreachable!() };
         (v, Value::int(n * 10))
     }).collect()).unwrap()
 }

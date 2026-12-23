@@ -2,8 +2,9 @@
 //! (SPEC 10.7): round-trips, internal identity/cycles through cells,
 //! channel shared handles, resolver hooks, and atomic rejections.
 
+use levitas_core::Number;
 use levitas_core::value::{
-    map_get, CellVal, ChannelVal, EnumTypeVal, EnumVal, EnumVariantVal, MapVal, ModuleVal, Number,
+    map_get, CellVal, ChannelVal, EnumTypeVal, EnumVal, EnumVariantVal, MapVal, ModuleVal,
     RecordTypeVal, RecordVal, Captures, VmFunctionVal, NAN_MAP_KEY_MESSAGE,
 };
 use levitas_core::{
@@ -93,9 +94,34 @@ impl HostContext for NoopCtx {
     fn invoke(&mut self, _callback: &Callback, _args: &[Value]) -> NativeResult {
         Err(HostError::host("unused"))
     }
+    fn register_cell(&mut self, _cell: &Value) {}
+    fn task_spawn(&mut self, _task: &Value) -> NativeResult {
+        Err(HostError::host("std.task.spawn is not available in this host context"))
+    }
+    fn task_yield_now(&mut self) -> NativeResult {
+        Err(HostError::host("std.task.yield_now is not available in this host context"))
+    }
+    fn check_cancelled(&mut self) -> Result<(), HostError> { Ok(()) }
+    fn task_cancel(&mut self, _task: &Value) -> NativeResult {
+        Err(HostError::host("std.task.cancel is not available in this host context"))
+    }
+    fn task_scope(&mut self, _callable: &Value, _args: &[Value], _shielded: bool) -> NativeResult {
+        Err(HostError::host("std.task.scope is not available in this host context"))
+    }
+    fn channel_new(&mut self, _capacity: usize) -> NativeResult {
+        Err(HostError::host("std.channel.channel is not available in this host context"))
+    }
+    fn isolate_spawn(&mut self, _callable: &Value, _args: &[Value]) -> NativeResult {
+        Err(HostError::host("std.isolate.spawn is not available in this host context"))
+    }
     fn interpreter_id(&self) -> u64 {
         1
     }
+    fn write_stdout(&mut self, _text: &str) -> Result<(), HostError> { Ok(()) }
+    fn flush_stdout(&mut self) -> Result<(), HostError> { Ok(()) }
+    fn write_stderr(&mut self, _text: &str) -> Result<(), HostError> { Ok(()) }
+    fn flush_stderr(&mut self) -> Result<(), HostError> { Ok(()) }
+    fn read_line(&mut self, _buf: &mut String) -> Result<usize, HostError> { Ok(0) }
 }
 
 fn dummy_native_a(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {

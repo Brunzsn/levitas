@@ -4,7 +4,7 @@
 use super::bytecode::*;
 use levitas_analysis::bindings::collect_function_locals_ref_sorted;
 use levitas_core::error::{err_kind, IResult};
-use levitas_core::ops::{apply_binary, apply_unary};
+use levitas_core::ops::{apply_binary, apply_unary, BinaryOp, UnaryOp};
 use levitas_core::value::{validate_map_key, EnumTypeVal, EnumVariantVal, RecordTypeVal, StrVal, Value};
 use levitas_stdlib::builtin_static;
 use levitas_syntax::ast::*;
@@ -67,7 +67,8 @@ pub fn compile_program(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use levitas_core::value::{ChannelShared, EnumTypeVal, ModuleVal, Number, RecordTypeVal, RecordVal};
+    use levitas_core::Number;
+    use levitas_core::value::{ChannelShared, EnumTypeVal, ModuleVal, RecordTypeVal, RecordVal};
     use std::sync::Arc;
 
     fn compile_source(source: &str) -> Vec<Rc<Proto>> {

@@ -12,7 +12,8 @@ pub enum BinaryOp {
 }
 
 use crate::error::{err_kind, IResult};
-use crate::value::{numbers_cmp, validate_map_key, Number, StrVal, Value};
+use crate::number::{numbers_cmp, Number};
+use crate::value::{validate_map_key, StrVal, Value};
 use std::cmp::Ordering;
 
 

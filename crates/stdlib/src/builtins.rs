@@ -1,6 +1,7 @@
 use levitas_core::error::{err_kind, IResult};
 use levitas_core::ops::{arity, compare_values, expect_number, to_byte, to_i64};
-use levitas_core::value::{Number, Value};
+use levitas_core::Number;
+use levitas_core::value::Value;
 use levitas_core::host::{ProcessStdio, ScriptStdio};
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -469,6 +470,14 @@ mod tests {
         fn flush(&mut self) -> Result<(), std::io::Error> {
             self.flushes += 1;
             Ok(())
+        }
+        fn write_stderr(&mut self, text: &str) -> Result<(), std::io::Error> {
+            use std::io::Write;
+            std::io::stderr().write_all(text.as_bytes())
+        }
+        fn flush_stderr(&mut self) -> Result<(), std::io::Error> {
+            use std::io::Write;
+            std::io::stderr().flush()
         }
     }
 

@@ -44,7 +44,7 @@ pub use levitas_core::host::Poll;
 pub use levitas_core::host::{HostOp, HostOpContext, HostWaker, WakeHandler};
 pub use levitas_executor::{DedicatedThreadIsolateSpawner, IsolateJoinHandle, IsolateSpawner};
 use std::sync::Arc;
-pub use levitas_core::value::Number;
+pub use levitas_core::Number;
 
 /// An uncaught-error report from a run entry point (SPEC 10.6/11.1).
 /// Carries the error `kind`, `message`, and source location. Display
@@ -349,20 +349,10 @@ impl InterpreterBuilder {
         self
     }
 
-    /// Alias for `native_module`.
-    pub fn register_native_module(self, module: NativeModule) -> Self {
-        self.native_module(module)
-    }
-
     /// Set the script arguments exposed to the script as `args()`.
     pub fn args(mut self, args: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.script_args = args.into_iter().map(|a| a.into()).collect();
         self
-    }
-
-    /// Alias for `args`.
-    pub fn script_args(self, args: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        self.args(args)
     }
 
     /// Set the project root for module imports (SPEC 9.2).

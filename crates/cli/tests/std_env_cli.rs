@@ -51,7 +51,7 @@ print(env.has("LEVITAS_ENV_SEED"))
 "#,
     );
     let out = run_cli_with_env(
-        &[entry.to_str().expect("path")],
+        &["run", entry.to_str().expect("path")],
         &[
             ("LEVITAS_ENV_SEED", "seeded"),
             ("LEVITAS_ENV_EMPTY", ""),
@@ -112,7 +112,7 @@ print(seen)
 print(env.has("LEVITAS_ENV_ERR"))
 "#,
     );
-    let out = run_cli_with_env(&[entry.to_str().expect("path")], &[], &["LEVITAS_ENV_ERR"]);
+    let out = run_cli_with_env(&["run", entry.to_str().expect("path")], &[], &["LEVITAS_ENV_ERR"]);
     assert!(out.status.success(), "stderr={}", stderr(&out));
     let stdout = stdout(&out);
     assert_eq!(

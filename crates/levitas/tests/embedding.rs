@@ -1171,6 +1171,7 @@ impl HostOp for LaterOp {
     fn poll(&mut self, _context: &mut HostOpContext) -> Poll<NativeResult> {
         Poll::Ready(Ok(Value::int(self.owned)))
     }
+    fn cancel(&mut self) {}
 }
 
 fn later_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> Result<AsyncNativeStart, HostError> {
@@ -1311,6 +1312,14 @@ fn builder_spawner_driver_and_thread_safe_stdio_compose_in_child_isolate() {
         }
         fn flush(&mut self) -> Result<(), io::Error> {
             Ok(())
+        }
+        fn write_stderr(&mut self, text: &str) -> Result<(), io::Error> {
+            use std::io::Write;
+            std::io::stderr().write_all(text.as_bytes())
+        }
+        fn flush_stderr(&mut self) -> Result<(), io::Error> {
+            use std::io::Write;
+            std::io::stderr().flush()
         }
     }
     struct RecordingSpawner {

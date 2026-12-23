@@ -87,8 +87,7 @@ pub struct VmFunctionVal {
     /// Transfer snapshots carry plain String copies.
     pub name: Option<Rc<str>>,
     pub proto_id: usize,
-    /// Capture slots in proto capture-source order (plus any
-    /// host-compat appends), inline for zero/one captures.
+    /// Capture slots in proto capture-source order, inline for zero/one captures.
     pub captures: Captures,
     pub module_id: usize,
     /// Stable identity of the defining module environment (for example

@@ -1,7 +1,9 @@
 use levitas_analysis::analyze;
 use levitas_diagnostics::{Diagnostic, SourceMap};
 use levitas_stdlib::is_builtin;
-use levitas_syntax::ast::{AssignOp, BinaryOp, Expr, ExprKind, FormattedPart, MatchBody, Stmt, StmtKind};
+use levitas_core::Number;
+use levitas_core::ops::BinaryOp;
+use levitas_syntax::ast::{AssignOp, Expr, ExprKind, FormattedPart, MatchBody, Stmt, StmtKind};
 
 /// Lint one source file without executing it.
 ///
@@ -241,7 +243,7 @@ fn check_pattern_names(pattern: &Expr, map: &SourceMap<'_>, out: &mut Vec<Diagno
 
 fn is_fractional_literal(expr: &Expr) -> bool {
     match &expr.kind {
-        ExprKind::NumberLit(levitas_syntax::Number::Float(f)) => f.is_finite() && f.fract() != 0.0,
+        ExprKind::NumberLit(Number::Float(f)) => f.is_finite() && f.fract() != 0.0,
         _ => false,
     }
 }

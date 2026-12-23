@@ -37,8 +37,9 @@
 //! cells/closures/records/enums/containers round-trip.
 
 use crate::host::{HostDescriptor, HostError, HostValue, NativeFn, NativeFnVal, SharedHostHandle, TransferPolicy};
+use crate::number::Number;
 use crate::value::{
-    CellVal, ChannelShared, EnumTypeVal, EnumVal, EnumVariantVal, Number, RecordTypeVal,
+    CellVal, ChannelShared, EnumTypeVal, EnumVal, EnumVariantVal, RecordTypeVal,
     RecordVal, Value, Captures, VmFunctionVal,
 };
 use std::any::{Any, TypeId};

@@ -9,11 +9,9 @@
 
 pub mod ast;
 pub mod lexer;
-pub mod number;
 pub mod parser;
 
 pub use levitas_diagnostics::Span;
-pub use number::Number;
 
 use ast::Stmt;
 use std::fmt;

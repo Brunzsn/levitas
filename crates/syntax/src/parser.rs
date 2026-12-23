@@ -1,6 +1,7 @@
 use crate::ast::*;
 use crate::lexer::{describe, FStrPart, Token, TokenKind};
-use crate::number::Number;
+use levitas_core::Number;
+use levitas_core::ops::{BinaryOp, UnaryOp};
 use levitas_diagnostics::Span;
 use std::collections::HashSet;
 use std::fmt;
@@ -1797,7 +1798,7 @@ mod tests {
         let ExprKind::IfExpr { else_expr, .. } = &value.kind else { panic!("expected if expression") };
         let ExprKind::IfExpr { cond, else_expr, .. } = &else_expr.kind else { panic!("expected nested if expression for elif") };
         assert!(matches!(&cond.kind, ExprKind::Var(name) if name == "b"));
-        assert!(matches!(&else_expr.kind, ExprKind::NumberLit(n) if *n == crate::number::Number::Float(3.0)));
+        assert!(matches!(&else_expr.kind, ExprKind::NumberLit(n) if *n == levitas_core::Number::Float(3.0)));
     }
 
     #[test]
@@ -2160,7 +2161,7 @@ mod tests {
         let stmts = parse_ok("x = (10\n+ 5)\n");
         assert!(matches!(assign_parts(&stmts[0]).2.kind, ExprKind::Binary(BinaryOp::Add, _, _)));
         let stmts = parse_ok("x = (\n\n5\n)\n");
-        assert!(matches!(assign_parts(&stmts[0]).2.kind, ExprKind::NumberLit(crate::number::Number::Int(5))));
+        assert!(matches!(assign_parts(&stmts[0]).2.kind, ExprKind::NumberLit(levitas_core::Number::Int(5))));
         let stmts = parse_ok("x = (\nnot false)\n");
         assert!(matches!(assign_parts(&stmts[0]).2.kind, ExprKind::Unary(UnaryOp::Not, _)));
         // Inside parens a call postfix on the next line still continues.
@@ -2207,7 +2208,7 @@ mod tests {
         // A bare .5 is a number literal starting a new statement, not a fluent Get.
         let stmts = parse_ok("x = 1\n.5\ny = 2\n");
         assert_eq!(stmts.len(), 3);
-        assert!(matches!(expr_stmt(&stmts[1]).kind, ExprKind::NumberLit(crate::number::Number::Float(0.5))));
+        assert!(matches!(expr_stmt(&stmts[1]).kind, ExprKind::NumberLit(levitas_core::Number::Float(0.5))));
     }
 
     #[test]
@@ -2237,7 +2238,7 @@ mod tests {
         }
         // if-expression else on the next line
         let stmts = parse_ok("x = if true { 1 }\nelse { 2 }\n");
-        assert!(matches!(&assign_parts(&stmts[0]).2.kind, ExprKind::IfExpr { else_expr, .. } if matches!(else_expr.kind, ExprKind::NumberLit(crate::number::Number::Int(2)))));
+        assert!(matches!(&assign_parts(&stmts[0]).2.kind, ExprKind::IfExpr { else_expr, .. } if matches!(else_expr.kind, ExprKind::NumberLit(levitas_core::Number::Int(2)))));
     }
 
     #[test]
@@ -2289,7 +2290,7 @@ mod tests {
         let body = first_fn_body(&stmts);
         assert_eq!(body.len(), 2);
         assert!(return_value(&body[0]).is_none());
-        assert!(matches!(expr_stmt(&body[1]).kind, ExprKind::NumberLit(crate::number::Number::Int(5))));
+        assert!(matches!(expr_stmt(&body[1]).kind, ExprKind::NumberLit(levitas_core::Number::Int(5))));
         // Blank lines after return still mean no value.
         let stmts = parse_ok("function f() {\n return\n\n 5\n}\n");
         assert!(return_value(&first_fn_body(&stmts)[0]).is_none());
@@ -2393,8 +2394,8 @@ mod tests {
     fn if_expression_line_breaks() {
         let stmts = parse_ok("x = if true {\n 10\n}\nelse {\n 20\n}\n");
         assert!(matches!(&assign_parts(&stmts[0]).2.kind, ExprKind::IfExpr { then_expr, else_expr, .. }
-            if matches!(then_expr.kind, ExprKind::NumberLit(crate::number::Number::Int(10)))
-            && matches!(else_expr.kind, ExprKind::NumberLit(crate::number::Number::Int(20)))));
+            if matches!(then_expr.kind, ExprKind::NumberLit(levitas_core::Number::Int(10)))
+            && matches!(else_expr.kind, ExprKind::NumberLit(levitas_core::Number::Int(20)))));
         // Trailing operator inside a branch continues the branch expression.
         let stmts = parse_ok("x = if true { 1 +\n2 } else { 3 }\n");
         assert!(matches!(&assign_parts(&stmts[0]).2.kind, ExprKind::IfExpr { then_expr, .. }

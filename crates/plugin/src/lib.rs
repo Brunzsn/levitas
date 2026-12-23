@@ -500,7 +500,7 @@ pub trait HostOp {
     fn poll(&mut self, context: &mut HostOpContext) -> Poll<NativeResult>;
     /// Cancellation hook. Runs without a host context; release host
     /// resources only and do not call back into the engine.
-    fn cancel(&mut self) {}
+    fn cancel(&mut self);
 }
 
 /// Start result of an async plugin export producer or async host method.
@@ -885,9 +885,6 @@ where
 pub struct Context {
     raw: *mut LvContext,
 }
-
-/// Alias matching the core host API naming.
-pub type HostContext = Context;
 
 impl Context {
     fn value_result(&mut self, status: LvStatus, out: LvHandle, fallback: &str) -> Result<Value> {

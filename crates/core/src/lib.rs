@@ -31,4 +31,5 @@ pub use transfer::{
     TransferredHostPayload,
     RecordTypeKey, TransferNode, TransferResolver, TransferSnapshot, VmFunctionIdentity,
 };
-pub use value::{channel_creation_epoch, Captures, CellVal, ChannelShared, ChannelVal, EnumFieldIter, EnumTypeVal, EnumVal, EnumVariantVal, ErrorText, ErrorVal, ModuleVal, Number, RecordTypeVal, RecordVal, StrVal, TaskVal, Value, VmFunctionVal};
+pub use number::Number;
+pub use value::{channel_creation_epoch, Captures, CellVal, ChannelShared, ChannelVal, EnumFieldIter, EnumTypeVal, EnumVal, EnumVariantVal, ErrorText, ErrorVal, ModuleVal, RecordTypeVal, RecordVal, StrVal, TaskVal, Value, VmFunctionVal};

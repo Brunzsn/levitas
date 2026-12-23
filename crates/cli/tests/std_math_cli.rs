@@ -19,7 +19,7 @@ fn cli_run_import_and_from_import_std_math_over_std_file() {
         "import std.math\nfrom std.math import idiv, divmod, floor, ceil, round, pi, e\nprint(math.pi)\nprint(pi)\nprint(e)\nprint(idiv(-7, 2))\nprint(divmod(-7, 2))\n[q, r] = divmod(7, -2)\nprint(q)\nprint(r)\nprint(floor(2.5))\nprint(ceil(2.5))\nprint(round(-2.5))\nprint(string(math.idiv))\nprint(type(math.idiv))\nprint(string(math))\n",
     );
     let entry = project.entry();
-    let out = run_cli(&[entry.to_str().expect("path")], None);
+    let out = run_cli(&["run", entry.to_str().expect("path")], None);
     assert!(out.status.success(), "stderr={}", stderr(&out));
     assert_eq!(
         stdout(&out).lines().collect::<Vec<_>>(),
@@ -59,7 +59,7 @@ fn cli_unknown_std_module_and_missing_export_are_load_errors() {
     let project = TempProject::new("unknown");
     project.write("main.lv", "print(\"before\")\nimport std.nothere\n");
     let entry = project.entry();
-    let out = run_cli(&[entry.to_str().expect("path")], None);
+    let out = run_cli(&["run", entry.to_str().expect("path")], None);
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(stdout(&out), "", "no user code runs before load completes");
     assert!(
@@ -71,7 +71,7 @@ fn cli_unknown_std_module_and_missing_export_are_load_errors() {
     let project2 = TempProject::new("missingexport");
     project2.write("main.lv", "from std.math import sin\nprint(sin(1))\n");
     let entry2 = project2.entry();
-    let out2 = run_cli(&[entry2.to_str().expect("path")], None);
+    let out2 = run_cli(&["run", entry2.to_str().expect("path")], None);
     assert_eq!(out2.status.code(), Some(1));
     assert!(
         stderr(&out2).contains("module 'std.math' has no exported name 'sin'"),
@@ -83,7 +83,7 @@ fn cli_unknown_std_module_and_missing_export_are_load_errors() {
     // `std` alone is not a binding; use the namespace binding instead.
     project3.write("main.lv", "import std.math\nprint(math.sqrt(4))\n");
     let entry3 = project3.entry();
-    let out3 = run_cli(&[entry3.to_str().expect("path")], None);
+    let out3 = run_cli(&["run", entry3.to_str().expect("path")], None);
     assert_eq!(out3.status.code(), Some(1));
     assert!(
         stderr(&out3).contains("module 'std.math' has no exported name 'sqrt'"),

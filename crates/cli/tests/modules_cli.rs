@@ -12,7 +12,7 @@ fn topological_order_and_init_once_via_cli() {
     project.write("a.lv", "import b\nprint(\"a\")\n");
     project.write("b.lv", "print(\"b\")\n");
     let entry = project.dir.join("main.lv");
-    let out = run_cli(&[entry.to_str().expect("path")], None);
+    let out = run_cli(&["run", entry.to_str().expect("path")], None);
     assert!(out.status.success(), "stderr={}", stderr(&out));
     assert_eq!(stdout(&out).lines().collect::<Vec<_>>(), ["b", "a", "main"]);
 }
@@ -22,7 +22,7 @@ fn load_errors_happen_before_any_user_code() {
     let project = TempProject::new("load-first");
     project.write("main.lv", "print(\"before\")\nimport nope.mod\n");
     let entry = project.dir.join("main.lv");
-    let out = run_cli(&[entry.to_str().expect("path")], None);
+    let out = run_cli(&["run", entry.to_str().expect("path")], None);
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(stdout(&out), "", "no user code may run before load completes");
     assert!(stderr(&out).contains("module 'nope.mod' not found (expected "), "{}", stderr(&out));
@@ -34,7 +34,7 @@ fn dependency_parse_error_identifies_file_before_entry_code() {
     project.write("main.lv", "print(\"before\")\nimport bad\n");
     project.write("bad.lv", "x = \n");
     let entry = project.dir.join("main.lv");
-    let out = run_cli(&[entry.to_str().expect("path")], None);
+    let out = run_cli(&["run", entry.to_str().expect("path")], None);
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(stdout(&out), "");
     let err = stderr(&out);
@@ -48,7 +48,7 @@ fn missing_from_import_aborts_after_dependency_initializes() {
     project.write("a.lv", "print(\"a-init\")\nx = 1\n");
     project.write("main.lv", "from a import nope\nprint(\"main\")\n");
     let entry = project.dir.join("main.lv");
-    let out = run_cli(&[entry.to_str().expect("path")], None);
+    let out = run_cli(&["run", entry.to_str().expect("path")], None);
     assert_eq!(out.status.code(), Some(1));
     assert!(stdout(&out).contains("a-init"), "dependency should have initialized: {}", stdout(&out));
     assert!(!stdout(&out).contains("main"), "importer body must not run: {}", stdout(&out));
@@ -81,13 +81,14 @@ fn run_subcommand_root_override_and_script_args() {
 }
 
 #[test]
-fn single_file_shorthand_still_works() {
+fn single_file_shorthand_is_rejected() {
     let project = TempProject::new("single");
     project.write("main.lv", "print(41 + 1)\n");
     let entry = project.dir.join("main.lv");
     let out = run_cli(&[entry.to_str().expect("path")], None);
-    assert!(out.status.success(), "stderr={}", stderr(&out));
-    assert_eq!(stdout(&out).trim(), "42");
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(stdout(&out), "");
+    assert!(stderr(&out).contains("usage:"), "{}", stderr(&out));
 }
 
 #[test]
@@ -113,7 +114,7 @@ fn cli_enables_std_cell_bundled_module() {
         "from std.cell import cell\nimport std.cell as sc\nc = cell(1)\nc.set([c, 42])\nprint(type(c))\nprint(c)\nprint(c.get()[1])\nprint(sc.cell(7).get())\nprint(c == c.copy())\n",
     );
     let entry = project.dir.join("main.lv");
-    let out = run_cli(&[entry.to_str().expect("path")], None);
+    let out = run_cli(&["run", entry.to_str().expect("path")], None);
     assert!(out.status.success(), "stderr={}", stderr(&out));
     assert_eq!(stdout(&out).lines().collect::<Vec<_>>(), ["cell", "<cell>", "42", "7", "true"]);
 }
@@ -135,7 +136,7 @@ fn cli_top_level_await_fifo_order_via_file() {
         "from std.task import spawn, yield_now\nasync function worker(name) { print(name + \"1\"); await yield_now(); print(name + \"2\") }\na = worker(\"a\")\nb = worker(\"b\")\nspawn(a)\nspawn(b)\nprint(\"root-yield\")\nawait yield_now()\nprint(\"root-after\")\nawait a\nawait b\n",
     );
     let entry = project.dir.join("main.lv");
-    let out = run_cli(&[entry.to_str().expect("path")], None);
+    let out = run_cli(&["run", entry.to_str().expect("path")], None);
     assert!(out.status.success(), "stderr={}", stderr(&out));
     assert_eq!(
         stdout(&out).lines().collect::<Vec<_>>(),
@@ -151,7 +152,7 @@ fn cli_async_uncaught_error_exits_one_with_line() {
         "async function bad() {\n    throw \"boom\"\n}\nawait bad()\n",
     );
     let entry = project.dir.join("main.lv");
-    let out = run_cli(&[entry.to_str().expect("path")], None);
+    let out = run_cli(&["run", entry.to_str().expect("path")], None);
     assert_eq!(out.status.code(), Some(1));
     let err = stderr(&out);
     assert!(err.contains("line 2"), "{}", err);

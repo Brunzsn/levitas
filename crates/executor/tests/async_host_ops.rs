@@ -130,6 +130,7 @@ impl HostOp for FailPollOp {
         context.wake();
         Poll::Pending
     }
+    fn cancel(&mut self) {}
 }
 
 fn fail_poll_fn(_ctx: &mut dyn HostContext, _args: &[Value]) -> Result<AsyncNativeStart, HostError> {
@@ -185,6 +186,7 @@ impl HostOp for DrivenOp {
         }
         Poll::Ready(Ok(Value::int(self.owned)))
     }
+    fn cancel(&mut self) {}
 }
 
 fn driven_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> Result<AsyncNativeStart, HostError> {
@@ -233,6 +235,7 @@ impl HostOp for InvokeInPollOp {
             Err(error) => Poll::Ready(Err(error)),
         }
     }
+    fn cancel(&mut self) {}
 }
 
 fn invoke_in_poll_fn(

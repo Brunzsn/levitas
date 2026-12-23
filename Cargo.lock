@@ -348,6 +348,7 @@ name = "levitas-lint"
 version = "0.1.0"
 dependencies = [
  "levitas-analysis",
+ "levitas-core",
  "levitas-diagnostics",
  "levitas-stdlib",
  "levitas-syntax",

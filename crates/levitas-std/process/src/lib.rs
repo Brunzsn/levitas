@@ -167,7 +167,7 @@ pub fn std_process_module() -> NativeModule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use levitas_core::value::Number;
+    use levitas_core::Number;
 
     #[test]
     fn descriptor_shape() {
@@ -350,9 +350,34 @@ mod tests {
         fn invoke(&mut self, _callback: &levitas_core::Callback, _args: &[Value]) -> NativeResult {
             Err(HostError::host("unused"))
         }
+        fn register_cell(&mut self, _cell: &Value) {}
+        fn task_spawn(&mut self, _task: &Value) -> NativeResult {
+            Err(HostError::host("std.task.spawn is not available in this host context"))
+        }
+        fn task_yield_now(&mut self) -> NativeResult {
+            Err(HostError::host("std.task.yield_now is not available in this host context"))
+        }
+        fn check_cancelled(&mut self) -> Result<(), HostError> { Ok(()) }
+        fn task_cancel(&mut self, _task: &Value) -> NativeResult {
+            Err(HostError::host("std.task.cancel is not available in this host context"))
+        }
+        fn task_scope(&mut self, _callable: &Value, _args: &[Value], _shielded: bool) -> NativeResult {
+            Err(HostError::host("std.task.scope is not available in this host context"))
+        }
+        fn channel_new(&mut self, _capacity: usize) -> NativeResult {
+            Err(HostError::host("std.channel.channel is not available in this host context"))
+        }
+        fn isolate_spawn(&mut self, _callable: &Value, _args: &[Value]) -> NativeResult {
+            Err(HostError::host("std.isolate.spawn is not available in this host context"))
+        }
         fn interpreter_id(&self) -> u64 {
             1
         }
+        fn write_stdout(&mut self, _text: &str) -> Result<(), HostError> { Ok(()) }
+        fn flush_stdout(&mut self) -> Result<(), HostError> { Ok(()) }
+        fn write_stderr(&mut self, _text: &str) -> Result<(), HostError> { Ok(()) }
+        fn flush_stderr(&mut self) -> Result<(), HostError> { Ok(()) }
+        fn read_line(&mut self, _buf: &mut String) -> Result<usize, HostError> { Ok(0) }
     }
 
     #[test]

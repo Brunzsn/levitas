@@ -312,7 +312,7 @@ pub(crate) fn const_key(value: &Value) -> ConstKey {
 }
 
 pub(crate) fn encode_const_key(value: &Value, top: bool) -> ConstKey {
-    use levitas_core::value::Number;
+    use levitas_core::Number;
     match value {
         Value::None => ConstKey::None,
         Value::Bool(b) => ConstKey::Bool(*b),
@@ -376,7 +376,7 @@ pub(crate) fn encode_const_key(value: &Value, top: bool) -> ConstKey {
 /// Constant-pool equality preserves numeric subtypes: Value equality treats
 /// 2 and 2.0 as equal, but the constant pool must keep them distinct.
 pub(crate) fn same_constant(a: &Value, b: &Value) -> bool {
-    use levitas_core::value::Number;
+    use levitas_core::Number;
     match (a, b) {
         (Value::Number(Number::Int(x)), Value::Number(Number::Int(y))) => x == y,
         (Value::Number(Number::Float(x)), Value::Number(Number::Float(y))) => x.to_bits() == y.to_bits(),

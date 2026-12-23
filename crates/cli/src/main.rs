@@ -61,19 +61,10 @@ fn run() -> i32 {
         #[cfg(not(feature = "fmt"))]
         "fmt" => unavailable_command("fmt"),
         "disasm" => cmd_disasm(&args[1..]),
-        "--no-plugins" => {
-            if args.len() < 2 {
-                usage_error();
-                2
-            } else {
-                run_file(Path::new(&args[1]), args[2..].to_vec(), None, false)
-            }
-        }
-        first if first.starts_with('-') => {
+        _ => {
             usage_error();
             2
         }
-        first => run_file(Path::new(first), args[1..].to_vec(), None, true),
     }
 }
 
@@ -82,7 +73,6 @@ fn print_help() {
     println!("Usage:");
     #[cfg(feature = "repl")]
     println!("  lv                                   start the interactive REPL");
-    println!("  lv [--no-plugins] <file.lv> [args...] run a Levitas program");
     println!("  lv run [--root DIR] [--no-plugins] [--] <file.lv> [args...]");
     #[cfg(feature = "repl")]
     println!("  lv repl [--root DIR] [--no-plugins]");
@@ -105,7 +95,7 @@ fn unavailable_command(name: &str) -> i32 {
 
 fn usage_error() {
     eprintln!(
-        "usage: lv [--no-plugins] <file.lv> [args...] | lv [run|repl|lint|test|fmt|disasm] ... | --help | --version"
+        "usage: lv [run|repl|lint|test|fmt|disasm] ... | --help | --version"
     );
 }
 

@@ -29,6 +29,8 @@ impl ScriptStdio for SinkStdio {
     fn read_line(&mut self, _buf: &mut String) -> Result<usize, std::io::Error> { Ok(0) }
     fn write(&mut self, _text: &str) -> Result<(), std::io::Error> { Ok(()) }
     fn flush(&mut self) -> Result<(), std::io::Error> { Ok(()) }
+    fn write_stderr(&mut self, _text: &str) -> Result<(), std::io::Error> { Ok(()) }
+    fn flush_stderr(&mut self) -> Result<(), std::io::Error> { Ok(()) }
 }
 
 #[test]

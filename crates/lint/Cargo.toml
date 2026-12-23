@@ -10,4 +10,5 @@ doctest = false
 levitas-syntax.workspace = true
 levitas-analysis.workspace = true
 levitas-diagnostics.workspace = true
+levitas-core.workspace = true
 levitas-stdlib = { workspace = true, default-features = false }

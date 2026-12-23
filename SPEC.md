@@ -2886,7 +2886,7 @@ Rules:
     is **lazy**: a single-file program with no imports performs no
     `levitas.toml` filesystem probes, keeping cold start free of extra stat
     calls (§13.3).
-  - If no manifest is found, `lv <file.lv>` / `lv run` uses the
+  - If no manifest is found, `lv run` uses the
     directory containing the entry file as the project root.
   - Tool commands (`test`, `lint`, `fmt`) use the nearest ancestor
     manifest from the current working directory; without a manifest the
@@ -4998,7 +4998,6 @@ Invocation forms:
 
 ```
 lv                                     start the REPL
-lv [--no-plugins] <file.lv> [args...]  run a program (0.1.0-compatible shorthand)
 lv run [--root DIR] [--no-plugins] [--] <file.lv> [args...]
 lv repl [--root DIR] [--no-plugins]
 lv lint [--root DIR] [paths...]
@@ -5011,17 +5010,16 @@ lv version                             same as --version
 ```
 
 - A first argument matching one of the reserved subcommands (`run`, `repl`,
-  `lint`, `test`, `fmt`, `help`, `version`) selects that command. A
-  source file whose name collides with a subcommand is run explicitly with
-  `lv run ./lint` (or any path containing a separator).
+  `lint`, `test`, `fmt`, `disasm`, `help`, `version`) selects that command;
+  any other first argument is a usage error and exits 2. A source file whose
+  name collides with a subcommand is run explicitly with `lv run ./lint`.
 - `--no-plugins` disables dynamic native plugin loading for that invocation.
-  It is accepted by `run`, `repl`, `test`, and the `lv <file.lv>` shorthand
-  (before the source file path); when given, no plugin search directory is
-  consulted and no plugin library is loaded (§10.8). Without it, those commands
-  have dynamic plugin loading enabled by default and search only
-  `<project-root>/src/`. `lint` and `fmt` never load plugins.
-- `lv` with no arguments starts the REPL. `lv <file.lv> [args...]`
-  is shorthand for `run` and remains compatible with 0.1.0.
+  It is accepted by `run`, `repl`, and `test` (before the source file path);
+  when given, no plugin search directory is consulted and no plugin library
+  is loaded (§10.8). Without it, those commands have dynamic plugin loading
+  enabled by default and search only `<project-root>/src/`. `lint` and `fmt`
+  never load plugins.
+- `lv` with no arguments starts the REPL.
 - `--help` / `-h` and `help` print help and exit 0; `--version` / `-V` and
   `version` print `lv VERSION` (for this release, `lv 0.1.0`) and
   exit 0. Any of these combined with extra arguments prints the usage line to
@@ -5158,7 +5156,7 @@ Started by `lv` with no arguments or by `lv repl`.
   selects tests by name.
 - Test-only functionality (`std.test`, test discovery) is never loaded during
   normal script execution; the runner adds no startup cost to
-  `lv <file.lv>`.
+  `lv run`.
 
 ### 12.6 `fmt` — canonical formatter
 

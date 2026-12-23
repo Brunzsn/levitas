@@ -15,7 +15,6 @@ tooling share one front end without adding startup cost to scripts.
               │ levitas-syntax                           │
               │  lexer: Token { kind, Span } + trivia    │
               │  parser: AST, ParseError { Span }        │
-              │  number: shared numeric literal model    │
               │  runtime mode: lex() -> tokens -> AST    │
               │  tool mode:  lex_with_trivia()/parse_tool│
               │               (comments + whitespace)    │
@@ -83,15 +82,15 @@ tooling share one front end without adding startup cost to scripts.
 
 - `levitas-diagnostics` has no dependencies; everything tool-facing uses its
   byte `Span` and `SourceMap` line/column mapping.
-- `levitas-syntax` depends only on `levitas-diagnostics`. It is the single
-  lexer/parser/number-literal authority. Runtime consumers call `lex` /
-  `parse` / `parse_source` and pay no trivia-retention cost; tools call
+- `levitas-syntax` depends on `levitas-diagnostics` for spans and on
+  `levitas-core` for the shared `Number` and operator types. It is the single
+  lexer/parser authority. Runtime consumers call `lex` / `parse` /
+  `parse_source` and pay no trivia-retention cost; tools call
   `parse_tool` / `lex_with_trivia` to get the same tokens plus comments and
   whitespace with spans.
-- `levitas-core` owns runtime values, copy-on-write behavior, operators,
-  errors, and the host/native-module contract. It consumes syntax literal
-  types (VM closures store proto ids and compact capture snapshots) and
-  re-exports `Number` for compatibility.
+- `levitas-core` has no dependencies and owns runtime values, the numeric
+  representation, copy-on-write behavior, operators, errors, and the
+  host/native-module contract.
 - `levitas-analysis` owns shared semantic facts and binding collection
   (`collect_function_locals`, `collect_block_bindings`, `analyze`). The
   executor's VM compiler uses its binding collection; lint uses its analysis

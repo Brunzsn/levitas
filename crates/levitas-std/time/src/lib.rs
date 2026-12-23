@@ -15,10 +15,9 @@ use levitas_core::host::{
     Arity, AsyncNativeStart, HostContext, HostError, HostOp, HostOpContext, NativeModule,
     NativeResult, Poll,
 };
-use levitas_core::value::{Number, Value};
+use levitas_core::Number;
+use levitas_core::value::Value;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-pub use levitas_core::host::LazyTimerDriver;
 
 /// Build the `std.time` native module descriptor. Building it runs no
 /// module code and starts no thread; materialization is lazy (first

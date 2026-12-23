@@ -11,6 +11,7 @@ use super::runtime::{decode_instruction, sign_extend16, sign_extend24};
 use levitas_analysis::bindings::collect_bindings;
 use levitas_core::error::IResult;
 use levitas_core::value::Value;
+use levitas_core::ops::BinaryOp;
 use levitas_syntax::ast::{Stmt, StmtKind};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
@@ -476,28 +477,28 @@ fn format_insn(proto: &Proto, globals: &[String], ins: &Decoded) -> String {
     }
 }
 
-fn binary_op_text(op: levitas_syntax::ast::BinaryOp) -> &'static str {
+fn binary_op_text(op: BinaryOp) -> &'static str {
     match op {
-        levitas_syntax::ast::BinaryOp::Add => "+",
-        levitas_syntax::ast::BinaryOp::Sub => "-",
-        levitas_syntax::ast::BinaryOp::Mul => "*",
-        levitas_syntax::ast::BinaryOp::Div => "/",
-        levitas_syntax::ast::BinaryOp::Rem => "%",
-        levitas_syntax::ast::BinaryOp::Pow => "**",
-        levitas_syntax::ast::BinaryOp::BitAnd => "&",
-        levitas_syntax::ast::BinaryOp::BitOr => "|",
-        levitas_syntax::ast::BinaryOp::BitXor => "^",
-        levitas_syntax::ast::BinaryOp::Shl => "<<",
-        levitas_syntax::ast::BinaryOp::Shr => ">>",
-        levitas_syntax::ast::BinaryOp::Eq => "==",
-        levitas_syntax::ast::BinaryOp::NotEq => "!=",
-        levitas_syntax::ast::BinaryOp::Lt => "<",
-        levitas_syntax::ast::BinaryOp::LtEq => "<=",
-        levitas_syntax::ast::BinaryOp::Gt => ">",
-        levitas_syntax::ast::BinaryOp::GtEq => ">=",
-        levitas_syntax::ast::BinaryOp::In => "in",
-        levitas_syntax::ast::BinaryOp::And => "and",
-        levitas_syntax::ast::BinaryOp::Or => "or",
+        BinaryOp::Add => "+",
+        BinaryOp::Sub => "-",
+        BinaryOp::Mul => "*",
+        BinaryOp::Div => "/",
+        BinaryOp::Rem => "%",
+        BinaryOp::Pow => "**",
+        BinaryOp::BitAnd => "&",
+        BinaryOp::BitOr => "|",
+        BinaryOp::BitXor => "^",
+        BinaryOp::Shl => "<<",
+        BinaryOp::Shr => ">>",
+        BinaryOp::Eq => "==",
+        BinaryOp::NotEq => "!=",
+        BinaryOp::Lt => "<",
+        BinaryOp::LtEq => "<=",
+        BinaryOp::Gt => ">",
+        BinaryOp::GtEq => ">=",
+        BinaryOp::In => "in",
+        BinaryOp::And => "and",
+        BinaryOp::Or => "or",
     }
 }
 

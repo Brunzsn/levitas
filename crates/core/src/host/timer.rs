@@ -78,6 +78,10 @@ impl Default for LazyTimerDriver {
 impl HostAsyncDriver for LazyTimerDriver {
     fn name(&self) -> &str { "lazy std timer driver" }
 
+    fn register_waker(&self, _waker: &HostWaker) -> Result<(), HostError> {
+        Err(HostError::host("host async driver does not register wakers"))
+    }
+
     fn schedule_wake(&self, delay: Duration, waker: HostWaker) -> Result<(), HostError> {
         {
             let mut inner = lock(&self.state.inner);

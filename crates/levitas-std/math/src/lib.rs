@@ -7,7 +7,8 @@
 //! (SPEC 10.6); materialization is lazy (first import) in the engine.
 
 use levitas_core::host::{Arity, HostContext, HostError, NativeModule, NativeResult};
-use levitas_core::value::{Number, Value};
+use levitas_core::Number;
+use levitas_core::value::Value;
 
 /// Build the `std.math` native module descriptor. Building the descriptor
 /// runs no module code and allocates no namespace; the engine materializes

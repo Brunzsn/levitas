@@ -43,17 +43,13 @@ fn cli_loads_plugins_from_project_src_by_default_and_honors_no_plugins() {
     assert!(out.status.success(), "stderr={}", stderr(&out));
     assert_eq!(stdout(&out), "42\n");
 
-    // 0.1.0-compatible shorthand: enabled by default.
+    // The old direct-file shorthand is not accepted.
     let out = run_cli_in(&["main.lv"], &project.dir, None);
-    assert!(out.status.success(), "stderr={}", stderr(&out));
-    assert_eq!(stdout(&out), "42\n");
-
-    // --no-plugins opts out for the shorthand and for run.
-    let out = run_cli_in(&["--no-plugins", "main.lv"], &project.dir, None);
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(2));
     assert_eq!(stdout(&out), "");
-    assert!(stderr(&out).contains("module 'lvtestplugin' not found"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("usage:"), "{}", stderr(&out));
 
+    // --no-plugins opts out for run.
     let out = run_cli_in(&["run", "--no-plugins", "main.lv"], &project.dir, None);
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(stdout(&out), "");
@@ -63,7 +59,7 @@ fn cli_loads_plugins_from_project_src_by_default_and_honors_no_plugins() {
     // with an absolute entry path still finds <entry-root>/src.
     let entry = project.dir.join("main.lv");
     let elsewhere = std::env::temp_dir();
-    let out = run_cli_in(&[entry.to_str().expect("entry path")], &elsewhere, None);
+    let out = run_cli_in(&["run", entry.to_str().expect("entry path")], &elsewhere, None);
     assert!(out.status.success(), "stderr={}", stderr(&out));
     assert_eq!(stdout(&out), "42\n");
 }

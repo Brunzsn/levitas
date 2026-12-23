@@ -76,10 +76,6 @@ pub struct RecordVal {
     pub fields: Vec<Value>,
 }
 
-// The number model lives with the syntax layer's literal representation and is
-// re-exported here for the runtime value model.
-pub use crate::number::{float_to_i64, format_number, numbers_cmp, numbers_eq, write_number, Number};
-
 /// Text storage for an error kind or message: either an owned
 /// `String` (formatted messages, dynamic host kinds) or a shared
 /// `Rc<StrVal>` when the text already exists as a string value or an

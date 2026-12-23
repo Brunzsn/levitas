@@ -93,89 +93,60 @@ pub trait HostContext {
     fn invoke(&mut self, callback: &Callback, args: &[Value]) -> NativeResult;
     /// Let the engine track a newly created std.cell handle in its live-cell
     /// registry so the scoped Cell-rooted cycle collector (SPEC 10.5) can
-    /// reclaim unreachable cycles through it. The engine overrides this;
-    /// the default is a no-op for contexts without a collector.
-    fn register_cell(&mut self, _cell: &Value) {}
+    /// reclaim unreachable cycles through it.
+    fn register_cell(&mut self, cell: &Value);
     /// Start an unstarted task as an owned child of the currently
     /// executing task (SPEC 6.7 `std.task.spawn`): the engine attaches
     /// it and appends it to the isolate FIFO ready queue, returning the
-    /// same handle. The default errors so minimal HostContext
-    /// implementations keep working; the engine overrides this.
-    fn task_spawn(&mut self, _task: &Value) -> NativeResult {
-        Err(HostError::host("std.task.spawn is not available in this host context"))
-    }
+    /// same handle.
+    fn task_spawn(&mut self, task: &Value) -> NativeResult;
     /// Create the unstarted lazy task behind `std.task.yield_now()`
     /// (SPEC 6.7): awaiting it requeues the awaiting task at the ready
-    /// tail. The default errors; the engine overrides this.
-    fn task_yield_now(&mut self) -> NativeResult {
-        Err(HostError::host("std.task.yield_now is not available in this host context"))
-    }
+    /// tail.
+    fn task_yield_now(&mut self) -> NativeResult;
     /// Report whether cooperative cancellation is currently deliverable
     /// to the executing task (SPEC 6.7/10.6 `check_cancelled`): `Ok(())`
     /// when no request is pending or the task is shielded, and
     /// `Err(HostError)` (kind `"cancelled"`, message `task cancelled`)
     /// when an unmasked request is pending. Long-running synchronous
     /// native functions call this at safe points and return the error.
-    /// The default is `Ok(())` for contexts without cancellation; the
-    /// engine overrides this with the current task's sticky state.
-    fn check_cancelled(&mut self) -> Result<(), HostError> {
-        Ok(())
-    }
+    fn check_cancelled(&mut self) -> Result<(), HostError>;
     /// Record a sticky cooperative cancellation request on a task and
     /// all its owned descendants (SPEC 6.7 `std.task.cancel`): the
     /// engine records the request through `vm_cancel_task_tree`,
     /// returning `none`; a direct request on an unstarted task
-    /// completes it cancelled without running it. The default errors
-    /// so minimal HostContext implementations keep working; the
-    /// engine overrides this.
-    fn task_cancel(&mut self, _task: &Value) -> NativeResult {
-        Err(HostError::host("std.task.cancel is not available in this host context"))
-    }
+    /// completes it cancelled without running it.
+    fn task_cancel(&mut self, task: &Value) -> NativeResult;
     /// Create an unstarted structured-scope task bound to `callable`
     /// and positional `args` (SPEC 6.7 `std.task.scope`/`std.task.shield`):
-    /// `shielded` is true for `shield`, false for `scope`. The engine
-    /// overrides this; the default errors.
-    fn task_scope(&mut self, _callable: &Value, _args: &[Value], _shielded: bool) -> NativeResult {
-        Err(HostError::host("std.task.scope is not available in this host context"))
-    }
+    /// `shielded` is true for `shield`, false for `scope`.
+    fn task_scope(&mut self, callable: &Value, args: &[Value], shielded: bool) -> NativeResult;
     /// Create a fresh `std.channel` channel with the exact capacity
     /// (SPEC 10.7): the engine allocates the shared handle (its first
     /// external reference) and registers it with its channel graph.
-    /// The default errors so minimal HostContext implementations keep
-    /// working; the engine overrides this.
-    fn channel_new(&mut self, _capacity: usize) -> NativeResult {
-        Err(HostError::host("std.channel.channel is not available in this host context"))
-    }
+    fn channel_new(&mut self, capacity: usize) -> NativeResult;
     /// Create a parallel isolate running `callable(args...)` on its own
     /// thread and return the already-running parent task handle
     /// (SPEC 10.7 `std.isolate.spawn`): the engine transfers the whole
     /// graph atomically before creating the isolate, attaches the task
     /// as an owned child of the current task, and delivers the child's
     /// result/error through the parent's thread-safe insertion queue.
-    /// The default errors so minimal HostContext implementations keep
-    /// working; the engine overrides this.
-    fn isolate_spawn(&mut self, _callable: &Value, _args: &[Value]) -> NativeResult {
-        Err(HostError::host("std.isolate.spawn is not available in this host context"))
-    }
+    fn isolate_spawn(&mut self, callable: &Value, args: &[Value]) -> NativeResult;
     fn interpreter_id(&self) -> u64;
     /// Write text to the interpreter's configured standard output
-    /// (SPEC 10.6 embedding standard I/O). The default discards output so
-    /// minimal HostContext implementations keep working; the engine
-    /// overrides this with the configured handles.
-    fn write_stdout(&mut self, _text: &str) -> Result<(), HostError> { Ok(()) }
-    /// Flush the interpreter's configured standard output. Default: no-op.
-    fn flush_stdout(&mut self) -> Result<(), HostError> { Ok(()) }
+    /// (SPEC 10.6 embedding standard I/O).
+    fn write_stdout(&mut self, text: &str) -> Result<(), HostError>;
+    /// Flush the interpreter's configured standard output.
+    fn flush_stdout(&mut self) -> Result<(), HostError>;
     /// Write text to the interpreter's configured standard error
-    /// (SPEC 10.6 embedding standard I/O, 10.5 std.fs). The default
-    /// discards output so minimal HostContext implementations keep
-    /// working; the engine overrides this with the configured handles.
-    fn write_stderr(&mut self, _text: &str) -> Result<(), HostError> { Ok(()) }
-    /// Flush the interpreter's configured standard error. Default: no-op.
-    fn flush_stderr(&mut self) -> Result<(), HostError> { Ok(()) }
+    /// (SPEC 10.6 embedding standard I/O, 10.5 std.fs).
+    fn write_stderr(&mut self, text: &str) -> Result<(), HostError>;
+    /// Flush the interpreter's configured standard error.
+    fn flush_stderr(&mut self) -> Result<(), HostError>;
     /// Read one line (including any trailing newline) from the
     /// interpreter's configured standard input into 'buf', returning the
-    /// number of bytes read (0 at EOF). Default: immediate EOF.
-    fn read_line(&mut self, _buf: &mut String) -> Result<usize, HostError> { Ok(0) }
+    /// number of bytes read (0 at EOF).
+    fn read_line(&mut self, buf: &mut String) -> Result<usize, HostError>;
 }
 
 pub type CallbackScope = RefCell<HashMap<u64, Value>>;

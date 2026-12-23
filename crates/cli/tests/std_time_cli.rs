@@ -16,7 +16,7 @@ fn cli_run_std_time_sleep_and_unix() {
         "import std.time\nprint(type(time.sleep))\nprint(string(time.sleep))\nprint(time.unix() > 0)\nprint(time.unix_ms() > 0)\nawait time.sleep(20)\nprint(\"slept\")\n",
     );
     let entry = project.entry();
-    let out = run_cli(&[entry.to_str().expect("path")], None);
+    let out = run_cli(&["run", entry.to_str().expect("path")], None);
     assert!(out.status.success(), "stderr={}", stderr(&out));
     assert_eq!(
         stdout(&out).lines().collect::<Vec<_>>(),
@@ -29,7 +29,7 @@ fn cli_run_sync_script_without_sleep() {
     let project = TempProject::new("sync");
     project.write("main.lv", "print(1 + 1)\n");
     let entry = project.entry();
-    let out = run_cli(&[entry.to_str().expect("path")], None);
+    let out = run_cli(&["run", entry.to_str().expect("path")], None);
     assert!(out.status.success(), "stderr={}", stderr(&out));
     assert_eq!(stdout(&out), "2\n");
 }

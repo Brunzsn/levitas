@@ -8,7 +8,7 @@ use std::process::Output;
 fn run_source(name: &str, source: &str) -> (TempProject, Output) {
     let project = TempProject::new(name);
     let path = project.write("main.lv", source);
-    let output = run_cli(&[path.to_str().expect("path")], None);
+    let output = run_cli(&["run", path.to_str().expect("path")], None);
     (project, output)
 }
 

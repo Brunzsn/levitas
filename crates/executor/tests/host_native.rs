@@ -359,10 +359,10 @@ fn list_len_checked_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResu
     args[0].as_list().map(|items| Value::int(items.len() as i64))
 }
 fn make_nan_map_fn(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
-    Value::checked_map(vec![(Value::float(f64::NAN), Value::int(1))])
+    Value::map(vec![(Value::float(f64::NAN), Value::int(1))])
 }
 fn make_num_map_fn(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
-    Value::checked_map(vec![
+    Value::map(vec![
         (Value::int(1), Value::str("int")),
         (Value::float(1.0), Value::str("float")),
     ])
@@ -925,7 +925,7 @@ try { list_len_checked(1) } catch e { seen = seen + [e.kind, e.message] }
 }
 
 #[test]
-fn checked_map_construction_rejects_nan_keys_and_identifies_numeric_keys() {
+fn map_construction_rejects_nan_keys_and_identifies_numeric_keys() {
     let (_p, mut interp) = repl_interp("checkedmap");
     let v = run_value(&mut interp, r#"
 from myapp.test import make_nan_map, make_num_map

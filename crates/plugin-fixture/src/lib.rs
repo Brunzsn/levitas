@@ -94,6 +94,7 @@ impl HostOp for ThreadValueOp {
             Poll::Pending
         }
     }
+    fn cancel(&mut self) {}
 }
 
 fn async_double(_ctx: &mut Context, args: &[Value]) -> AsyncNativeResult {
@@ -131,6 +132,7 @@ impl HostOp for InvokeInPollOp {
             Err(error) => Poll::Ready(Err(error)),
         }
     }
+    fn cancel(&mut self) {}
 }
 
 fn async_invoke_later(ctx: &mut Context, args: &[Value]) -> AsyncNativeResult {

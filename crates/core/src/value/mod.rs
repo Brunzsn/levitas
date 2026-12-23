@@ -1,5 +1,8 @@
 use crate::channel::ChannelInner;
 use crate::host::{HostError, HostValue, NativeFnVal};
+use crate::number::{float_to_i64, numbers_eq, write_number, Number};
+#[cfg(test)]
+use crate::number::numbers_cmp;
 use std::cell::{Cell as StdCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hash, Hasher};
@@ -1149,23 +1152,23 @@ mod tests {
     }
 
     #[test]
-    fn format_number_exact_and_float_cases() {
-        assert_eq!(format_number(Number::Int(i64::MAX)), "9223372036854775807");
-        assert_eq!(format_number(Number::Int(i64::MIN)), "-9223372036854775808");
-        assert_eq!(format_number(Number::Int(0)), "0");
-        assert_eq!(format_number(Number::Float(0.0)), "0");
-        assert_eq!(format_number(Number::Float(-0.0)), "0");
-        assert_eq!(format_number(Number::Float(2.0)), "2");
-        assert_eq!(format_number(Number::Float(-3.0)), "-3");
-        assert_eq!(format_number(Number::Float(1.5)), "1.5");
-        assert_eq!(format_number(Number::Float(1e20)), "100000000000000000000");
-        assert_eq!(format_number(Number::Float(f64::INFINITY)), "inf");
-        assert_eq!(format_number(Number::Float(f64::NEG_INFINITY)), "-inf");
-        assert_eq!(format_number(Number::Float(f64::NAN)), "NaN");
+    fn number_display_exact_and_float_cases() {
+        assert_eq!(Number::Int(i64::MAX).to_string(), "9223372036854775807");
+        assert_eq!(Number::Int(i64::MIN).to_string(), "-9223372036854775808");
+        assert_eq!(Number::Int(0).to_string(), "0");
+        assert_eq!(Number::Float(0.0).to_string(), "0");
+        assert_eq!(Number::Float(-0.0).to_string(), "0");
+        assert_eq!(Number::Float(2.0).to_string(), "2");
+        assert_eq!(Number::Float(-3.0).to_string(), "-3");
+        assert_eq!(Number::Float(1.5).to_string(), "1.5");
+        assert_eq!(Number::Float(1e20).to_string(), "100000000000000000000");
+        assert_eq!(Number::Float(f64::INFINITY).to_string(), "inf");
+        assert_eq!(Number::Float(f64::NEG_INFINITY).to_string(), "-inf");
+        assert_eq!(Number::Float(f64::NAN).to_string(), "NaN");
     }
 
     #[test]
-    fn number_writers_match_format_number_byte_for_byte() {
+    fn number_writers_match_display_byte_for_byte() {
         // Equivalence corpus: every entry pins the canonical decimal
         // spelling (Rust Display spellings: integral floats carry no
         // trailing .0, large/small magnitudes are full decimal digits,
@@ -1198,7 +1201,6 @@ mod tests {
             (Number::Float(f64::NAN), "NaN"),
         ];
         for (n, expected) in cases {
-            assert_eq!(format_number(n), expected, "format_number({n:?})");
             assert_eq!(n.to_string(), expected, "Display for Number ({n:?})");
             assert_eq!(format!("{}", n), expected, "format! Number ({n:?})");
             assert_eq!(

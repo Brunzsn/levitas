@@ -1,6 +1,7 @@
 //! Immutable compiled prototype objects and shared-program constants.
 
-use levitas_core::value::{EnumTypeVal, EnumVariantVal, Number, RecordTypeVal, Value};
+use levitas_core::Number;
+use levitas_core::value::{EnumTypeVal, EnumVariantVal, RecordTypeVal, Value};
 use std::rc::Rc;
 
 use super::*;

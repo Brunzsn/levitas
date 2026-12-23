@@ -28,7 +28,8 @@
 //! and `std.time.sleep` is backed by `LazyTimerDriver` below.
 
 
-use crate::value::{Number, Value};
+use crate::Number;
+use crate::value::Value;
 use std::any::{Any, TypeId};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -100,12 +101,12 @@ mod tests {
     }
 
     #[test]
-    fn checked_map_rejects_nan_and_identifies_numeric_keys() {
-        let e = Value::checked_map(vec![(Value::float(f64::NAN), Value::int(1))]).unwrap_err();
+    fn map_construction_rejects_nan_and_identifies_numeric_keys() {
+        let e = Value::map(vec![(Value::float(f64::NAN), Value::int(1))]).unwrap_err();
         assert_eq!(e.message(), "cannot use NaN as a map key");
-        let e2 = Value::checked_map(vec![(Value::list(vec![Value::float(f64::NAN)]), Value::int(1))]).unwrap_err();
+        let e2 = Value::map(vec![(Value::list(vec![Value::float(f64::NAN)]), Value::int(1))]).unwrap_err();
         assert_eq!(e2.message(), "cannot use NaN as a map key");
-        let m = Value::checked_map(vec![
+        let m = Value::map(vec![
             (Value::int(1), Value::str("a")),
             (Value::float(1.0), Value::str("b")),
         ]).unwrap();
@@ -280,15 +281,40 @@ mod tests {
         fn invoke(&mut self, _callback: &Callback, _args: &[Value]) -> NativeResult {
             Err(HostError::host("unused"))
         }
+        fn register_cell(&mut self, _cell: &Value) {}
+        fn task_spawn(&mut self, _task: &Value) -> NativeResult {
+            Err(HostError::host("std.task.spawn is not available in this host context"))
+        }
+        fn task_yield_now(&mut self) -> NativeResult {
+            Err(HostError::host("std.task.yield_now is not available in this host context"))
+        }
+        fn check_cancelled(&mut self) -> Result<(), HostError> { Ok(()) }
+        fn task_cancel(&mut self, _task: &Value) -> NativeResult {
+            Err(HostError::host("std.task.cancel is not available in this host context"))
+        }
+        fn task_scope(&mut self, _callable: &Value, _args: &[Value], _shielded: bool) -> NativeResult {
+            Err(HostError::host("std.task.scope is not available in this host context"))
+        }
+        fn channel_new(&mut self, _capacity: usize) -> NativeResult {
+            Err(HostError::host("std.channel.channel is not available in this host context"))
+        }
+        fn isolate_spawn(&mut self, _callable: &Value, _args: &[Value]) -> NativeResult {
+            Err(HostError::host("std.isolate.spawn is not available in this host context"))
+        }
         fn interpreter_id(&self) -> u64 {
             1
         }
+        fn write_stdout(&mut self, _text: &str) -> Result<(), HostError> { Ok(()) }
+        fn flush_stdout(&mut self) -> Result<(), HostError> { Ok(()) }
+        fn write_stderr(&mut self, _text: &str) -> Result<(), HostError> { Ok(()) }
+        fn flush_stderr(&mut self) -> Result<(), HostError> { Ok(()) }
+        fn read_line(&mut self, _buf: &mut String) -> Result<usize, HostError> { Ok(0) }
     }
 
     #[test]
-    fn default_check_cancelled_is_ok() {
-        // Contexts without a task engine keep the trait default
-        // (SPEC 10.6): no pending request is deliverable.
+    fn minimal_context_cancellation_and_task_hooks() {
+        // A context with no task engine reports no deliverable
+        // cancellation and rejects task operations (SPEC 10.6).
         let mut ctx = MinimalCtx;
         assert!(ctx.check_cancelled().is_ok());
         assert!(ctx.task_cancel(&Value::task(1)).is_err());

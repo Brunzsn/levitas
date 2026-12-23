@@ -635,7 +635,7 @@ async function observed() {
 fn channel_graph_hooks_release_and_sweep() {
     let mut interp = interp();
     assert_eq!(eval_repr(&mut interp, "1 + 1"), "2");
-    assert_eq!(interp.cell_sweep_count(), 0);
+    assert_eq!(interp.scoped_sweep_count(), 0);
     assert_eq!(interp.channel_graph().registered_count(), 0);
     let chval = eval(
         &mut interp,

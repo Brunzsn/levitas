@@ -775,13 +775,10 @@ fn no_shared_handles_pays_zero_collector_cost() {
     let mut interp = repl_interp();
     let v = run_value(&mut interp, "xs = [1, 2, 3]\nxs.append(4)\nxs.length()");
     assert_eq!(v, Value::int(4));
-    assert_eq!(interp.cell_sweep_count(), 0);
     assert_eq!(interp.scoped_sweep_count(), 0);
     assert_eq!(interp.live_cell_count(), 0);
     assert_eq!(interp.live_task_count(), 0);
-    assert_eq!(interp.collect_cell_cycles(), 0);
     assert_eq!(interp.collect_scoped_cycles(), 0);
-    assert_eq!(interp.cell_sweep_count(), 0);
     assert_eq!(interp.scoped_sweep_count(), 0);
 
     // Defining (not calling) an async function creates no task.

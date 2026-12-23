@@ -200,7 +200,7 @@ fn cell_free_loops_pay_zero_collector_cost() {
     DROPS.store(0, Ordering::SeqCst);
     let (vm, out) = run("xs = []\nfor i in range(1000) { xs.append(i) }\nxs.length()");
     assert_eq!(out, "ok:1000");
-    assert_eq!(vm.cell_sweep_count(), 0);
+    assert_eq!(vm.scoped_sweep_count(), 0);
     assert_eq!(vm.nursery_sweep_count(), 0);
     assert_eq!(vm.scoped_collector_nodes_visited(), 0);
 }

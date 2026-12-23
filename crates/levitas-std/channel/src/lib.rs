@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
 use levitas_core::host::{Arity, HostContext, HostError, NativeModule, NativeResult};
-use levitas_core::value::{Number, Value};
+use levitas_core::Number;
+use levitas_core::value::Value;
 
 /// Construct a new std.channel channel: channel([capacity]) -> channel
 /// (SPEC 10.7). Omitted or 0 capacity is a rendezvous channel; a

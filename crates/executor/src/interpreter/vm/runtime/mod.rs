@@ -15,7 +15,7 @@ use levitas_analysis::bindings::collect_bindings;
 use levitas_core::error::{IResult, RuntimeError};
 use levitas_core::ops::{apply_binary, apply_unary, arity, index_slice, index_value};
 use levitas_core::host::{
-    AsyncNativeStart, HostError, HostOpContext, HostValue, HostWaker, NativeFnVal, NativeResult, Poll,
+    AsyncNativeStart, HostError, HostOpContext, HostWaker, NativeFnVal, NativeResult, Poll,
 };
 use levitas_core::channel::{ChannelOpError, TryReceive, TrySend, UnregisterOutcome, WaitOutcome, WaitToken, SEND_ON_CLOSED_CHANNEL_MESSAGE};
 use levitas_core::transfer::TransferSnapshot;
@@ -24,7 +24,8 @@ use levitas_core::value::{
     VmFunctionVal,
 };
 use levitas_stdlib::{builtin_static, call_method_on_value_id, call_method_on_value_readonly, range_spec};
-use levitas_syntax::ast::{BinaryOp, Stmt, UnaryOp};
+use levitas_core::ops::{BinaryOp, UnaryOp};
+use levitas_syntax::ast::Stmt;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;

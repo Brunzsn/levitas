@@ -769,7 +769,7 @@ fn graph_sweep_breaks_unreachable_channel_cycles() {
     assert!(b.release_external_ref().reached_zero);
     let weak_a = Arc::downgrade(&a);
     let weak_b = Arc::downgrade(&b);
-    let report = graph.collect();
+    let report = graph.sweep_unreachable();
     assert_eq!(report.channels_swept, 2);
     assert_eq!(report.buffered_dropped, 2);
     assert_eq!(report.internal_edges_released, 2);

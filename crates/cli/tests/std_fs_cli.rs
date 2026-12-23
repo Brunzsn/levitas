@@ -22,7 +22,7 @@ fs.stderr("warn", 7)
         lv_path(&data)
     );
     let entry = project.write("main.lv", &source);
-    let out = run_cli(&[entry.to_str().expect("path")], None);
+    let out = run_cli(&["run", entry.to_str().expect("path")], None);
     assert!(out.status.success(), "stderr={}", stderr(&out));
     assert_eq!(stdout(&out), "hello\n");
     assert_eq!(stderr(&out), "warn 7\n");

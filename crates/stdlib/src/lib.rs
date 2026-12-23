@@ -27,5 +27,5 @@ pub use levitas_std_process::std_process_module;
 #[cfg(feature = "task")]
 pub use levitas_std_task::std_task_module;
 #[cfg(feature = "time")]
-pub use levitas_std_time::{LazyTimerDriver, std_time_module};
+pub use levitas_std_time::std_time_module;
 pub use methods::{call_method_on_value, call_method_on_value_id, call_method_on_value_readonly};

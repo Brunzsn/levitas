@@ -120,22 +120,15 @@ impl WakeHandler for HostWaker {
 /// (SPEC 13.3: no startup threads for sync scripts).
 pub trait HostAsyncDriver: Send + Sync {
     /// Human-readable driver name for diagnostics/config surfacing.
-    fn name(&self) -> &str {
-        "unnamed host async driver"
-    }
+    fn name(&self) -> &str;
     /// Register `waker` for notification when the pending operation's
-    /// external prerequisite completes. Default: unsupported.
-    fn register_waker(&self, _waker: &HostWaker) -> Result<(), HostError> {
-        Err(HostError::host("host async driver does not register wakers"))
-    }
+    /// external prerequisite completes.
+    fn register_waker(&self, waker: &HostWaker) -> Result<(), HostError>;
     /// Arrange for `waker` to be woken after `delay` (timer drivers).
-    /// Default: unsupported.
-    fn schedule_wake(&self, _delay: Duration, _waker: HostWaker) -> Result<(), HostError> {
-        Err(HostError::host("host async driver does not schedule wakeups"))
-    }
+    fn schedule_wake(&self, delay: Duration, waker: HostWaker) -> Result<(), HostError>;
     /// Best-effort detach of a waker registered on this driver (on
-    /// completion, cancellation, or drop). Default: no-op.
-    fn unregister_waker(&self, _waker: &HostWaker) {}
+    /// completion, cancellation, or drop).
+    fn unregister_waker(&self, waker: &HostWaker);
 }
 
 pub(crate) fn no_driver_error() -> HostError {
@@ -175,8 +168,9 @@ pub(crate) fn no_driver_error() -> HostError {
 ///   (the runtime ignores stale wakes).
 pub trait HostOp {
     fn poll(&mut self, context: &mut HostOpContext<'_>) -> Poll<NativeResult>;
-    /// Cancellation hook (SPEC 6.7/10.6). Default: no-op.
-    fn cancel(&mut self) {}
+    /// Cancellation hook (SPEC 6.7/10.6): release host resources without
+    /// calling back into the engine.
+    fn cancel(&mut self);
 }
 
 pub type BoxedHostOp = Box<dyn HostOp>;
