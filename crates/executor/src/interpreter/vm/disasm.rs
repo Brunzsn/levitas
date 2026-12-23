@@ -345,12 +345,22 @@ fn format_insn(proto: &Proto, globals: &[String], ins: &Decoded) -> String {
         OP_LOAD_IMPORT => format!("{}, {}", reg(a), name_ref(proto, c)),
         OP_LOAD_NAME => format!("{}, {}", reg(a), name_ref(proto, b)),
         OP_LOAD_UNDEFINED | OP_BIND_CAUGHT_IMPORTED => name_ref(proto, a),
-        OP_CLEAR_TEMPS => {
+        OP_CLEAR_TEMPS | OP_CLEAR_INLINE_TEMPS => {
             if b == 0 {
                 format!("from {}", reg(a))
             } else {
                 format!("{}..{}", reg(a), reg(b))
             }
+        }
+        OP_MOVE_REG => format!("{}, {}", reg(a), reg(b)),
+        OP_INLINE_GUARD_GLOBAL => {
+            let meta = &proto.inline_guards[a as usize];
+            format!(
+                "global {}, proto#{}, else -> ip {}",
+                global_ref(globals, meta.global_slot as u32),
+                meta.expected_proto,
+                meta.fallback_ip
+            )
         }
         OP_UNARY_NEG | OP_UNARY_NOT | OP_UNARY_BITNOT | OP_AWAIT | OP_TRUTHY => {
             format!("{}, {}", reg(a), reg(b))
