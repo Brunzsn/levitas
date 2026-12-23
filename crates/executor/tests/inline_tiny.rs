@@ -11,9 +11,11 @@ use levitas_analysis::bindings::collect_bindings;
 use levitas_core::host::{HostContext, HostType, NativeModule, NativeResult};
 use levitas_core::{RuntimeError, Value};
 use levitas_executor::vm::bytecode::{
-    Proto, OP_CALL, OP_CALL_STATIC, OP_CLEAR_INLINE_TEMPS, OP_INLINE_GUARD_GLOBAL, OP_MOVE_REG,
+    Proto, OP_CALL, OP_CALL_STATIC, OP_CLEAR_INLINE_TEMPS, OP_CONSTRUCT, OP_INLINE_GUARD_GLOBAL,
+    OP_MAKE_LIST_SRC, OP_MAKE_MAP_SRC, OP_MOVE_REG,
 };
 use levitas_executor::vm::compiler::{compile_program, ModuleContext, RootOptions};
+use levitas_executor::vm::disasm::disassemble_protos;
 use levitas_executor::Interpreter;
 use levitas_syntax::ast::{Stmt, StmtKind};
 use std::collections::{HashMap, HashSet};
@@ -1073,4 +1075,46 @@ fn conditional_root_function_declaration_cycles_fall_back() {
     assert_eq!(total_inline_ranges(&protos), 0);
     assert_not_inlined(root_proto(&protos));
     assert_eq!(entry_value(src), Value::int(3));
+}
+
+#[test]
+fn inlined_literals_use_operand_sources_and_preserve_results() {
+    let src = "record Point { x, y }\nfunction build_list(a, b) { return [a, b + 1, 3] }\nfunction build_map(k, v) { return {k: v, \"z\": v + 1} }\nfunction build_rec(x) { return Point { x: x + 2, y: x } }\nfunction run(a, b, k, v) {\n  l = build_list(a, b)\n  m = build_map(k, v)\n  p = build_rec(a)\n  return [l, m, p.x, p.y]\n}\nfunction fallback(a, b, k, v) {\n  bl = build_list\n  bm = build_map\n  br = build_rec\n  l = bl(a, b)\n  m = bm(k, v)\n  p = br(a)\n  return [l, m, p.x, p.y]\n}\nresult = [run(10, 20, \"key\", 7), fallback(10, 20, \"key\", 7)]\n";
+    let protos = compile_source(src);
+    let run = proto_named(&protos, "run");
+    assert_eq!(
+        run.inline_ranges.len(),
+        3,
+        "expected list/map/construct helpers to inline"
+    );
+    assert!(
+        opcode_count(run, OP_MAKE_LIST_SRC) > 0,
+        "inlined list literal should keep operand-source lowering"
+    );
+    assert!(
+        opcode_count(run, OP_MAKE_MAP_SRC) > 0,
+        "inlined map literal should keep operand-source lowering"
+    );
+    assert!(
+        opcode_count(run, OP_CONSTRUCT) > 0,
+        "inlined record construct should stay lowered"
+    );
+    assert!(opcode_count(run, OP_CLEAR_INLINE_TEMPS) > 0);
+    let Value::List(pair) = entry_value(src) else {
+        panic!("expected result pair list");
+    };
+    assert_eq!(pair.len(), 2);
+    assert_eq!(pair[0], pair[1], "inlined result must equal alias fallback result");
+
+    let text = disassemble_protos(&protos, &[]);
+    assert!(text.contains("CLEAR_INLINE_TEMPS"), "disasm must decode inline cleanup");
+    assert!(text.contains("MOVE_REG"), "disasm must decode inline result move");
+    assert!(text.contains("MAKE_LIST_SRC"), "disasm must keep #183 list sources");
+    assert!(!text.contains("UNKNOWN"), "no colliding/unknown opcodes expected");
+    let guarded = compile_source_with_mutability(src, true);
+    let guarded_text = disassemble_protos(&guarded, &[]);
+    assert!(
+        guarded_text.contains("INLINE_GUARD_GLOBAL"),
+        "disasm must decode mutable-global inline guard"
+    );
 }
