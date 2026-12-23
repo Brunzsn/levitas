@@ -472,8 +472,7 @@ impl Interpreter {
             native_exports.insert(
                 name.clone(),
                 self.loader.modules[id]
-                    .exports
-                    .iter()
+                    .export_entries()
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect(),
             );
@@ -776,6 +775,10 @@ impl Interpreter {
 
     fn module_export_value(&self, mv: &ModuleVal, name: &str, line: usize) -> IResult<Value> {
         self.loader.module_export_value(mv, name, line, self.id)
+    }
+
+    fn module_export_slot(&self, mv: &ModuleVal, slot: u16, name: &str, line: usize) -> IResult<Value> {
+        self.loader.module_export_slot(mv, slot, name, line, self.id)
     }
 
     fn namespace_value(&self, module_id: usize) -> Value {

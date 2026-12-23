@@ -25,7 +25,7 @@ pub const OP_STORE_LOCAL: u8 = 6;      // a=slot b=src
 pub const OP_LOAD_CAPTURE: u8 = 7;     // a=dest b=idx
 pub const OP_LOAD_GLOBAL: u8 = 8;      // a=dest b=slot
 pub const OP_STORE_GLOBAL: u8 = 9;     // a=slot b=src
-pub const OP_LOAD_IMPORT: u8 = 10;     // a=dest b=name_idx
+pub const OP_LOAD_IMPORT: u8 = 10;     // a=dest b=import_slot (IMPORT_SLOT_NONE = fallback) c=name_idx
 pub const OP_LOAD_NAME: u8 = 11;       // a=dest b=name_idx (dynamic fallback)
 pub const OP_LOAD_UNDEFINED: u8 = 12;  // a=name_idx
 pub const OP_CLEAR_TEMPS: u8 = 13;     // a=base b=exclusive end (0=frame end; statement boundary + safepoint)
@@ -137,6 +137,7 @@ pub const OP_GET_INDEX_PATH: u8 = 109; // a=dest b=index_path_meta_idx (generali
 pub const OP_JUMP_IF_VALUE: u8 = 110;  // a=value_branch_meta_idx (truthiness branch on a metadata value source)
 pub const OP_JUMP_IF_CMP_CHAIN: u8 = 111; // a=cmp_chain_meta_idx (short-circuit chain of pure comparisons)
 pub const OP_BINARY_PAIR_BRANCH: u8 = 112; // a=pair_branch_meta_idx (two fused binary-source updates + chain branch)
+pub const OP_GET_ATTR_EXPORT: u8 = 113; // a=dest b=obj c=attr_export_meta_idx (statically linked module export read)
 
 /// Display name for an opcode byte (including the `WIDE` escape prefix).
 pub fn opcode_name(op: u8) -> &'static str {
@@ -254,6 +255,7 @@ pub fn opcode_name(op: u8) -> &'static str {
         OP_JUMP_IF_VALUE => "JUMP_IF_VALUE",
         OP_JUMP_IF_CMP_CHAIN => "JUMP_IF_CMP_CHAIN",
         OP_BINARY_PAIR_BRANCH => "BINARY_PAIR_BRANCH",
+        OP_GET_ATTR_EXPORT => "GET_ATTR_EXPORT",
         _ => "UNKNOWN",
     }
 }

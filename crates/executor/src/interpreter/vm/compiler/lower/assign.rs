@@ -124,8 +124,8 @@ impl<'a> FunctionBuilder<'a> {
                                         Some(ValueSource::Global { slot: g, line }) => {
                                             Some(GlobalRhs::Global { slot: g, line })
                                         }
-                                        Some(ValueSource::Import { name: n, line }) => {
-                                            Some(GlobalRhs::Import { name: n, line })
+                                        Some(ValueSource::ImportSlot { slot, name: n, line }) => {
+                                            Some(GlobalRhs::ImportSlot { slot, name: n, line })
                                         }
                                         // Index paths / length() need normal
                                         // RHS evaluation ordering; skip the
@@ -173,8 +173,8 @@ impl<'a> FunctionBuilder<'a> {
                             Some(ValueSource::Capture { idx, line }) => {
                                 GlobalRhs::Capture { idx, line }
                             }
-                            Some(ValueSource::Import { name: n, line }) => {
-                                GlobalRhs::Import { name: n, line }
+                            Some(ValueSource::ImportSlot { slot, name: n, line }) => {
+                                GlobalRhs::ImportSlot { slot, name: n, line }
                             }
                             _ => {
                                 let r = self.alloc_temp();

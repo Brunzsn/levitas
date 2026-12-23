@@ -22,8 +22,16 @@ pub enum CaptureSource {
 pub enum RootRef {
     Local(u16),
     Capture(u16),
+    /// Dense immutable import binding root (slot resolved at compile time;
+    /// name kept for exact diagnostics/fallback if the module was reset).
+    Import { slot: Option<u16>, name: String },
     Name(String),
 }
+
+/// Sentinel stored in a compact `OP_LOAD_IMPORT` slot operand when the
+/// compile context had no dense slot map (disassembly/standalone compile);
+/// runtime resolves by the name operand instead.
+pub const IMPORT_SLOT_NONE: u16 = u16::MAX;
 
 #[derive(Debug, Clone)]
 pub enum SegmentDesc {
@@ -85,7 +93,7 @@ pub enum GlobalRhs {
     /// Deferred module-global read; line is the rhs variable line.
     Global { slot: u16, line: u32 },
     /// Deferred imported-binding read; line is the rhs variable line.
-    Import { name: u32, line: u32 },
+    ImportSlot { slot: Option<u16>, name: u32, line: u32 },
     /// Deferred capture read; line is the rhs variable line.
     Capture { idx: u16, line: u32 },
 }
@@ -116,6 +124,18 @@ pub struct PatternBranchMeta {
 pub struct AttrStep {
     pub name: String,
     pub line: u32,
+    /// Dense export slot when this step's receiver is a statically known
+    /// namespace import and the name is a frozen export of its dependency.
+    pub export_slot: Option<u16>,
+}
+
+/// Static module-export attribute read: `value = module_export_name`.
+/// The operands are the destination, receiver register, and this metadata
+/// index; `name` indexes `Proto::names` for diagnostics/fallback.
+#[derive(Debug, Clone, Copy)]
+pub struct AttrExportMeta {
+    pub name: u32,
+    pub slot: u16,
 }
 
 #[derive(Debug, Clone)]
@@ -199,7 +219,7 @@ pub enum StaticCallee {
     /// Compile-time builtin identity: static calls dispatch by id and never
     /// match the builtin name string at runtime.
     Builtin(BuiltinId),
-    Import(String),
+    ImportSlot { slot: Option<u16>, name: String },
     /// Parameter/self local that is guaranteed bound for the whole body;
     /// line/error metadata still comes from CallMeta.callee_line.
     Local(u16),
@@ -248,6 +268,9 @@ pub struct MethodMeta {
     pub args: Vec<ArgSource>,
     pub keywords: Vec<(u16, String)>,
     pub receiver: MethodReceiver,
+    /// Dense export slot when the receiver is a statically known namespace
+    /// import and this method names a frozen export of its dependency.
+    pub module_export_slot: Option<u16>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -256,7 +279,7 @@ pub enum ValueSource {
     Const(u32),
     Capture { idx: u16, line: u32 },
     Global { slot: u16, line: u32 },
-    Import { name: u32, line: u32 },
+    ImportSlot { slot: Option<u16>, name: u32, line: u32 },
     /// Pure indexed read backed by `Proto::index_paths`.
     Index(u32),
     /// Unshadowed builtin `length(arg)` call; carries its argument

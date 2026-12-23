@@ -80,8 +80,11 @@ impl Interpreter {
             GlobalRhs::Global { slot, line } => {
                 (ValueSource::Global { slot: *slot, line: *line }, instr_line)
             }
-            GlobalRhs::Import { name, line } => {
-                (ValueSource::Import { name: *name, line: *line }, instr_line)
+            GlobalRhs::ImportSlot { slot, name, line } => {
+                (
+                    ValueSource::ImportSlot { slot: *slot, name: *name, line: *line },
+                    instr_line,
+                )
             }
             GlobalRhs::Capture { idx, line } => {
                 (ValueSource::Capture { idx: *idx, line: *line }, instr_line)
@@ -170,6 +173,49 @@ impl Interpreter {
         Ok(())
     }
 
+    /// Dense import slot read without diagnostics: returns None for a
+    /// sentinel/stale slot so the cold helper resolves by name with the
+    /// exact undefined-variable error.
+    #[inline(always)]
+    fn vm_import_slot_value(&self, module_id: usize, slot: u16, name: &str) -> Option<Value> {
+        let env = self.loader.modules.get(module_id)?;
+        let idx = slot as usize;
+        if env.import_slot_names.get(idx).map(|n| n == name) != Some(true) {
+            return None;
+        }
+        env.import_slots.get(idx).and_then(|v| v.as_ref()).cloned()
+    }
+
+    #[cold]
+    fn vm_import_value_by_name(&self, module_id: usize, name: &str, line: usize) -> IResult<Value> {
+        let value = self
+            .loader
+            .modules
+            .get(module_id)
+            .and_then(|env| env.import_get(name))
+            .cloned();
+        value.ok_or_else(|| err_kind(line, "undefined", format!("undefined variable '{}'", name)))
+    }
+
+    /// Resolve an immutable import binding from its dense slot, falling
+    /// back to the name index for stale/sentinel slots so missing-binding
+    /// diagnostics keep the exact kind, message, and line.
+    #[inline]
+    pub(in crate::interpreter) fn vm_import_value(
+        &self,
+        module_id: usize,
+        slot: Option<u16>,
+        name: &str,
+        line: usize,
+    ) -> IResult<Value> {
+        if let Some(slot) = slot {
+            if let Some(value) = self.vm_import_slot_value(module_id, slot, name) {
+                return Ok(value);
+            }
+        }
+        self.vm_import_value_by_name(module_id, name, line)
+    }
+
     pub(in crate::interpreter) fn vm_value_source(
         &self,
         fi: usize,
@@ -204,14 +250,10 @@ impl Interpreter {
                     }
                 }
             }
-            ValueSource::Import { name, line } => {
+            ValueSource::ImportSlot { slot, name, line } => {
                 let name = &proto.names[*name as usize];
                 let module_id = self.vm_frames[fi].module_id;
-                self.loader.modules[module_id]
-                    .imports
-                    .get(name)
-                    .cloned()
-                    .ok_or_else(|| err_kind(*line as usize, "undefined", format!("undefined variable '{}'", name)))
+                self.vm_import_value(module_id, *slot, name, *line as usize)
             }
             ValueSource::Index(idx) => {
                 let path = &proto.index_paths[*idx as usize];
@@ -369,6 +411,26 @@ impl Interpreter {
     pub(in crate::interpreter) fn vm_attr_lookup(&mut self, value: Value, name: &str, line: usize) -> IResult<Value> {
         if let Value::Module(mv) = &value {
             return self.module_export_value(mv, name, line);
+        }
+        if matches!(&value, Value::Host(_)) {
+            return self.host_property(&value, name, line);
+        }
+        get_attribute(&value, name, line)
+    }
+
+    /// Attribute read with a statically linked dense export slot: module
+    /// receivers hit the slot after the exact interpreter/identity checks
+    /// (falling back to the name-keyed path for stale/missing slots), and
+    /// non-module receivers keep their ordinary attribute semantics.
+    pub(in crate::interpreter) fn vm_attr_lookup_export_slot(
+        &mut self,
+        value: Value,
+        slot: u16,
+        name: &str,
+        line: usize,
+    ) -> IResult<Value> {
+        if let Value::Module(mv) = &value {
+            return self.module_export_slot(mv, slot, name, line);
         }
         if matches!(&value, Value::Host(_)) {
             return self.host_property(&value, name, line);

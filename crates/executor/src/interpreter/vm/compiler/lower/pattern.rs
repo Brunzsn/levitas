@@ -229,9 +229,13 @@ impl<'a> FunctionBuilder<'a> {
 
     pub(crate) fn emit_head_path(&mut self, shared: &SharedCtx<'_>, segs: &[String], dest: u16, line: usize) -> IResult<()> {
         self.emit_load_name(shared, &segs[0], dest, line)?;
-        for seg in &segs[1..] {
-            let n = self.add_name(seg);
-            self.emit(OP_GET_ATTR, dest as u32, dest as u32, n, line);
+        for (offset, seg) in segs[1..].iter().enumerate() {
+            let export_slot = if offset == 0 {
+                shared.namespace_export_slot(&segs[0], seg)
+            } else {
+                None
+            };
+            self.emit_get_attr(dest, dest, seg, export_slot, line);
         }
         Ok(())
     }

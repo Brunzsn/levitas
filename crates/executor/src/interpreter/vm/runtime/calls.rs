@@ -41,11 +41,14 @@ impl Interpreter {
                     if let RootRef::Local(slot) = place.root {
                         return self.vm_method_call_local(fi, proto, meta, slot, dest, line);
                     }
+                    if let RootRef::Import { slot, name } = &place.root {
+                        return self.vm_method_call_import(fi, proto, meta, *slot, name, dest, line);
+                    }
                     if let RootRef::Name(name) = &place.root {
                         if let Some(global_slot) = self.vm_global_assigned_slot(fi, name) {
                             return self.vm_method_call_global(fi, proto, meta, global_slot, dest, line);
                         }
-                        return self.vm_method_call_import(fi, proto, meta, name, dest, line);
+                        return self.vm_method_call_import(fi, proto, meta, None, name, dest, line);
                     }
                 }
             }
@@ -99,6 +102,7 @@ impl Interpreter {
         fi: usize,
         proto: &Proto,
         meta: &MethodMeta,
+        slot: Option<u16>,
         name: &str,
         dest: u16,
         line: usize,
@@ -110,7 +114,10 @@ impl Interpreter {
         let small_args = self.vm_small_args(fi, proto, &meta.args, line)?;
         let args_slice = small_args.as_slice();
         let imported = self.loader.modules.get(module_id)
-            .and_then(|env| env.imports.get(name))
+            .and_then(|env| {
+                slot.and_then(|s| env.import_get_slot_named(s, name))
+                    .or_else(|| env.import_get(name))
+            })
             .cloned();
         let Some(receiver_value) = imported else {
             return self.vm_method_call_inner(fi, proto, meta, dest, line, args_slice, &[]);
@@ -118,7 +125,17 @@ impl Interpreter {
         if !is_copy {
             match &receiver_value {
                 Value::Module(_) => {
-                    let out = self.vm_call_module_export_slice(&receiver_value, method, args_slice, line)?;
+                    let out = if let Some(export_slot) = meta.module_export_slot {
+                        self.vm_call_module_export_slot_slice(
+                            &receiver_value,
+                            export_slot,
+                            method,
+                            args_slice,
+                            line,
+                        )?
+                    } else {
+                        self.vm_call_module_export_slice(&receiver_value, method, args_slice, line)?
+                    };
                     self.vm_store_dest(fi, dest, out);
                     return Ok(());
                 }
@@ -376,7 +393,18 @@ impl Interpreter {
                     self.register_cell_value(&receiver_value);
                 }
                 if matches!(receiver_value, Value::Module(_)) {
-                    let out = self.vm_call_module_export_args(&receiver_value, method, positional, keywords, line)?;
+                    let out = if let Some(export_slot) = meta.module_export_slot {
+                        self.vm_call_module_export_slot_args(
+                            &receiver_value,
+                            export_slot,
+                            method,
+                            positional,
+                            keywords,
+                            line,
+                        )?
+                    } else {
+                        self.vm_call_module_export_args(&receiver_value, method, positional, keywords, line)?
+                    };
                     self.vm_store_dest(fi, dest, out);
                     return Ok(());
                 }
@@ -460,6 +488,32 @@ impl Interpreter {
 
     pub(in crate::interpreter) fn vm_call_module_export_slice(&mut self, receiver: &Value, name: &str, args: &[Value], line: usize) -> IResult<Value> {
         self.call_module_export_value_slice(receiver, name, args, line)
+    }
+
+    pub(in crate::interpreter) fn vm_call_module_export_slot_slice(&mut self, receiver: &Value, slot: u16, name: &str, args: &[Value], line: usize) -> IResult<Value> {
+        self.call_module_export_value_slot_slice(receiver, slot, name, args, line)
+    }
+
+    pub(in crate::interpreter) fn vm_call_module_export_slot_args(
+        &mut self,
+        receiver: &Value,
+        slot: u16,
+        name: &str,
+        positional: &[Value],
+        keywords: &[(String, Value)],
+        line: usize,
+    ) -> IResult<Value> {
+        if keywords.is_empty() {
+            self.call_module_export_value_slot_slice(receiver, slot, name, positional, line)
+        } else {
+            self.call_module_export_value_slot_args(
+                receiver,
+                slot,
+                name,
+                EvaluatedArgs { positional: positional.to_vec(), keywords: keywords.to_vec() },
+                line,
+            )
+        }
     }
 
     /// Module-export call from evaluated slices: keywords-free

@@ -166,52 +166,70 @@ impl Interpreter {
                     },
                 }
             }
-            RootRef::Name(name) => {
+            RootRef::Import { slot, name } => {
                 let name: &'a str = name.as_str();
-                let module_id = self.vm_frames[fi].module_id;
-                let env = &self.loader.modules[module_id];
-                // One `global_index` lookup for the global case;
-                // re-looking up the name to recover the slot of the value
-                // `global_get` just found is unnecessary.
-                // A declared slot that is still `None` falls through
-                // to imports/builtin/undefined resolution.
-                let global_slot = env.global_index.get(name).copied().filter(|&slot| {
-                    env.global_slots.get(slot).and_then(|v| v.as_ref()).is_some()
-                });
-                if let Some(slot) = global_slot {
-                    let v = env
-                        .global_slots
-                        .get(slot)
-                        .and_then(|v| v.as_ref())
-                        .expect("assigned global slot");
-                    RootInfo {
-                        name,
-                        kind: RootKind::Global,
-                        value: Some(v.clone()),
-                        storage: RootStorage::Global(slot),
-                    }
-                } else if let Some(v) = env.imports.get(name) {
-                    RootInfo {
-                        name,
-                        kind: RootKind::Imported,
-                        value: Some(v.clone()),
-                        storage: RootStorage::None,
-                    }
-                } else if let Some((_, s)) = builtin_static(name) {
-                    RootInfo {
-                        name,
-                        kind: RootKind::BuiltinOnly,
-                        value: Some(Value::BuiltinRef(s)),
-                        storage: RootStorage::None,
-                    }
-                } else {
-                    RootInfo {
-                        name,
-                        kind: RootKind::Undefined,
-                        value: None,
-                        storage: RootStorage::None,
+                if let Some(slot) = *slot {
+                    let module_id = self.vm_frames[fi].module_id;
+                    if let Some(env) = self.loader.modules.get(module_id) {
+                        if let Some(v) = env.import_get_slot_named(slot, name) {
+                            return RootInfo {
+                                name,
+                                kind: RootKind::Imported,
+                                value: Some(v.clone()),
+                                storage: RootStorage::None,
+                            };
+                        }
                     }
                 }
+                self.vm_root_info_named(fi, name)
+            }
+            RootRef::Name(name) => self.vm_root_info_named(fi, name.as_str()),
+        }
+    }
+
+    fn vm_root_info_named<'a>(&self, fi: usize, name: &'a str) -> RootInfo<'a> {
+        let module_id = self.vm_frames[fi].module_id;
+        let env = &self.loader.modules[module_id];
+        // One `global_index` lookup for the global case;
+        // re-looking up the name to recover the slot of the value
+        // `global_get` just found is unnecessary.
+        // A declared slot that is still `None` falls through
+        // to imports/builtin/undefined resolution.
+        let global_slot = env.global_index.get(name).copied().filter(|&slot| {
+            env.global_slots.get(slot).and_then(|v| v.as_ref()).is_some()
+        });
+        if let Some(slot) = global_slot {
+            let v = env
+                .global_slots
+                .get(slot)
+                .and_then(|v| v.as_ref())
+                .expect("assigned global slot");
+            RootInfo {
+                name,
+                kind: RootKind::Global,
+                value: Some(v.clone()),
+                storage: RootStorage::Global(slot),
+            }
+        } else if let Some(v) = env.import_get(name) {
+            RootInfo {
+                name,
+                kind: RootKind::Imported,
+                value: Some(v.clone()),
+                storage: RootStorage::None,
+            }
+        } else if let Some((_, s)) = builtin_static(name) {
+            RootInfo {
+                name,
+                kind: RootKind::BuiltinOnly,
+                value: Some(Value::BuiltinRef(s)),
+                storage: RootStorage::None,
+            }
+        } else {
+            RootInfo {
+                name,
+                kind: RootKind::Undefined,
+                value: None,
+                storage: RootStorage::None,
             }
         }
     }
@@ -408,6 +426,30 @@ impl Interpreter {
                     Err(captured_mutation_error(line, meta.name))
                 }
             }
+            RootRef::Import { slot, name } => {
+                let module_id = self.vm_frames[fi].module_id;
+                if let RootStorage::Global(slot) = meta.storage {
+                    let value = self.loader.modules[module_id].global_slots[slot].take()
+                        .ok_or_else(|| err_kind(line, "undefined", format!("undefined variable '{}'", meta.name)))?;
+                    return Ok(MutableRoot { value, storage: RootStorage::Global(slot) });
+                }
+                if meta.kind == RootKind::Imported {
+                    let value = slot
+                        .and_then(|s| {
+                            self.loader.modules[module_id]
+                                .import_get_slot_named(s, name)
+                                .cloned()
+                        })
+                        .or_else(|| self.loader.modules[module_id].import_get(name).cloned());
+                    if let Some(value) = value {
+                        if matches!(value, Value::Module(_)) {
+                            return Ok(MutableRoot { value, storage: RootStorage::None });
+                        }
+                        return Err(err_kind(line, "immutable", format!("cannot mutate imported binding '{}' (read-only)", meta.name)));
+                    }
+                }
+                Err(err_kind(line, "undefined", format!("undefined variable '{}'", meta.name)))
+            }
             RootRef::Name(name) => {
                 let module_id = self.vm_frames[fi].module_id;
                 if let RootStorage::Global(slot) = meta.storage {
@@ -416,7 +458,7 @@ impl Interpreter {
                     return Ok(MutableRoot { value, storage: RootStorage::Global(slot) });
                 }
                 if meta.kind == RootKind::Imported {
-                    if let Some(value) = self.loader.modules[module_id].imports.get(name).cloned() {
+                    if let Some(value) = self.loader.modules[module_id].import_get(name).cloned() {
                         if matches!(value, Value::Module(_)) {
                             return Ok(MutableRoot { value, storage: RootStorage::None });
                         }
