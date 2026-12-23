@@ -160,6 +160,10 @@ pub(crate) struct FunctionBuilder<'a, 'i> {
     pub(crate) inline_ready_locals: HashSet<u16>,
     pub(crate) inline_returns: Vec<InlineReturnCtx>,
     pub(crate) inline_stack: Vec<usize>,
+    /// Active/reserved inline expansion depth, incremented before argument
+    /// lowering so nested inlined calls in argument expressions observe the
+    /// enclosing depth and expansion budget.
+    pub(crate) inline_depth: usize,
     pub(crate) inline_expansion_cost: usize,
     pub(crate) inline_ranges: Vec<InlineRangeMeta>,
     pub(crate) inline_guards: Vec<CInlineGuard>,
@@ -625,6 +629,7 @@ pub(crate) fn compile_proto<'a, 'i>(
         inline_ready_locals: HashSet::new(),
         inline_returns: Vec::new(),
         inline_stack: Vec::new(),
+        inline_depth: 0,
         inline_expansion_cost: 0,
         inline_ranges: Vec::new(),
         inline_guards: Vec::new(),

@@ -134,6 +134,7 @@ mod tests {
             inline_ready_locals: HashSet::new(),
             inline_returns: Vec::new(),
             inline_stack: Vec::new(),
+            inline_depth: 0,
             inline_expansion_cost: 0,
             inline_ranges: Vec::new(),
             inline_guards: Vec::new(),

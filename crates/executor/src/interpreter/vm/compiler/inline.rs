@@ -803,20 +803,9 @@ fn root_recursion_cycles<'a>(
 ) -> HashSet<&'a str> {
     let mut graph_edges = RootEdges { edges: HashMap::new() };
     for f in root_fns {
-        let mut refs = HashSet::new();
-        for p in f.params {
-            if let Some(default) = &p.default {
-                collect_all_expr_refs(default, &mut refs);
-            }
-        }
-        collect_all_block_refs(f.body, &mut refs);
-        let scope = &graph.scopes[f.child_scope];
-        let targets: HashSet<&'a str> = refs
-            .into_iter()
-            .filter(|r| scope.local_slot(r).is_none())
-            .collect();
-        graph_edges.add(f.name, &targets, false);
+        add_root_fn_edges(graph, f.name, f.params, f.body, f.child_scope, &mut graph_edges);
     }
+    collect_root_scope_fn_edges_block(graph, stmts, &mut graph_edges);
     collect_root_edges_block(stmts, &mut graph_edges);
     let nodes: HashSet<&'a str> = graph_edges.edges.keys().copied().collect();
     nodes
@@ -843,6 +832,187 @@ fn root_recursion_cycles<'a>(
             false
         })
         .collect()
+}
+
+
+fn add_root_fn_edges<'a>(
+    graph: &ScopeGraph,
+    name: &'a str,
+    params: &'a [Param],
+    body: &'a [Stmt],
+    child_scope: usize,
+    graph_edges: &mut RootEdges<'a>,
+) {
+    let mut refs = HashSet::new();
+    for p in params {
+        if let Some(default) = &p.default {
+            collect_all_expr_refs(default, &mut refs);
+        }
+    }
+    collect_all_block_refs(body, &mut refs);
+    let scope = &graph.scopes[child_scope];
+    let targets: HashSet<&'a str> = refs
+        .into_iter()
+        .filter(|r| scope.local_slot(r).is_none())
+        .collect();
+    graph_edges.add(name, &targets, false);
+}
+
+/// Walk root-scope control-flow blocks/expressions (excluding nested
+/// function scopes) to include every root FnDef declaration—including
+/// declarations nested in if/while/for/try/match blocks, which still bind
+/// module globals—in the recursion graph.
+fn collect_root_scope_fn_edges_block<'a>(
+    graph: &ScopeGraph,
+    stmts: &'a [Stmt],
+    graph_edges: &mut RootEdges<'a>,
+) {
+    for stmt in stmts {
+        collect_root_scope_fn_edges_stmt(graph, stmt, graph_edges);
+    }
+}
+
+fn collect_root_scope_fn_edges_stmt<'a>(
+    graph: &ScopeGraph,
+    stmt: &'a Stmt,
+    graph_edges: &mut RootEdges<'a>,
+) {
+    match &stmt.kind {
+        StmtKind::FnDef { name, params, body, .. } => {
+            let child_scope = graph.child_scope(0, stmt as *const Stmt as usize);
+            add_root_fn_edges(
+                graph,
+                name.as_str(),
+                params.as_slice(),
+                body.as_slice(),
+                child_scope,
+                graph_edges,
+            );
+        }
+        StmtKind::Expr(e) | StmtKind::Return(Some(e)) | StmtKind::Throw(e) => {
+            collect_root_scope_fn_edges_expr(graph, e, graph_edges);
+        }
+        StmtKind::Assign { target, value, .. } => {
+            collect_root_scope_fn_edges_expr(graph, target, graph_edges);
+            collect_root_scope_fn_edges_expr(graph, value, graph_edges);
+        }
+        StmtKind::If { cond, then_body, else_body } => {
+            collect_root_scope_fn_edges_expr(graph, cond, graph_edges);
+            collect_root_scope_fn_edges_block(graph, then_body, graph_edges);
+            collect_root_scope_fn_edges_block(graph, else_body, graph_edges);
+        }
+        StmtKind::While { cond, body } => {
+            collect_root_scope_fn_edges_expr(graph, cond, graph_edges);
+            collect_root_scope_fn_edges_block(graph, body, graph_edges);
+        }
+        StmtKind::For { pattern, iter, body } => {
+            collect_root_scope_fn_edges_expr(graph, pattern, graph_edges);
+            collect_root_scope_fn_edges_expr(graph, iter, graph_edges);
+            collect_root_scope_fn_edges_block(graph, body, graph_edges);
+        }
+        StmtKind::Try { try_body, catch_body, finally_body, .. } => {
+            collect_root_scope_fn_edges_block(graph, try_body, graph_edges);
+            if let Some(body) = catch_body {
+                collect_root_scope_fn_edges_block(graph, body, graph_edges);
+            }
+            if let Some(body) = finally_body {
+                collect_root_scope_fn_edges_block(graph, body, graph_edges);
+            }
+        }
+        StmtKind::EnumDecl { .. }
+        | StmtKind::RecordDecl { .. }
+        | StmtKind::Return(None)
+        | StmtKind::Break
+        | StmtKind::Continue
+        | StmtKind::Import { .. }
+        | StmtKind::FromImport { .. } => {}
+    }
+}
+
+fn collect_root_scope_fn_edges_expr<'a>(
+    graph: &ScopeGraph,
+    expr: &'a Expr,
+    graph_edges: &mut RootEdges<'a>,
+) {
+    match &expr.kind {
+        ExprKind::Var(_)
+        | ExprKind::NoneLit
+        | ExprKind::BoolLit(_)
+        | ExprKind::NumberLit(_)
+        | ExprKind::StrLit(_)
+        | ExprKind::BytesLit(_)
+        | ExprKind::Function { .. } => {}
+        ExprKind::FormattedString(parts) => {
+            for part in parts {
+                if let FormattedPart::Expr(e) = part {
+                    collect_root_scope_fn_edges_expr(graph, e, graph_edges);
+                }
+            }
+        }
+        ExprKind::List(items) => {
+            for item in items {
+                collect_root_scope_fn_edges_expr(graph, item, graph_edges);
+            }
+        }
+        ExprKind::Map(pairs) => {
+            for (k, v) in pairs {
+                collect_root_scope_fn_edges_expr(graph, k, graph_edges);
+                collect_root_scope_fn_edges_expr(graph, v, graph_edges);
+            }
+        }
+        ExprKind::Unary(_, operand)
+        | ExprKind::Paren(operand)
+        | ExprKind::Get(operand, _) => {
+            collect_root_scope_fn_edges_expr(graph, operand, graph_edges);
+        }
+        ExprKind::Binary(_, left, right) => {
+            collect_root_scope_fn_edges_expr(graph, left, graph_edges);
+            collect_root_scope_fn_edges_expr(graph, right, graph_edges);
+        }
+        ExprKind::Call(callee, args) => {
+            collect_root_scope_fn_edges_expr(graph, callee, graph_edges);
+            for arg in args {
+                collect_root_scope_fn_edges_expr(graph, &arg.expr, graph_edges);
+            }
+        }
+        ExprKind::Index(obj, idx) => {
+            collect_root_scope_fn_edges_expr(graph, obj, graph_edges);
+            collect_root_scope_fn_edges_expr(graph, idx, graph_edges);
+        }
+        ExprKind::Slice { object, start, stop, step } => {
+            collect_root_scope_fn_edges_expr(graph, object, graph_edges);
+            for part in [start, stop, step].into_iter().flatten() {
+                collect_root_scope_fn_edges_expr(graph, part, graph_edges);
+            }
+        }
+        ExprKind::IfExpr { cond, then_expr, else_expr } => {
+            collect_root_scope_fn_edges_expr(graph, cond, graph_edges);
+            collect_root_scope_fn_edges_expr(graph, then_expr, graph_edges);
+            collect_root_scope_fn_edges_expr(graph, else_expr, graph_edges);
+        }
+        ExprKind::Construct { head, fields } => {
+            collect_root_scope_fn_edges_expr(graph, head, graph_edges);
+            for (_, v) in fields {
+                collect_root_scope_fn_edges_expr(graph, v, graph_edges);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            collect_root_scope_fn_edges_expr(graph, scrutinee, graph_edges);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_root_scope_fn_edges_expr(graph, g, graph_edges);
+                }
+                match &arm.body {
+                    MatchBody::Expr(e) => {
+                        collect_root_scope_fn_edges_expr(graph, e, graph_edges)
+                    }
+                    MatchBody::Block(stmts) => {
+                        collect_root_scope_fn_edges_block(graph, stmts, graph_edges)
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn collect_pattern_binding_names<'a>(pat: &'a Pattern, out: &mut Vec<&'a str>) {

@@ -1024,3 +1024,53 @@ fn deep_and_site_heavy_inline_expansion_is_bounded_and_compiles() {
     );
     assert_eq!(entry_value(&large), Value::int(300));
 }
+
+#[test]
+fn nested_argument_inline_depth_and_budget_are_reserved_before_args() {
+    // Depth is reserved before compiling arg expressions: a 5-call nested
+    // argument chain inlines at most MAX_INLINE_DEPTH (4) levels and falls
+    // back to an ordinary call for the innermost one.
+    let depth_src = "function f(x) { return x + 1 }\nresult = f(f(f(f(f(1)))))\n";
+    let protos = compile_source(depth_src);
+    let root = root_proto(&protos);
+    assert_eq!(
+        root.inline_ranges.len(),
+        4,
+        "depth-5 nested argument chain must inline at most 4 levels"
+    );
+    assert!(
+        opcode_count(root, OP_CALL) + opcode_count(root, OP_CALL_STATIC) > 0,
+        "innermost nested argument call must fall back"
+    );
+    assert_eq!(entry_value(depth_src), Value::int(6));
+
+    // Expansion budget is also reserved before arg compilation. Three nested
+    // calls to a 64-node helper cost 3 * 6336 > 16384, so the innermost must
+    // fall back while the outer two inline and the compile still succeeds.
+    let groups: Vec<&str> = (0..8).map(|_| "a + b + c + d").collect();
+    let budget_src = format!(
+        "function helper(a, b, c, d) {{ return {} }}\nresult = helper(helper(helper(1, 2, 3, 4), 2, 3, 4), 2, 3, 4)\n",
+        groups.join(" + ")
+    );
+    let protos = compile_source(&budget_src);
+    let root = root_proto(&protos);
+    assert!(
+        root.inline_ranges.len() < 3,
+        "nested argument expansion must respect cost budget, got {} inline ranges",
+        root.inline_ranges.len()
+    );
+    assert!(
+        opcode_count(root, OP_CALL) + opcode_count(root, OP_CALL_STATIC) > 0,
+        "budget-exhausted nested argument call must fall back"
+    );
+    assert_eq!(entry_value(&budget_src), Value::int(5768));
+}
+
+#[test]
+fn conditional_root_function_declaration_cycles_fall_back() {
+    let src = "function f(n) { if n <= 0 { return 0 }\n return g(n - 1) + 1 }\nif true { function g(n) { return f(n) } }\nresult = f(3)\n";
+    let protos = compile_source(src);
+    assert_eq!(total_inline_ranges(&protos), 0);
+    assert_not_inlined(root_proto(&protos));
+    assert_eq!(entry_value(src), Value::int(3));
+}

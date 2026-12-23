@@ -79,7 +79,9 @@ impl<'a, 'i> FunctionBuilder<'a, 'i> {
         if args.len() != func.param_slots.len() {
             return None;
         }
-        if self.inline_stack.len() >= MAX_INLINE_DEPTH {
+        if self.inline_depth >= MAX_INLINE_DEPTH
+            || self.inline_stack.len() >= MAX_INLINE_DEPTH
+        {
             return None;
         }
         if self.inline_stack.contains(&func.scope_id) {
@@ -97,6 +99,28 @@ impl<'a, 'i> FunctionBuilder<'a, 'i> {
     }
 
     pub(crate) fn compile_inline_call(
+        &mut self,
+        shared: &SharedCtx<'_>,
+        site: InlineCallSite<'i>,
+        args: &[CallArg],
+        line: usize,
+        dest: u16,
+    ) -> IResult<()> {
+        // Reserve depth and expansion budget before compiling arguments so
+        // nested inline calls inside argument expressions observe the
+        // enclosing expansion rather than seeing zero depth/budget.
+        let cost = inline_cost(
+            site.func.body_node_count,
+            site.func.param_slots.len(),
+        );
+        self.inline_depth += 1;
+        self.inline_expansion_cost = self.inline_expansion_cost.saturating_add(cost);
+        let result = self.compile_inline_call_inner(shared, site, args, line, dest);
+        self.inline_depth -= 1;
+        result
+    }
+
+    fn compile_inline_call_inner(
         &mut self,
         shared: &SharedCtx<'_>,
         site: InlineCallSite<'i>,
@@ -123,12 +147,6 @@ impl<'a, 'i> FunctionBuilder<'a, 'i> {
         let res_reg = clean_base as u16;
         let param_base = local_base as u16;
         self.max_regs = self.max_regs.max(local_end);
-        self.inline_expansion_cost = self
-            .inline_expansion_cost
-            .saturating_add(inline_cost(
-                candidate.body_node_count,
-                candidate.param_slots.len(),
-            ));
         let inline_scope = ScopeInfo {
             parent: None,
             is_function: true,
