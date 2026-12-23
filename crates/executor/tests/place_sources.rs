@@ -317,3 +317,121 @@ fn cow_alias_and_repl_semantics_stay_unchanged() {
         .expect("value");
     assert_eq!(out.repr(), "[[0, 7], 5]");
 }
+
+#[test]
+fn mixed_direct_and_fallback_operands_preserve_source_order() {
+    // RHS direct Global is read before a later fallback index side effect:
+    // the pinned old list forces bump()'s global append to COW-copy instead
+    // of mutating the alias being assigned.
+    assert_eq!(
+        repr_of(
+            "gv = [1]\nfunction bump() { gv.append(2); return 0 }\nfunction f() {\n  xs = [none]\n  xs[bump()] = gv\n  return [xs, gv]\n}\nf()"
+        ),
+        "[[[1]], [1, 2]]"
+    );
+    // Same ordering with a global-rooted place target.
+    assert_eq!(
+        repr_of(
+            "gv = [1]\nxs = [none]\nfunction bump() { gv.append(2); return 0 }\nfunction f() { xs[bump()] = gv }\nf()\n[xs, gv]"
+        ),
+        "[[[1]], [1, 2]]"
+    );
+    // RHS fallback side effect runs before a following direct index source.
+    assert_eq!(
+        repr_of(
+            "gk = [1]\nm = {[1]: 0, [1, 2]: 0}\nfunction bump() { gk.append(2); return 7 }\nfunction f() {\n  m[gk] = bump()\n  return [m[[1]], m[[1, 2]], gk]\n}\nf()"
+        ),
+        "[0, 7, [1, 2]]"
+    );
+    // Direct index before a fallback index mutating that global list key:
+    // the direct key is pinned as the old [1] key before bump() runs.
+    assert_eq!(
+        repr_of(
+            "gk = [1]\nm = {[1]: {\"x\": 10}, [1, 2]: {\"x\": 20}}\nfunction bump() { gk.append(2); return \"x\" }\nfunction f() {\n  m[gk][bump()] = 99\n  return [m[[1]][\"x\"], m[[1, 2]][\"x\"], gk]\n}\nf()"
+        ),
+        "[99, 20, [1, 2]]"
+    );
+    // Compound assignment follows the same mixed-operand order.
+    assert_eq!(
+        repr_of(
+            "gk = [1]\nm = {[1]: {\"x\": 10}, [1, 2]: {\"x\": 20}}\nfunction bump() { gk.append(2); return \"x\" }\nfunction f() {\n  m[gk][bump()] += 5\n  return [m[[1]][\"x\"], m[[1, 2]][\"x\"], gk]\n}\nf()"
+        ),
+        "[15, 20, [1, 2]]"
+    );
+    // Mixed method-receiver place chain: direct first segment pinned
+    // before fallback, and fallback before subsequent direct segment.
+    assert_eq!(
+        repr_of(
+            "gk = [1]\nm = {[1]: {\"x\": [0]}, [1, 2]: {\"x\": [0]}}\nfunction bump() { gk.append(2); return \"x\" }\nfunction f() {\n  m[gk][bump()].append(9)\n  return [m[[1]][\"x\"], m[[1, 2]][\"x\"], gk]\n}\nf()"
+        ),
+        "[[0, 9], [0], [1, 2]]"
+    );
+    assert_eq!(
+        repr_of(
+            "gk = [1]\nrows = {\"r\": {[1]: [0], [1, 2]: [0]}}\nfunction bump() { gk.append(2); return \"r\" }\nfunction f() {\n  rows[bump()][gk].append(9)\n  return [rows[\"r\"][[1]], rows[\"r\"][[1, 2]], gk]\n}\nf()"
+        ),
+        "[[0], [0, 9], [1, 2]]"
+    );
+}
+
+#[test]
+fn mixed_direct_and_fallback_error_precedence_is_source_order() {
+    // Deferred direct RHS error precedes a later fallback index side effect.
+    assert_eq!(
+        repr_of(
+            "log = []\nfunction bump() { log.append(1); return 0 }\nfunction f() {\n  xs = [0]\n  try { xs[bump()] = bad_v } catch e { return log }\n  bad_v = 1\n  return log\n}\nf()"
+        ),
+        "[]"
+    );
+    assert_eq!(
+        repr_of(
+            "log = []\nif false { bad_g = 0 }\nfunction bump() { log.append(1); return 0 }\nfunction f() {\n  xs = [0]\n  try { xs[bump()] = bad_g } catch e { return log }\n}\nf()"
+        ),
+        "[]"
+    );
+    // Compound RHS direct error also precedes fallback index side effect.
+    assert_eq!(
+        repr_of(
+            "log = []\nfunction bump() { log.append(1); return 0 }\nfunction f() {\n  xs = [0]\n  try { xs[bump()] += bad_v } catch e { return log }\n  bad_v = 1\n  return log\n}\nf()"
+        ),
+        "[]"
+    );
+    // Direct index error precedes a later fallback index side effect for
+    // both OP_ASSIGN_PLACE and method receiver place chains.
+    assert_eq!(
+        repr_of(
+            "log = []\nfunction bump() { log.append(1); return 0 }\nfunction f() {\n  rows = [[0]]\n  try { rows[bad_i][bump()] = 7 } catch e { return log }\n  bad_i = 0\n  return log\n}\nf()"
+        ),
+        "[]"
+    );
+    assert_eq!(
+        repr_of(
+            "log = []\nfunction bump() { log.append(1); return 0 }\nfunction f() {\n  rows = [[0]]\n  try { rows[bad_i][bump()].append(7) } catch e { return log }\n  bad_i = 0\n  return log\n}\nf()"
+        ),
+        "[]"
+    );
+}
+
+#[test]
+fn invalid_target_evaluates_rhs_before_raising() {
+    // Direct deferred RHS errors precede the invalid-target error.
+    assert_eq!(
+        err_of(
+            "if false { bad_global = 1 }\nfunction f() {}\n(f())[0] = bad_global"
+        ),
+        "err:undefined:undefined variable 'bad_global':3"
+    );
+    assert_eq!(
+        err_of(
+            "function f() {\n  xs = [0]\n  (xs[0])[0] = bad_v\n  bad_v = 1\n}\nf()"
+        ),
+        "err:undefined:local variable 'bad_v' is used before assignment:3"
+    );
+    // Complex RHS side effects also run before the invalid-target error.
+    assert_eq!(
+        repr_of(
+            "log = []\nfunction rhs() { log.append(1); return 2 }\ntry { (rhs())[0] = rhs() } catch e { }\nlog"
+        ),
+        "[1]"
+    );
+}

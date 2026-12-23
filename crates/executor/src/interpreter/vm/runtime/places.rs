@@ -1193,6 +1193,51 @@ mod tests {
     }
 
     #[test]
+    fn fallback_place_temporaries_are_taken_not_cloned() {
+        let proto = test_proto();
+        let local_count = proto.local_count as usize;
+        assert!(local_count >= 2, "function proto needs self + param locals");
+        let target_slot = 1usize;
+        let rhs_slot = local_count;
+        let idx_slot = local_count + 1;
+        let mut registers = vec![None; local_count + 2];
+        registers[target_slot] = Some(Value::list(vec![Value::int(0)]));
+        let rhs_rc = match Value::list(vec![Value::int(42)]) {
+            Value::List(rc) => rc,
+            _ => unreachable!(),
+        };
+        registers[rhs_slot] = Some(Value::List(rhs_rc.clone()));
+        registers[idx_slot] = Some(Value::int(0));
+        // External probe + the RHS temp register hold two strong refs.
+        assert_eq!(Rc::strong_count(&rhs_rc), 2);
+
+        let mut interp = interp_with_frame(registers);
+        let meta = AssignMeta {
+            rhs: ArgSource::Reg(rhs_slot as u16),
+            place: PlaceDesc {
+                root: RootRef::Local(target_slot as u16),
+                segments: vec![SegmentDesc::Index(idx_slot as u16)],
+            },
+            op: None,
+        };
+        interp
+            .vm_assign_place(0, &proto, &meta, 1)
+            .expect("fallback place assignment");
+
+        // Both fallback temporaries were consumed, not cloned: the stale
+        // register slots are empty and no third RHS Rc clone survives.
+        assert!(interp.vm_frames[0].registers[rhs_slot].is_none());
+        assert!(interp.vm_frames[0].registers[idx_slot].is_none());
+        assert_eq!(Rc::strong_count(&rhs_rc), 2);
+        let target = interp.vm_frames[0].registers[target_slot]
+            .as_ref()
+            .expect("target local");
+        let Value::List(items) = target else { unreachable!() };
+        let Some(Value::List(stored)) = items.first() else { unreachable!() };
+        assert!(Rc::ptr_eq(stored, &rhs_rc));
+    }
+
+    #[test]
     fn pattern_scrutinee_unset_register_reports_exact_kind_line_and_message() {
         let stmts = levitas_syntax::parse_source(
             "function f(x) { return match x { _ => 1 } }\n",

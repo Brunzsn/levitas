@@ -1,23 +1,42 @@
 //! Dev-only allocation-counting support shared by the `stdlib` and
 //! `levitas-std` integration tests.
 //!
-//! Counting rule: every successful `alloc`/`alloc_zeroed` is one fresh
-//! allocation; every successful `realloc` is one reallocation and is not
-//! counted as a fresh allocation. `bytes` is the total requested size of
-//! those events (the layout size for fresh allocations, `new_size` for
-//! reallocations). Tests snapshot before and take a delta around the code
-//! under test.
+//! Counting rule: every successful `alloc`/`alloc_zeroed` on the measuring
+//! thread is one fresh allocation; every successful `realloc` on that thread
+//! is one reallocation and is not counted as a fresh allocation. `bytes` is
+//! the total requested size of those events (the layout size for fresh
+//! allocations, `new_size` for reallocations). Tests snapshot before and take
+//! a delta around the code under test.
+//!
+//! Counters are thread-local: the test body runs on a libtest worker thread
+//! while the harness main thread can allocate concurrently for runner/output
+//! bookkeeping. Counting only allocations made on the measuring thread keeps
+//! synchronous exact-count assertions deterministic without masking any
+//! allocation made by the code under test.
 
 #![deny(unsafe_code)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 
-pub struct CountingAlloc {
-    allocations: AtomicUsize,
-    reallocations: AtomicUsize,
-    bytes: AtomicUsize,
+#[derive(Clone, Copy)]
+struct LocalCounts {
+    allocations: usize,
+    reallocations: usize,
+    bytes: usize,
 }
+
+thread_local! {
+    static LOCAL_COUNTS: Cell<LocalCounts> = const {
+        Cell::new(LocalCounts {
+            allocations: 0,
+            reallocations: 0,
+            bytes: 0,
+        })
+    };
+}
+
+pub struct CountingAlloc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Counts {
@@ -42,18 +61,15 @@ impl Counts {
 
 impl CountingAlloc {
     pub const fn new() -> Self {
-        Self {
-            allocations: AtomicUsize::new(0),
-            reallocations: AtomicUsize::new(0),
-            bytes: AtomicUsize::new(0),
-        }
+        Self
     }
 
     pub fn snapshot(&self) -> Counts {
+        let counts = LOCAL_COUNTS.with(|cell| cell.get());
         Counts {
-            allocations: self.allocations.load(Ordering::SeqCst),
-            reallocations: self.reallocations.load(Ordering::SeqCst),
-            bytes: self.bytes.load(Ordering::SeqCst),
+            allocations: counts.allocations,
+            reallocations: counts.reallocations,
+            bytes: counts.bytes,
         }
     }
 
@@ -65,21 +81,31 @@ impl CountingAlloc {
 
     #[inline]
     fn record_alloc(&self, size: usize) {
-        self.allocations.fetch_add(1, Ordering::SeqCst);
-        self.bytes.fetch_add(size, Ordering::SeqCst);
+        // `try_with` ignores late allocations during thread-local teardown;
+        // the const-initialized cell performs no allocation itself.
+        let _ = LOCAL_COUNTS.try_with(|cell| {
+            let mut counts = cell.get();
+            counts.allocations = counts.allocations.wrapping_add(1);
+            counts.bytes = counts.bytes.wrapping_add(size);
+            cell.set(counts);
+        });
     }
 
     #[inline]
     fn record_realloc(&self, new_size: usize) {
-        self.reallocations.fetch_add(1, Ordering::SeqCst);
-        self.bytes.fetch_add(new_size, Ordering::SeqCst);
+        let _ = LOCAL_COUNTS.try_with(|cell| {
+            let mut counts = cell.get();
+            counts.reallocations = counts.reallocations.wrapping_add(1);
+            counts.bytes = counts.bytes.wrapping_add(new_size);
+            cell.set(counts);
+        });
     }
 }
 
 // This module is the crate's only unsafe boundary: it implements
 // `GlobalAlloc` by delegating every operation directly to `System` with the
-// same layout/pointer arguments and only updates the counters alongside a
-// non-null result.
+// same layout/pointer arguments and only updates the thread-local counters
+// alongside a non-null result.
 #[allow(unsafe_code)]
 mod global_alloc {
     use super::*;

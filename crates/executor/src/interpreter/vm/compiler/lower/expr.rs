@@ -49,6 +49,40 @@ impl<'a> FunctionBuilder<'a> {
         None
     }
 
+    /// Lower place-operand expressions already ordered by evaluation
+    /// (RHS first, then index segments left to right) into ArgSource
+    /// metadata while preserving runtime order. Direct sources are
+    /// deferred only until a later operand needs a temp fallback; pending
+    /// direct loads are then emitted in source order before compiling that
+    /// fallback. Constants remain direct because they have no runtime work,
+    /// errors, or side effects.
+    pub(crate) fn lower_place_operand_sources(
+        &mut self,
+        shared: &SharedCtx<'_>,
+        exprs: &[&Expr],
+    ) -> IResult<Vec<ArgSource>> {
+        let mut sources: Vec<ArgSource> = Vec::with_capacity(exprs.len());
+        let mut pending: Vec<usize> = Vec::new();
+        for (idx, &expr) in exprs.iter().enumerate() {
+            if let Some(src) = self.simple_assign_source(shared, expr) {
+                if !matches!(src, ArgSource::Const(_)) {
+                    pending.push(idx);
+                }
+                sources.push(src);
+            } else {
+                for pending_idx in pending.drain(..) {
+                    let temp = self.alloc_temp();
+                    self.compile_expr(shared, exprs[pending_idx], temp)?;
+                    sources[pending_idx] = ArgSource::Reg(temp);
+                }
+                let temp = self.alloc_temp();
+                self.compile_expr(shared, expr, temp)?;
+                sources.push(ArgSource::Reg(temp));
+            }
+        }
+        Ok(sources)
+    }
+
     /// Classify a pure operand expression into a metadata value source
     /// without emitting instructions. Qualifying shapes: constants,
     /// locals/captures/imports/globals, chained index reads with pure
