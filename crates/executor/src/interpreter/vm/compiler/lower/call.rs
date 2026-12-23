@@ -30,7 +30,10 @@ impl<'a> FunctionBuilder<'a> {
             return None;
         }
         if shared.module.imports.contains(name) {
-            return Some(StaticCallee::Import(name.clone()));
+            return Some(StaticCallee::ImportSlot {
+                slot: shared.import_slot(name),
+                name: name.clone(),
+            });
         }
         if let Some(slot) = shared.module.globals.get(name) {
             if allow_global {
@@ -151,11 +154,24 @@ impl<'a> FunctionBuilder<'a> {
         dest: u16,
     ) -> IResult<()> {
         let mark = self.next_reg;
-        let simple_place_receiver = decompose_place_target(receiver)
+        let decomposed = decompose_place_target(receiver);
+        let simple_place_receiver = decomposed
+            .as_ref()
             .map(|(_, raw)| raw.is_empty())
             .unwrap_or(false);
+        let module_export_slot = if simple_place_receiver {
+            decomposed.as_ref().and_then(|(root, _)| {
+                if shared.module.imports.contains(root) {
+                    shared.namespace_export_slot(root, method)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
         let (arg_sources, keywords) = self.compile_call_args(shared, args, simple_place_receiver)?;
-        let receiver_meta = if let Some((root, raw)) = decompose_place_target(receiver) {
+        let receiver_meta = if let Some((root, raw)) = decomposed {
             let mut segments = Vec::with_capacity(raw.len());
             for seg in raw {
                 match seg {
@@ -186,6 +202,7 @@ impl<'a> FunctionBuilder<'a> {
             args: arg_sources,
             keywords,
             receiver: receiver_meta,
+            module_export_slot,
         });
         self.emit(OP_METHOD_CALL, dest as u32, meta_idx, 0, line);
         self.release_to(mark);

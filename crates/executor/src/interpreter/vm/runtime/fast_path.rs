@@ -843,7 +843,7 @@ pub(in crate::interpreter) fn try_fast_step(
                             None => return false,
                         }
                     }
-                    GlobalRhs::Import { .. } => return false,
+                    GlobalRhs::ImportSlot { .. } => return false,
                     GlobalRhs::Capture { idx, .. } => {
                         match captures.get(idx as usize).and_then(|s| s.as_ref()) {
                             Some(v) => v,

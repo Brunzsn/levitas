@@ -121,10 +121,10 @@ pub(crate) fn process_module(interp: &Interpreter, st: &mut WalkState, id: usize
             walk_value(interp, st, value)?;
         }
     }
-    for value in env.exports.values() {
+    for value in env.export_values() {
         walk_value(interp, st, value)?;
     }
-    for value in env.imports.values() {
+    for value in env.import_values() {
         walk_value(interp, st, value)?;
     }
     // Import closure: every user module this module imports is

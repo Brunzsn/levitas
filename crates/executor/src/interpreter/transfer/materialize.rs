@@ -64,8 +64,7 @@ impl PreparedModuleTransfer {
             native_exports.insert(
                 name.clone(),
                 dest.loader.modules[dest_id]
-                    .exports
-                    .iter()
+                    .export_entries()
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect(),
             );
@@ -95,12 +94,12 @@ impl PreparedModuleTransfer {
             }
             dest.loader.modules[dest_id].global_slots = slots;
             if entry.source_initialized {
-                let mut exports: levitas_core::fast_hash::FastHashMap<String, Value> =
-                    levitas_core::fast_hash::FastHashMap::default();
-                for (name, root) in &entry.export_roots {
-                    exports.insert(name.clone(), values[*root].clone());
-                }
-                dest.loader.modules[dest_id].exports = exports;
+                let exports: Vec<(String, Value)> = entry
+                    .export_roots
+                    .iter()
+                    .map(|(name, root)| (name.clone(), values[*root].clone()))
+                    .collect();
+                dest.loader.modules[dest_id].set_exports(exports);
             } else {
                 // Source module had not frozen exports yet (e.g. an
                 // entry module spawning mid-execution): freeze the
@@ -120,7 +119,7 @@ impl PreparedModuleTransfer {
                     })?;
                     let v = match &imp.export {
                         None => dest.namespace_value(nid),
-                        Some(export) => dest.loader.modules[nid].exports.get(export).cloned().ok_or_else(|| {
+                        Some(export) => dest.loader.modules[nid].export_get(export).cloned().ok_or_else(|| {
                             HostError::host(format!("native module '{}' has no export '{}' in the destination isolate", native_name, export))
                         })?,
                     };
@@ -131,13 +130,18 @@ impl PreparedModuleTransfer {
                     })?;
                     let v = match &imp.export {
                         None => dest.namespace_value(did),
-                        Some(export) => dest.loader.modules[did].exports.get(export).cloned().ok_or_else(|| {
+                        Some(export) => dest.loader.modules[did].export_get(export).cloned().ok_or_else(|| {
                             HostError::host(format!("module holding binding '{}' has no export '{}' in the destination isolate", imp.binding, export))
                         })?,
                     };
                     (v, did)
                 };
-                dest.loader.modules[dest_id].imports.insert(imp.binding.clone(), value);
+                match imp.slot {
+                    Some(slot) => dest.loader.modules[dest_id]
+                        .import_bind_at_slot(imp.binding.clone(), slot, value),
+                    None => dest.loader.modules[dest_id]
+                        .import_bind(imp.binding.clone(), value),
+                }
                 // Preserve symbolic sources in the destination so a
                 // nested spawn from this isolate can re-transfer the
                 // same module graph (SPEC 10.7 nested isolates).

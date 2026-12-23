@@ -221,20 +221,47 @@ impl Interpreter {
             let mut names: Vec<String> = bindings.into_iter().collect();
             names.sort();
             for name in names {
-                if !env.imports.contains_key(&name) {
+                if !env.import_contains(&name) {
                     env.ensure_global_slot(&name);
                 }
             }
         }
         let ctx = {
             let env = &self.loader.modules[module_id];
+            let import_slots: HashMap<String, u16> = env
+                .import_index
+                .iter()
+                .map(|(name, slot)| (name.clone(), *slot))
+                .collect();
+            let imports: HashSet<String> = env.import_names().cloned().collect();
+            let mut namespace_imports: HashMap<String, usize> = HashMap::new();
+            for (binding, (dep_id, export)) in &env.import_sources {
+                if export.is_none() {
+                    namespace_imports.insert(binding.clone(), *dep_id);
+                }
+            }
+            let mut module_export_slots: HashMap<usize, HashMap<String, u16>> = HashMap::new();
+            for &dep_id in namespace_imports.values() {
+                if let Some(dep_env) = self.loader.modules.get(dep_id) {
+                    module_export_slots.entry(dep_id).or_insert_with(|| {
+                        dep_env
+                            .export_index
+                            .iter()
+                            .map(|(name, slot)| (name.clone(), *slot))
+                            .collect()
+                    });
+                }
+            }
             ModuleContext {
                 globals: env
                     .global_index
                     .iter()
                     .map(|(k, v)| (k.clone(), *v as u16))
                     .collect(),
-                imports: env.imports.keys().cloned().collect(),
+                imports,
+                import_slots,
+                namespace_imports,
+                module_export_slots,
                 dynamic,
             }
         };

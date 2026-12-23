@@ -23,7 +23,27 @@ use scope::*;
 pub struct ModuleContext {
     pub globals: HashMap<String, u16>,
     pub imports: HashSet<String>,
+    /// Import binding name -> dense slot in the compiling module environment.
+    pub import_slots: HashMap<String, u16>,
+    /// Namespace import binding name -> dependency module id (plain
+    /// `import dep` bindings whose value is that module's namespace).
+    pub namespace_imports: HashMap<String, usize>,
+    /// Dependency module id -> frozen export name -> dense export slot
+    /// (snapshotted at compile time for statically linked attribute reads).
+    pub module_export_slots: HashMap<usize, HashMap<String, u16>>,
     pub dynamic: bool,
+}
+
+impl ModuleContext {
+    #[inline]
+    pub(crate) fn import_slot(&self, name: &str) -> Option<u16> {
+        self.import_slots.get(name).copied()
+    }
+
+    pub(crate) fn namespace_export_slot(&self, binding: &str, name: &str) -> Option<u16> {
+        let dep = *self.namespace_imports.get(binding)?;
+        self.module_export_slots.get(&dep).and_then(|slots| slots.get(name)).copied()
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -81,7 +101,12 @@ mod tests {
             .enumerate()
             .map(|(i, n)| (n.clone(), i as u16))
             .collect();
-        let ctx = ModuleContext { globals, imports: HashSet::new(), dynamic: false };
+        let ctx = ModuleContext {
+            globals,
+            imports: HashSet::new(),
+            dynamic: false,
+            ..Default::default()
+        };
         compile_program(&stmts, &ctx, RootOptions::default(), 0).unwrap()
     }
 
@@ -129,6 +154,7 @@ mod tests {
             slices: Vec::new(),
             formats: Vec::new(),
             attr_paths: Vec::new(),
+            attr_exports: Vec::new(),
             index_computed: Vec::new(),
             binary_srcs: Vec::new(),
             raises: Vec::new(),
@@ -377,7 +403,12 @@ mod tests {
             .enumerate()
             .map(|(i, n)| (n.clone(), i as u16))
             .collect();
-        let ctx = ModuleContext { globals, imports: HashSet::new(), dynamic: false };
+        let ctx = ModuleContext {
+            globals,
+            imports: HashSet::new(),
+            dynamic: false,
+            ..Default::default()
+        };
         let protos = compile_program(&stmts, &ctx, RootOptions::default(), 0).unwrap();
         let proto = &protos[0];
         let strings: Vec<&str> = proto
@@ -803,7 +834,12 @@ mod tests {
             .enumerate()
             .map(|(i, n)| (n.clone(), i as u16))
             .collect();
-        let ctx = ModuleContext { globals, imports: HashSet::new(), dynamic: false };
+        let ctx = ModuleContext {
+            globals,
+            imports: HashSet::new(),
+            dynamic: false,
+            ..Default::default()
+        };
         let protos = compile_program(&stmts, &ctx, RootOptions::default(), 0).unwrap();
         // Structural pin, counted over decoded instructions (raw word
         // filtering would miscount WIDE value words at this scale): 3
@@ -839,6 +875,73 @@ mod tests {
         assert_eq!(insns, 4 + 5 * COUNT);
         assert_eq!(clears, 1 + COUNT);
         assert_eq!(consecutive, 0);
+    }
+
+    #[test]
+    fn module_import_and_export_slots_emit_direct_metadata() {
+        let stmts = levitas_syntax::parse_source(
+            "import util\nfrom util import f\nutil.factor\nf(2)\n",
+        )
+        .unwrap();
+        let mut imports = HashSet::new();
+        imports.insert("util".to_string());
+        imports.insert("f".to_string());
+        let mut import_slots = HashMap::new();
+        import_slots.insert("util".to_string(), 0u16);
+        import_slots.insert("f".to_string(), 1u16);
+        let mut namespace_imports = HashMap::new();
+        namespace_imports.insert("util".to_string(), 7usize);
+        let mut exports = HashMap::new();
+        exports.insert("factor".to_string(), 0u16);
+        let mut module_export_slots = HashMap::new();
+        module_export_slots.insert(7usize, exports);
+        let ctx = ModuleContext {
+            globals: HashMap::new(),
+            imports,
+            import_slots,
+            namespace_imports,
+            module_export_slots,
+            dynamic: false,
+        };
+        let protos = compile_program(&stmts, &ctx, RootOptions::default(), 0).unwrap();
+        let proto = &protos[0];
+        assert_eq!(proto.attr_exports.len(), 1);
+        assert_eq!(proto.attr_exports[0].slot, 0);
+        assert_eq!(proto.names[proto.attr_exports[0].name as usize], "factor");
+        assert!(matches!(
+            &proto.calls[0].callee,
+            Some(StaticCallee::ImportSlot { slot: Some(1), name }) if name == "f"
+        ));
+        let mut saw_load_util = false;
+        let mut saw_attr_export = false;
+        let mut saw_call_import = false;
+        let code = &proto.code;
+        let mut ip = 0usize;
+        while ip < code.len() {
+            let (op, _a, b, c, next, _word) =
+                super::super::runtime::decode_instruction(code, ip).expect("valid bytecode");
+            if op == OP_LOAD_IMPORT {
+                let (slot, name) = (b, &proto.names[c as usize]);
+                assert_eq!((slot, name.as_str()), (0, "util"));
+                saw_load_util = true;
+            } else if op == OP_GET_ATTR_EXPORT {
+                assert_eq!(c as usize, 0);
+                saw_attr_export = true;
+            } else if op == OP_CALL_STATIC {
+                if let CallMeta { callee: Some(StaticCallee::ImportSlot { slot: Some(1), name }), .. } =
+                    &proto.calls[b as usize]
+                {
+                    assert_eq!(name, "f");
+                    saw_call_import = true;
+                }
+            }
+            ip = if matches!(op, OP_JUMP_IF_FALSE_ABS | OP_JUMP_IF_BOUND_ABS) {
+                next + 1
+            } else {
+                next
+            };
+        }
+        assert!(saw_load_util && saw_attr_export && saw_call_import);
     }
 }
 

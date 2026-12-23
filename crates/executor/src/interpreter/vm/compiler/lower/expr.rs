@@ -60,7 +60,8 @@ impl<'a> FunctionBuilder<'a> {
             }
             if shared.module.imports.contains(name) {
                 let name_idx = self.add_name(name);
-                return Some(ValueSource::Import { name: name_idx, line: e.line as u32 });
+                let slot = shared.import_slot(name);
+                return Some(ValueSource::ImportSlot { slot, name: name_idx, line: e.line as u32 });
             }
             if let Some(slot) = shared.module.globals.get(name) {
                 return Some(ValueSource::Global { slot: *slot, line: e.line as u32 });
@@ -126,7 +127,11 @@ impl<'a> FunctionBuilder<'a> {
         }
         if !shared.module.imports.is_empty() && shared.module.imports.contains(name) {
             let n = self.add_name(name);
-            self.emit(OP_LOAD_IMPORT, dest as u32, n, 0, line);
+            let slot = shared
+                .import_slot(name)
+                .map(|s| s as u32)
+                .unwrap_or(IMPORT_SLOT_NONE as u32);
+            self.emit(OP_LOAD_IMPORT, dest as u32, slot, n, line);
             return Ok(());
         }
         if let Some(slot) = shared.module.globals.get(name) {
@@ -152,6 +157,8 @@ impl<'a> FunctionBuilder<'a> {
             RootRef::Local(slot)
         } else if let Some(idx) = shared.scope.capture_map.get(name) {
             RootRef::Capture(*idx)
+        } else if !shared.module.imports.is_empty() && shared.module.imports.contains(name) {
+            RootRef::Import { slot: shared.import_slot(name), name: name.to_string() }
         } else {
             RootRef::Name(name.to_string())
         }
@@ -468,19 +475,21 @@ impl<'a> FunctionBuilder<'a> {
                 let mut steps = Vec::new();
                 let mut cur = expr;
                 while let ExprKind::Get(inner, seg) = &cur.kind {
-                    steps.push(AttrStep { name: seg.clone(), line: cur.line as u32 });
+                    steps.push(AttrStep { name: seg.clone(), line: cur.line as u32, export_slot: None });
                     cur = inner;
                 }
                 if steps.len() >= 2 {
                     let o = self.compile_operand(shared, cur)?;
                     steps.reverse();
+                    let first_name = steps[0].name.clone();
+                    steps[0].export_slot = shared.export_slot_for_expr(cur, &first_name);
                     let idx = self.attr_paths.len() as u32;
                     self.attr_paths.push(AttrPathMeta { steps });
                     self.emit(OP_GET_ATTR_PATH, dest as u32, o as u32, idx, line);
                 } else {
                     let o = self.compile_operand(shared, obj)?;
-                    let n = self.add_name(name);
-                    self.emit(OP_GET_ATTR, dest as u32, o as u32, n, line);
+                    let export_slot = shared.export_slot_for_expr(obj, name);
+                    self.emit_get_attr(dest, o, name, export_slot, line);
                 }
                 self.release_to(mark);
             }
@@ -526,9 +535,13 @@ impl<'a> FunctionBuilder<'a> {
             let prefix_reg = self.alloc_temp();
             let prefix_len = segs.len() - 1;
             self.emit_load_name(shared, segs[0], prefix_reg, line)?;
-            for seg in &segs[1..prefix_len] {
-                let n = self.add_name(seg);
-                self.emit(OP_GET_ATTR, prefix_reg as u32, prefix_reg as u32, n, line);
+            for (offset, seg) in segs[1..prefix_len].iter().enumerate() {
+                let export_slot = if offset == 0 {
+                    shared.namespace_export_slot(&segs[0], seg)
+                } else {
+                    None
+                };
+                self.emit_get_attr(prefix_reg, prefix_reg, seg, export_slot, line);
             }
             let last = segs[prefix_len];
             let flag_reg = self.alloc_temp();

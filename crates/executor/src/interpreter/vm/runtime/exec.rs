@@ -489,13 +489,14 @@ impl Interpreter {
                 self.loader.modules[module_id].global_slots[slot] = value;
             }
             OP_LOAD_IMPORT => {
-                let name = &proto.names[b as usize];
+                let name = &proto.names[c as usize];
                 let module_id = self.vm_frames[fi].module_id;
-                let value = self.loader.modules[module_id]
-                    .imports
-                    .get(name)
-                    .cloned()
-                    .ok_or_else(|| err_kind(line, "undefined", format!("undefined variable '{}'", name)))?;
+                let slot = if b == IMPORT_SLOT_NONE as u32 {
+                    None
+                } else {
+                    Some(b as u16)
+                };
+                let value = self.vm_import_value(module_id, slot, name, line)?;
                 self.reg_set(fi, a, value);
             }
             OP_LOAD_NAME => {
@@ -505,7 +506,7 @@ impl Interpreter {
                     let env = &self.loader.modules[module_id];
                     if let Some(v) = env.global_get(&name) {
                         Some(v.clone())
-                    } else if let Some(v) = env.imports.get(&name) {
+                    } else if let Some(v) = env.import_get(&name) {
                         Some(v.clone())
                     } else if let Some((_, s)) = builtin_static(&name) {
                         Some(Value::BuiltinRef(s))
@@ -782,8 +783,17 @@ impl Interpreter {
                 let meta = &proto.attr_paths[c as usize];
                 let first_line = meta.steps.first().map(|s| s.line as usize).unwrap_or(line);
                 let mut value = self.reg_get_named(fi, proto, b, first_line)?;
-                for step in &meta.steps {
-                    value = self.vm_attr_lookup(value, &step.name, step.line as usize)?;
+                for (i, step) in meta.steps.iter().enumerate() {
+                    let step_line = step.line as usize;
+                    value = if i == 0 {
+                        if let Some(slot) = step.export_slot {
+                            self.vm_attr_lookup_export_slot(value, slot, &step.name, step_line)?
+                        } else {
+                            self.vm_attr_lookup(value, &step.name, step_line)?
+                        }
+                    } else {
+                        self.vm_attr_lookup(value, &step.name, step_line)?
+                    };
                 }
                 self.vm_frames[fi].registers[a as usize] = Some(value);
             }
@@ -793,6 +803,22 @@ impl Interpreter {
                     Some(Value::Module(mv)) => {
                         let mv = mv.clone();
                         self.module_export_value(&mv, name, line)?
+                    }
+                    Some(Value::Host(_)) => {
+                        let base = self.vm_frames[fi].registers[b as usize].clone().expect("checked");
+                        self.host_property(&base, name, line)?
+                    }
+                    Some(base) => get_attribute(base, name, line)?,
+                    None => return Err(unset_reg_error(proto, b, line)),
+                };
+                self.vm_frames[fi].registers[a as usize] = Some(value);
+            }
+            OP_GET_ATTR_EXPORT => {
+                let meta = &proto.attr_exports[c as usize];
+                let name = &proto.names[meta.name as usize];
+                let value = match &self.vm_frames[fi].registers[b as usize] {
+                    Some(Value::Module(mv)) => {
+                        self.module_export_slot(mv, meta.slot, name, line)?
                     }
                     Some(Value::Host(_)) => {
                         let base = self.vm_frames[fi].registers[b as usize].clone().expect("checked");
@@ -981,18 +1007,9 @@ impl Interpreter {
                                 }
                             }
                         }
-                        StaticCallee::Import(name) => {
+                        StaticCallee::ImportSlot { slot, name } => {
                             let module_id = self.vm_frames[fi].module_id;
-                            match self.loader.modules.get(module_id).and_then(|env| env.imports.get(name).cloned()) {
-                                Some(value) => value,
-                                None => {
-                                    return Err(err_kind(
-                                        meta.callee_line as usize,
-                                        "undefined",
-                                        format!("undefined variable '{}'", name),
-                                    ));
-                                }
-                            }
+                            self.vm_import_value(module_id, *slot, name, meta.callee_line as usize)?
                         }
                     };
                     (callee, dest, meta)
