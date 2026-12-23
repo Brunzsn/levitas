@@ -142,6 +142,9 @@ pub const OP_FOR_ENUMERATE_PREPARE: u8 = 114; // a=base reg (4-reg block), sourc
 pub const OP_FOR_ENUMERATE_NEXT: u8 = 115;    // a=base reg b=for_meta_idx
 pub const OP_MAKE_LIST_SRC: u8 = 116; // a=dest b=list_src_meta_idx
 pub const OP_MAKE_MAP_SRC: u8 = 117;  // a=dest b=map_src_meta_idx
+pub const OP_CLEAR_INLINE_TEMPS: u8 = 118; // a=base b=exclusive end (clear range without collector safepoint)
+pub const OP_MOVE_REG: u8 = 119;       // a=dest b=src (move register value, leaving src unset)
+pub const OP_INLINE_GUARD_GLOBAL: u8 = 120; // a=inline_guard_meta_idx (fallback if global callee proto changed)
 
 /// Display name for an opcode byte (including the `WIDE` escape prefix).
 pub fn opcode_name(op: u8) -> &'static str {
@@ -264,6 +267,9 @@ pub fn opcode_name(op: u8) -> &'static str {
         OP_FOR_ENUMERATE_NEXT => "FOR_ENUMERATE_NEXT",
         OP_MAKE_LIST_SRC => "MAKE_LIST_SRC",
         OP_MAKE_MAP_SRC => "MAKE_MAP_SRC",
+        OP_CLEAR_INLINE_TEMPS => "CLEAR_INLINE_TEMPS",
+        OP_MOVE_REG => "MOVE_REG",
+        OP_INLINE_GUARD_GLOBAL => "INLINE_GUARD_GLOBAL",
         _ => "UNKNOWN",
     }
 }

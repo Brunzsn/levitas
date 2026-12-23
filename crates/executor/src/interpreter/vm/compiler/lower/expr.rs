@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<'a> FunctionBuilder<'a> {
+impl<'a, 'i> FunctionBuilder<'a, 'i> {
     /// Compile a read-only expression into either a direct local slot (no
     /// copy) or a freshly allocated temporary register. The caller releases
     /// back to its saved mark after consuming the operand.

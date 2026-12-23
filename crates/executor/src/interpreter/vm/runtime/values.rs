@@ -74,7 +74,20 @@ impl Interpreter {
     /// threshold of 16 no creation count can arm a sweep, and the armed
     /// bool is set at precisely the creations that cross the threshold.
     pub(in crate::interpreter) fn vm_clear_temps_range(&mut self, fi: usize, base: usize, end: usize) {
-        let registers = &mut self.vm_frames[fi].registers;
+        Self::vm_clear_temps_range_raw(&mut self.vm_frames[fi].registers, base, end);
+        if self.collector.scoped_sweep_armed() {
+            self.scoped_cycle_safepoint();
+        }
+    }
+
+    /// Clear a register range without running the statement-boundary cycle
+    /// collector safepoint. Used by inlined-callee return cleanup, which
+    /// mirrors frame recycling (plain drops, no collector boundary).
+    pub(in crate::interpreter) fn vm_clear_temps_range_raw(
+        registers: &mut [Option<Value>],
+        base: usize,
+        end: usize,
+    ) {
         let end = if end == 0 {
             registers.len()
         } else {
@@ -86,9 +99,6 @@ impl Interpreter {
                     *slot = None;
                 }
             }
-        }
-        if self.collector.scoped_sweep_armed() {
-            self.scoped_cycle_safepoint();
         }
     }
 

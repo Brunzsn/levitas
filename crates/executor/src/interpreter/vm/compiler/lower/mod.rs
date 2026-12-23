@@ -9,6 +9,7 @@ mod assign;
 mod call;
 mod control;
 mod expr;
+mod inline;
 mod pattern;
 mod stmt;
 
@@ -144,8 +145,34 @@ pub(crate) struct LoopCtx {
 }
 
 
-pub(crate) struct FunctionBuilder<'a> {
+#[derive(Clone, Copy)]
+pub(crate) struct InlineReturnCtx {
+    pub(crate) result_reg: u16,
+    pub(crate) end_label: usize,
+}
+
+pub(crate) struct CInlineGuard {
+    pub(crate) global_slot: u16,
+    pub(crate) expected_proto: u32,
+    pub(crate) fallback_label: usize,
+}
+
+pub(crate) struct FunctionBuilder<'a, 'i> {
     pub(crate) graph: &'a ScopeGraph,
+    pub(crate) inline: Option<&'a InlineAnalysis<'i>>,
+    /// Global callee slot -> expected VmFunction proto id, populated in
+    /// lexical declaration order and snapshotted into child protos.
+    pub(crate) inline_ready_globals: HashMap<u16, u32>,
+    pub(crate) inline_ready_locals: HashSet<u16>,
+    pub(crate) inline_returns: Vec<InlineReturnCtx>,
+    pub(crate) inline_stack: Vec<usize>,
+    /// Active/reserved inline expansion depth, incremented before argument
+    /// lowering so nested inlined calls in argument expressions observe the
+    /// enclosing depth and expansion budget.
+    pub(crate) inline_depth: usize,
+    pub(crate) inline_expansion_cost: usize,
+    pub(crate) inline_ranges: Vec<InlineRangeMeta>,
+    pub(crate) inline_guards: Vec<CInlineGuard>,
     pub(crate) scope_id: usize,
     /// Parameter and self slots bound on frame entry; direct calls through
     /// them cannot observe an uninitialized read in function body code.
@@ -548,8 +575,10 @@ pub(crate) fn decompose_place_target(expr: &Expr) -> Option<(String, Vec<RawSeg<
     Some((root, raw))
 }
 
-pub(crate) fn compile_proto(
-    graph: &ScopeGraph,
+pub(crate) fn compile_proto<'a, 'i>(
+    graph: &'a ScopeGraph,
+    inline: Option<&'a InlineAnalysis<'i>>,
+    ready_globals: HashMap<u16, u32>,
     scope_id: usize,
     name: Option<&str>,
     params: &[Param],
@@ -584,6 +613,15 @@ pub(crate) fn compile_proto(
         .collect();
     let node_est = scope.node_count;
     let capacity = (node_est * 2 + 8).min(2048);
+    let inline_possible = inline.map_or(false, |a| !a.is_empty());
+    // Account for bounded inline expansion when choosing relative vs absolute
+    // conditional branch forms; keep the historical >2000 node rule too.
+    let long_jumps = node_est > 2000
+        || (inline_possible
+            && node_est
+                .saturating_mul(16)
+                .saturating_add(MAX_INLINE_EXPANSION_WORDS)
+                > 26_000);
     let local_id = protos.len();
     protos.push(None);
     let mut direct_call_locals: Vec<u16> = param_metas.iter().map(|p| p.slot).collect();
@@ -594,6 +632,15 @@ pub(crate) fn compile_proto(
     }
     let mut c = FunctionBuilder {
         graph,
+        inline,
+        inline_ready_globals: ready_globals,
+        inline_ready_locals: HashSet::new(),
+        inline_returns: Vec::new(),
+        inline_stack: Vec::new(),
+        inline_depth: 0,
+        inline_expansion_cost: 0,
+        inline_ranges: Vec::new(),
+        inline_guards: Vec::new(),
         scope_id,
         direct_call_locals,
         safe_locals_ready: false,
@@ -649,7 +696,7 @@ pub(crate) fn compile_proto(
         stmt_temp_high: local_count as u32,
         stmt_nesting: 0,
         pre_body_clear_floor: None,
-        long_jumps: node_est > 2000,
+        long_jumps,
         root_flow_line: 0,
         loops: Vec::new(),
         trailing_clear: None,
@@ -667,7 +714,7 @@ pub(crate) fn compile_proto(
     Ok(local_id)
 }
 
-impl<'a> FunctionBuilder<'a> {
+impl<'a, 'i> FunctionBuilder<'a, 'i> {
     #[inline]
     pub(crate) fn add_label(&mut self) -> usize {
         self.labels.push(None);
@@ -1127,6 +1174,16 @@ impl<'a> FunctionBuilder<'a> {
                 waterline: h.waterline,
             });
         }
+        let mut inline_ranges = self.inline_ranges;
+        inline_ranges.sort_by_key(|r| r.start);
+        let mut inline_guards = Vec::with_capacity(self.inline_guards.len());
+        for g in &self.inline_guards {
+            inline_guards.push(InlineGuardMeta {
+                global_slot: g.global_slot,
+                expected_proto: g.expected_proto,
+                fallback_ip: label_pos(&self.labels, g.fallback_label)?,
+            });
+        }
         let mut cmp_branches = Vec::with_capacity(self.cmp_branches.len());
         for m in &self.cmp_branches {
             cmp_branches.push(CmpBranchMeta {
@@ -1226,6 +1283,8 @@ impl<'a> FunctionBuilder<'a> {
             for_metas,
             finally_metas,
             children: self.children,
+            inline_ranges,
+            inline_guards,
         })
     }
 }

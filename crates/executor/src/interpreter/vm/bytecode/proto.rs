@@ -84,6 +84,10 @@ pub struct Proto {
     pub for_metas: Vec<ForMeta>,
     pub finally_metas: Vec<FinallyMeta>,
     pub children: Vec<usize>,
+    /// Inlined-callee error cleanup ranges sorted by ascending start ip.
+    pub inline_ranges: Vec<InlineRangeMeta>,
+    /// Runtime global-callee identity guards for mutable module globals.
+    pub inline_guards: Vec<InlineGuardMeta>,
 }
 
 impl Proto {
@@ -289,6 +293,10 @@ pub struct SharedProto {
     pub for_metas: Vec<ForMeta>,
     pub finally_metas: Vec<FinallyMeta>,
     pub children: Vec<usize>,
+    /// Inlined-callee error cleanup ranges sorted by ascending start ip.
+    pub inline_ranges: Vec<InlineRangeMeta>,
+    /// Runtime global-callee identity guards for mutable module globals.
+    pub inline_guards: Vec<InlineGuardMeta>,
 }
 
 impl Proto {
@@ -340,6 +348,8 @@ impl Proto {
             for_metas: self.for_metas.clone(),
             finally_metas: self.finally_metas.clone(),
             children: self.children.clone(),
+            inline_ranges: self.inline_ranges.clone(),
+            inline_guards: self.inline_guards.clone(),
         }
     }
 }
@@ -396,6 +406,8 @@ impl SharedProto {
             for_metas: self.for_metas,
             finally_metas: self.finally_metas,
             children: self.children,
+            inline_ranges: self.inline_ranges,
+            inline_guards: self.inline_guards,
         }
     }
 }
