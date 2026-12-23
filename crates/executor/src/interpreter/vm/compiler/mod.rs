@@ -149,6 +149,8 @@ mod tests {
             calls: Vec::new(),
             methods: Vec::new(),
             assigns: Vec::new(),
+            list_srcs: Vec::new(),
+            map_srcs: Vec::new(),
             constructs: Vec::new(),
             prepares: Vec::new(),
             prepare_fields: Vec::new(),

@@ -318,6 +318,277 @@ impl Interpreter {
         }
     }
 
+    /// Borrow an immutable import binding without cloning, matching
+    /// `vm_import_value`'s dense-slot-then-name fallback. Used by
+    /// operand-source validation and map-key checks.
+    #[inline]
+    fn vm_import_ref<'a>(
+        &'a self,
+        module_id: usize,
+        slot: Option<u16>,
+        name: &str,
+    ) -> Option<&'a Value> {
+        let env = self.loader.modules.get(module_id)?;
+        if let Some(slot) = slot {
+            let idx = slot as usize;
+            if env.import_slot_names.get(idx).map(|n| n == name) == Some(true) {
+                if let Some(value) = env.import_slots.get(idx).and_then(|v| v.as_ref()) {
+                    return Some(value);
+                }
+            }
+        }
+        env.import_get(name)
+    }
+
+    /// Validate that one operand source currently resolves without
+    /// cloning its value, producing the exact read error (kind, message,
+    /// source line) the old LOAD_* instruction would have raised.
+    pub(in crate::interpreter) fn vm_check_operand_source(
+        &self,
+        fi: usize,
+        proto: &Proto,
+        src: &OperandSource,
+        op_line: usize,
+    ) -> IResult<()> {
+        match src {
+            OperandSource::Reg(reg) => {
+                if self.vm_frames[fi]
+                    .registers
+                    .get(*reg as usize)
+                    .and_then(|v| v.as_ref())
+                    .is_some()
+                {
+                    Ok(())
+                } else {
+                    Err(unset_reg_error(proto, *reg as u32, op_line))
+                }
+            }
+            OperandSource::Const(idx) => {
+                if proto.constants.get(*idx as usize).is_some() {
+                    Ok(())
+                } else {
+                    Err(err_kind(op_line, "value", "internal error: missing constant"))
+                }
+            }
+            OperandSource::Local { slot, line } => {
+                if self.vm_frames[fi]
+                    .registers
+                    .get(*slot as usize)
+                    .and_then(|v| v.as_ref())
+                    .is_some()
+                {
+                    Ok(())
+                } else {
+                    Err(unset_reg_error(proto, *slot as u32, *line as usize))
+                }
+            }
+            OperandSource::Capture { idx, line } => {
+                if self.vm_frames[fi]
+                    .captures
+                    .get(*idx as usize)
+                    .and_then(|v| v.as_ref())
+                    .is_some()
+                {
+                    Ok(())
+                } else {
+                    Err(uninitialized_error(
+                        *line as usize,
+                        proto
+                            .capture_names
+                            .get(*idx as usize)
+                            .map(|s| s.as_str())
+                            .unwrap_or("<capture>"),
+                    ))
+                }
+            }
+            OperandSource::Global { slot, line } => {
+                let module_id = self.vm_frames[fi].module_id;
+                if self.loader.modules[module_id]
+                    .global_slots
+                    .get(*slot as usize)
+                    .and_then(|v| v.as_ref())
+                    .is_some()
+                {
+                    Ok(())
+                } else {
+                    let name = self.loader.modules[module_id]
+                        .global_names
+                        .get(*slot as usize)
+                        .cloned()
+                        .unwrap_or_else(|| "<global>".to_string());
+                    Err(err_kind(
+                        *line as usize,
+                        "undefined",
+                        format!("undefined variable '{}'", name),
+                    ))
+                }
+            }
+            OperandSource::ImportSlot { slot, name, line } => {
+                let module_id = self.vm_frames[fi].module_id;
+                let name = &proto.names[*name as usize];
+                if self.vm_import_ref(module_id, *slot, name).is_some() {
+                    Ok(())
+                } else {
+                    Err(err_kind(
+                        *line as usize,
+                        "undefined",
+                        format!("undefined variable '{}'", name),
+                    ))
+                }
+            }
+        }
+    }
+
+    /// Validate one map key operand in place without cloning: source
+    /// read errors use the source expression line; NaN rejection uses
+    /// the key expression line (`key_line`), matching
+    /// OP_VALIDATE_MAP_KEY.
+    pub(in crate::interpreter) fn vm_validate_map_key_operand(
+        &self,
+        fi: usize,
+        proto: &Proto,
+        src: &OperandSource,
+        op_line: usize,
+        key_line: usize,
+    ) -> IResult<()> {
+        let key: &Value = match src {
+            OperandSource::Reg(reg) => self
+                .vm_frames[fi]
+                .registers
+                .get(*reg as usize)
+                .and_then(|v| v.as_ref())
+                .ok_or_else(|| unset_reg_error(proto, *reg as u32, op_line))?,
+            OperandSource::Const(idx) => proto.constants.get(*idx as usize).ok_or_else(|| {
+                err_kind(op_line, "value", "internal error: missing constant")
+            })?,
+            OperandSource::Local { slot, line } => self
+                .vm_frames[fi]
+                .registers
+                .get(*slot as usize)
+                .and_then(|v| v.as_ref())
+                .ok_or_else(|| unset_reg_error(proto, *slot as u32, *line as usize))?,
+            OperandSource::Capture { idx, line } => self.vm_frames[fi]
+                .captures
+                .get(*idx as usize)
+                .and_then(|v| v.as_ref())
+                .ok_or_else(|| {
+                    uninitialized_error(
+                        *line as usize,
+                        proto
+                            .capture_names
+                            .get(*idx as usize)
+                            .map(|s| s.as_str())
+                            .unwrap_or("<capture>"),
+                    )
+                })?,
+            OperandSource::Global { slot, line } => {
+                let module_id = self.vm_frames[fi].module_id;
+                self.loader.modules[module_id]
+                    .global_slots
+                    .get(*slot as usize)
+                    .and_then(|v| v.as_ref())
+                    .ok_or_else(|| {
+                        let name = self.loader.modules[module_id]
+                            .global_names
+                            .get(*slot as usize)
+                            .cloned()
+                            .unwrap_or_else(|| "<global>".to_string());
+                        err_kind(
+                            *line as usize,
+                            "undefined",
+                            format!("undefined variable '{}'", name),
+                        )
+                    })?
+            }
+            OperandSource::ImportSlot { slot, name, line } => {
+                let module_id = self.vm_frames[fi].module_id;
+                let name = &proto.names[*name as usize];
+                self.vm_import_ref(module_id, *slot, name).ok_or_else(|| {
+                    err_kind(
+                        *line as usize,
+                        "undefined",
+                        format!("undefined variable '{}'", name),
+                    )
+                })?
+            }
+        };
+        validate_map_key(key, key_line)
+    }
+
+    /// Resolve one operand source into an owned value. A compiler
+    /// fallback temporary register (`Reg` beyond `local_count`) is the
+    /// only owner of its value and is taken when `take_temp` is set;
+    /// direct bindings/constants clone once. Source read errors carry
+    /// the source line; `Reg` diagnostics use `op_line` (matching
+    /// reg_get_named on field/collection instruction lines).
+    pub(in crate::interpreter) fn vm_operand_value(
+        &mut self,
+        fi: usize,
+        proto: &Proto,
+        src: &OperandSource,
+        op_line: usize,
+        take_temp: bool,
+    ) -> IResult<Value> {
+        match src {
+            OperandSource::Reg(reg) => {
+                if take_temp && (*reg as usize) >= proto.local_count as usize {
+                    self.reg_take(fi, *reg as u32)
+                } else {
+                    self.reg_get_named(fi, proto, *reg as u32, op_line)
+                }
+            }
+            OperandSource::Const(idx) => proto
+                .constants
+                .get(*idx as usize)
+                .cloned()
+                .ok_or_else(|| err_kind(op_line, "value", "internal error: missing constant")),
+            OperandSource::Local { slot, line } => {
+                self.reg_get_named(fi, proto, *slot as u32, *line as usize)
+            }
+            OperandSource::Capture { idx, line } => self.vm_frames[fi]
+                .captures
+                .get(*idx as usize)
+                .and_then(|v| v.clone())
+                .ok_or_else(|| {
+                    uninitialized_error(
+                        *line as usize,
+                        proto
+                            .capture_names
+                            .get(*idx as usize)
+                            .map(|s| s.as_str())
+                            .unwrap_or("<capture>"),
+                    )
+                }),
+            OperandSource::Global { slot, line } => {
+                let module_id = self.vm_frames[fi].module_id;
+                match self.loader.modules[module_id]
+                    .global_slots
+                    .get(*slot as usize)
+                    .and_then(|v| v.clone())
+                {
+                    Some(v) => Ok(v),
+                    None => {
+                        let name = self.loader.modules[module_id]
+                            .global_names
+                            .get(*slot as usize)
+                            .cloned()
+                            .unwrap_or_else(|| "<global>".to_string());
+                        Err(err_kind(
+                            *line as usize,
+                            "undefined",
+                            format!("undefined variable '{}'", name),
+                        ))
+                    }
+                }
+            }
+            OperandSource::ImportSlot { slot, name, line } => {
+                let name = &proto.names[*name as usize];
+                let module_id = self.vm_frames[fi].module_id;
+                self.vm_import_value(module_id, *slot, name, *line as usize)
+            }
+        }
+    }
+
     pub(in crate::interpreter) fn vm_binary_src_value(
         &self,
         fi: usize,

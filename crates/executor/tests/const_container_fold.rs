@@ -12,8 +12,8 @@ use levitas_core::Value;
 use levitas_executor::Interpreter;
 use levitas_executor::vm::Proto;
 use levitas_executor::vm::bytecode::{
-    OP_ADD_CONST, OP_CLEAR_TEMPS, OP_LOAD_CONST, OP_MAKE_LIST, OP_MAKE_MAP, OP_VALIDATE_MAP_KEY,
-    OP_WIDE, SharedConstant,
+    OP_ADD_CONST, OP_CLEAR_TEMPS, OP_LOAD_CONST, OP_MAKE_LIST, OP_MAKE_LIST_SRC, OP_MAKE_MAP,
+    OP_MAKE_MAP_SRC, OP_VALIDATE_MAP_KEY, OP_WIDE, SharedConstant,
 };
 use levitas_executor::vm::disasm::compile_for_disassembly;
 use levitas_syntax::ast::Stmt;
@@ -228,18 +228,40 @@ function dynamic_key(xs) {
         other => panic!("expected folded nested list, got {}", other.repr()),
     }
 
-    // Non-constant elements keep the runtime MAKE_LIST/MAKE_MAP lowering.
+    // Non-constant elements keep the runtime MAKE_LIST/MAKE_MAP lowering
+    // (source-lowered forms for simple const/local operands).
     let dynamic = proto_named(&protos, "dynamic");
     let d_ins = compact_insns(dynamic);
-    assert!(d_ins.iter().any(|&(op, ..)| op == OP_MAKE_LIST));
-    assert!(d_ins.iter().any(|&(op, ..)| op == OP_MAKE_MAP));
+    assert!(
+        d_ins
+            .iter()
+            .any(|&(op, ..)| matches!(op, OP_MAKE_LIST | OP_MAKE_LIST_SRC))
+    );
+    assert!(
+        d_ins
+            .iter()
+            .any(|&(op, ..)| matches!(op, OP_MAKE_MAP | OP_MAKE_MAP_SRC))
+    );
     assert!(dynamic.constants.iter().all(|v| !matches!(v, Value::List(_) | Value::Map(_))));
 
-    // A non-constant map key still emits runtime validation.
+    // A non-constant map key still gets runtime validation, either as an
+    // explicit OP_VALIDATE_MAP_KEY or encoded on the source-lowered entry.
     let dynamic_key = proto_named(&protos, "dynamic_key");
     let dk_ins = compact_insns(dynamic_key);
-    assert!(dk_ins.iter().any(|&(op, ..)| op == OP_MAKE_MAP));
-    assert!(dk_ins.iter().any(|&(op, ..)| op == OP_VALIDATE_MAP_KEY));
+    assert!(
+        dk_ins
+            .iter()
+            .any(|&(op, ..)| matches!(op, OP_MAKE_MAP | OP_MAKE_MAP_SRC))
+    );
+    assert!(
+        dk_ins.iter().any(|&(op, ..)| op == OP_VALIDATE_MAP_KEY)
+            || dynamic_key
+                .map_srcs
+                .iter()
+                .flat_map(|m| m.entries.iter())
+                .any(|e| e.validate_key),
+        "dynamic map key must keep runtime validation"
+    );
 }
 
 #[test]

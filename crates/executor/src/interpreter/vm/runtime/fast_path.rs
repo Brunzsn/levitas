@@ -9,7 +9,7 @@
 use crate::interpreter::vm::*;
 use crate::interpreter::vm::bytecode::*;
 use levitas_core::Number;
-use levitas_core::value::{Captures, Value};
+use levitas_core::value::{contains_nan, Captures, Value};
 use levitas_core::ops::BinaryOp;
 use levitas_stdlib::{call_builtin_id_pure_borrowed, BuiltinId};
 use std::rc::Rc;
@@ -210,6 +210,33 @@ pub(in crate::interpreter) fn fast_source_ref<'a>(
             global_slots.get(*slot as usize).and_then(|s| s.as_ref())
         }
         _ => None,
+    }
+}
+
+/// Borrowed resolver for a collection/construction operand source.
+/// Import slots are not available on the fast path (they need the
+/// module environment) and return None so callers delegate to vm_step.
+#[inline(always)]
+pub(in crate::interpreter) fn fast_operand_ref<'a>(
+    regs: &'a [Option<Value>],
+    captures: &'a Captures,
+    global_slots: &'a [Option<Value>],
+    proto: &'a Proto,
+    src: &OperandSource,
+) -> Option<&'a Value> {
+    match src {
+        OperandSource::Reg(r) => regs.get(*r as usize).and_then(|s| s.as_ref()),
+        OperandSource::Const(k) => proto.constants.get(*k as usize),
+        OperandSource::Local { slot, .. } => {
+            regs.get(*slot as usize).and_then(|s| s.as_ref())
+        }
+        OperandSource::Capture { idx, .. } => {
+            captures.get(*idx as usize).and_then(|s| s.as_ref())
+        }
+        OperandSource::Global { slot, .. } => {
+            global_slots.get(*slot as usize).and_then(|s| s.as_ref())
+        }
+        OperandSource::ImportSlot { .. } => None,
     }
 }
 
@@ -1123,6 +1150,61 @@ pub(in crate::interpreter) fn try_fast_step(
             }
             let Some(slot) = regs.get_mut(a) else { return false };
             *slot = Some(Value::list(items));
+            *ip = next;
+            true
+        }
+        OP_MAKE_LIST_SRC => {
+            let Some(meta) = proto.list_srcs.get(b) else { return false };
+            let mut items = Vec::with_capacity(meta.items.len());
+            for src in &meta.items {
+                let Some(value) =
+                    fast_operand_ref(&*regs, captures, &*global_slots, proto, src)
+                else {
+                    return false;
+                };
+                items.push(value.clone());
+            }
+            let Some(slot) = regs.get_mut(a) else { return false };
+            *slot = Some(Value::list(items));
+            *ip = next;
+            true
+        }
+        OP_MAKE_MAP_SRC => {
+            let Some(meta) = proto.map_srcs.get(b) else { return false };
+            let mut pairs = Vec::with_capacity(meta.entries.len());
+            for entry in &meta.entries {
+                let Some(key) =
+                    fast_operand_ref(&*regs, captures, &*global_slots, proto, &entry.key)
+                else {
+                    return false;
+                };
+                // Delegate NaN/error-key cases to vm_step so the exact
+                // validation line and first-error order are preserved.
+                if contains_nan(key) {
+                    return false;
+                }
+                let Some(value) =
+                    fast_operand_ref(&*regs, captures, &*global_slots, proto, &entry.value)
+                else {
+                    return false;
+                };
+                pairs.push((key.clone(), value.clone()));
+            }
+            let Ok(map) = Value::map(pairs) else {
+                return false;
+            };
+            let Some(slot) = regs.get_mut(a) else { return false };
+            *slot = Some(map);
+            *ip = next;
+            true
+        }
+        OP_VALIDATE_MAP_KEY => {
+            let Some(key) = regs.get(a).and_then(|s| s.as_ref()) else {
+                return false;
+            };
+            if contains_nan(key) {
+                return false;
+            }
             *ip = next;
             true
         }

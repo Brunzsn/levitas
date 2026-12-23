@@ -3,11 +3,8 @@
 
 use super::*;
 use levitas_core::Number;
-use super::construct::{
-    cannot_construct_record, enum_type_requires_variant,
-    record_type_has_no_variants,
-};
-use super::enum_plans::{resolve_construct_plan, resolve_variant_head_plan};
+use super::construct::{cannot_construct_record, enum_type_requires_variant};
+use super::enum_plans::resolve_variant_head_plan;
 
 pub(in crate::interpreter) enum Step {
     Continue,
@@ -741,9 +738,52 @@ impl Interpreter {
                 let map = Value::map(pairs).map_err(|e| host_err(line, &e))?;
                 self.reg_set(fi, a, map);
             }
+            OP_MAKE_LIST_SRC => {
+                let meta = &proto.list_srcs[b as usize];
+                // Validate every source in order before consuming any
+                // fallback temp so errors leave all temps for normal
+                // cleanup and preserve left-to-right first-error line.
+                for src in &meta.items {
+                    self.vm_check_operand_source(fi, proto, src, line)?;
+                }
+                let mut items = Vec::with_capacity(meta.items.len());
+                for src in &meta.items {
+                    items.push(self.vm_operand_value(fi, proto, src, line, true)?);
+                }
+                self.reg_set(fi, a, Value::list(items));
+            }
+            OP_MAKE_MAP_SRC => {
+                let meta = &proto.map_srcs[b as usize];
+                // Pass 1 preserves exact pair order without cloning or
+                // consuming temps: key read, dynamic key validation
+                // (skipped for compile-time-valid constant keys), then
+                // value read. Any error returns before mutation.
+                for entry in &meta.entries {
+                    if entry.validate_key {
+                        self.vm_validate_map_key_operand(
+                            fi,
+                            proto,
+                            &entry.key,
+                            line,
+                            entry.key_line as usize,
+                        )?;
+                    } else {
+                        self.vm_check_operand_source(fi, proto, &entry.key, line)?;
+                    }
+                    self.vm_check_operand_source(fi, proto, &entry.value, line)?;
+                }
+                let mut pairs = Vec::with_capacity(meta.entries.len());
+                for entry in &meta.entries {
+                    let key = self.vm_operand_value(fi, proto, &entry.key, line, true)?;
+                    let value = self.vm_operand_value(fi, proto, &entry.value, line, true)?;
+                    pairs.push((key, value));
+                }
+                let map = Value::map(pairs).map_err(|e| host_err(line, &e))?;
+                self.reg_set(fi, a, map);
+            }
             OP_VALIDATE_MAP_KEY => {
-                let key = self.reg_get(fi, a)?;
-                validate_map_key(&key, line)?;
+                let key = self.reg_ref_named(fi, proto, a, line)?;
+                validate_map_key(key, line)?;
             }
             OP_MAKE_CLOSURE => {
                 let child_id = b as usize;
@@ -1142,72 +1182,19 @@ impl Interpreter {
                 self.reg_set(fi, a, value);
             }
             OP_CONSTRUCT_PREPARE => {
-                let prefix = self.reg_get(fi, a)?;
-                let variant: &str = &proto.prepares[b as usize];
-                match prefix {
-                    Value::EnumType(decl) => {
-                        // Resolved once per (prepare site, enum type
-                        // allocation): variant + supplied-field slots +
-                        // declaration-slot sources, so steady-state
-                        // prepare/construct validation performs no
-                        // name/hash lookups.
-                        let proto_id = self.vm_frames[fi].proto_id;
-                        let prepare_idx = b as usize;
-                        if !self.construct_plan_cache.is_valid(proto_id, prepare_idx, &decl) {
-                            let index = self.construct_index_cache.enum_index(&decl);
-                            let prepare_fields = proto
-                                .prepare_fields
-                                .get(prepare_idx)
-                                .map(|fields| fields.as_slice())
-                                .unwrap_or(&[]);
-                            let plan = resolve_construct_plan(
-                                &decl,
-                                variant,
-                                prepare_fields.iter().map(|name| name.as_str()),
-                                &index,
-                                line,
-                            )?;
-                            self.construct_plan_cache
-                                .store(proto_id, prepare_idx, &decl, Rc::new(plan));
-                        }
-                        self.reg_set(fi, c, Value::Bool(true));
-                    }
-                    Value::RecordType(rt) => {
-                        return Err(record_type_has_no_variants(line, rt.name()));
-                    }
-                    other => {
-                        let head_value = match &other {
-                            Value::Module(mv) => {
-                                let mv = mv.clone();
-                                self.module_export_value(&mv, variant, line)?
-                            }
-                            Value::Host(_) => self.host_property(&other, variant, line)?,
-                            _ => get_attribute(&other, variant, line)?,
-                        };
-                        match head_value {
-                            Value::RecordType(_) => {
-                                self.reg_set(fi, a, head_value);
-                                self.reg_set(fi, c, Value::Bool(false));
-                            }
-                            Value::EnumType(decl) => {
-                                return Err(enum_type_requires_variant(line, &decl));
-                            }
-                            other => {
-                                return Err(cannot_construct_record(line, &other));
-                            }
-                        }
-                    }
-                }
+                self.vm_construct_prepare(fi, proto, a as u16, b, line)?;
             }
             OP_CONSTRUCT_CHECK => {
-                let head = self.reg_get(fi, a)?;
+                // Borrow the head register for validation instead of
+                // cloning it; OP_CONSTRUCT later moves the unique temp.
+                let head = self.reg_ref(fi, a)?;
                 match head {
                     Value::RecordType(_) => {}
                     Value::EnumType(decl) => {
-                        return Err(enum_type_requires_variant(line, &decl));
+                        return Err(enum_type_requires_variant(line, decl));
                     }
                     other => {
-                        return Err(cannot_construct_record(line, &other));
+                        return Err(cannot_construct_record(line, other));
                     }
                 }
             }
