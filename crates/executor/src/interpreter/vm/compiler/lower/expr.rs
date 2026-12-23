@@ -133,7 +133,7 @@ impl<'a> FunctionBuilder<'a> {
             self.emit(OP_LOAD_GLOBAL, dest as u32, *slot as u32, 0, line);
             return Ok(());
         }
-        if let Some(s) = builtin_static(name) {
+        if let Some((_, s)) = builtin_static(name) {
             let idx = self.add_const(Value::BuiltinRef(s));
             self.emit(OP_LOAD_CONST, dest as u32, idx, 0, line);
             return Ok(());
@@ -602,7 +602,7 @@ impl<'a> FunctionBuilder<'a> {
         let ExprKind::Var(name) = &callee_expr.kind else {
             return None;
         };
-        if !self.builtin_unshadowed(shared, name, "range") {
+        if !self.builtin_unshadowed(shared, name, BuiltinId::Range) {
             return None;
         }
         if args.is_empty() || args.len() > 3 || args.iter().any(|a| a.keyword.is_some()) {
@@ -611,11 +611,11 @@ impl<'a> FunctionBuilder<'a> {
         Some((args.as_slice(), expr.line))
     }
 
-    /// True when `name` resolves statically to the named builtin in this
+    /// True when `name` resolves statically to the given builtin id in this
     /// module/scope context rather than a local, capture, import, or global.
-    fn builtin_unshadowed(&self, shared: &SharedCtx<'_>, name: &str, builtin: &str) -> bool {
+    fn builtin_unshadowed(&self, shared: &SharedCtx<'_>, name: &str, builtin: BuiltinId) -> bool {
         !shared.module.dynamic
-            && builtin_static(name) == Some(builtin)
+            && builtin_static(name).map(|(id, _)| id) == Some(builtin)
             && shared.scope.local_slot(name).is_none()
             && !shared.scope.capture_map.contains_key(name)
             && !shared.module.imports.contains(name)
@@ -643,7 +643,7 @@ impl<'a> FunctionBuilder<'a> {
         let ExprKind::Var(name) = &callee_expr.kind else {
             return None;
         };
-        if !self.builtin_unshadowed(shared, name, "length") {
+        if !self.builtin_unshadowed(shared, name, BuiltinId::Length) {
             return None;
         }
         if args.len() != 1 || args[0].keyword.is_some() {

@@ -4,7 +4,12 @@ mod builtins;
 mod bundled;
 mod methods;
 
-pub use builtins::{builtin_static, call_builtin, call_builtin_with_stdio, is_builtin, range_spec, RangeSpec};
+pub use builtins::{
+    BuiltinId, builtin_keyword_error, builtin_static, call_builtin,
+    call_builtin_id_borrowed_with_stdio, call_builtin_id_pure_borrowed,
+    call_builtin_id_with_stdio, call_builtin_with_stdio, is_builtin, range_spec,
+    RangeSpec,
+};
 pub use bundled::{bundled_module_names, bundled_modules};
 #[cfg(feature = "cell")]
 pub use levitas_std_cell::std_cell_module;

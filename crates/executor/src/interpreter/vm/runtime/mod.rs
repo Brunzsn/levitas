@@ -8,7 +8,8 @@ use super::bytecode::*;
 use super::compiler::{self, ModuleContext, RootOptions};
 use super::{channel_task_waker, ChannelWait, Completion, Frame, HostOpStart, InitStep, LoopIterKind, LoopState, ModuleInitProgress, PendingHostOp, Proto, TaskKind, TaskRuntime, TaskState};
 use super::super::{
-    call_builtin_on_stdio, captured_mutation_error, descend_mut, err_kind, get_attribute, host_err, set_final,
+    call_builtin_id_borrowed_on_stdio, call_builtin_id_on_stdio, call_builtin_on_stdio,
+    captured_mutation_error, descend_mut, err_kind, get_attribute, host_err, set_final,
     uninitialized_error, EvaluatedArgs, Interpreter, RootKind, SegRef,
 };
 use levitas_analysis::bindings::collect_bindings;
@@ -23,7 +24,10 @@ use levitas_core::value::{
     validate_map_key, Captures, ChannelShared, EnumTypeVal, EnumVal, RecordTypeVal, RecordVal, Value,
     VmFunctionVal,
 };
-use levitas_stdlib::{builtin_static, call_method_on_value_id, call_method_on_value_readonly, range_spec};
+use levitas_stdlib::{
+    builtin_static, call_method_on_value_id, call_method_on_value_readonly, range_spec,
+    BuiltinId,
+};
 use levitas_core::ops::{BinaryOp, UnaryOp};
 use levitas_syntax::ast::Stmt;
 use std::cell::RefCell;

@@ -18,9 +18,16 @@ use std::cmp::Ordering;
 
 
 pub fn arity(what: &str, args: &[Value], allowed: &[usize], line: usize) -> IResult<()> {
-    if allowed.contains(&args.len()) { return Ok(()); }
+    arity_len(what, args.len(), allowed, line)
+}
+
+/// Arity check by supplied argument count, for borrowed builtin argument
+/// slices that never materialize a owned `Value` slice. Message text, error
+/// kind, and line are identical to `arity`.
+pub fn arity_len(what: &str, got: usize, allowed: &[usize], line: usize) -> IResult<()> {
+    if allowed.contains(&got) { return Ok(()); }
     let expected = allowed.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(" or ");
-    Err(err_kind(line, "arity", format!("{} expects {} argument(s), got {}", what, expected, args.len())))
+    Err(err_kind(line, "arity", format!("{} expects {} argument(s), got {}", what, expected, got)))
 }
 
 /// Arity check for a method whose display name is just "<method>()":

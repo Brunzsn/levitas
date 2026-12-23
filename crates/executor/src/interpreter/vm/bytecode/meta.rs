@@ -3,6 +3,7 @@
 use levitas_core::ops::BinaryOp;
 use levitas_core::ops::{MethodFlags, MethodId};
 use levitas_core::value::Value;
+use levitas_stdlib::BuiltinId;
 
 #[derive(Debug, Clone)]
 pub struct ParamMeta {
@@ -195,7 +196,9 @@ pub enum ArgSource {
 
 #[derive(Debug, Clone)]
 pub enum StaticCallee {
-    BuiltinRef(&'static str),
+    /// Compile-time builtin identity: static calls dispatch by id and never
+    /// match the builtin name string at runtime.
+    Builtin(BuiltinId),
     Import(String),
     /// Parameter/self local that is guaranteed bound for the whole body;
     /// line/error metadata still comes from CallMeta.callee_line.

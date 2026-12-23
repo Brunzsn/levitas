@@ -8,7 +8,10 @@ use levitas_core::host::{
 use levitas_core::value::{validate_map_key, write_repr, Captures, ModuleVal, Value};
 use levitas_core::transfer::TransferSnapshot;
 use levitas_core::{ChannelGraph, ChannelGraphSweepReport};
-use levitas_stdlib::call_builtin_with_stdio;
+use levitas_stdlib::{
+    BuiltinId, call_builtin_id_borrowed_with_stdio, call_builtin_id_with_stdio,
+    call_builtin_with_stdio,
+};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -119,6 +122,44 @@ pub(crate) fn call_builtin_on_stdio(
             call_builtin_with_stdio(name, args, line, script_args, &mut **guard)
         }
         StdioHandle::Local(stdio) => call_builtin_with_stdio(name, args, line, script_args, &mut **stdio),
+    }
+}
+
+/// Run a builtin resolved to its compile-time id against owned arguments.
+pub(crate) fn call_builtin_id_on_stdio(
+    handle: &mut StdioHandle,
+    id: BuiltinId,
+    args: &[Value],
+    line: usize,
+    script_args: &[String],
+) -> IResult<Value> {
+    match handle {
+        StdioHandle::Shared(arc) => {
+            let mut guard = arc.lock().unwrap_or_else(|e| e.into_inner());
+            call_builtin_id_with_stdio(id, args, line, script_args, &mut **guard)
+        }
+        StdioHandle::Local(stdio) => {
+            call_builtin_id_with_stdio(id, args, line, script_args, &mut **stdio)
+        }
+    }
+}
+
+/// Run a builtin resolved to its compile-time id on borrowed arguments.
+pub(crate) fn call_builtin_id_borrowed_on_stdio(
+    handle: &mut StdioHandle,
+    id: BuiltinId,
+    args: &[&Value],
+    line: usize,
+    script_args: &[String],
+) -> IResult<Value> {
+    match handle {
+        StdioHandle::Shared(arc) => {
+            let mut guard = arc.lock().unwrap_or_else(|e| e.into_inner());
+            call_builtin_id_borrowed_with_stdio(id, args, line, script_args, &mut **guard)
+        }
+        StdioHandle::Local(stdio) => {
+            call_builtin_id_borrowed_with_stdio(id, args, line, script_args, &mut **stdio)
+        }
     }
 }
 fn host_err(line: usize, e: &HostError) -> RuntimeError {
