@@ -404,6 +404,8 @@ fn format_insn(proto: &Proto, globals: &[String], ins: &Decoded) -> String {
             c,
             reg(b)
         ),
+        OP_MAKE_LIST_SRC => format!("{}, {}", reg(a), list_src_meta(proto, b)),
+        OP_MAKE_MAP_SRC => format!("{}, {}", reg(a), map_src_meta(proto, b)),
         OP_VALIDATE_MAP_KEY => reg(a),
         OP_MAKE_CLOSURE => format!("{}, proto#{b}", reg(a)),
         OP_BINARY_SRC => format!("{}, {}", reg(a), binary_src_meta(proto, b)),
@@ -483,7 +485,7 @@ fn format_insn(proto: &Proto, globals: &[String], ins: &Decoded) -> String {
         OP_FOR_ENUMERATE_NEXT => format!("{}, {}", reg(a), for_meta(proto, b)),
         OP_CONSTRUCT_PREPARE => {
             let name = proto.prepares.get(b as usize).map(|p| &**p).unwrap_or("");
-            format!("{}, prepare#{b}({name:?}), flag={}", reg(a), reg(c))
+            format!("{}, prepare#{b}({name:?})", reg(a))
         }
         OP_CONSTRUCT_CHECK => reg(a),
         _ => format!("a={a} b={b} c={c}"),
@@ -960,6 +962,53 @@ fn assign_meta(proto: &Proto, idx: u32) -> String {
     }
 }
 
+fn operand_source_text(proto: &Proto, src: &OperandSource) -> String {
+    match src {
+        OperandSource::Reg(r) => reg(*r as u32),
+        OperandSource::Const(k) => konst(proto, *k),
+        OperandSource::Local { slot, .. } => local(proto, *slot as u32),
+        OperandSource::Capture { idx, .. } => capture(proto, *idx as u32),
+        OperandSource::Global { slot, .. } => format!("global=g{slot}"),
+        OperandSource::ImportSlot { name, .. } => name_ref(proto, *name),
+    }
+}
+
+fn list_src_meta(proto: &Proto, idx: u32) -> String {
+    match proto.list_srcs.get(idx as usize) {
+        Some(m) => {
+            let items: Vec<String> = m
+                .items
+                .iter()
+                .map(|src| operand_source_text(proto, src))
+                .collect();
+            format!("list_src#{idx} [{}]", items.join(", "))
+        }
+        None => format!("list_src#{idx}"),
+    }
+}
+
+fn map_src_meta(proto: &Proto, idx: u32) -> String {
+    match proto.map_srcs.get(idx as usize) {
+        Some(m) => {
+            let pairs: Vec<String> = m
+                .entries
+                .iter()
+                .map(|e| {
+                    let key = operand_source_text(proto, &e.key);
+                    let val = operand_source_text(proto, &e.value);
+                    if e.validate_key {
+                        format!("{key}@L{}: {val}", e.key_line)
+                    } else {
+                        format!("{key}: {val}")
+                    }
+                })
+                .collect();
+            format!("map_src#{idx} {{ {} }}", pairs.join(", "))
+        }
+        None => format!("map_src#{idx}"),
+    }
+}
+
 fn construct_meta(proto: &Proto, idx: u32) -> String {
     match proto.constructs.get(idx as usize) {
         Some(m) => {
@@ -968,15 +1017,36 @@ fn construct_meta(proto: &Proto, idx: u32) -> String {
                 ConstructHead::Prepared {
                     reg: r,
                     variant,
-                    is_variant_reg,
-                    ..
-                } => format!("r{r}.{variant}(varflag=r{is_variant_reg})"),
+                    prepare_idx,
+                } => format!("r{r}.{variant}(prepare#{prepare_idx})"),
                 ConstructHead::Value(r) => reg(*r as u32),
+                ConstructHead::Source(src) => operand_source_text(proto, src),
+                ConstructHead::Dotted {
+                    root,
+                    steps,
+                    last,
+                    ..
+                } => {
+                    let mut s = operand_source_text(proto, root);
+                    for step in steps {
+                        s.push('.');
+                        s.push_str(&step.name);
+                    }
+                    s.push('.');
+                    s.push_str(last);
+                    s
+                }
             };
             let fields: Vec<String> = m
                 .fields
                 .iter()
-                .map(|(n, r)| format!("{n}={}", reg(*r as u32)))
+                .map(|field| {
+                    format!(
+                        "{}={}",
+                        field.name,
+                        operand_source_text(proto, &field.source)
+                    )
+                })
                 .collect();
             format!("construct#{idx} {head} {{ {} }}", fields.join(", "))
         }

@@ -461,3 +461,42 @@ fn enumerate_loop_armed_safepoint_collects_cycles() {
     );
     assert_eq!(vm.live_cell_count(), 0);
 }
+
+#[test]
+fn operand_source_literals_keep_discard_drop_timing() {
+    let _guard = serial_lock();
+    // A source-lowered list literal with a complex element still drops
+    // its discarded result exactly at the statement boundary (the
+    // element temp and list result are cleared/fused by the same
+    // post-statement boundary as before lowering).
+    DROPS.store(0, Ordering::SeqCst);
+    check(
+        "source_list_discard",
+        "from myapp.tempdrop import make_dropbox, drop_count\nfunction f() {\n [make_dropbox(), 1]\n a = drop_count()\n return a\n}\nf()",
+        "ok:1",
+    );
+    // Map source lowering with a complex value.
+    DROPS.store(0, Ordering::SeqCst);
+    check(
+        "source_map_discard",
+        "from myapp.tempdrop import make_dropbox, drop_count\nfunction f() {\n {\"k\": make_dropbox(), \"c\": 1}\n a = drop_count()\n return a\n}\nf()",
+        "ok:1",
+    );
+    // Construct source lowering with a complex field value: the
+    // discarded record drops its host field at the boundary.
+    DROPS.store(0, Ordering::SeqCst);
+    check(
+        "source_construct_discard",
+        "from myapp.tempdrop import make_dropbox, drop_count\nrecord P { x, y }\nfunction f() {\n P { x: make_dropbox(), y: 1 }\n a = drop_count()\n return a\n}\nf()",
+        "ok:1",
+    );
+    // A simple local before a complex element keeps its COW snapshot;
+    // the local itself stays live, so only the freshly created complex
+    // element drops when the literal is discarded.
+    DROPS.store(0, Ordering::SeqCst);
+    check(
+        "source_mixed_list_discard",
+        "from myapp.tempdrop import make_dropbox, drop_count\nfunction f() {\n x = make_dropbox()\n [x, make_dropbox()]\n a = drop_count()\n return a\n}\nf()",
+        "ok:1",
+    );
+}

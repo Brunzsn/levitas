@@ -56,8 +56,8 @@ pub const OP_JUMP: u8 = 35;            // signed 24-bit relative word offset
 pub const OP_JUMP_IF_FALSE: u8 = 36;   // a=cond, signed 16-bit relative offset
 pub const OP_JUMP_IF_BOUND: u8 = 37;     // a=param_idx, signed 16-bit relative offset
 
-pub const OP_MAKE_LIST: u8 = 38;       // a=dest b=start c=count
-pub const OP_MAKE_MAP: u8 = 39;        // a=dest b=start c=count (2*count regs)
+pub const OP_MAKE_LIST: u8 = 38;       // a=dest b=start c=count (legacy register form)
+pub const OP_MAKE_MAP: u8 = 39;        // a=dest b=start c=count (legacy register form, 2*count regs)
 pub const OP_VALIDATE_MAP_KEY: u8 = 40; // a=reg
 pub const OP_MAKE_CLOSURE: u8 = 41;    // a=dest b=proto_id
 
@@ -96,7 +96,7 @@ pub const OP_FOR_PREPARE: u8 = 68;     // a=base reg (4-reg block)
 pub const OP_FOR_NEXT: u8 = 69;        // a=base reg b=for_meta_idx
 pub const OP_TRUTHY: u8 = 70;          // a=dest b=src
 pub const OP_BIND_CAUGHT_IMPORTED: u8 = 71; // a=name_idx
-pub const OP_CONSTRUCT_PREPARE: u8 = 72; // a=prefix_reg b=prepare_idx c=flag_reg
+pub const OP_CONSTRUCT_PREPARE: u8 = 72; // a=prefix_reg b=prepare_idx (c unused)
 pub const OP_CONSTRUCT_CHECK: u8 = 73;   // a=head_reg (validate before fields)
 pub const OP_JUMP_IF_FALSE_ABS: u8 = 74;  // a=cond, next word = absolute target ip
 pub const OP_JUMP_IF_BOUND_ABS: u8 = 75;  // a=param, next word = absolute target ip
@@ -140,6 +140,8 @@ pub const OP_BINARY_PAIR_BRANCH: u8 = 112; // a=pair_branch_meta_idx (two fused 
 pub const OP_GET_ATTR_EXPORT: u8 = 113; // a=dest b=obj c=attr_export_meta_idx (statically linked module export read)
 pub const OP_FOR_ENUMERATE_PREPARE: u8 = 114; // a=base reg (4-reg block), source already in a
 pub const OP_FOR_ENUMERATE_NEXT: u8 = 115;    // a=base reg b=for_meta_idx
+pub const OP_MAKE_LIST_SRC: u8 = 116; // a=dest b=list_src_meta_idx
+pub const OP_MAKE_MAP_SRC: u8 = 117;  // a=dest b=map_src_meta_idx
 
 /// Display name for an opcode byte (including the `WIDE` escape prefix).
 pub fn opcode_name(op: u8) -> &'static str {
@@ -260,6 +262,8 @@ pub fn opcode_name(op: u8) -> &'static str {
         OP_GET_ATTR_EXPORT => "GET_ATTR_EXPORT",
         OP_FOR_ENUMERATE_PREPARE => "FOR_ENUMERATE_PREPARE",
         OP_FOR_ENUMERATE_NEXT => "FOR_ENUMERATE_NEXT",
+        OP_MAKE_LIST_SRC => "MAKE_LIST_SRC",
+        OP_MAKE_MAP_SRC => "MAKE_MAP_SRC",
         _ => "UNKNOWN",
     }
 }

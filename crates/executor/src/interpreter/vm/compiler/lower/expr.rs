@@ -21,6 +21,53 @@ impl<'a> FunctionBuilder<'a> {
         Ok(r)
     }
 
+    /// Resolve a simple variable name to a direct operand source.
+    /// Priority matches `emit_load_name`: local, capture, import, global.
+    /// Unknown/builtin/dynamic names return None so the caller falls
+    /// back to ordinary instruction lowering with exact diagnostics.
+    fn simple_name_source(
+        &mut self,
+        shared: &SharedCtx<'_>,
+        name: &str,
+        line: u32,
+    ) -> Option<OperandSource> {
+        if let Some(slot) = shared.scope.local_slot(name) {
+            return Some(OperandSource::Local { slot, line });
+        }
+        if let Some(idx) = shared.scope.capture_map.get(name) {
+            return Some(OperandSource::Capture { idx: *idx, line });
+        }
+        if !shared.module.imports.is_empty() && shared.module.imports.contains(name) {
+            let name_idx = self.add_name(name);
+            let slot = shared.import_slot(name);
+            return Some(OperandSource::ImportSlot { slot, name: name_idx, line });
+        }
+        if let Some(slot) = shared.module.globals.get(name) {
+            return Some(OperandSource::Global { slot: *slot, line });
+        }
+        None
+    }
+
+    /// Classify a collection/construction operand expression into a
+    /// direct metadata source without emitting instructions. Constants
+    /// and simple local/capture/import/global reads qualify; complex
+    /// expressions and unresolved/dynamic names return None for the
+    /// safe temporary-register fallback.
+    pub(crate) fn simple_operand_source(
+        &mut self,
+        shared: &SharedCtx<'_>,
+        expr: &Expr,
+    ) -> Option<OperandSource> {
+        if let Some(value) = try_const_eval(expr) {
+            return Some(OperandSource::Const(self.add_const(value)));
+        }
+        let e = strip_parens(expr);
+        if let ExprKind::Var(name) = &e.kind {
+            return self.simple_name_source(shared, name, e.line as u32);
+        }
+        None
+    }
+
     /// Classify a simple place-assignment operand into an ArgSource.
     /// Constants, locals, captures, module globals, and imports carry
     /// their source line so runtime resolution preserves exact error
@@ -286,39 +333,10 @@ impl<'a> FunctionBuilder<'a> {
             }
             ExprKind::Paren(inner) => self.compile_expr(shared, inner, dest)?,
             ExprKind::List(items) => {
-                let mark = self.next_reg;
-                if items.is_empty() {
-                    self.emit(OP_MAKE_LIST, dest as u32, 0, 0, line);
-                } else {
-                    let base = self.alloc_temps(items.len());
-                    for (i, item) in items.iter().enumerate() {
-                        self.compile_expr(shared, item, base + i as u16)?;
-                    }
-                    self.emit(OP_MAKE_LIST, dest as u32, base as u32, items.len() as u32, line);
-                }
-                self.release_to(mark);
+                self.compile_list_literal(shared, items, dest, line)?;
             }
             ExprKind::Map(pairs) => {
-                let mark = self.next_reg;
-                if pairs.is_empty() {
-                    self.emit(OP_MAKE_MAP, dest as u32, 0, 0, line);
-                } else {
-                    let base = self.alloc_temps(pairs.len() * 2);
-                    for (i, (k, v)) in pairs.iter().enumerate() {
-                        let kreg = base + (i * 2) as u16;
-                        let vreg = kreg + 1;
-                        self.compile_expr(shared, k, kreg)?;
-                        let key_is_valid_literal = try_const_eval(k)
-                            .map(|key| validate_map_key(&key, k.line).is_ok())
-                            .unwrap_or(false);
-                        if !key_is_valid_literal {
-                            self.emit(OP_VALIDATE_MAP_KEY, kreg as u32, 0, 0, k.line);
-                        }
-                        self.compile_expr(shared, v, vreg)?;
-                    }
-                    self.emit(OP_MAKE_MAP, dest as u32, base as u32, pairs.len() as u32, line);
-                }
-                self.release_to(mark);
+                self.compile_map_literal(shared, pairs, dest, line)?;
             }
             ExprKind::Unary(op, operand) => {
                 let mark = self.next_reg;
@@ -601,6 +619,180 @@ impl<'a> FunctionBuilder<'a> {
         Ok(())
     }
 
+    /// Lower a non-empty dynamic list literal. Constants always stay
+    /// in metadata; a simple binding read stays in metadata only when
+    /// no complex expression follows it (matching call-argument
+    /// deferral). Any binding before a complex expression is
+    /// materialized into a temp in source order so left-to-right
+    /// evaluation, error precedence, and COW snapshots are unchanged.
+    fn compile_list_literal(
+        &mut self,
+        shared: &SharedCtx<'_>,
+        items: &[Expr],
+        dest: u16,
+        line: usize,
+    ) -> IResult<()> {
+        let mark = self.next_reg;
+        if items.is_empty() {
+            self.emit(OP_MAKE_LIST, dest as u32, 0, 0, line);
+            self.release_to(mark);
+            return Ok(());
+        }
+        let mut simple: Vec<Option<OperandSource>> = Vec::with_capacity(items.len());
+        for item in items {
+            simple.push(self.simple_operand_source(shared, item));
+        }
+        let complex_last = simple.iter().rposition(|s| s.is_none());
+        let mut sources: Vec<OperandSource> = Vec::with_capacity(items.len());
+        for (i, item) in items.iter().enumerate() {
+            let defer = match simple[i] {
+                Some(OperandSource::Const(_)) => true,
+                Some(_) => complex_last.map_or(true, |last| i > last),
+                None => false,
+            };
+            if defer {
+                sources.push(simple[i].expect("deferred simple source"));
+            } else {
+                let r = self.alloc_temp();
+                self.compile_expr(shared, item, r)?;
+                sources.push(OperandSource::Reg(r));
+            }
+        }
+        // All-fallback lists (complex expressions or leading simple
+        // reads before a complex expression) allocate contiguous temps
+        // in source order: keep the legacy register MAKE_LIST form so
+        // the existing fast arm/branch stays optimal.
+        let all_contiguous_regs = sources.iter().enumerate().all(|(i, src)| {
+            matches!(src, OperandSource::Reg(r) if *r as usize == mark as usize + i)
+        });
+        if all_contiguous_regs {
+            self.emit(
+                OP_MAKE_LIST,
+                dest as u32,
+                mark,
+                items.len() as u32,
+                line,
+            );
+        } else {
+            let meta_idx = self.list_srcs.len() as u32;
+            self.list_srcs.push(ListSrcMeta { items: sources });
+            self.emit(OP_MAKE_LIST_SRC, dest as u32, meta_idx, 0, line);
+        }
+        self.release_to(mark);
+        Ok(())
+    }
+
+    /// Lower a non-empty dynamic map literal with operand sources.
+    /// Pair order is preserved: each fallback key compiles and validates
+    /// before its value (exactly as the old temp lowering); deferred
+    /// binding keys are validated at runtime in MAKE_MAP_SRC before
+    /// their value source is resolved. Compile-time-valid constant
+    /// keys skip validation as before; invalid constant keys stay on
+    /// the eager temp+validate path so they fail before later effects.
+    fn compile_map_literal(
+        &mut self,
+        shared: &SharedCtx<'_>,
+        pairs: &[(Expr, Expr)],
+        dest: u16,
+        line: usize,
+    ) -> IResult<()> {
+        let mark = self.next_reg;
+        if pairs.is_empty() {
+            self.emit(OP_MAKE_MAP, dest as u32, 0, 0, line);
+            self.release_to(mark);
+            return Ok(());
+        }
+        let n = pairs.len();
+        let mut key_simple: Vec<Option<OperandSource>> = Vec::with_capacity(n);
+        let mut val_simple: Vec<Option<OperandSource>> = Vec::with_capacity(n);
+        let mut key_valid_const: Vec<bool> = Vec::with_capacity(n);
+        let mut key_complex: Vec<bool> = Vec::with_capacity(n);
+        let mut val_complex: Vec<bool> = Vec::with_capacity(n);
+        let mut complex_last: Option<usize> = None;
+        for (i, (k, v)) in pairs.iter().enumerate() {
+            let ks = self.simple_operand_source(shared, k);
+            let vs = self.simple_operand_source(shared, v);
+            let valid_const = try_const_eval(k)
+                .map(|key| validate_map_key(&key, k.line).is_ok())
+                .unwrap_or(false);
+            let kc = match ks {
+                None => true,
+                Some(OperandSource::Const(_)) => !valid_const,
+                Some(_) => false,
+            };
+            let vc = vs.is_none();
+            if kc {
+                complex_last = Some(i * 2);
+            }
+            if vc {
+                complex_last = Some(i * 2 + 1);
+            }
+            key_simple.push(ks);
+            val_simple.push(vs);
+            key_valid_const.push(valid_const);
+            key_complex.push(kc);
+            val_complex.push(vc);
+        }
+        let mut entries: Vec<MapSrcEntry> = Vec::with_capacity(n);
+        for (i, (k, v)) in pairs.iter().enumerate() {
+            let key_pos = i * 2;
+            let val_pos = key_pos + 1;
+            let mut deferred_key = false;
+            let mut key_src = OperandSource::Const(0);
+            let mut validate_key = false;
+            if let Some(src) = key_simple[i] {
+                if !key_complex[i] {
+                    let can_defer = match src {
+                        OperandSource::Const(_) => true,
+                        _ => complex_last.map_or(true, |last| key_pos > last),
+                    };
+                    if can_defer {
+                        validate_key = !matches!(src, OperandSource::Const(_));
+                        key_src = src;
+                        deferred_key = true;
+                    }
+                }
+            }
+            if !deferred_key {
+                let kreg = self.alloc_temp();
+                self.compile_expr(shared, k, kreg)?;
+                if !key_valid_const[i] {
+                    self.emit(OP_VALIDATE_MAP_KEY, kreg as u32, 0, 0, k.line);
+                }
+                key_src = OperandSource::Reg(kreg);
+                validate_key = false;
+            }
+            let mut deferred_val = false;
+            let mut val_src = OperandSource::Const(0);
+            if let Some(src) = val_simple[i] {
+                let can_defer = match src {
+                    OperandSource::Const(_) => true,
+                    _ => complex_last.map_or(true, |last| val_pos > last),
+                };
+                if can_defer {
+                    val_src = src;
+                    deferred_val = true;
+                }
+            }
+            if !deferred_val {
+                let vreg = self.alloc_temp();
+                self.compile_expr(shared, v, vreg)?;
+                val_src = OperandSource::Reg(vreg);
+            }
+            entries.push(MapSrcEntry {
+                key: key_src,
+                key_line: k.line as u32,
+                validate_key,
+                value: val_src,
+            });
+        }
+        let meta_idx = self.map_srcs.len() as u32;
+        self.map_srcs.push(MapSrcMeta { entries });
+        self.emit(OP_MAKE_MAP_SRC, dest as u32, meta_idx, 0, line);
+        self.release_to(mark);
+        Ok(())
+    }
+
     pub(crate) fn compile_construct(
         &mut self,
         shared: &SharedCtx<'_>,
@@ -614,7 +806,57 @@ impl<'a> FunctionBuilder<'a> {
         let is_dotted = !matches!(&head.kind, ExprKind::Var(_))
             && collect_dotted_path_borrowed(head, &mut segs)
             && segs.len() >= 2;
-        let head_meta = if is_dotted {
+        let mut field_simple: Vec<Option<OperandSource>> = Vec::with_capacity(fields.len());
+        for (_fname, fexpr) in fields {
+            field_simple.push(self.simple_operand_source(shared, fexpr));
+        }
+        let complex_last = field_simple.iter().rposition(|s| s.is_none());
+
+        // A head/field set with no complex field expressions can defer
+        // the whole construction to OP_CONSTRUCT metadata: runtime
+        // resolves/validates the head first, then field sources left to
+        // right, then validates/builds. This emits no head/field temps.
+        let pure_head: Option<ConstructHead> = if complex_last.is_none() {
+            if is_dotted {
+                let line_u32 = line as u32;
+                self.simple_name_source(shared, segs[0], line_u32).map(|root| {
+                    let prefix_len = segs.len() - 1;
+                    let mut steps = Vec::with_capacity(prefix_len.saturating_sub(1));
+                    for (offset, seg) in segs[1..prefix_len].iter().enumerate() {
+                        let export_slot = if offset == 0 {
+                            shared.namespace_export_slot(&segs[0], seg)
+                        } else {
+                            None
+                        };
+                        steps.push(AttrStep {
+                            name: (*seg).to_string(),
+                            line: line_u32,
+                            export_slot,
+                        });
+                    }
+                    let last = segs[prefix_len];
+                    let prep_idx = self.prepares.len() as u32;
+                    self.prepares.push(Rc::from(last));
+                    self.prepare_fields
+                        .push(fields.iter().map(|(name, _)| name.clone()).collect());
+                    ConstructHead::Dotted {
+                        root,
+                        steps,
+                        last: last.to_string(),
+                        prepare_idx: prep_idx,
+                    }
+                })
+            } else {
+                self.simple_operand_source(shared, head)
+                    .map(ConstructHead::Source)
+            }
+        } else {
+            None
+        };
+
+        let head_meta = if let Some(head_meta) = pure_head {
+            head_meta
+        } else if is_dotted {
             let prefix_reg = self.alloc_temp();
             let prefix_len = segs.len() - 1;
             self.emit_load_name(shared, segs[0], prefix_reg, line)?;
@@ -627,16 +869,14 @@ impl<'a> FunctionBuilder<'a> {
                 self.emit_get_attr(prefix_reg, prefix_reg, seg, export_slot, line);
             }
             let last = segs[prefix_len];
-            let flag_reg = self.alloc_temp();
             let prep_idx = self.prepares.len() as u32;
             self.prepares.push(Rc::from(last));
             self.prepare_fields
                 .push(fields.iter().map(|(name, _)| name.clone()).collect());
-            self.emit(OP_CONSTRUCT_PREPARE, prefix_reg as u32, prep_idx, flag_reg as u32, line);
+            self.emit(OP_CONSTRUCT_PREPARE, prefix_reg as u32, prep_idx, 0, line);
             ConstructHead::Prepared {
                 reg: prefix_reg,
                 variant: last.to_string(),
-                is_variant_reg: flag_reg,
                 prepare_idx: prep_idx,
             }
         } else {
@@ -645,15 +885,29 @@ impl<'a> FunctionBuilder<'a> {
             self.emit(OP_CONSTRUCT_CHECK, r as u32, 0, 0, line);
             ConstructHead::Value(r)
         };
-        let field_base = if fields.is_empty() { self.next_reg as u16 } else { self.alloc_temps(fields.len()) };
+
         let mut fmeta = Vec::with_capacity(fields.len());
         for (i, (fname, fexpr)) in fields.iter().enumerate() {
-            let r = field_base + i as u16;
-            self.compile_expr(shared, fexpr, r)?;
-            fmeta.push((fname.clone(), r));
+            let defer = match field_simple[i] {
+                Some(OperandSource::Const(_)) => true,
+                Some(_) => complex_last.map_or(true, |last| i > last),
+                None => false,
+            };
+            let source = if defer {
+                field_simple[i].expect("deferred simple field source")
+            } else {
+                let r = self.alloc_temp();
+                self.compile_expr(shared, fexpr, r)?;
+                OperandSource::Reg(r)
+            };
+            fmeta.push(ConstructField {
+                name: fname.clone(),
+                source,
+            });
         }
         let meta_idx = self.constructs.len() as u32;
-        self.constructs.push(ConstructMeta { head: head_meta, fields: fmeta });
+        self.constructs
+            .push(ConstructMeta { head: head_meta, fields: fmeta });
         self.emit(OP_CONSTRUCT, dest as u32, meta_idx, 0, line);
         self.release_to(mark);
         Ok(())
