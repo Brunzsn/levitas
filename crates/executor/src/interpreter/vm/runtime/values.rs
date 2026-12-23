@@ -27,6 +27,39 @@ impl Interpreter {
         Ok(())
     }
 
+    /// Write one directly bound enumerate-loop component to its
+    /// compile-time-resolved local/global destination. Mirrors
+    /// vm_assign_binding's local growth and global out-of-range error.
+    pub(in crate::interpreter) fn vm_write_loop_binding_target(
+        &mut self,
+        fi: usize,
+        target: LoopBindingTarget,
+        value: Value,
+        line: usize,
+    ) -> IResult<()> {
+        match target {
+            LoopBindingTarget::Local(slot) => {
+                let slot = slot as usize;
+                let registers = &mut self.vm_frames[fi].registers;
+                if slot >= registers.len() {
+                    registers.resize(slot + 1, None);
+                }
+                registers[slot] = Some(value);
+                Ok(())
+            }
+            LoopBindingTarget::Global(slot) => {
+                let module_id = self.vm_frames[fi].module_id;
+                let slots = &mut self.loader.modules[module_id].global_slots;
+                let slot = slot as usize;
+                if slot >= slots.len() {
+                    return Err(err_kind(line, "value", "internal error: global slot out of range"));
+                }
+                slots[slot] = Some(value);
+                Ok(())
+            }
+        }
+    }
+
     /// Clear temporaries in `base..end` and run the statement-boundary
     /// cycle collector safepoint when due (shared by CLEAR_TEMPS and
     /// fused loop bottoms). `end == 0` means an unbounded range (frame

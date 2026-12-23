@@ -11,6 +11,7 @@ impl<'a> FunctionBuilder<'a> {
         loop_label: Option<usize>,
         backedge_safepoint: bool,
         clear: Option<(u16, u16)>,
+        enumerate: Option<EnumerateBinding>,
     ) -> u32 {
         let idx = self.for_metas.len() as u32;
         self.for_metas.push(CForMeta {
@@ -21,8 +22,27 @@ impl<'a> FunctionBuilder<'a> {
             backedge_safepoint,
             clear_base: clear.map(|(base, _)| base),
             clear_end: clear.map(|(_, end)| end).unwrap_or(0),
+            enumerate,
         });
         idx
+    }
+
+    /// Resolve a simple binding variable to a direct local/global loop
+    /// destination; imported bindings and complex patterns use the
+    /// ordinary binding path so their runtime errors stay identical.
+    fn direct_binding_target(
+        &self,
+        shared: &SharedCtx<'_>,
+        expr: &Expr,
+    ) -> IResult<Option<LoopBindingTarget>> {
+        let Some(name) = simple_binding_name(expr) else {
+            return Ok(None);
+        };
+        Ok(match shared.bound_target(name)? {
+            BindingTarget::Local(slot) => Some(LoopBindingTarget::Local(slot)),
+            BindingTarget::Global(slot) => Some(LoopBindingTarget::Global(slot)),
+            BindingTarget::Imported(_) => None,
+        })
     }
     /// Compile a statement list; returns whether normal execution can fall
     /// through past the list (false when every path terminates).
@@ -158,7 +178,13 @@ impl<'a> FunctionBuilder<'a> {
                 let outer_used = self.stmt_used_temp;
                 self.stmt_used_temp = false;
                 let range_call = self.builtin_range_call(shared, iter);
+                let enumerate_call = if range_call.is_none() {
+                    self.builtin_enumerate_call(shared, iter)
+                } else {
+                    None
+                };
                 let is_range = range_call.is_some();
+                let is_enumerate = enumerate_call.is_some();
                 if let Some((range_args, range_line)) = range_call {
                     let arg_base = self.alloc_temps(range_args.len());
                     for (i, arg) in range_args.iter().enumerate() {
@@ -175,6 +201,13 @@ impl<'a> FunctionBuilder<'a> {
                     // reclaim them before compiling the loop body so body
                     // temporaries start at base+4 and waterlines stay low.
                     self.release_to(base as u32 + 4);
+                } else if let Some((source_expr, enumerate_line)) = enumerate_call {
+                    // Lower enumerate(source) to a counted enumerate loop:
+                    // evaluate/snapshot the source once at loop entry (the
+                    // prepare op validates kind and raises the exact builtin
+                    // type error at the call line).
+                    self.compile_expr(shared, source_expr, base)?;
+                    self.emit(OP_FOR_ENUMERATE_PREPARE, base as u32, 0, 0, enumerate_line);
                 } else {
                     self.compile_expr(shared, iter, base)?;
                     self.emit(OP_FOR_PREPARE, base as u32, 0, 0, line);
@@ -193,14 +226,67 @@ impl<'a> FunctionBuilder<'a> {
                 } else {
                     (None, None)
                 };
-                let next_op = if is_range { OP_FOR_RANGE_NEXT } else { OP_FOR_NEXT };
+                let mut enumerate_binding = None;
+                let mut value_binding_expr: Option<&Expr> = None;
+                if is_enumerate {
+                    if simple_binding_name(pattern).is_some() {
+                        // A top-level variable receives the materialized
+                        // pair list through the ordinary loop target. An
+                        // imported target keeps its raise via the ordinary
+                        // loop-binding store below.
+                        enumerate_binding = Some(EnumerateBinding::Pair);
+                    } else if let Some((index_pat, value_pat)) = list_binding_pair(pattern) {
+                        if let Some(index_target) = self.direct_binding_target(shared, index_pat)? {
+                            let value_target = self.direct_binding_target(shared, value_pat)?;
+                            enumerate_binding = Some(EnumerateBinding::Direct {
+                                index: index_target,
+                                value: value_target,
+                            });
+                            if value_target.is_none() {
+                                value_binding_expr = Some(value_pat);
+                            }
+                        } else {
+                            enumerate_binding = Some(EnumerateBinding::Pair);
+                        }
+                    } else {
+                        enumerate_binding = Some(EnumerateBinding::Pair);
+                    }
+                }
+                let next_op = if is_range {
+                    OP_FOR_RANGE_NEXT
+                } else if is_enumerate {
+                    OP_FOR_ENUMERATE_NEXT
+                } else {
+                    OP_FOR_NEXT
+                };
                 // Loop-entry next: fetch the first value and fall into the
                 // body; it carries no back-edge safepoint.
-                let entry_meta = self.push_for_meta(end, direct_slot, direct_global, None, false, None);
+                let entry_meta = self.push_for_meta(
+                    end,
+                    direct_slot,
+                    direct_global,
+                    None,
+                    false,
+                    None,
+                    enumerate_binding,
+                );
                 self.emit(next_op, base as u32, entry_meta, 0, line);
                 self.place_label(bind_label);
-                if direct_slot.is_none() && direct_global.is_none() {
-                    self.compile_loop_binding(shared, pattern, base, line)?;
+                if let Some(value_pat) = value_binding_expr {
+                    // Direct-index enumerate mode: the value was written to
+                    // base+3 by FOR_ENUMERATE_NEXT, so only the value
+                    // subpattern (or its binding store/import raise) runs.
+                    if let Some(name) = simple_binding_name(value_pat) {
+                        self.emit_store_binding(shared, name, base + 3, line)?;
+                    } else {
+                        let pat = self.compile_destructure_pattern(shared, value_pat)?;
+                        let pat_idx = self.push_pattern(pat);
+                        self.emit(OP_BIND_PATTERN, pat_idx, (base + 3) as u32, 0, line);
+                    }
+                } else if !matches!(enumerate_binding, Some(EnumerateBinding::Direct { .. })) {
+                    if direct_slot.is_none() && direct_global.is_none() {
+                        self.compile_loop_binding(shared, pattern, base, line)?;
+                    }
                 }
                 self.loops.push(LoopCtx {
                     break_label: end,
@@ -213,6 +299,7 @@ impl<'a> FunctionBuilder<'a> {
                         target_global: direct_global,
                         done_label: end,
                         loop_label: bind_label,
+                        enumerate: enumerate_binding,
                     }),
                 });
                 let _body_falls = self.compile_block(shared, body)?;
@@ -234,6 +321,7 @@ impl<'a> FunctionBuilder<'a> {
                     Some(bind_label),
                     true,
                     clear_base.map(|base| (base, clear_end)),
+                    enumerate_binding,
                 );
                 self.place_label(next_back_label);
                 self.emit(next_op, base as u32, back_meta, 0, line);
@@ -242,7 +330,15 @@ impl<'a> FunctionBuilder<'a> {
                 // cancellation (SPEC 6.7); other continue paths run their
                 // own safepoint (OP_LOOP_JUMP / finally dispatch) before
                 // reaching this instruction.
-                let nosafe_meta = self.push_for_meta(end, direct_slot, direct_global, Some(bind_label), false, None);
+                let nosafe_meta = self.push_for_meta(
+                    end,
+                    direct_slot,
+                    direct_global,
+                    Some(bind_label),
+                    false,
+                    None,
+                    enumerate_binding,
+                );
                 self.place_label(next_nosafepoint_label);
                 self.emit(next_op, base as u32, nosafe_meta, 0, line);
                 self.place_label(end);
@@ -379,6 +475,7 @@ impl<'a> FunctionBuilder<'a> {
                                 Some(fc.loop_label),
                                 false,
                                 None,
+                                fc.enumerate,
                             );
                             self.emit(fc.next_op, fc.base as u32, meta_idx, 0, flow_line);
                         } else {
@@ -395,6 +492,7 @@ impl<'a> FunctionBuilder<'a> {
                             Some(fc.loop_label),
                             true,
                             None,
+                            fc.enumerate,
                         );
                         self.emit(fc.next_op, fc.base as u32, meta_idx, 0, flow_line);
                     } else {

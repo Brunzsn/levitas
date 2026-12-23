@@ -137,6 +137,8 @@ pub const OP_GET_INDEX_PATH: u8 = 109; // a=dest b=index_path_meta_idx (generali
 pub const OP_JUMP_IF_VALUE: u8 = 110;  // a=value_branch_meta_idx (truthiness branch on a metadata value source)
 pub const OP_JUMP_IF_CMP_CHAIN: u8 = 111; // a=cmp_chain_meta_idx (short-circuit chain of pure comparisons)
 pub const OP_BINARY_PAIR_BRANCH: u8 = 112; // a=pair_branch_meta_idx (two fused binary-source updates + chain branch)
+pub const OP_FOR_ENUMERATE_PREPARE: u8 = 113; // a=base reg (4-reg block), source already in a
+pub const OP_FOR_ENUMERATE_NEXT: u8 = 114;    // a=base reg b=for_meta_idx
 
 /// Display name for an opcode byte (including the `WIDE` escape prefix).
 pub fn opcode_name(op: u8) -> &'static str {
@@ -254,6 +256,8 @@ pub fn opcode_name(op: u8) -> &'static str {
         OP_JUMP_IF_VALUE => "JUMP_IF_VALUE",
         OP_JUMP_IF_CMP_CHAIN => "JUMP_IF_CMP_CHAIN",
         OP_BINARY_PAIR_BRANCH => "BINARY_PAIR_BRANCH",
+        OP_FOR_ENUMERATE_PREPARE => "FOR_ENUMERATE_PREPARE",
+        OP_FOR_ENUMERATE_NEXT => "FOR_ENUMERATE_NEXT",
         _ => "UNKNOWN",
     }
 }

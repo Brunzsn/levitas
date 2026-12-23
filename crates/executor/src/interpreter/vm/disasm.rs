@@ -468,6 +468,8 @@ fn format_insn(proto: &Proto, globals: &[String], ins: &Decoded) -> String {
             }
         }
         OP_FOR_RANGE_NEXT => format!("{}, {}", reg(a), for_meta(proto, b)),
+        OP_FOR_ENUMERATE_PREPARE => format!("base={} (4-reg block)", reg(a)),
+        OP_FOR_ENUMERATE_NEXT => format!("{}, {}", reg(a), for_meta(proto, b)),
         OP_CONSTRUCT_PREPARE => {
             let name = proto.prepares.get(b as usize).map(|p| &**p).unwrap_or("");
             format!("{}, prepare#{b}({name:?}), flag={}", reg(a), reg(c))
@@ -1005,10 +1007,34 @@ fn for_meta(proto: &Proto, idx: u32) -> String {
                     let _ = write!(s, "..{}", local(proto, m.clear_end as u32));
                 }
             }
+            match m.enumerate {
+                Some(EnumerateBinding::Pair) => {
+                    let _ = write!(s, ", enumerate=pair");
+                }
+                Some(EnumerateBinding::Direct { index, value }) => {
+                    let _ = write!(s, ", enumerate=index:{}", loop_binding_target(proto, index));
+                    match value {
+                        Some(target) => {
+                            let _ = write!(s, ", value:{}", loop_binding_target(proto, target));
+                        }
+                        None => {
+                            let _ = write!(s, ", value:r(base+3)");
+                        }
+                    }
+                }
+                None => {}
+            }
             s.push(')');
             s
         }
         None => format!("for#{idx}"),
+    }
+}
+
+fn loop_binding_target(proto: &Proto, target: LoopBindingTarget) -> String {
+    match target {
+        LoopBindingTarget::Local(slot) => local(proto, slot as u32),
+        LoopBindingTarget::Global(slot) => format!("g{slot}"),
     }
 }
 

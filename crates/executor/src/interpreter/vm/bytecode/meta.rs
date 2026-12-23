@@ -380,6 +380,28 @@ pub struct RaiseMeta {
     pub message: String,
 }
 
+/// Statically resolved local/global destination for an enumerate-loop
+/// binding written directly by OP_FOR_ENUMERATE_NEXT.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopBindingTarget {
+    Local(u16),
+    Global(u16),
+}
+
+/// Item-binding mode for an enumerate loop, read by
+/// OP_FOR_ENUMERATE_NEXT. `Pair` materializes a fresh `[index, value]`
+/// pair list into the ordinary loop target; `Direct` writes the index
+/// target directly and either the value target directly or the value
+/// into the loop block's base+3 result register for a value subpattern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnumerateBinding {
+    Pair,
+    Direct {
+        index: LoopBindingTarget,
+        value: Option<LoopBindingTarget>,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct ForMeta {
     pub done_ip: u32,
@@ -406,6 +428,9 @@ pub struct ForMeta {
     /// emission always sets a precise end (or no clear at all when the
     /// body cannot write any temp).
     pub clear_end: u16,
+    /// Present for OP_FOR_ENUMERATE_NEXT: direct index/value binding or
+    /// fresh-pair fallback. `None` for range and ordinary iterators.
+    pub enumerate: Option<EnumerateBinding>,
 }
 
 #[derive(Debug, Clone)]

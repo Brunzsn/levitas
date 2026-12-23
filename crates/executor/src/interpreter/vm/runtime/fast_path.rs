@@ -13,7 +13,7 @@ use levitas_core::value::{Captures, Value};
 use levitas_core::ops::BinaryOp;
 use std::rc::Rc;
 
-use super::{sign_extend16, sign_extend24};
+use super::{loop_snapshot_next, sign_extend16, sign_extend24};
 
 /// Direct numeric fast path for the grouped arithmetic/comparison
 /// opcodes, keyed on the opcode byte itself (register and *_CONST
@@ -991,6 +991,36 @@ pub(in crate::interpreter) fn try_fast_step(
             *ip = next;
             true
         }
+        OP_FOR_ENUMERATE_PREPARE => {
+            let base = a;
+            if base + 4 > regs.len() {
+                return false;
+            }
+            let Some(source) = regs.get(base).and_then(|s| s.clone()) else {
+                return false;
+            };
+            let kind = match &source {
+                Value::List(_) => LoopIterKind::List,
+                Value::Map(_) => LoopIterKind::Map,
+                Value::Bytes(_) => LoopIterKind::Bytes,
+                Value::Str(_) => LoopIterKind::Str,
+                _ => return false,
+            };
+            regs[base] = Some(Value::None);
+            regs[base + 1] = Some(source);
+            regs[base + 2] = Some(Value::None);
+            regs[base + 3] = Some(Value::None);
+            if base >= loop_states.len() {
+                loop_states.resize(base + 1, None);
+            }
+            loop_states[base] = Some(LoopState::Enumerate {
+                kind,
+                pos: 0,
+                index: 0,
+            });
+            *ip = next;
+            true
+        }
         OP_CALL_STATIC => {
             let Some(meta) = proto.calls.get(b) else { return false };
             if !meta.keywords.is_empty() || meta.args.len() != 1 {
@@ -1268,6 +1298,80 @@ pub(in crate::interpreter) fn try_fast_step(
                 regs[target] = Some(item);
             }
             *state_slot = Some(LoopState::Iter { kind, idx: next_idx });
+            *ip = match meta.loop_ip {
+                Some(loop_ip) => loop_ip as usize,
+                None => next,
+            };
+            true
+        }
+        OP_FOR_ENUMERATE_NEXT => {
+            // Direct enumerate bindings skip pair-list construction;
+            // the fresh-pair fallback delegates to the slow arm. Clear and
+            // safepoint gating match OP_FOR_NEXT above.
+            let Some(meta) = proto.for_metas.get(b) else { return false; };
+            let Some(EnumerateBinding::Direct {
+                index: index_target,
+                value: value_target,
+            }) = meta.enumerate
+            else {
+                return false;
+            };
+            if meta.backedge_safepoint && !safepoint_inactive {
+                return false;
+            }
+            if let Some(clear_base) = meta.clear_base {
+                if sweep_armed {
+                    return false;
+                }
+                fast_clear_temps(regs, clear_base as usize, meta.clear_end as usize);
+            }
+            let base = a;
+            let (kind, pos, index) = match loop_states.get(base).copied().flatten() {
+                Some(LoopState::Enumerate { kind, pos, index }) => (kind, pos, index),
+                _ => {
+                    *ip = meta.done_ip as usize;
+                    return true;
+                }
+            };
+            let next_item = {
+                let snapshot = regs.get(base + 1).and_then(|s| s.as_ref());
+                loop_snapshot_next(snapshot, kind, pos)
+            };
+            let Some((item, next_pos)) = next_item else { return false; };
+            match index_target {
+                LoopBindingTarget::Local(slot) if (slot as usize) < regs.len() => {}
+                LoopBindingTarget::Global(slot) if (slot as usize) < global_slots.len() => {}
+                _ => return false,
+            }
+            match value_target {
+                Some(LoopBindingTarget::Local(slot)) if (slot as usize) < regs.len() => {}
+                Some(LoopBindingTarget::Global(slot)) if (slot as usize) < global_slots.len() => {}
+                None if base + 3 < regs.len() => {}
+                _ => return false,
+            }
+            let Some(state_slot) = loop_states.get_mut(base) else { return false; };
+            match index_target {
+                LoopBindingTarget::Local(slot) => {
+                    regs[slot as usize] = Some(Value::int(index as i64));
+                }
+                LoopBindingTarget::Global(slot) => {
+                    global_slots[slot as usize] = Some(Value::int(index as i64));
+                }
+            }
+            match value_target {
+                Some(LoopBindingTarget::Local(slot)) => {
+                    regs[slot as usize] = Some(item);
+                }
+                Some(LoopBindingTarget::Global(slot)) => {
+                    global_slots[slot as usize] = Some(item);
+                }
+                None => regs[base + 3] = Some(item),
+            }
+            *state_slot = Some(LoopState::Enumerate {
+                kind,
+                pos: next_pos,
+                index: index + 1,
+            });
             *ip = match meta.loop_ip {
                 Some(loop_ip) => loop_ip as usize,
                 None => next,

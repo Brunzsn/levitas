@@ -923,7 +923,17 @@ pub enum LoopState {
         kind: LoopIterKind,
         idx: usize,
     },
+    /// Counted enumerate iteration over the snapshot in base+1. `pos`
+    /// is the snapshot position (a byte offset for strings, element
+    /// index otherwise), while `index` is the 0-based enumerate index
+    /// yielded with each value.
+    Enumerate {
+        kind: LoopIterKind,
+        pos: usize,
+        index: usize,
+    },
 }
+
 
 pub struct Frame {
     pub proto_id: usize,
