@@ -38,7 +38,7 @@ impl<'a> FunctionBuilder<'a> {
             }
             return None;
         }
-        builtin_static(name).map(StaticCallee::BuiltinRef)
+        builtin_static(name).map(|(id, _)| StaticCallee::Builtin(id))
     }
 
     pub(crate) fn arg_pure_read(&self, shared: &SharedCtx<'_>, expr: &Expr) -> bool {

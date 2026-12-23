@@ -772,8 +772,8 @@ fn call_meta(proto: &Proto, idx: u32) -> String {
             let mut s = format!("call#{idx}");
             if let Some(callee) = &m.callee {
                 match callee {
-                    StaticCallee::BuiltinRef(name) => {
-                        let _ = write!(s, " builtin={name}");
+                    StaticCallee::Builtin(id) => {
+                        let _ = write!(s, " builtin={}", id.name());
                     }
                     StaticCallee::Import(name) => {
                         let _ = write!(s, " import={name}");

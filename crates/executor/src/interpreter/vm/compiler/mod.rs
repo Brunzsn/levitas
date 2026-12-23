@@ -6,7 +6,7 @@ use levitas_analysis::bindings::collect_function_locals_ref_sorted;
 use levitas_core::error::{err_kind, IResult};
 use levitas_core::ops::{apply_binary, apply_unary, BinaryOp, UnaryOp};
 use levitas_core::value::{validate_map_key, EnumTypeVal, EnumVariantVal, RecordTypeVal, StrVal, Value};
-use levitas_stdlib::builtin_static;
+use levitas_stdlib::{builtin_static, BuiltinId};
 use levitas_syntax::ast::*;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -180,6 +180,57 @@ mod tests {
                 ("strip", MethodId::Strip, MethodFlags::READ_ONLY),
             ]
         );
+    }
+
+    #[test]
+    fn builtin_call_meta_stores_compile_time_builtin_ids() {
+        let protos = compile_source(
+            "length([1])\ntype(1)\nstring(2)\nbytes(\"x\")\ninteger(1)\nfloat(1)\nboolean(1)\nenumerate([1])\nrange(2)\nnow()\nabs(1)\nmin(1, 2)\nmax(1, 2)\nargs()\nprint(1)\ninput()\nexit(0)\n",
+        );
+        let ids: Vec<BuiltinId> = protos[0]
+            .calls
+            .iter()
+            .map(|call| match &call.callee {
+                Some(StaticCallee::Builtin(id)) => *id,
+                other => panic!("expected static builtin callee, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                BuiltinId::Length,
+                BuiltinId::Type,
+                BuiltinId::String,
+                BuiltinId::Bytes,
+                BuiltinId::Integer,
+                BuiltinId::Float,
+                BuiltinId::Boolean,
+                BuiltinId::Enumerate,
+                BuiltinId::Range,
+                BuiltinId::Now,
+                BuiltinId::Abs,
+                BuiltinId::Min,
+                BuiltinId::Max,
+                BuiltinId::Args,
+                BuiltinId::Print,
+                BuiltinId::Input,
+                BuiltinId::Exit,
+            ]
+        );
+        // Rebound module globals and function-local parameters shadow the
+        // builtin: no call may resolve to a static Builtin id.
+        let protos = compile_source(
+            "length = x => 1\nlength([1])\nfunction f(type) { return type(1) }\nf(x => x)\n",
+        );
+        for proto in &protos {
+            for call in &proto.calls {
+                assert!(
+                    !matches!(call.callee, Some(StaticCallee::Builtin(_))),
+                    "shadowed builtin must not resolve statically: {:?}",
+                    call.callee
+                );
+            }
+        }
     }
 
     #[test]

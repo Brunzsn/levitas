@@ -484,7 +484,7 @@ impl Interpreter {
                         Some(v.clone())
                     } else if let Some(v) = env.imports.get(&name) {
                         Some(v.clone())
-                    } else if let Some(s) = builtin_static(&name) {
+                    } else if let Some((_, s)) = builtin_static(&name) {
                         Some(Value::BuiltinRef(s))
                     } else {
                         None
@@ -898,6 +898,15 @@ impl Interpreter {
                 {
                     self.exec_counters.calls += 1;
                 }
+                if op == OP_CALL_STATIC {
+                    let dest = a as u16;
+                    let meta = &proto.calls[b as usize];
+                    if let Some(StaticCallee::Builtin(id)) = meta.callee.as_ref() {
+                        let id = *id;
+                        self.vm_call_static_builtin(fi, proto, meta, id, dest, line)?;
+                        return Ok(Step::Continue);
+                    }
+                }
                 let (callee, dest, meta) = if op == OP_CALL {
                     let callee = self.reg_get(fi, a)?;
                     let dest = b as u16;
@@ -907,7 +916,9 @@ impl Interpreter {
                     let dest = a as u16;
                     let meta = &proto.calls[b as usize];
                     let callee = match meta.callee.as_ref().expect("static call metadata") {
-                        StaticCallee::BuiltinRef(name) => Value::BuiltinRef(name),
+                        StaticCallee::Builtin(_) => {
+                            unreachable!("static builtin calls are handled above")
+                        }
                         StaticCallee::Local(slot) => self.vm_frames[fi]
                             .registers
                             .get(*slot as usize)

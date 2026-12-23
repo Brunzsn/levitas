@@ -196,7 +196,7 @@ impl Interpreter {
         // Builtins are positional-only; keywords are rejected before the
         // arity check (SPEC §6.3, §8; kind "arity", §11.4).
         if !keywords.is_empty() {
-            return Err(err_kind(line, "arity", format!("{}() does not accept keyword arguments", name)));
+            return Err(levitas_stdlib::builtin_keyword_error(name, line));
         }
         call_builtin_on_stdio(&mut self.stdio, name, positional, line, &self.script_args)
     }

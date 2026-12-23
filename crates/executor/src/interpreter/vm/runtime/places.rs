@@ -197,7 +197,7 @@ impl Interpreter {
                         value: Some(v.clone()),
                         storage: RootStorage::None,
                     }
-                } else if let Some(s) = builtin_static(name) {
+                } else if let Some((_, s)) = builtin_static(name) {
                     RootInfo {
                         name,
                         kind: RootKind::BuiltinOnly,

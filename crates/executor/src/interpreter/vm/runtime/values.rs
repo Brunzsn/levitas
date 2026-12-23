@@ -115,6 +115,61 @@ impl Interpreter {
         }
     }
 
+    /// Static builtin call resolved to its compile-time `BuiltinId`.
+    /// Keyword calls evaluate every argument in source order on the generic
+    /// owned path (preserving error precedence) and then reject keywords by
+    /// id without matching the builtin name; plain calls resolve argument
+    /// sources to borrowed references so read-only operands are never cloned
+    /// into `SmallArgs`, falling back to the owned path only to produce the
+    /// exact unset-register/capture errors.
+    pub(in crate::interpreter) fn vm_call_static_builtin(
+        &mut self,
+        fi: usize,
+        proto: &Proto,
+        meta: &CallMeta,
+        id: BuiltinId,
+        dest: u16,
+        line: usize,
+    ) -> IResult<()> {
+        if meta.has_deferred_args {
+            self.vm_validate_deferred_args(fi, proto, &meta.args)?;
+        }
+        if !meta.keywords.is_empty() {
+            let _args = self.vm_build_args(fi, proto, meta, line)?;
+            return Err(levitas_stdlib::builtin_keyword_error(id.name(), line));
+        }
+        let borrowed_result = {
+            // Split borrows: frame registers/captures stay immutably
+            // borrowed while stdio/script_args are read from other fields.
+            let frame = &self.vm_frames[fi];
+            match fast_arg_refs(&frame.registers, &frame.captures, proto, &meta.args) {
+                Some(borrowed) => Some(call_builtin_id_borrowed_on_stdio(
+                    &mut self.stdio,
+                    id,
+                    borrowed.as_slice(),
+                    line,
+                    &self.script_args,
+                )?),
+                None => None,
+            }
+        };
+        let result = match borrowed_result {
+            Some(result) => result,
+            None => {
+                let small_args = self.vm_small_args(fi, proto, &meta.args, line)?;
+                call_builtin_id_on_stdio(
+                    &mut self.stdio,
+                    id,
+                    small_args.as_slice(),
+                    line,
+                    &self.script_args,
+                )?
+            }
+        };
+        self.reg_set(fi, dest as u32, result);
+        Ok(())
+    }
+
     pub(in crate::interpreter) fn vm_value_source(
         &self,
         fi: usize,

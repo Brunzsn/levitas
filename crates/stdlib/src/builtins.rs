@@ -1,5 +1,5 @@
-use levitas_core::error::{err_kind, IResult};
-use levitas_core::ops::{arity, compare_values, expect_number, to_byte, to_i64};
+use levitas_core::error::{err_kind, IResult, RuntimeError};
+use levitas_core::ops::{arity_len, compare_values, expect_number, to_byte, to_i64};
 use levitas_core::Number;
 use levitas_core::value::Value;
 use levitas_core::host::{ProcessStdio, ScriptStdio};
@@ -14,6 +14,155 @@ pub fn is_builtin(name: &str) -> bool {
     builtin_static(name).is_some()
 }
 
+/// Compile-time identity of a language builtin. The compiler stores this
+/// in call metadata so static builtin calls dispatch by tag instead of
+/// matching the builtin name string; first-class builtin values keep using
+/// `Value::BuiltinRef`/`Value::Builtin` with their interned names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BuiltinId {
+    Print,
+    Length,
+    Type,
+    String,
+    Bytes,
+    Integer,
+    Float,
+    Boolean,
+    Enumerate,
+    Range,
+    Input,
+    Args,
+    Now,
+    Abs,
+    Min,
+    Max,
+    Exit,
+}
+
+impl BuiltinId {
+    pub const ALL: [BuiltinId; 17] = [
+        BuiltinId::Print,
+        BuiltinId::Length,
+        BuiltinId::Type,
+        BuiltinId::String,
+        BuiltinId::Bytes,
+        BuiltinId::Integer,
+        BuiltinId::Float,
+        BuiltinId::Boolean,
+        BuiltinId::Enumerate,
+        BuiltinId::Range,
+        BuiltinId::Input,
+        BuiltinId::Args,
+        BuiltinId::Now,
+        BuiltinId::Abs,
+        BuiltinId::Min,
+        BuiltinId::Max,
+        BuiltinId::Exit,
+    ];
+
+    /// Interned builtin name for values, diagnostics, and disassembly.
+    pub const fn name(self) -> &'static str {
+        match self {
+            BuiltinId::Print => "print",
+            BuiltinId::Length => "length",
+            BuiltinId::Type => "type",
+            BuiltinId::String => "string",
+            BuiltinId::Bytes => "bytes",
+            BuiltinId::Integer => "integer",
+            BuiltinId::Float => "float",
+            BuiltinId::Boolean => "boolean",
+            BuiltinId::Enumerate => "enumerate",
+            BuiltinId::Range => "range",
+            BuiltinId::Input => "input",
+            BuiltinId::Args => "args",
+            BuiltinId::Now => "now",
+            BuiltinId::Abs => "abs",
+            BuiltinId::Min => "min",
+            BuiltinId::Max => "max",
+            BuiltinId::Exit => "exit",
+        }
+    }
+
+    /// Static call-form label for arity diagnostics, byte-identical to the
+    /// labels the historical string dispatcher passed to `arity`.
+    pub const fn arity_label(self) -> &'static str {
+        match self {
+            BuiltinId::Print => "print()",
+            BuiltinId::Length => "length()",
+            BuiltinId::Type => "type()",
+            BuiltinId::String => "string()",
+            BuiltinId::Bytes => "bytes()",
+            BuiltinId::Integer => "integer()",
+            BuiltinId::Float => "float()",
+            BuiltinId::Boolean => "boolean()",
+            BuiltinId::Enumerate => "enumerate()",
+            BuiltinId::Range => "range()",
+            BuiltinId::Input => "input()",
+            BuiltinId::Args => "args()",
+            BuiltinId::Now => "now()",
+            BuiltinId::Abs => "abs()",
+            BuiltinId::Min => "min()",
+            BuiltinId::Max => "max()",
+            BuiltinId::Exit => "exit()",
+        }
+    }
+
+    /// Resolve a builtin name to its compile-time id: the single string
+    /// table used for compile-time callee resolution, dynamically loaded
+    /// first-class builtin values, and the public name-keyed entry points.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "print" => BuiltinId::Print,
+            "length" => BuiltinId::Length,
+            "type" => BuiltinId::Type,
+            "string" => BuiltinId::String,
+            "bytes" => BuiltinId::Bytes,
+            "integer" => BuiltinId::Integer,
+            "float" => BuiltinId::Float,
+            "boolean" => BuiltinId::Boolean,
+            "enumerate" => BuiltinId::Enumerate,
+            "range" => BuiltinId::Range,
+            "input" => BuiltinId::Input,
+            "args" => BuiltinId::Args,
+            "now" => BuiltinId::Now,
+            "abs" => BuiltinId::Abs,
+            "min" => BuiltinId::Min,
+            "max" => BuiltinId::Max,
+            "exit" => BuiltinId::Exit,
+            _ => return None,
+        })
+    }
+
+    /// Builtins whose result depends only on the argument Values and line
+    /// (no script args, stdio handles, or process exit). The VM fast step
+    /// evaluates these on borrowed arguments without interpreter state;
+    /// everything else falls back to the full generic path.
+    pub const fn is_pure(self) -> bool {
+        !matches!(
+            self,
+            BuiltinId::Print | BuiltinId::Input | BuiltinId::Args | BuiltinId::Exit
+        )
+    }
+}
+
+/// Argument view shared by the owned and borrowed builtin dispatchers:
+/// both `&[Value]` and `&[&Value]` run the exact same builtin body.
+trait BuiltinArg {
+    fn value(&self) -> &Value;
+}
+
+impl BuiltinArg for Value {
+    fn value(&self) -> &Value {
+        self
+    }
+}
+
+impl BuiltinArg for &Value {
+    fn value(&self) -> &Value {
+        *self
+    }
+}
+
 /// Validated arithmetic-sequence shape produced by `range()` and used by
 /// the VM's counted range-loop fast path. Validation and error text match
 /// the `range` builtin exactly (SPEC §8).
@@ -24,18 +173,18 @@ pub struct RangeSpec {
     pub count: usize,
 }
 
-pub fn range_spec(args: &[Value], line: usize) -> IResult<RangeSpec> {
-    arity("range()", args, &[1, 2, 3], line)?;
-    let first = to_i64(&args[0], line, "range() argument")?;
+fn range_spec_impl<A: BuiltinArg>(args: &[A], line: usize) -> IResult<RangeSpec> {
+    arity_len("range()", args.len(), &[1, 2, 3], line)?;
+    let first = to_i64(args[0].value(), line, "range() argument")?;
     let (start, stop, step) = match args.len() {
         1 => (0, first, 1),
         2 => {
-            let second = to_i64(&args[1], line, "range() argument")?;
+            let second = to_i64(args[1].value(), line, "range() argument")?;
             (first, second, 1)
         }
         _ => {
-            let second = to_i64(&args[1], line, "range() argument")?;
-            let third = to_i64(&args[2], line, "range() argument")?;
+            let second = to_i64(args[1].value(), line, "range() argument")?;
+            let third = to_i64(args[2].value(), line, "range() argument")?;
             (first, second, third)
         }
     };
@@ -53,6 +202,10 @@ pub fn range_spec(args: &[Value], line: usize) -> IResult<RangeSpec> {
         return Err(err_kind(line, "value", "range() is too large"));
     }
     Ok(RangeSpec { start, step, count: count as usize })
+}
+
+pub fn range_spec(args: &[Value], line: usize) -> IResult<RangeSpec> {
+    range_spec_impl(args, line)
 }
 
 /// Bounds for the shared `range()` template cache.
@@ -149,28 +302,17 @@ fn range_list(spec: RangeSpec) -> Value {
     Value::List(template)
 }
 
-/// Static builtin name lookup (interned builtin values used by bytecode).
-pub fn builtin_static(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "print" => "print",
-        "length" => "length",
-        "type" => "type",
-        "string" => "string",
-        "bytes" => "bytes",
-        "integer" => "integer",
-        "float" => "float",
-        "boolean" => "boolean",
-        "enumerate" => "enumerate",
-        "range" => "range",
-        "input" => "input",
-        "args" => "args",
-        "now" => "now",
-        "abs" => "abs",
-        "min" => "min",
-        "max" => "max",
-        "exit" => "exit",
-        _ => return None,
-    })
+/// Static builtin lookup: the compile-time id plus its interned name for
+/// diagnostics/display and `Value::BuiltinRef` construction.
+pub fn builtin_static(name: &str) -> Option<(BuiltinId, &'static str)> {
+    let id = BuiltinId::from_name(name)?;
+    Some((id, id.name()))
+}
+
+/// Shared keyword-argument diagnostic for builtins (SPEC §6.3, §8;
+/// kind `arity`); static and dynamic builtin paths format identically.
+pub fn builtin_keyword_error(name: &str, line: usize) -> RuntimeError {
+    err_kind(line, "arity", format!("{}() does not accept keyword arguments", name))
 }
 
 pub fn call_builtin(name: &str, args: &[Value], line: usize, script_args: &[String]) -> IResult<Value> {
@@ -181,28 +323,113 @@ pub fn call_builtin(name: &str, args: &[Value], line: usize, script_args: &[Stri
 /// Like 'call_builtin', but 'print'/'input' use the supplied standard I/O
 /// handles instead of the process stdin/stdout (SPEC 10.6 embedding).
 pub fn call_builtin_with_stdio(name: &str, args: &[Value], line: usize, script_args: &[String], stdio: &mut dyn ScriptStdio) -> IResult<Value> {
-    match name {
-        "print" => {
+    match BuiltinId::from_name(name) {
+        Some(id) => call_builtin_id_with_stdio(id, args, line, script_args, stdio),
+        None => Err(err_kind(line, "value", format!("unknown builtin '{}'", name))),
+    }
+}
+
+/// Name-independent builtin dispatch on owned arguments: used by the
+/// dynamic first-class value fallback and by tests. The supplied slice is
+/// never cloned, and the body is shared with the borrowed dispatcher.
+pub fn call_builtin_id_with_stdio(
+    id: BuiltinId,
+    args: &[Value],
+    line: usize,
+    script_args: &[String],
+    stdio: &mut dyn ScriptStdio,
+) -> IResult<Value> {
+    call_builtin_impl(id, args, line, script_args, stdio)
+}
+
+/// Borrowed static builtin call path: read-only arguments are passed as
+/// `&Value` references, so static calls with no keyword arguments never
+/// clone simple operands into `SmallArgs`. Semantics, error messages, and
+/// lines are identical to the owned slice entry point.
+pub fn call_builtin_id_borrowed_with_stdio(
+    id: BuiltinId,
+    args: &[&Value],
+    line: usize,
+    script_args: &[String],
+    stdio: &mut dyn ScriptStdio,
+) -> IResult<Value> {
+    call_builtin_impl(id, args, line, script_args, stdio)
+}
+
+/// Pure builtin call on borrowed arguments without interpreter state
+/// (no stdio/script args/process exit). The VM fast step uses this to
+/// evaluate hot builtins by id; error cases are simply delegated to the
+/// full path by the caller so diagnostics stay exact.
+#[inline]
+pub fn call_builtin_id_pure_borrowed(id: BuiltinId, args: &[&Value], line: usize) -> IResult<Value> {
+    debug_assert!(id.is_pure());
+    call_builtin_pure_impl(id, args, line)
+}
+
+fn call_builtin_impl<A: BuiltinArg, S: ScriptStdio + ?Sized>(
+    id: BuiltinId,
+    args: &[A],
+    line: usize,
+    script_args: &[String],
+    stdio: &mut S,
+) -> IResult<Value> {
+    match id {
+        BuiltinId::Print => {
             // One output buffer: each argument is written through Display
             // directly, with single-space separators and a trailing newline,
             // then one write+flush. The capacity estimate only avoids growth.
             let capacity = args
                 .iter()
-                .fold(1usize, |acc, a| acc.saturating_add(display_capacity_estimate(a)))
+                .fold(1usize, |acc, a| acc.saturating_add(display_capacity_estimate(a.value())))
                 .saturating_add(args.len().saturating_sub(1));
             let mut text = String::with_capacity(capacity);
             for (i, a) in args.iter().enumerate() {
                 if i > 0 { text.push(' '); }
-                write!(&mut text, "{}", a).expect("writing into a String cannot fail");
+                write!(&mut text, "{}", a.value()).expect("writing into a String cannot fail");
             }
             text.push('\n');
             stdio.write(&text).map_err(|e| err_kind(line, "io", format!("print() failed: {}", e)))?;
             stdio.flush().map_err(|e| err_kind(line, "io", format!("print() failed: {}", e)))?;
             Ok(Value::None)
         }
-        "length" => {
-            arity("length()", args, &[1], line)?;
-            let n = match &args[0] {
+        BuiltinId::Input => {
+            arity_len(id.arity_label(), args.len(), &[0, 1], line)?;
+            if let Some(prompt) = args.first() {
+                let prompt = prompt.value();
+                // Write the prompt through Display into one buffer, then
+                // one write+flush (no newline added).
+                let mut text = String::with_capacity(display_capacity_estimate(prompt));
+                write!(&mut text, "{}", prompt).expect("writing into a String cannot fail");
+                stdio.write(&text).map_err(|e| err_kind(line, "io", format!("input() failed: {}", e)))?;
+                stdio.flush().map_err(|e| err_kind(line, "io", format!("input() failed: {}", e)))?;
+            }
+            let mut buf = String::new();
+            match stdio.read_line(&mut buf) {
+                Ok(_) => Ok(Value::str(buf.trim_end_matches(['\n', '\r']))),
+                Err(e) => Err(err_kind(line, "io", format!("input() failed: {}", e))),
+            }
+        }
+        BuiltinId::Args => {
+            arity_len(id.arity_label(), args.len(), &[0], line)?;
+            Ok(Value::list(script_args.iter().map(|s| Value::str(s)).collect()))
+        }
+        BuiltinId::Exit => {
+            arity_len(id.arity_label(), args.len(), &[0, 1], line)?;
+            // SPEC §8 builtin table / §5.7 integer rule: the code is
+            // converted to i32.
+            let code = if args.is_empty() { 0 } else { to_i64(args[0].value(), line, "exit() argument")? as i32 };
+            std::process::exit(code);
+        }
+        _ => call_builtin_pure_impl(id, args, line),
+    }
+}
+
+#[inline]
+fn call_builtin_pure_impl<A: BuiltinArg>(id: BuiltinId, args: &[A], line: usize) -> IResult<Value> {
+    match id {
+        BuiltinId::Length => {
+            arity_len(id.arity_label(), args.len(), &[1], line)?;
+            let n = match args[0].value() {
                 Value::Str(s) => s.char_len(),
                 Value::Bytes(data) => data.len(),
                 Value::List(items) => items.len(),
@@ -211,9 +438,12 @@ pub fn call_builtin_with_stdio(name: &str, args: &[Value], line: usize, script_a
             };
             Ok(Value::int(n as i64))
         }
-        "type" => { arity("type()", args, &[1], line)?; Ok(args[0].type_name_value()) }
-        "string" => {
-            arity("string()", args, &[1], line)?;
+        BuiltinId::Type => {
+            arity_len(id.arity_label(), args.len(), &[1], line)?;
+            Ok(args[0].value().type_name_value())
+        }
+        BuiltinId::String => {
+            arity_len(id.arity_label(), args.len(), &[1], line)?;
             // A string argument's Display form is its raw content, so the
             // clone is the identity result with no allocation. Every other
             // kind builds one String by writing Display straight into it;
@@ -221,55 +451,74 @@ pub fn call_builtin_with_stdio(name: &str, args: &[Value], line: usize, script_a
             // buffer. The Rc<StrVal> payload box inside Value::str_owned is
             // the only other allocation; the capacity estimate only avoids
             // growth.
-            if matches!(args[0], Value::Str(_)) {
-                Ok(args[0].clone())
+            let arg = args[0].value();
+            if matches!(arg, Value::Str(_)) {
+                Ok(arg.clone())
             } else {
-                let mut out = String::with_capacity(display_capacity_estimate(&args[0]));
-                write!(&mut out, "{}", args[0]).expect("writing into a String cannot fail");
+                let mut out = String::with_capacity(display_capacity_estimate(arg));
+                write!(&mut out, "{}", arg).expect("writing into a String cannot fail");
                 Ok(Value::str_owned(out))
             }
         }
-        "bytes" => {
-            arity("bytes()", args, &[1], line)?;
-            match &args[0] {
+        BuiltinId::Bytes => {
+            arity_len(id.arity_label(), args.len(), &[1], line)?;
+            let arg = args[0].value();
+            match arg {
                 Value::Str(s) => Ok(Value::bytes(s.as_bytes().to_vec())),
                 Value::List(items) => {
                     let mut out = Vec::with_capacity(items.len());
                     for item in items.iter() { out.push(to_byte(item, line)?); }
                     Ok(Value::bytes(out))
                 }
-                Value::Bytes(_) => Ok(args[0].clone()),
+                Value::Bytes(_) => Ok(arg.clone()),
                 other => Err(err_kind(line, "type", format!("cannot convert {} to bytes", other.type_name()))),
             }
         }
-        "boolean" => { arity("boolean()", args, &[1], line)?; Ok(Value::Bool(args[0].truthy())) }
-        "integer" => { arity("integer()", args, &[1], line)?; Ok(Value::int(to_int(&args[0], line)?)) }
-        "float" => { arity("float()", args, &[1], line)?; Ok(Value::float(to_float(&args[0], line)?)) }
-        "abs" => {
-            arity("abs()", args, &[1], line)?;
-            match expect_number(&args[0], line, "abs() argument")? {
+        BuiltinId::Boolean => {
+            arity_len(id.arity_label(), args.len(), &[1], line)?;
+            Ok(Value::Bool(args[0].value().truthy()))
+        }
+        BuiltinId::Integer => {
+            arity_len(id.arity_label(), args.len(), &[1], line)?;
+            Ok(Value::int(to_int(args[0].value(), line)?))
+        }
+        BuiltinId::Float => {
+            arity_len(id.arity_label(), args.len(), &[1], line)?;
+            Ok(Value::float(to_float(args[0].value(), line)?))
+        }
+        BuiltinId::Abs => {
+            arity_len(id.arity_label(), args.len(), &[1], line)?;
+            match expect_number(args[0].value(), line, "abs() argument")? {
                 Number::Int(i) => i.checked_abs().map(Value::int).ok_or_else(|| err_kind(line, "value", "integer overflow")),
                 Number::Float(f) => Ok(Value::float(f.abs())),
             }
         }
-        "min" | "max" => {
-            if args.is_empty() { return Err(err_kind(line, "arity", format!("{}() expects at least 1 argument, got 0", name))); }
-            let mut best = args[0].clone();
-            for cand in &args[1..] {
-                let ord = compare_values(cand, &best, line)?;
-                if (name == "min" && ord == Ordering::Less) || (name == "max" && ord == Ordering::Greater) { best = cand.clone(); }
+        BuiltinId::Min | BuiltinId::Max => {
+            if args.is_empty() {
+                return Err(err_kind(line, "arity", format!("{}() expects at least 1 argument, got 0", id.name())));
             }
-            Ok(best)
+            // Track the winning argument index and clone only the final
+            // result; comparisons see the same Values in the same order.
+            let mut best = 0usize;
+            for i in 1..args.len() {
+                let ord = compare_values(args[i].value(), args[best].value(), line)?;
+                if (id == BuiltinId::Min && ord == Ordering::Less)
+                    || (id == BuiltinId::Max && ord == Ordering::Greater)
+                {
+                    best = i;
+                }
+            }
+            Ok(args[best].value().clone())
         }
-        "enumerate" => {
-            arity("enumerate()", args, &[1], line)?;
+        BuiltinId::Enumerate => {
+            arity_len(id.arity_label(), args.len(), &[1], line)?;
             // Iterate the source directly into a pre-sized outer Vec with
             // no intermediate items Vec and no clone of a list source. The
             // per-pair lists are inherent to the returned representation.
             // For strings, each one-char value comes from Value::char_str:
             // ASCII chars clone the bounded cached payload, while
             // non-ASCII chars allocate their one inline Rc<StrVal> box.
-            let out: Vec<Value> = match &args[0] {
+            let out: Vec<Value> = match args[0].value() {
                 Value::List(items) => {
                     let mut out = Vec::with_capacity(items.len());
                     for (i, v) in items.iter().enumerate() {
@@ -303,37 +552,18 @@ pub fn call_builtin_with_stdio(name: &str, args: &[Value], line: usize, script_a
             };
             Ok(Value::list(out))
         }
-        "range" => {
+        BuiltinId::Range => {
             // Shared immutable templates with COW on mutation; see
             // `range_list` for the bounds and mutation-safety argument.
-            Ok(range_list(range_spec(args, line)?))
+            Ok(range_list(range_spec_impl(args, line)?))
         }
-        "input" => {
-            arity("input()", args, &[0, 1], line)?;
-            if let Some(prompt) = args.first() {
-                // Write the prompt through Display into one buffer, then
-                // one write+flush (no newline added).
-                let mut text = String::with_capacity(display_capacity_estimate(prompt));
-                write!(&mut text, "{}", prompt).expect("writing into a String cannot fail");
-                stdio.write(&text).map_err(|e| err_kind(line, "io", format!("input() failed: {}", e)))?;
-                stdio.flush().map_err(|e| err_kind(line, "io", format!("input() failed: {}", e)))?;
-            }
-            let mut buf = String::new();
-            match stdio.read_line(&mut buf) {
-                Ok(_) => Ok(Value::str(buf.trim_end_matches(['\n', '\r']))),
-                Err(e) => Err(err_kind(line, "io", format!("input() failed: {}", e))),
-            }
+        BuiltinId::Now => {
+            arity_len(id.arity_label(), args.len(), &[0], line)?;
+            Ok(Value::float(now_ms()))
         }
-        "now" => { arity("now()", args, &[0], line)?; Ok(Value::float(now_ms())) }
-        "args" => { arity("args()", args, &[0], line)?; Ok(Value::list(script_args.iter().map(|s| Value::str(s)).collect())) }
-        "exit" => {
-            arity("exit()", args, &[0, 1], line)?;
-            // SPEC §8 builtin table / §5.7 integer rule: the code is
-            // converted to i32.
-            let code = if args.is_empty() { 0 } else { to_i64(&args[0], line, "exit() argument")? as i32 };
-            std::process::exit(code);
+        BuiltinId::Print | BuiltinId::Input | BuiltinId::Args | BuiltinId::Exit => {
+            unreachable!("non-pure builtin reached pure dispatcher")
         }
-        _ => Err(err_kind(line, "value", format!("unknown builtin '{}'", name))),
     }
 }
 
@@ -994,6 +1224,190 @@ mod tests {
             assert!(!cache_keys().contains(&big_key), "oversized spec must not be cached");
         }
         cache_total();
+    }
+
+    fn invocation_outcome(result: IResult<Value>) -> Result<Value, (String, String, usize)> {
+        match result {
+            Ok(value) => Ok(value),
+            Err(e) => {
+                let (kind, msg, line) = e.into_parts();
+                Err((kind, msg, line))
+            }
+        }
+    }
+
+    #[test]
+    fn builtin_id_table_roundtrips_and_labels_match_names() {
+        use std::collections::HashSet;
+        assert_eq!(BuiltinId::ALL.len(), 17);
+        let mut names = HashSet::new();
+        for id in BuiltinId::ALL {
+            let name = id.name();
+            assert!(names.insert(name), "duplicate builtin name {name}");
+            assert_eq!(builtin_static(name), Some((id, name)));
+            assert_eq!(BuiltinId::from_name(name), Some(id));
+            assert!(is_builtin(name));
+            assert_eq!(id.arity_label(), format!("{}()", name));
+        }
+        assert_eq!(builtin_static("not_a_builtin"), None);
+        assert_eq!(BuiltinId::from_name("not_a_builtin"), None);
+        assert!(!is_builtin("not_a_builtin"));
+        for id in [
+            BuiltinId::Length,
+            BuiltinId::Type,
+            BuiltinId::String,
+            BuiltinId::Bytes,
+            BuiltinId::Integer,
+            BuiltinId::Float,
+            BuiltinId::Boolean,
+            BuiltinId::Enumerate,
+            BuiltinId::Range,
+            BuiltinId::Now,
+            BuiltinId::Abs,
+            BuiltinId::Min,
+            BuiltinId::Max,
+        ] {
+            assert!(id.is_pure(), "{id:?} must be pure");
+        }
+        for id in [BuiltinId::Print, BuiltinId::Input, BuiltinId::Args, BuiltinId::Exit] {
+            assert!(!id.is_pure(), "{id:?} must not be pure");
+        }
+        let e = builtin_keyword_error("abs", 9);
+        assert_eq!(e.kind(), "arity");
+        assert_eq!(e.msg(), "abs() does not accept keyword arguments");
+        assert_eq!(e.line(), 9);
+        let e = call_builtin("not_a_builtin", &[], 9, &[]).unwrap_err();
+        assert_eq!((e.kind(), e.msg(), e.line()), ("value", "unknown builtin 'not_a_builtin'", 9));
+        // First-class builtin values keep their interned names and compare
+        // across the owned and borrowed representations.
+        let owned = Value::Builtin("length".to_string());
+        let interned = Value::BuiltinRef("length");
+        assert_eq!(owned, interned);
+        assert_ne!(interned, Value::BuiltinRef("abs"));
+        assert_eq!(format!("{owned}"), "<builtin length>");
+        assert_eq!(format!("{interned}"), "<builtin length>");
+        assert_eq!(owned.repr(), "<builtin length>");
+        assert_eq!(interned.type_name(), "function");
+    }
+
+    #[test]
+    fn id_owned_borrowed_and_pure_dispatchers_match_exactly() {
+        let mut stdio = CapturingStdio { writes: Vec::new(), flushes: 0, fail_write: false };
+        let cases: Vec<(BuiltinId, Vec<Value>, usize)> = vec![
+            (BuiltinId::Length, vec![Value::list(vec![Value::int(1), Value::int(2)])], 3),
+            (BuiltinId::Length, vec![Value::str("héllo")], 4),
+            (BuiltinId::Length, vec![Value::bytes(vec![1, 2, 3])], 5),
+            (BuiltinId::Length, vec![Value::map(vec![(Value::int(1), Value::int(2))]).unwrap()], 6),
+            (BuiltinId::Length, vec![Value::int(1)], 7),
+            (BuiltinId::Length, vec![], 8),
+            (BuiltinId::Length, vec![Value::int(1), Value::int(2)], 8),
+            (BuiltinId::Type, vec![Value::None], 9),
+            (BuiltinId::Type, vec![Value::str("x")], 9),
+            (BuiltinId::Type, vec![], 10),
+            (BuiltinId::String, vec![Value::str("raw")], 11),
+            (BuiltinId::String, vec![Value::int(42)], 11),
+            (BuiltinId::String, vec![Value::list(vec![Value::int(1), Value::str("a")])], 11),
+            (BuiltinId::String, vec![], 12),
+            (BuiltinId::Bytes, vec![Value::str("ab")], 13),
+            (BuiltinId::Bytes, vec![Value::list(vec![Value::int(0), Value::int(255)])], 13),
+            (BuiltinId::Bytes, vec![Value::bytes(vec![9, 8])], 13),
+            (BuiltinId::Bytes, vec![Value::int(7)], 14),
+            (BuiltinId::Bytes, vec![Value::list(vec![Value::int(300)])], 14),
+            (BuiltinId::Bytes, vec![Value::list(vec![Value::str("x")])], 14),
+            (BuiltinId::Bytes, vec![], 15),
+            (BuiltinId::Integer, vec![Value::int(7)], 16),
+            (BuiltinId::Integer, vec![Value::float(-2.9)], 16),
+            (BuiltinId::Integer, vec![Value::Bool(true)], 16),
+            (BuiltinId::Integer, vec![Value::str(" 123 ")], 16),
+            (BuiltinId::Integer, vec![Value::str("1.5")], 16),
+            (BuiltinId::Integer, vec![Value::str("bad")], 17),
+            (BuiltinId::Integer, vec![Value::None], 17),
+            (BuiltinId::Integer, vec![Value::float(1e30)], 17),
+            (BuiltinId::Integer, vec![], 18),
+            (BuiltinId::Float, vec![Value::int(7)], 19),
+            (BuiltinId::Float, vec![Value::Bool(false)], 19),
+            (BuiltinId::Float, vec![Value::str("2.5")], 19),
+            (BuiltinId::Float, vec![Value::str("bad")], 20),
+            (BuiltinId::Float, vec![Value::None], 20),
+            (BuiltinId::Float, vec![], 21),
+            (BuiltinId::Boolean, vec![Value::None], 22),
+            (BuiltinId::Boolean, vec![Value::Bool(false)], 22),
+            (BuiltinId::Boolean, vec![Value::int(0)], 22),
+            (BuiltinId::Boolean, vec![], 23),
+            (BuiltinId::Abs, vec![Value::int(-4)], 24),
+            (BuiltinId::Abs, vec![Value::float(-2.5)], 24),
+            (BuiltinId::Abs, vec![Value::int(i64::MIN)], 25),
+            (BuiltinId::Abs, vec![Value::str("x")], 25),
+            (BuiltinId::Abs, vec![], 26),
+            (BuiltinId::Min, vec![Value::int(3), Value::int(1), Value::int(2)], 27),
+            (BuiltinId::Max, vec![Value::float(1.5), Value::int(2), Value::float(2.5)], 27),
+            (BuiltinId::Min, vec![Value::str("b"), Value::str("a")], 27),
+            (BuiltinId::Max, vec![Value::bytes(vec![1]), Value::bytes(vec![2])], 27),
+            (BuiltinId::Min, vec![], 28),
+            (BuiltinId::Max, vec![], 28),
+            (BuiltinId::Min, vec![Value::int(1), Value::str("a")], 29),
+            (BuiltinId::Max, vec![Value::str("a"), Value::int(1)], 29),
+            (BuiltinId::Min, vec![Value::float(f64::NAN), Value::int(1)], 30),
+            (BuiltinId::Enumerate, vec![Value::list(vec![Value::int(1)])], 31),
+            (BuiltinId::Enumerate, vec![Value::str("ab")], 31),
+            (BuiltinId::Enumerate, vec![Value::bytes(vec![1, 2])], 31),
+            (BuiltinId::Enumerate, vec![Value::map(vec![(Value::str("k"), Value::int(1))]).unwrap()], 31),
+            (BuiltinId::Enumerate, vec![Value::int(1)], 32),
+            (BuiltinId::Enumerate, vec![], 33),
+            (BuiltinId::Range, vec![Value::int(4)], 34),
+            (BuiltinId::Range, vec![Value::int(1), Value::int(5)], 34),
+            (BuiltinId::Range, vec![Value::int(5), Value::int(0), Value::int(-2)], 34),
+            (BuiltinId::Range, vec![Value::float(2.0)], 34),
+            (BuiltinId::Range, vec![], 35),
+            (BuiltinId::Range, vec![Value::int(1), Value::int(2), Value::int(3), Value::int(4)], 35),
+            (BuiltinId::Range, vec![Value::int(0), Value::int(5), Value::int(0)], 36),
+            (BuiltinId::Range, vec![Value::int(0), Value::int(10_000_001)], 37),
+            (BuiltinId::Range, vec![Value::float(1.5)], 38),
+            (BuiltinId::Range, vec![Value::str("x")], 39),
+            (BuiltinId::Now, vec![], 40),
+            (BuiltinId::Now, vec![Value::int(1)], 41),
+            (BuiltinId::Args, vec![], 42),
+            (BuiltinId::Args, vec![Value::int(1)], 43),
+            (BuiltinId::Print, vec![Value::int(1), Value::str("a"), Value::Bool(true)], 44),
+            (BuiltinId::Print, vec![], 44),
+            (BuiltinId::Input, vec![], 45),
+            (BuiltinId::Input, vec![Value::str("prompt> ")], 45),
+            (BuiltinId::Input, vec![Value::int(1), Value::int(2)], 46),
+        ];
+        let script_args = vec!["one".to_string(), "two".to_string()];
+        for (id, args, line) in cases {
+            let expected = invocation_outcome(call_builtin(id.name(), &args, line, &script_args));
+            let owned_id = invocation_outcome(call_builtin_id_with_stdio(
+                id,
+                &args,
+                line,
+                &script_args,
+                &mut stdio,
+            ));
+            let refs: Vec<&Value> = args.iter().collect();
+            let borrowed_id = invocation_outcome(call_builtin_id_borrowed_with_stdio(
+                id,
+                &refs,
+                line,
+                &script_args,
+                &mut stdio,
+            ));
+            if id == BuiltinId::Now && args.is_empty() {
+                assert!(matches!(owned_id, Ok(Value::Number(Number::Float(_)))));
+                assert!(matches!(borrowed_id, Ok(Value::Number(Number::Float(_)))));
+            } else {
+                assert_eq!(owned_id, expected, "{id:?} owned id {args:?}");
+                assert_eq!(borrowed_id, expected, "{id:?} borrowed id {args:?}");
+            }
+            if id.is_pure() {
+                let pure = invocation_outcome(call_builtin_id_pure_borrowed(id, &refs, line));
+                if id == BuiltinId::Now && args.is_empty() {
+                    assert!(matches!(pure, Ok(Value::Number(Number::Float(_)))));
+                } else {
+                    assert_eq!(pure, expected, "{id:?} pure borrowed {args:?}");
+                }
+            }
+        }
     }
 }
 
