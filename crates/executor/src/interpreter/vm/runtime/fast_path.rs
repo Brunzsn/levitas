@@ -416,6 +416,28 @@ pub(in crate::interpreter) fn fast_index_path(
     fast_index_path_computed(regs, captures, global_slots, proto, path)
 }
 
+/// Fast computed-index key: the constant-int offset form (Add/Sub)
+/// uses one checked_add on an integer lhs; other shapes use the
+/// success-only fast_binary_value arm. Returns None for unset operands,
+/// errors, overflow, or unsupported shapes so the caller delegates to
+/// vm_step for exact apply_binary behavior and line attribution.
+#[inline(always)]
+pub(in crate::interpreter) fn fast_index_computed_key(
+    regs: &[Option<Value>],
+    proto: &Proto,
+    meta: &IndexComputedMeta,
+) -> Option<Value> {
+    let l = regs.get(meta.lhs as usize).and_then(|s| s.as_ref())?;
+    if let Some(delta) = meta.offset {
+        if let Value::Number(Number::Int(x)) = l {
+            return x.checked_add(delta).map(Value::int);
+        }
+    }
+    let opc = binary_opcode_of(meta.op)?;
+    let r = proto.constants.get(meta.k as usize)?;
+    fast_binary_value(opc, l, r)
+}
+
 /// Evaluate a fused short-circuit comparison chain without mutating state.
 /// Returns None if any term needs a slow-path fallback.
 #[inline]
@@ -920,6 +942,32 @@ pub(in crate::interpreter) fn try_fast_step(
                 return false;
             };
             let Some(slot) = regs.get_mut(a) else { return false };
+            *slot = Some(out);
+            *ip = next;
+            true
+        }
+        OP_GET_INDEX_COMPUTED => {
+            // Compute the key first (inner errors/lines win), then index
+            // the borrowed base like OP_GET_INDEX/OP_GET_INDEX_CONST. Only
+            // complete when the result is identical to index_value and no
+            // error can occur; unset operands, overflow, non-integer keys,
+            // maps, non-ASCII strings, and out-of-range indices delegate
+            // to vm_step for exact diagnostics.
+            let Some(meta) = proto.index_computed.get(c) else { return false };
+            let out = {
+                let Some(key) = fast_index_computed_key(&*regs, proto, meta) else {
+                    return false;
+                };
+                let Value::Number(Number::Int(i)) = key else { return false };
+                let Some(base) = regs.get(b).and_then(|s| s.as_ref()) else {
+                    return false;
+                };
+                let Some(out) = fast_index_const_value(base, i) else {
+                    return false;
+                };
+                out
+            };
+            let Some(slot) = regs.get_mut(a) else { return false; };
             *slot = Some(out);
             *ip = next;
             true

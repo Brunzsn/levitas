@@ -2,6 +2,7 @@
 //! instruction decoding. `fast_path` is the fused optimization strategy.
 
 use super::*;
+use levitas_core::Number;
 use super::construct::{
     cannot_construct_record, enum_has_no_variant, enum_type_requires_variant,
     record_type_has_no_variants, variant_has_no_field,
@@ -159,6 +160,28 @@ pub(in crate::interpreter) fn sign_extend16(raw: u32) -> i32 {
     } else {
         v as i32
     }
+}
+
+/// Compute the key of a computed index expression. Constant-integer
+/// Add/Sub metas carry a compile-time signed displacement: an integer lhs
+/// takes one checked_add with no generic BinaryOp/Value dispatch. Every
+/// other shape (non-int lhs, mixed int/float, overflow, non-Add/Sub ops)
+/// falls through to apply_binary so kind, message and line stay identical.
+#[inline]
+pub(in crate::interpreter) fn computed_index_key(
+    meta: &IndexComputedMeta,
+    l: &Value,
+    r: &Value,
+    line: usize,
+) -> IResult<Value> {
+    if let Some(delta) = meta.offset {
+        if let Value::Number(Number::Int(x)) = l {
+            if let Some(out) = x.checked_add(delta) {
+                return Ok(Value::int(out));
+            }
+        }
+    }
+    apply_binary(meta.op, l, r, line)
 }
 
 impl Interpreter {
@@ -787,15 +810,23 @@ impl Interpreter {
                     let l = frame.registers[meta.lhs as usize].as_ref().ok_or_else(|| {
                         unset_reg_error(proto, meta.lhs as u32, meta.inner_line as usize)
                     })?;
-                    apply_binary(
-                        meta.op,
+                    computed_index_key(
+                        meta,
                         l,
                         &proto.constants[meta.k as usize],
                         meta.inner_line as usize,
                     )?
                 };
-                let base = self.reg_get_named(fi, proto, b, line)?;
-                let value = index_value(&base, &key, line)?;
+                // Borrow the base register directly (same scoped pattern
+                // as OP_GET_INDEX) instead of cloning it; index_value
+                // returns an owned snapshot before the destination write.
+                // The base is read after the key arithmetic, so inner
+                // errors still win at inner_line while an unset base
+                // reports at the instruction line.
+                let value = {
+                    let base = self.reg_ref_named(fi, proto, b, line)?;
+                    index_value(base, &key, line)?
+                };
                 self.vm_frames[fi].registers[a as usize] = Some(value);
             }
             OP_GET_INDEX | OP_GET_INDEX_CONST => {
