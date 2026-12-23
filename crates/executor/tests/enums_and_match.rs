@@ -3,9 +3,12 @@
 //! Programs run through the lexer, parser, and interpreter;
 //! the trailing expression statement's value is the test result.
 
-use levitas_core::Value;
+use levitas_core::host::{HostContext, HostError, NativeModule, NativeResult};
+use levitas_core::value::{EnumTypeVal, EnumVal, EnumVariantVal};
+use levitas_core::{Arity, Value};
 use levitas_syntax::{lexer, parser};
 use levitas_executor::Interpreter;
+use std::rc::Rc;
 
 pub mod common;
 use common::TempProject;
@@ -559,6 +562,203 @@ fn entry_result(name: &str, files: &[(&str, &str)]) -> Value {
     let tokens = lexer::lex("result").expect("lex");
     let stmts = parser::parse(tokens).expect("parse");
     interp.run_repl(&stmts).expect("eval should run").expect("result value")
+}
+
+
+
+// ---- issue #185: resolved pattern/construction metadata and fallback -------
+
+fn host_enum_type(value: &Value) -> Result<Rc<EnumTypeVal>, HostError> {
+    match value {
+        Value::EnumType(decl) => Ok(decl.clone()),
+        other => Err(HostError::host(format!("expected enum type, got {}", other.type_name()))),
+    }
+}
+
+fn enumtest_dup_type(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
+    // Host-built declaration with duplicate variant names (parser
+    // declarations reject these, but EnumTypeVal accepts any sequence).
+    // Both variants share field x; the second has an extra field y.
+    Ok(Value::EnumType(Rc::new(EnumTypeVal::new(
+        "D",
+        vec![
+            EnumVariantVal::new("V", vec!["x".to_string()]),
+            EnumVariantVal::new("V", vec!["x".to_string(), "y".to_string()]),
+        ],
+    ))))
+}
+
+fn enumtest_make_declared(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
+    let decl = host_enum_type(&args[0])?;
+    let variant_index = args[1].as_i64()? as usize;
+    let values = match &args[2] {
+        Value::List(items) => items.iter().cloned().collect(),
+        other => return Err(HostError::host(format!("expected list, got {}", other.type_name()))),
+    };
+    Ok(Value::EnumValue(Rc::new(EnumVal::new_declared(decl, variant_index, values))))
+}
+
+fn enumtest_make_custom(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
+    let decl = host_enum_type(&args[0])?;
+    // Out-of-order fields stay Custom under EnumVal::new.
+    Ok(Value::EnumValue(Rc::new(EnumVal::new(
+        decl,
+        "V",
+        vec![("b".to_string(), Value::int(2)), ("a".to_string(), Value::int(1))],
+    ))))
+}
+
+fn enumtest_make_custom_dup(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
+    let decl = host_enum_type(&args[0])?;
+    // Duplicate stored field names stay Custom; first-match wins.
+    Ok(Value::EnumValue(Rc::new(EnumVal::new(
+        decl,
+        "V",
+        vec![("b".to_string(), Value::int(3)), ("b".to_string(), Value::int(4))],
+    ))))
+}
+
+fn enumtest_make_custom_missing(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
+    let decl = host_enum_type(&args[0])?;
+    // Short stored field list stays Custom; missing field fails matching.
+    Ok(Value::EnumValue(Rc::new(EnumVal::new(
+        decl,
+        "V",
+        vec![("b".to_string(), Value::int(5))],
+    ))))
+}
+
+fn enumtest_variant_index(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
+    match &args[0] {
+        Value::EnumValue(ev) => Ok(ev
+            .variant_index()
+            .map(|index| Value::int(index as i64))
+            .unwrap_or(Value::None)),
+        other => Err(HostError::host(format!("expected enum value, got {}", other.type_name()))),
+    }
+}
+
+fn enumtest_module() -> NativeModule {
+    NativeModule::new("myapp.enumtest")
+        .function("dup_type", Arity::exact(0), enumtest_dup_type)
+        .function("make_declared", Arity::exact(3), enumtest_make_declared)
+        .function("make_custom", Arity::exact(1), enumtest_make_custom)
+        .function("make_custom_dup", Arity::exact(1), enumtest_make_custom_dup)
+        .function("make_custom_missing", Arity::exact(1), enumtest_make_custom_missing)
+        .function("variant_index", Arity::exact(1), enumtest_variant_index)
+}
+
+fn run_with_enumtest(source: &str) -> Value {
+    let tokens = lexer::lex(source).expect("lex");
+    let stmts = parser::parse(tokens).expect("parse");
+    let mut interp = Interpreter::new();
+    interp
+        .register_native_module(enumtest_module())
+        .expect("register enumtest module");
+    match interp.run_repl(&stmts) {
+        Ok(Some(v)) => v,
+        Ok(None) => Value::None,
+        Err(e) => panic!("expected success, got error: {e}\nsource:\n{source}"),
+    }
+}
+
+#[test]
+fn custom_enum_values_match_via_name_fallback_and_duplicate_declared_variants_keep_first_semantics() {
+    let v = run_with_enumtest(
+        r#"
+from myapp.enumtest import dup_type, make_declared, make_custom, make_custom_dup, make_custom_missing, variant_index
+enum E { V { a, b }, W }
+c = make_custom(E)
+r_custom = match c { E.V { a, b } => a * 10 + b _ => -1 }
+cd = make_custom_dup(E)
+r_dup = match cd { E.V { a } => 100 E.V { b } => b _ => -1 }
+cm = make_custom_missing(E)
+r_missing = match cm { E.V { a, b } => 200 E.V { b } => b _ => -1 }
+T = dup_type()
+d0 = make_declared(T, 0, [5])
+d1 = make_declared(T, 1, [9, 4])
+r_decl0 = match d0 { T.V { x } => x _ => -1 }
+r_decl1 = match d1 { T.V { x } => x _ => -1 }
+dup_field_err = ""
+try { match d1 { T.V { x, y } => 0 _ => 1 } } catch e { dup_field_err = e.kind + ":" + e.message }
+built = T.V { x: 7 }
+r_built = match built { T.V { x } => x _ => -1 }
+[r_custom, r_dup, r_missing, r_decl0, r_decl1, dup_field_err, variant_index(d0), variant_index(d1), variant_index(built), r_built]
+"#,
+    );
+    assert_eq!(
+        v.repr(),
+        r#"[12, 3, 5, 5, 9, "type:variant D.V has no field 'y'", 0, 1, 0, 7]"#
+    );
+}
+
+#[test]
+fn custom_enum_pattern_failure_is_atomic_and_dynamic_heads_reuse_per_type_plans() {
+    let v = run_with_enumtest(
+        r#"
+from myapp.enumtest import make_custom_missing
+enum E { V { a, b } }
+cm = make_custom_missing(E)
+x = 111
+r_atomic = match cm { E.V { a: x, b } => 1 _ => x }
+function probe(v, H) { return match v { H.V { x } => 1 _ => 0 } }
+enum A { V { x }, Other }
+enum B { V { x } }
+enum C { V { y } }
+a = probe(A.V { x: 1 }, A)
+b = probe(B.V { x: 2 }, B)
+a2 = probe(A.V { x: 3 }, A)
+wrong = probe(A.Other, A)
+c_err = ""
+try { probe(C.V { y: 1 }, C) } catch e { c_err = e.kind + ":" + e.message }
+function build(H) { return H.V { x: 9 } }
+enum P { V { x } }
+enum Q { V { x, y } }
+p1 = build(P)
+q_err = ""
+try { build(Q) } catch e { q_err = e.kind + ":" + e.message }
+p2 = build(P)
+[r_atomic, x, a, b, a2, wrong, c_err, p1, q_err, p2, p1 == P.V { x: 9 }, p2 == P.V { x: 9 }]
+"#,
+    );
+    assert_eq!(
+        v.repr(),
+        r#"[111, 111, 1, 1, 1, 0, "type:variant C.V has no field 'x'", P.V { x: 9 }, "value:missing field 'y' for variant Q.V", P.V { x: 9 }, true, true]"#
+    );
+}
+
+#[test]
+fn enum_resolution_error_kind_message_and_line_survive_plan_cache_reuse() {
+    let source = "enum E { V { x } }
+function probe(v, H) { return match v { H.V { x } => x _ => 0 } }
+probe(E.V { x: 1 }, E)
+probe(E.V { x: 2 }, E)
+probe(E.W { x: 3 }, E)
+";
+    let tokens = lexer::lex(source).expect("lex");
+    let stmts = parser::parse(tokens).expect("parse");
+    let mut interp = Interpreter::new();
+    let err = interp.run_repl(&stmts).expect_err("enum E has no variant W");
+    assert_eq!(err.kind(), "type");
+    assert_eq!(err.msg(), "enum E has no variant 'W'");
+    assert_eq!(err.line(), 5);
+
+    let missing_field = "enum E { V { x } }
+function build() { return E.V { x: 1 } }
+build()
+build()
+function make_bad() { return E.V {} }
+make_bad()
+";
+    let tokens = lexer::lex(missing_field).expect("lex");
+    let stmts = parser::parse(tokens).expect("parse");
+    let mut interp = Interpreter::new();
+    let err = interp
+        .run_repl(&stmts)
+        .expect_err("missing enum construction field");
+    assert_eq!(err.kind(), "value");
+    assert_eq!(err.msg(), "missing field 'x' for variant E.V");
+    assert_eq!(err.line(), 5);
 }
 
 fn entry_err(name: &str, files: &[(&str, &str)]) -> String {

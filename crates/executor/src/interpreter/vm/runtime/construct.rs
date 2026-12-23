@@ -164,14 +164,22 @@ impl ConstructIndexCache {
 impl Interpreter {
     pub(in crate::interpreter) fn vm_construct(&mut self, fi: usize, proto: &Proto, meta: &ConstructMeta, line: usize) -> IResult<Value> {
         match &meta.head {
-            ConstructHead::Prepared { reg, variant, is_variant_reg } => {
+            ConstructHead::Prepared { reg, variant, is_variant_reg, prepare_idx } => {
                 let is_variant = self.reg_get(fi, *is_variant_reg as u32)?.truthy();
                 if is_variant {
                     let prefix = self.reg_get(fi, *reg as u32)?;
                     let Value::EnumType(decl) = prefix else {
                         return Err(err_kind(line, "type", "internal error: prepared enum head"));
                     };
-                    self.vm_construct_enum_meta(&decl, variant, fi, proto, &meta.fields, line)
+                    self.vm_construct_enum_meta(
+                        &decl,
+                        variant,
+                        fi,
+                        proto,
+                        &meta.fields,
+                        line,
+                        Some(*prepare_idx),
+                    )
                 } else {
                     let head = self.reg_get(fi, *reg as u32)?;
                     let Value::RecordType(rt) = head else {
@@ -183,7 +191,15 @@ impl Interpreter {
             ConstructHead::Prefix { reg, last } => {
                 let prefix = self.reg_get(fi, *reg as u32)?;
                 match prefix {
-                    Value::EnumType(decl) => self.vm_construct_enum_meta(&decl, last, fi, proto, &meta.fields, line),
+                    Value::EnumType(decl) => self.vm_construct_enum_meta(
+                        &decl,
+                        last,
+                        fi,
+                        proto,
+                        &meta.fields,
+                        line,
+                        None,
+                    ),
                     Value::RecordType(rt) => Err(record_type_has_no_variants(line, rt.name())),
                     other => {
                         let head_value = match &other {
@@ -301,44 +317,59 @@ impl Interpreter {
         proto: &Proto,
         fields: &[(String, u16)],
         line: usize,
+        prepare_idx: Option<u32>,
     ) -> IResult<Value> {
-        // Variant and field lookup goes through the cached per-type
-        // index (no per-execution linear scan of variants or fields).
-        // Precedence is unchanged: unknown variant first, then, looping
-        // in supplied order, duplicate before unknown for each name,
-        // then missing in declaration order.
-        let index = self.construct_index_cache.enum_index(decl);
-        let Some(variant_idx) = index.variant_index(variant_name) else {
+        // Prefer the full validation/index plan resolved at
+        // OP_CONSTRUCT_PREPARE for this (site, enum type allocation):
+        // zero name/hash lookups on the steady-state path. Rebuild the
+        // plan on a miss (hand-built/prepare-less heads, or a reentrant
+        // site whose same-type plan was not yet cached) using the
+        // cached per-type index. Error precedence is unchanged:
+        // unknown variant first (at prepare when present), then,
+        // looping in supplied order, duplicate before unknown for each
+        // name, then missing in declaration order; field validation
+        // still runs here, after all field expressions evaluated.
+        let proto_id = self.vm_frames[fi].proto_id;
+        let cached = prepare_idx.and_then(|idx| {
+            self.construct_plan_cache
+                .plan_rc(proto_id, idx as usize, decl)
+                .filter(|plan| plan.supplied.len() == fields.len())
+        });
+        let plan = match cached {
+            Some(plan) => plan,
+            None => {
+                let index = self.construct_index_cache.enum_index(decl);
+                let plan = Rc::new(resolve_construct_plan(
+                    decl,
+                    variant_name,
+                    fields.iter().map(|(name, _)| name.as_str()),
+                    &index,
+                    line,
+                )?);
+                if let Some(idx) = prepare_idx {
+                    self.construct_plan_cache
+                        .store(proto_id, idx as usize, decl, plan.clone());
+                }
+                plan
+            }
+        };
+        let variant_idx = plan.variant_index;
+        let Some(vdecl) = decl.variants().get(variant_idx) else {
             return Err(enum_has_no_variant(line, decl.name(), variant_name));
         };
-        let vdecl = &decl.variants()[variant_idx];
-        // No slot_regs Vec and no (name, value) buffer on this
-        // path — payload variants allocate only the declaration-order
-        // values Vec and the Rc<EnumVal> box (2 total); a zero-field
-        // variant reuses the declaration's weak-cached nullary value
-        // (no per-evaluation Rc allocation while a value is live).
-        // Duplicate/missing checks re-scan the compile-time supplied
-        // list instead of tracking filled slots in a heap Vec: a
-        // supplied name is a duplicate when its declared slots
-        // intersect any earlier supplied entry's slots (exactly the
-        // filled-slot union, multi-slot declared names included), and a
-        // declared slot is missing when no supplied
-        // entry fills it. Error precedence is unchanged.
-        let fills_slot = |name: &str, slot: usize| {
-            index
-                .declared_slots(variant_idx, name)
-                .is_some_and(|slots| slots.contains(&slot))
-        };
-        for (supplied_idx, (name, _reg)) in fields.iter().enumerate() {
-            let Some(slots) = index.declared_slots(variant_idx, name) else {
+        // No slot_regs Vec and no (name, value) buffer on this path —
+        // payload variants allocate only the declaration-order values
+        // Vec and the Rc<EnumVal> box (2 total); a zero-field variant
+        // reuses the declaration's weak-cached nullary value (no
+        // per-evaluation Rc allocation while a value is live). The
+        // pre-resolved plan supplies declared slots, duplicate flags,
+        // missing-slot map and declaration-slot -> supplied source map,
+        // so validation and ordering perform no name lookups or rescans.
+        for (supplied, (name, _reg)) in plan.supplied.iter().zip(fields.iter()) {
+            let Some(_slots) = &supplied.slots else {
                 return Err(variant_has_no_field(line, decl.name(), variant_name, name));
             };
-            let duplicate = fields[..supplied_idx].iter().any(|(prev_name, _)| {
-                index
-                    .declared_slots(variant_idx, prev_name)
-                    .is_some_and(|prev_slots| prev_slots.iter().any(|slot| slots.contains(slot)))
-            });
-            if duplicate {
+            if supplied.duplicate {
                 return Err(err_kind(
                     line,
                     "value",
@@ -347,7 +378,7 @@ impl Interpreter {
             }
         }
         for (slot, f) in vdecl.fields().iter().enumerate() {
-            if !fields.iter().any(|(name, _)| fills_slot(name, slot)) {
+            if plan.slot_sources.get(slot).and_then(|source| *source).is_none() {
                 return Err(err_kind(
                     line,
                     "value",
@@ -362,12 +393,11 @@ impl Interpreter {
         }
         let mut values: Vec<Value> = Vec::with_capacity(vdecl.fields().len());
         for slot in 0..vdecl.fields().len() {
-            let reg = fields
-                .iter()
-                .find(|(name, _)| fills_slot(name, slot))
-                .map(|(_, reg)| *reg)
-                .expect("missing checked");
-            let value = self.reg_get_named(fi, proto, reg as u32, line)?;
+            let supplied_idx = plan.slot_sources[slot].expect("missing checked");
+            let (_name, reg) = fields
+                .get(supplied_idx)
+                .expect("resolved construction field source");
+            let value = self.reg_get_named(fi, proto, *reg as u32, line)?;
             values.push(value);
         }
         Ok(Value::EnumValue(Rc::new(EnumVal::new_declared(decl.clone(), variant_idx, values))))

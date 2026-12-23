@@ -64,9 +64,12 @@ pub struct Proto {
     pub assigns: Vec<AssignMeta>,
     pub constructs: Vec<ConstructMeta>,
     /// Prepared variant names interned at compile time: each
-    /// execution clones the Rc (a refcount bump, no allocation) or
-    /// borrows the name, never a String clone.
+    /// execution borrows the name, never a String clone.
     pub prepares: Vec<Rc<str>>,
+    /// Supplied field names for each prepare site, parallel to
+    /// `prepares`, used to resolve the enum construction validation/
+    /// index plan once per (site, enum type) at OP_CONSTRUCT_PREPARE.
+    pub prepare_fields: Vec<Vec<String>>,
     pub slices: Vec<SliceMeta>,
     pub formats: Vec<FormatMeta>,
     pub attr_paths: Vec<AttrPathMeta>,
@@ -165,7 +168,13 @@ pub enum SharedPatternDesc {
     Literal(SharedConstant),
     Invalid,
     List(Vec<SharedPatternDesc>),
-    Variant { head_reg: u16, variant: String, fields: Vec<(String, SharedPatternDesc)> },
+    Variant {
+        head_reg: u16,
+        variant: String,
+        fields: Vec<(String, SharedPatternDesc)>,
+        meta_idx: u32,
+        check_idx: u32,
+    },
 }
 
 impl SharedPatternDesc {
@@ -176,10 +185,12 @@ impl SharedPatternDesc {
             PatternDesc::Literal(v) => SharedPatternDesc::Literal(SharedConstant::from_value(v)),
             PatternDesc::Invalid => SharedPatternDesc::Invalid,
             PatternDesc::List(items) => SharedPatternDesc::List(items.iter().map(Self::from_pattern).collect()),
-            PatternDesc::Variant { head_reg, variant, fields } => SharedPatternDesc::Variant {
+            PatternDesc::Variant { head_reg, variant, fields, meta_idx, check_idx } => SharedPatternDesc::Variant {
                 head_reg: *head_reg,
                 variant: variant.clone(),
                 fields: fields.iter().map(|(n, p)| (n.clone(), Self::from_pattern(p))).collect(),
+                meta_idx: *meta_idx,
+                check_idx: *check_idx,
             },
         }
     }
@@ -190,10 +201,12 @@ impl SharedPatternDesc {
             SharedPatternDesc::Literal(c) => PatternDesc::Literal(c.to_value()),
             SharedPatternDesc::Invalid => PatternDesc::Invalid,
             SharedPatternDesc::List(items) => PatternDesc::List(items.into_iter().map(Self::to_pattern).collect()),
-            SharedPatternDesc::Variant { head_reg, variant, fields } => PatternDesc::Variant {
+            SharedPatternDesc::Variant { head_reg, variant, fields, meta_idx, check_idx } => PatternDesc::Variant {
                 head_reg,
                 variant,
                 fields: fields.into_iter().map(|(n, p)| (n, p.to_pattern())).collect(),
+                meta_idx,
+                check_idx,
             },
         }
     }
@@ -239,6 +252,7 @@ pub struct SharedProto {
     pub assigns: Vec<AssignMeta>,
     pub constructs: Vec<ConstructMeta>,
     pub prepares: Vec<String>,
+    pub prepare_fields: Vec<Vec<String>>,
     pub slices: Vec<SliceMeta>,
     pub formats: Vec<FormatMeta>,
     pub attr_paths: Vec<AttrPathMeta>,
@@ -287,6 +301,7 @@ impl Proto {
             assigns: self.assigns.clone(),
             constructs: self.constructs.clone(),
             prepares: self.prepares.iter().map(|p| (**p).to_string()).collect(),
+            prepare_fields: self.prepare_fields.clone(),
             slices: self.slices.clone(),
             formats: self.formats.clone(),
             attr_paths: self.attr_paths.clone(),
@@ -340,6 +355,7 @@ impl SharedProto {
             assigns: self.assigns,
             constructs: self.constructs,
             prepares: self.prepares.iter().map(|p| Rc::from(p.as_str())).collect(),
+            prepare_fields: self.prepare_fields,
             slices: self.slices,
             formats: self.formats,
             attr_paths: self.attr_paths,

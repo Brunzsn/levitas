@@ -64,7 +64,17 @@ pub enum PatternDesc {
     Invalid,
     /// Destructuring pattern list (assignment / loop-pattern binding).
     List(Vec<PatternDesc>),
-    Variant { head_reg: u16, variant: String, fields: Vec<(String, PatternDesc)> },
+    /// Enum variant pattern. `meta_idx`/`check_idx` identify the
+    /// `VariantHeadMeta` check resolved by `OP_RESOLVE_VARIANT_HEAD`;
+    /// `variant`/`fields` stay for diagnostics and the name fallback
+    /// used by Custom/host-built values and error paths.
+    Variant {
+        head_reg: u16,
+        variant: String,
+        fields: Vec<(String, PatternDesc)>,
+        meta_idx: u32,
+        check_idx: u32,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -346,7 +356,7 @@ pub struct AssignMeta {
 #[derive(Debug, Clone)]
 pub enum ConstructHead {
     Prefix { reg: u16, last: String },
-    Prepared { reg: u16, variant: String, is_variant_reg: u16 },
+    Prepared { reg: u16, variant: String, is_variant_reg: u16, prepare_idx: u32 },
     Value(u16),
 }
 

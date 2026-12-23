@@ -547,8 +547,15 @@ impl<'a> FunctionBuilder<'a> {
             let flag_reg = self.alloc_temp();
             let prep_idx = self.prepares.len() as u32;
             self.prepares.push(Rc::from(last));
+            self.prepare_fields
+                .push(fields.iter().map(|(name, _)| name.clone()).collect());
             self.emit(OP_CONSTRUCT_PREPARE, prefix_reg as u32, prep_idx, flag_reg as u32, line);
-            ConstructHead::Prepared { reg: prefix_reg, variant: last.to_string(), is_variant_reg: flag_reg }
+            ConstructHead::Prepared {
+                reg: prefix_reg,
+                variant: last.to_string(),
+                is_variant_reg: flag_reg,
+                prepare_idx: prep_idx,
+            }
         } else {
             let r = self.alloc_temp();
             self.compile_expr(shared, head, r)?;

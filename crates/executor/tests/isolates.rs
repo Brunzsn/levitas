@@ -1371,6 +1371,45 @@ await main()
     assert_eq!(v, "[true, true]");
 }
 #[test]
+fn isolate_child_enum_match_and_construction_plans_are_fresh_and_correct() {
+    let _serial = serial_lock();
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.isolate import spawn
+enum Shape { Circle { radius }, Rect { width, height }, Empty }
+function area(s) {
+    return match s {
+        Shape.Circle { radius } => radius * radius
+        Shape.Rect { width, height } => width * height
+        Shape.Empty => 0
+    }
+}
+function child_work(n) {
+    s = 0
+    i = 0
+    while i < n {
+        s += area(Shape.Circle { radius: i })
+        s += area(Shape.Rect { width: i, height: 2 })
+        s += area(Shape.Empty)
+        i += 1
+    }
+    return s
+}
+function make_rect() { return Shape.Rect { width: 3, height: 4 } }
+async function main() {
+    child = await spawn(child_work, 5)
+    local = child_work(5)
+    val = await spawn(make_rect)
+    return [child, local, child == local, area(val)]
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "[50, 50, true, 12]");
+}
+#[test]
 fn returned_many_record_and_enum_types_rebind_to_parent_identities() {
     let _serial = serial_lock();
     // Structural scaling: 128 distinct record types and

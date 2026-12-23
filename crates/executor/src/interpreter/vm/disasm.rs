@@ -754,6 +754,7 @@ fn pattern_text(proto: &Proto, globals: &[String], p: &PatternDesc) -> String {
             head_reg,
             variant,
             fields,
+            ..
         } => {
             let inner: Vec<String> = fields
                 .iter()
@@ -956,6 +957,7 @@ fn construct_meta(proto: &Proto, idx: u32) -> String {
                     reg: r,
                     variant,
                     is_variant_reg,
+                    ..
                 } => format!("r{r}.{variant}(varflag=r{is_variant_reg})"),
                 ConstructHead::Value(r) => reg(*r as u32),
             };
