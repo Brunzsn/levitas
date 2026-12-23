@@ -720,6 +720,16 @@ fn place_ref(proto: &Proto, place: &PlaceDesc) -> String {
             SegmentDesc::IndexArg(src) => {
                 let _ = write!(s, "[{}]", arg_source(proto, src));
             }
+            SegmentDesc::IndexComputed { op, lhs, k, line } => {
+                let _ = write!(
+                    s,
+                    "[{} {} {}]@L{}",
+                    arg_source(proto, lhs),
+                    binary_op_text(*op),
+                    konst(proto, *k),
+                    line
+                );
+            }
         }
     }
     s

@@ -436,6 +436,7 @@ impl Interpreter {
     /// temporary register (`ArgSource::Reg`) is the only owner of its
     /// value, so it is taken instead of cloned; direct constants and
     /// binding sources clone once with their exact diagnostic line.
+    #[inline(always)]
     pub(in crate::interpreter) fn vm_take_place_operand(
         &mut self,
         fi: usize,
@@ -460,6 +461,7 @@ impl Interpreter {
     /// preserving `reg_get`'s exact unset-register error when the temp
     /// was never written. A hand-built index register naming a local
     /// slot keeps the old cloned `reg_get` behavior.
+    #[inline]
     pub(in crate::interpreter) fn vm_take_place_seg_temp(
         &mut self,
         fi: usize,

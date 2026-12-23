@@ -1425,6 +1425,22 @@ pub(in crate::interpreter) fn try_fast_step(
                         };
                         raw_keys[seg_count] = *i;
                     }
+                    SegmentDesc::IndexComputed { op, lhs, k, .. } => {
+                        let Some(opc) = binary_opcode_of(*op) else { return false };
+                        let Some(lhs_value) = fast_arg_ref(regs, captures, global_slots, proto, lhs)
+                        else {
+                            return false;
+                        };
+                        let Some(rhs_value) = proto.constants.get(*k as usize) else {
+                            return false;
+                        };
+                        let Some(Value::Number(Number::Int(i))) =
+                            fast_binary_value(opc, lhs_value, rhs_value)
+                        else {
+                            return false;
+                        };
+                        raw_keys[seg_count] = i;
+                    }
                     SegmentDesc::Key(_) => return false,
                 }
                 seg_count += 1;

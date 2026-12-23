@@ -13,6 +13,12 @@ mod pattern;
 mod stmt;
 
 #[derive(Clone, Copy)]
+pub(crate) enum PlaceOperand {
+    Arg(ArgSource),
+    IndexComputed { op: BinaryOp, lhs: ArgSource, k: u32, line: u32 },
+}
+
+#[derive(Clone, Copy)]
 pub(crate) enum JumpKind {
     Jump24,
     LoopJump24,

@@ -178,7 +178,7 @@ impl<'a> FunctionBuilder<'a> {
                     operand_exprs.push(e);
                 }
             }
-            let sources = self.lower_place_operand_sources(shared, &operand_exprs)?;
+            let sources = self.lower_place_operand_sources(shared, &operand_exprs, 0)?;
             let mut source_idx = 0usize;
             let mut segments = Vec::with_capacity(raw.len());
             for seg in raw {
@@ -187,10 +187,13 @@ impl<'a> FunctionBuilder<'a> {
                     RawSeg::Index(_) => {
                         let src = sources[source_idx];
                         source_idx += 1;
-                        match src {
-                            ArgSource::Reg(r) => segments.push(SegmentDesc::Index(r)),
-                            other => segments.push(SegmentDesc::IndexArg(other)),
-                        }
+                        segments.push(match src {
+                            PlaceOperand::Arg(ArgSource::Reg(r)) => SegmentDesc::Index(r),
+                            PlaceOperand::Arg(other) => SegmentDesc::IndexArg(other),
+                            PlaceOperand::IndexComputed { op, lhs, k, line } => {
+                                SegmentDesc::IndexComputed { op, lhs, k, line }
+                            }
+                        });
                     }
                 }
             }

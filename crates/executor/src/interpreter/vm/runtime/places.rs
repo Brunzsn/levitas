@@ -425,6 +425,19 @@ impl Interpreter {
             SegmentDesc::IndexArg(src) => {
                 SegView::Index(self.vm_take_place_operand(fi, proto, src, line)?)
             }
+            SegmentDesc::IndexComputed { op, lhs, k, line: inner_line } => {
+                let inner_line = *inner_line as usize;
+                let lhs_value = match lhs {
+                    // Direct local reads in a constant-op binary instruction
+                    // report their diagnostics at the enclosing binary line.
+                    ArgSource::Local { slot, .. } => {
+                        self.reg_get_named(fi, proto, *slot as u32, inner_line)?
+                    }
+                    _ => self.vm_take_place_operand(fi, proto, lhs, inner_line)?,
+                };
+                let value = apply_binary(*op, &lhs_value, &proto.constants[*k as usize], inner_line)?;
+                SegView::Index(value)
+            }
         })
     }
 

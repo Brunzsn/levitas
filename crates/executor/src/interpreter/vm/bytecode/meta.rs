@@ -40,6 +40,10 @@ pub enum SegmentDesc {
     /// a temp register + LOAD/clear around simple local/const/capture
     /// index expressions.
     IndexArg(ArgSource),
+    /// Inline computed index operand (`lhs op const`) resolved when the
+    /// segment is consumed, avoiding a temp register while preserving
+    /// source order. `line` is the binary expression line.
+    IndexComputed { op: BinaryOp, lhs: ArgSource, k: u32, line: u32 },
     Key(String),
 }
 

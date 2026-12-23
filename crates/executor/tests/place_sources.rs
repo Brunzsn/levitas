@@ -75,6 +75,17 @@ fn simple_place_operands_emit_direct_sources_without_temps() {
     assert!(!s.contains("LOAD_CONST"), "{s}");
     assert!(!s.contains("CLEAR_TEMPS"), "{s}");
 
+    // Computed index operand (`i % 1024`) stays direct metadata: no
+    // temp LOAD_LOCAL/REM_CONST/clear.
+    let d = disasm("function f(xs, i) { xs[i % 1024] = i }\n");
+    let s = fn_section(&d);
+    assert!(s.contains("ASSIGN_PLACE"), "{s}");
+    assert!(s.contains("l2(i) % k0(1024)"), "{s}");
+    assert!(s.contains("<- l2(i)"), "{s}");
+    assert!(!s.contains("LOAD_LOCAL"), "{s}");
+    assert!(!s.contains("REM_CONST"), "{s}");
+    assert!(!s.contains("CLEAR_TEMPS"), "{s}");
+
     // Module-global RHS and index: no LOAD_GLOBAL temp, direct global
     // source operands.
     let d = disasm("gi = 0\ngv = 1\nfunction f(xs) { xs[gi] = gv }\n");
@@ -205,6 +216,34 @@ fn project_imported_operands_and_global_places() {
     assert_eq!(
         format!("err:{}:{}:{}", e.kind(), e.msg(), e.line()),
         "err:immutable:cannot mutate imported binding 'idx' (read-only):2"
+    );
+}
+
+#[test]
+fn computed_index_operands_work_and_preserve_diagnostics() {
+    assert_eq!(
+        repr_of(
+            "function f() {\n  xs = [10, 20, 30]\n  i = 1\n  xs[i % 2] = 99\n  return xs\n}\nf()"
+        ),
+        "[10, 99, 30]"
+    );
+    assert_eq!(
+        repr_of(
+            "function f() {\n  m = {1: 10}\n  k = 1\n  m[k % 2] += 5\n  return m[1]\n}\nf()"
+        ),
+        "15"
+    );
+    assert_eq!(
+        repr_of(
+            "function f() {\n  rows = [[1], [2]]\n  i = 3\n  rows[i % 2].append(9)\n  return rows\n}\nf()"
+        ),
+        "[[1], [2, 9]]"
+    );
+    assert_eq!(
+        err_of(
+            "function f() {\n  xs = [0]\n  xs[\n    bad_i % 2\n  ] = 1\n  bad_i = 0\n  return xs\n}\nf()"
+        ),
+        "err:undefined:local variable 'bad_i' is used before assignment:4"
     );
 }
 
@@ -407,6 +446,13 @@ fn mixed_direct_and_fallback_error_precedence_is_source_order() {
     assert_eq!(
         repr_of(
             "log = []\nfunction bump() { log.append(1); return 0 }\nfunction f() {\n  rows = [[0]]\n  try { rows[bad_i][bump()].append(7) } catch e { return log }\n  bad_i = 0\n  return log\n}\nf()"
+        ),
+        "[]"
+    );
+    // Computed direct index error is flushed before a later fallback too.
+    assert_eq!(
+        repr_of(
+            "log = []\nfunction bump() { log.append(1); return 0 }\nfunction f() {\n  rows = [[0]]\n  try { rows[bad_i % 2][bump()] = 7 } catch e { return log }\n  bad_i = 0\n  return log\n}\nf()"
         ),
         "[]"
     );

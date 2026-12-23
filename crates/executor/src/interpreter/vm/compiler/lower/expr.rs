@@ -60,27 +60,60 @@ impl<'a> FunctionBuilder<'a> {
         &mut self,
         shared: &SharedCtx<'_>,
         exprs: &[&Expr],
-    ) -> IResult<Vec<ArgSource>> {
-        let mut sources: Vec<ArgSource> = Vec::with_capacity(exprs.len());
+        index_start: usize,
+    ) -> IResult<Vec<PlaceOperand>> {
+        let mut sources: Vec<PlaceOperand> = Vec::with_capacity(exprs.len());
         let mut pending: Vec<usize> = Vec::new();
         for (idx, &expr) in exprs.iter().enumerate() {
-            if let Some(src) = self.simple_assign_source(shared, expr) {
-                if !matches!(src, ArgSource::Const(_)) {
+            let direct = self.simple_assign_source(shared, expr).map(PlaceOperand::Arg);
+            let operand = if direct.is_some() {
+                direct
+            } else if idx >= index_start {
+                self.simple_computed_index(shared, expr)
+            } else {
+                None
+            };
+            if let Some(op) = operand {
+                let defer = !matches!(op, PlaceOperand::Arg(ArgSource::Const(_)));
+                if defer {
                     pending.push(idx);
                 }
-                sources.push(src);
+                sources.push(op);
             } else {
                 for pending_idx in pending.drain(..) {
                     let temp = self.alloc_temp();
                     self.compile_expr(shared, exprs[pending_idx], temp)?;
-                    sources[pending_idx] = ArgSource::Reg(temp);
+                    sources[pending_idx] = PlaceOperand::Arg(ArgSource::Reg(temp));
                 }
                 let temp = self.alloc_temp();
                 self.compile_expr(shared, expr, temp)?;
-                sources.push(ArgSource::Reg(temp));
+                sources.push(PlaceOperand::Arg(ArgSource::Reg(temp)));
             }
         }
         Ok(sources)
+    }
+
+    /// Recognise a computed index operand `lhs op const` where the left
+    /// side is itself a simple direct source. Evaluation is deferred to
+    /// the consumer in segment order, preserving the binary expression's
+    /// line and avoiding a temp REM/op instruction.
+    fn simple_computed_index(&mut self, shared: &SharedCtx<'_>, expr: &Expr) -> Option<PlaceOperand> {
+        let e = strip_parens(expr);
+        let ExprKind::Binary(op, lhs, rhs) = &e.kind else {
+            return None;
+        };
+        if matches!(op, BinaryOp::And | BinaryOp::Or) {
+            return None;
+        }
+        let value = try_const_eval(rhs)?;
+        let lhs_src = self.simple_assign_source(shared, lhs)?;
+        let k = self.add_const(value);
+        Some(PlaceOperand::IndexComputed {
+            op: *op,
+            lhs: lhs_src,
+            k,
+            line: e.line as u32,
+        })
     }
 
     /// Classify a pure operand expression into a metadata value source
