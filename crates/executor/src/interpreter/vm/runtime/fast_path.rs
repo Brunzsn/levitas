@@ -645,6 +645,7 @@ pub(in crate::interpreter) fn try_fast_step(
     safepoint_inactive: bool,
     sweep_armed: bool,
     global_slots: &mut [Option<Value>],
+    interp_id: u64,
 ) -> bool {
     let op = (word & 0xFF) as u8;
     let a = ((word >> 8) & 0xFF) as usize;
@@ -682,6 +683,24 @@ pub(in crate::interpreter) fn try_fast_step(
             let Some(slot) = regs.get_mut(a) else { return false };
             *slot = Some(value);
             *ip = next;
+            true
+        }
+        OP_MOVE_REG => {
+            let Some(value) = regs.get_mut(b).and_then(|s| s.take()) else { return false };
+            let Some(slot) = regs.get_mut(a) else { return false };
+            *slot = Some(value);
+            *ip = next;
+            true
+        }
+        OP_INLINE_GUARD_GLOBAL => {
+            let Some(meta) = proto.inline_guards.get(a) else { return false };
+            let ok = matches!(
+                global_slots.get(meta.global_slot as usize).and_then(|s| s.as_ref()),
+                Some(Value::VmFunction(f))
+                    if f.proto_id == meta.expected_proto as usize
+                        && (f.interpreter_id == 0 || f.interpreter_id == interp_id)
+            );
+            *ip = if ok { next } else { meta.fallback_ip as usize };
             true
         }
         OP_LOAD_CAPTURE => {
@@ -1025,6 +1044,11 @@ pub(in crate::interpreter) fn try_fast_step(
             if sweep_armed {
                 return false;
             }
+            fast_clear_temps(regs, a, b);
+            *ip = next;
+            true
+        }
+        OP_CLEAR_INLINE_TEMPS => {
             fast_clear_temps(regs, a, b);
             *ip = next;
             true

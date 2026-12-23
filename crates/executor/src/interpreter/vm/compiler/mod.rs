@@ -13,9 +13,11 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 mod fuse;
+mod inline;
 mod scope;
 mod lower;
 
+use inline::*;
 use lower::*;
 use scope::*;
 
@@ -32,6 +34,11 @@ pub struct ModuleContext {
     /// (snapshotted at compile time for statically linked attribute reads).
     pub module_export_slots: HashMap<usize, HashMap<String, u16>>,
     pub dynamic: bool,
+    /// True when module globals can be rebound after this compile (entry
+    /// module 0 can be mutated by later REPL chunks on the same Interpreter).
+    /// Global callee inlining then emits a runtime proto-identity guard so a
+    /// rebound/tampered binding falls back to the ordinary dynamic call.
+    pub mutable_globals: bool,
 }
 
 impl ModuleContext {
@@ -63,9 +70,12 @@ pub fn compile_program(
 ) -> IResult<Vec<Rc<Proto>>> {
     let mut graph = ScopeGraph::new();
     graph.analyze_block(0, stmts);
+    let inline = InlineAnalysis::analyze(&graph, stmts, module);
     let mut protos: Vec<Option<Proto>> = Vec::new();
     let root_local = compile_proto(
         &graph,
+        Some(&inline),
+        HashMap::new(),
         0,
         None,
         &[],
@@ -116,9 +126,17 @@ mod tests {
         graph: &'a ScopeGraph,
         module: &'a ModuleContext,
         protos: &'a mut Vec<Option<Proto>>,
-    ) -> FunctionBuilder<'a> {
+    ) -> FunctionBuilder<'a, 'a> {
         FunctionBuilder {
             graph,
+            inline: None,
+            inline_ready_globals: HashMap::new(),
+            inline_ready_locals: HashSet::new(),
+            inline_returns: Vec::new(),
+            inline_stack: Vec::new(),
+            inline_expansion_cost: 0,
+            inline_ranges: Vec::new(),
+            inline_guards: Vec::new(),
             scope_id: 0,
             direct_call_locals: Vec::new(),
             safe_locals_ready: false,
@@ -959,6 +977,7 @@ mod tests {
             namespace_imports,
             module_export_slots,
             dynamic: false,
+            ..Default::default()
         };
         let protos = compile_program(&stmts, &ctx, RootOptions::default(), 0).unwrap();
         let proto = &protos[0];

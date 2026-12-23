@@ -504,3 +504,30 @@ pub struct ExceptionHandler {
     pub action: HandlerAction,
     pub waterline: u16,
 }
+
+/// Runtime guard for an inlined global callee when module globals can be
+/// rebound after compilation (entry module 0 + later REPL chunks). Continues
+/// into the inline body only when the global slot still holds a VM function
+/// with the expected proto id; otherwise jumps to fallback_ip, which executes
+/// the ordinary call using the already-evaluated argument sources.
+#[derive(Debug, Clone, Copy)]
+pub struct InlineGuardMeta {
+    pub global_slot: u16,
+    pub expected_proto: u32,
+    pub fallback_ip: u32,
+}
+
+/// Error/unwind cleanup span for one inlined callee activation. Active
+/// (ip within start..end) ranges are dropped innermost-first before a
+/// handler waterline clear or frame recycle, preserving callee-before-caller
+/// host-value drop order despite sharing the caller frame.
+#[derive(Debug, Clone, Copy)]
+pub struct InlineRangeMeta {
+    pub start: u32,
+    pub end: u32,
+    /// Callee-local/body-temp register range, cleared ascending.
+    pub clear_base: u16,
+    pub clear_end: u16,
+    /// Result/scratch register cleared after the callee range on error.
+    pub res_reg: u16,
+}

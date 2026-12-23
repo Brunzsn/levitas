@@ -263,6 +263,7 @@ impl Interpreter {
                 namespace_imports,
                 module_export_slots,
                 dynamic,
+                mutable_globals: module_id == 0 && !dynamic,
             }
         };
         let base = self.vm_protos.len();

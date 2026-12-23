@@ -15,6 +15,10 @@ pub(crate) struct ScopeInfo {
     pub(crate) local_names: RefCell<Vec<String>>,
     /// Slots into local_names, sorted by name for binary-search lookup.
     pub(crate) locals_sorted: Vec<u16>,
+    /// Register index of raw local slot 0. Zero for real function/root
+    /// scopes; an inlining pass sets this to the fresh caller register
+    /// block allocated for the inlined callee.
+    pub(crate) local_base: u16,
     pub(crate) self_slot: Option<u16>,
     /// Set during analysis when a reference resolves to the self
     /// slot, including a nested scope resolving it as a
@@ -33,7 +37,7 @@ impl ScopeInfo {
         self.locals_sorted
             .binary_search_by(|&slot| names[slot as usize].as_str().cmp(name))
             .ok()
-            .map(|idx| self.locals_sorted[idx])
+            .map(|idx| self.local_base + self.locals_sorted[idx])
     }
 }
 
@@ -50,6 +54,7 @@ impl ScopeGraph {
             node_count: 0,
             local_names: RefCell::new(Vec::new()),
             locals_sorted: Vec::new(),
+            local_base: 0,
             self_slot: None,
             self_used: Cell::new(false),
             captures: Vec::new(),
@@ -106,6 +111,7 @@ impl ScopeGraph {
             node_count: 0,
             local_names: RefCell::new(local_names),
             locals_sorted,
+            local_base: 0,
             self_slot,
             self_used: Cell::new(false),
             captures: Vec::new(),

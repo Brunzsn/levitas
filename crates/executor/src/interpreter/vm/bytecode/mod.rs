@@ -140,6 +140,9 @@ pub const OP_BINARY_PAIR_BRANCH: u8 = 112; // a=pair_branch_meta_idx (two fused 
 pub const OP_GET_ATTR_EXPORT: u8 = 113; // a=dest b=obj c=attr_export_meta_idx (statically linked module export read)
 pub const OP_FOR_ENUMERATE_PREPARE: u8 = 114; // a=base reg (4-reg block), source already in a
 pub const OP_FOR_ENUMERATE_NEXT: u8 = 115;    // a=base reg b=for_meta_idx
+pub const OP_CLEAR_INLINE_TEMPS: u8 = 116; // a=base b=exclusive end (clear range without collector safepoint)
+pub const OP_MOVE_REG: u8 = 117;       // a=dest b=src (move register value, leaving src unset)
+pub const OP_INLINE_GUARD_GLOBAL: u8 = 118; // a=inline_guard_meta_idx (fallback if global callee proto changed)
 
 /// Display name for an opcode byte (including the `WIDE` escape prefix).
 pub fn opcode_name(op: u8) -> &'static str {
@@ -260,6 +263,9 @@ pub fn opcode_name(op: u8) -> &'static str {
         OP_GET_ATTR_EXPORT => "GET_ATTR_EXPORT",
         OP_FOR_ENUMERATE_PREPARE => "FOR_ENUMERATE_PREPARE",
         OP_FOR_ENUMERATE_NEXT => "FOR_ENUMERATE_NEXT",
+        OP_CLEAR_INLINE_TEMPS => "CLEAR_INLINE_TEMPS",
+        OP_MOVE_REG => "MOVE_REG",
+        OP_INLINE_GUARD_GLOBAL => "INLINE_GUARD_GLOBAL",
         _ => "UNKNOWN",
     }
 }

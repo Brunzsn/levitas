@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<'a> FunctionBuilder<'a> {
+impl<'a, 'i> FunctionBuilder<'a, 'i> {
     pub(crate) fn push_pattern(&mut self, desc: PatternDesc) -> u32 {
         self.patterns.push(desc);
         (self.patterns.len() - 1) as u32
@@ -267,6 +267,8 @@ impl<'a> FunctionBuilder<'a> {
         let child_scope = self.graph.child_scope(self.scope_id, node_ptr);
         compile_proto(
             self.graph,
+            self.inline,
+            self.inline_ready_globals.clone(),
             child_scope,
             name,
             params,

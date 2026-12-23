@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<'a> FunctionBuilder<'a> {
+impl<'a, 'i> FunctionBuilder<'a, 'i> {
     fn push_for_meta(
         &mut self,
         done_label: usize,
@@ -353,6 +353,17 @@ impl<'a> FunctionBuilder<'a> {
                 self.children.push(global_child as usize);
                 self.emit(OP_MAKE_CLOSURE, dest as u32, global_child, 0, line);
                 self.emit_store_binding(shared, name, dest, line)?;
+                if let Some(inline) = self.inline {
+                    if inline.lookup(self.scope_id, name).is_some() {
+                        if self.is_function {
+                            if let Some(slot) = shared.scope.local_slot(name) {
+                                self.inline_ready_locals.insert(slot);
+                            }
+                        } else if let Some(slot) = shared.module.globals.get(name) {
+                            self.inline_ready_globals.insert(*slot, global_child as u32);
+                        }
+                    }
+                }
                 self.release_to(mark);
                 return Ok(true);
             }
@@ -382,6 +393,15 @@ impl<'a> FunctionBuilder<'a> {
             }
             StmtKind::Return(expr) => {
                 let mark = self.next_reg;
+                if let Some(ctx) = self.inline_returns.last().copied() {
+                    match expr {
+                        Some(e) => self.compile_expr(shared, e, ctx.result_reg)?,
+                        None => self.emit(OP_LOAD_NONE, ctx.result_reg as u32, 0, 0, line),
+                    }
+                    self.emit_jump(ctx.end_label, line);
+                    self.release_to(mark);
+                    return Ok(false);
+                }
                 let flow_line = if self.is_function { line } else { self.root_flow_line };
                 if let Some(ctx) = self.finally_stack.last().cloned() {
                     let val_reg = match expr {

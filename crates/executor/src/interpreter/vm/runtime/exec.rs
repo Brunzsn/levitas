@@ -277,6 +277,7 @@ impl Interpreter {
                 let safepoint_inactive = !self.safepoint_checks_active;
                 let sweep_armed = self.collector.scoped_sweep_armed();
                 let module_id = self.vm_frames[fi].module_id;
+                let interp_id = self.id;
                 let frame = &mut self.vm_frames[fi];
                 // Borrow the frame's module-global slots for the
                 // global fast arms; a missing module (invalid
@@ -310,6 +311,7 @@ impl Interpreter {
                         safepoint_inactive,
                         sweep_armed,
                         global_slots,
+                        interp_id,
                     ) {
                         break;
                     }
@@ -368,6 +370,31 @@ impl Interpreter {
         }
     }
 
+    /// Drop active inlined-callee register ranges innermost-first. Called on
+    /// error propagation before a caller handler waterline clear or frame
+    /// recycle, preserving callee-before-caller host-value drop order that
+    /// separate callee frames produced.
+    fn vm_clear_active_inline_ranges(&mut self, fi: usize, proto: &Proto, ip: u32) {
+        if proto.inline_ranges.is_empty() {
+            return;
+        }
+        for range in proto.inline_ranges.iter().rev() {
+            if ip >= range.start && ip < range.end {
+                Self::vm_clear_temps_range_raw(
+                    &mut self.vm_frames[fi].registers,
+                    range.clear_base as usize,
+                    range.clear_end as usize,
+                );
+                let res = range.res_reg as usize;
+                Self::vm_clear_temps_range_raw(
+                    &mut self.vm_frames[fi].registers,
+                    res,
+                    res.saturating_add(1),
+                );
+            }
+        }
+    }
+
     pub(in crate::interpreter) fn vm_handle_error(&mut self, err: RuntimeError, base_depth: usize) -> IResult<()> {
         loop {
             if self.vm_frames.len() <= base_depth {
@@ -377,6 +404,7 @@ impl Interpreter {
             let proto_id = self.vm_frames[fi].proto_id;
             let proto = self.vm_protos[proto_id].clone();
             let ip = self.vm_frames[fi].last_ip as u32;
+            self.vm_clear_active_inline_ranges(fi, &proto, ip);
             let mut found: Option<ExceptionHandler> = None;
             for h in &proto.exception_table {
                 if ip >= h.start && ip < h.end {
@@ -527,6 +555,42 @@ impl Interpreter {
             OP_CLEAR_TEMPS => {
                 // a=base, b=exclusive end (0 = frame end).
                 self.vm_clear_temps_range(fi, a as usize, b as usize);
+            }
+            OP_CLEAR_INLINE_TEMPS => {
+                // Inlined-callee cleanup: plain drops, no collector safepoint.
+                Self::vm_clear_temps_range_raw(&mut self.vm_frames[fi].registers, a as usize, b as usize);
+            }
+            OP_MOVE_REG => {
+                let value = self.vm_frames[fi]
+                    .registers
+                    .get_mut(b as usize)
+                    .and_then(|slot| slot.take());
+                let dest = a as usize;
+                if dest >= self.vm_frames[fi].registers.len() {
+                    self.vm_frames[fi].registers.resize(dest + 1, None);
+                }
+                self.vm_frames[fi].registers[dest] = value;
+            }
+            OP_INLINE_GUARD_GLOBAL => {
+                let meta = &proto.inline_guards[a as usize];
+                let module_id = self.vm_frames[fi].module_id;
+                let ok = self
+                    .loader
+                    .modules
+                    .get(module_id)
+                    .and_then(|env| env.global_slots.get(meta.global_slot as usize))
+                    .and_then(|slot| slot.as_ref())
+                    .map(|value| match value {
+                        Value::VmFunction(f) => {
+                            f.proto_id == meta.expected_proto as usize
+                                && (f.interpreter_id == 0 || f.interpreter_id == self.id)
+                        }
+                        _ => false,
+                    })
+                    .unwrap_or(false);
+                if !ok {
+                    *ip = meta.fallback_ip as usize;
+                }
             }
             OP_UNARY_NEG | OP_UNARY_NOT | OP_UNARY_BITNOT => {
                 let uop = match op {
