@@ -55,6 +55,34 @@ pub(super) mod modules;
 pub(super) mod scheduler;
 use scheduler::*;
 
+/// Fetch the next item from a prepared non-host loop snapshot at `idx`,
+/// returning the item value and the next snapshot position. Shared by the
+/// slow and fast enumerate-loop step arms so kind handling (map keys in
+/// insertion order, bytes as integers, string scalar advancement by
+/// UTF-8 width) stays identical.
+pub(in crate::interpreter) fn loop_snapshot_next(
+    snapshot: Option<&Value>,
+    kind: LoopIterKind,
+    idx: usize,
+) -> Option<(Value, usize)> {
+    match (kind, snapshot) {
+        (LoopIterKind::List, Some(Value::List(items))) => {
+            items.get(idx).cloned().map(|v| (v, idx + 1))
+        }
+        (LoopIterKind::Map, Some(Value::Map(pairs))) => {
+            pairs.get(idx).map(|(k, _)| (k.clone(), idx + 1))
+        }
+        (LoopIterKind::Bytes, Some(Value::Bytes(data))) => {
+            data.get(idx).map(|byte| (Value::int(i64::from(*byte)), idx + 1))
+        }
+        (LoopIterKind::Str, Some(Value::Str(s))) => s
+            .get(idx..)
+            .and_then(|rest| rest.chars().next())
+            .map(|ch| (Value::char_str(ch), idx + ch.len_utf8())),
+        _ => None,
+    }
+}
+
 /// Retained frame-pool budget: a recycled frame is kept for
 /// reuse only while the pool stays within *all three* bounds below:
 ///

@@ -35,6 +35,7 @@ pub(crate) struct CForMeta {
     pub(crate) backedge_safepoint: bool,
     pub(crate) clear_base: Option<u16>,
     pub(crate) clear_end: u16,
+    pub(crate) enumerate: Option<EnumerateBinding>,
 }
 
 pub(crate) struct CCmpBranch {
@@ -119,6 +120,7 @@ pub(crate) struct ForContinueCtx {
     pub(crate) target_global: Option<u16>,
     pub(crate) done_label: usize,
     pub(crate) loop_label: usize,
+    pub(crate) enumerate: Option<EnumerateBinding>,
 }
 
 pub(crate) struct LoopCtx {
@@ -419,6 +421,16 @@ pub(crate) fn simple_binding_name(expr: &Expr) -> Option<&str> {
     match &expr.kind {
         ExprKind::Paren(inner) => simple_binding_name(inner),
         ExprKind::Var(name) => Some(name.as_str()),
+        _ => None,
+    }
+}
+
+/// A parenthesized list destructuring pattern with exactly two elements,
+/// the shape produced for an `enumerate` pair.
+pub(crate) fn list_binding_pair(expr: &Expr) -> Option<(&Expr, &Expr)> {
+    match &expr.kind {
+        ExprKind::Paren(inner) => list_binding_pair(inner),
+        ExprKind::List(items) if items.len() == 2 => Some((&items[0], &items[1])),
         _ => None,
     }
 }
@@ -1025,6 +1037,7 @@ impl<'a> FunctionBuilder<'a> {
                 backedge_safepoint: m.backedge_safepoint,
                 clear_base: m.clear_base,
                 clear_end: m.clear_end,
+                enumerate: m.enumerate,
             });
         }
         let resolve_outer = |o: &Option<CFinallyOuter>| -> IResult<Option<FinallyOuter>> {

@@ -624,6 +624,40 @@ impl<'a> FunctionBuilder<'a> {
         Some((args.as_slice(), expr.line))
     }
 
+    /// Detect `enumerate(source)` calls that resolve unambiguously to
+    /// the builtin (unshadowed local/capture/import/global, non-dynamic
+    /// module) with exactly one positional argument and no keywords;
+    /// returns the source expression and call line. Every other shape
+    /// falls back to the ordinary call path so arity/keyword/type
+    /// diagnostics and line numbers stay unchanged.
+    pub(crate) fn builtin_enumerate_call<'b>(
+        &self,
+        shared: &SharedCtx<'_>,
+        iter: &'b Expr,
+    ) -> Option<(&'b Expr, usize)> {
+        let mut expr = iter;
+        while let ExprKind::Paren(inner) = &expr.kind {
+            expr = inner;
+        }
+        let ExprKind::Call(callee, args) = &expr.kind else {
+            return None;
+        };
+        let mut callee_expr = callee.as_ref();
+        while let ExprKind::Paren(inner) = &callee_expr.kind {
+            callee_expr = inner;
+        };
+        let ExprKind::Var(name) = &callee_expr.kind else {
+            return None;
+        };
+        if !self.builtin_unshadowed(shared, name, BuiltinId::Enumerate) {
+            return None;
+        }
+        if args.len() != 1 || args[0].keyword.is_some() {
+            return None;
+        }
+        Some((&args[0].expr, expr.line))
+    }
+
     /// True when `name` resolves statically to the given builtin id in this
     /// module/scope context rather than a local, capture, import, or global.
     fn builtin_unshadowed(&self, shared: &SharedCtx<'_>, name: &str, builtin: BuiltinId) -> bool {

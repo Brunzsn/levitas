@@ -1458,6 +1458,42 @@ impl Interpreter {
                 }
                 frame.loop_states[base] = Some(LoopState::Iter { kind, idx: 0 });
             }
+            OP_FOR_ENUMERATE_PREPARE => {
+                let base = a as usize;
+                let source = self.reg_get(fi, base as u32)?;
+                let kind = match &source {
+                    Value::List(_) => LoopIterKind::List,
+                    Value::Map(_) => LoopIterKind::Map,
+                    Value::Bytes(_) => LoopIterKind::Bytes,
+                    Value::Str(_) => LoopIterKind::Str,
+                    other => {
+                        return Err(err_kind(
+                            line,
+                            "type",
+                            format!(
+                                "enumerate() expects a list, string, map or bytes, got {}",
+                                other.type_name()
+                            ),
+                        ));
+                    }
+                };
+                let frame = &mut self.vm_frames[fi];
+                // Snapshot the source COW handle in base+1 exactly like
+                // OP_FOR_PREPARE: mutations during iteration clone instead
+                // of changing the snapshot, without materializing a copy.
+                frame.registers[base] = Some(Value::None);
+                frame.registers[base + 1] = Some(source);
+                frame.registers[base + 2] = Some(Value::None);
+                frame.registers[base + 3] = Some(Value::None);
+                if base >= frame.loop_states.len() {
+                    frame.loop_states.resize(base + 1, None);
+                }
+                frame.loop_states[base] = Some(LoopState::Enumerate {
+                    kind,
+                    pos: 0,
+                    index: 0,
+                });
+            }
             OP_FOR_RANGE_PREPARE => {
                 let base = a as usize;
                 let arg_base = b as usize;
@@ -1629,6 +1665,71 @@ impl Interpreter {
                             }
                         } else {
                             *ip = meta.done_ip as usize;
+                        }
+                    }
+                    None => {
+                        *ip = meta.done_ip as usize;
+                    }
+                }
+            }
+            OP_FOR_ENUMERATE_NEXT => {
+                let base = a as usize;
+                let meta = &proto.for_metas[b as usize];
+                if let Some(clear_base) = meta.clear_base {
+                    self.vm_clear_temps_range(fi, clear_base as usize, meta.clear_end as usize);
+                }
+                if meta.backedge_safepoint && self.safepoint_checks_active {
+                    self.vm_check_safepoint(line)?;
+                }
+                let state = match self.vm_frames[fi].loop_states.get(base).copied().flatten() {
+                    Some(LoopState::Enumerate { kind, pos, index }) => Some((kind, pos, index)),
+                    _ => None,
+                };
+                let next = match state {
+                    Some((kind, pos, index)) => {
+                        let snapshot = self.vm_frames[fi]
+                            .registers
+                            .get(base + 1)
+                            .and_then(|v| v.as_ref());
+                        loop_snapshot_next(snapshot, kind, pos)
+                            .map(|(item, next_pos)| (kind, next_pos, index, item))
+                    }
+                    None => None,
+                };
+                match next {
+                    Some((kind, next_pos, index, item)) => {
+                        match meta.enumerate {
+                            Some(EnumerateBinding::Direct { index: index_target, value }) => {
+                                self.vm_write_loop_binding_target(
+                                    fi,
+                                    index_target,
+                                    Value::int(index as i64),
+                                    line,
+                                )?;
+                                match value {
+                                    Some(target) => {
+                                        self.vm_write_loop_binding_target(fi, target, item, line)?;
+                                    }
+                                    None => {
+                                        self.vm_frames[fi].registers[base + 3] = Some(item);
+                                    }
+                                }
+                            }
+                            Some(EnumerateBinding::Pair) | None => {
+                                let pair = Value::list(vec![Value::int(index as i64), item]);
+                                self.vm_write_loop_target(fi, meta, base, pair, line)?;
+                            }
+                        }
+                        let frame = &mut self.vm_frames[fi];
+                        if let Some(slot) = frame.loop_states.get_mut(base) {
+                            *slot = Some(LoopState::Enumerate {
+                                kind,
+                                pos: next_pos,
+                                index: index + 1,
+                            });
+                        }
+                        if let Some(loop_ip) = meta.loop_ip {
+                            *ip = loop_ip as usize;
                         }
                     }
                     None => {
