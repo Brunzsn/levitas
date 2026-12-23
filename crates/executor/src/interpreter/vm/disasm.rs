@@ -879,12 +879,18 @@ fn binary_src_meta(proto: &Proto, idx: u32) -> String {
 
 fn index_computed_meta(proto: &Proto, idx: u32) -> String {
     match proto.index_computed.get(idx as usize) {
-        Some(m) => format!(
-            "{} {} {}",
-            reg(m.lhs as u32),
-            binary_op_text(m.op),
-            konst(proto, m.k)
-        ),
+        Some(m) => {
+            let base = format!(
+                "{} {} {}",
+                reg(m.lhs as u32),
+                binary_op_text(m.op),
+                konst(proto, m.k)
+            );
+            match m.offset {
+                Some(delta) => format!("{base} (offset {delta})"),
+                None => base,
+            }
+        }
         None => format!("index#{idx}"),
     }
 }

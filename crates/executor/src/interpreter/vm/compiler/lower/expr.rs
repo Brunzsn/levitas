@@ -405,6 +405,12 @@ impl<'a> FunctionBuilder<'a> {
                         None
                     };
                     if let Some((inner_op, inner_left, value)) = computed {
+                        use levitas_core::Number;
+                        let offset = match (inner_op, &value) {
+                            (BinaryOp::Add, Value::Number(Number::Int(y))) => Some(*y),
+                            (BinaryOp::Sub, Value::Number(Number::Int(y))) => y.checked_neg(),
+                            _ => None,
+                        };
                         let lhs = self.compile_operand(shared, inner_left)?;
                         let k = self.add_const(value);
                         let meta_idx = self.index_computed.len() as u32;
@@ -413,6 +419,7 @@ impl<'a> FunctionBuilder<'a> {
                             lhs,
                             k,
                             inner_line: idx_e.line as u32,
+                            offset,
                         });
                         self.emit(OP_GET_INDEX_COMPUTED, dest as u32, o as u32, meta_idx, line);
                     } else {

@@ -296,6 +296,11 @@ pub struct IndexComputedMeta {
     pub lhs: u16,
     pub k: u32,
     pub inner_line: u32,
+    /// Signed displacement precomputed at compile time when the key is
+    /// `lhs + k` or `lhs - k` with an integer constant `k` (the negated
+    /// constant for Sub, so the runtime only does one checked_add).
+    /// `None` keeps the generic apply_binary path for every other shape.
+    pub offset: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
