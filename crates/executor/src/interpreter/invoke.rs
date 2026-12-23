@@ -46,6 +46,35 @@ impl Interpreter {
         self.call_value_slice(&v, args, line)
     }
 
+    /// Dense export-slot variant of `call_module_export_value_slice` for a
+    /// statically linked namespace call: uses the direct slot after the
+    /// same local-interpreter/identity check as module attribute reads and
+    /// falls back to the exact method-call export diagnostics on any miss.
+    pub(crate) fn call_module_export_value_slot_slice(&mut self, receiver: &Value, slot: u16, name: &str, args: &[Value], line: usize) -> IResult<Value> {
+        let v = self.module_export_call_slot_target(receiver, slot, name, line)?;
+        self.call_value_slice(&v, args, line)
+    }
+
+    pub(crate) fn call_module_export_value_slot_args(&mut self, receiver: &Value, slot: u16, name: &str, args: EvaluatedArgs, line: usize) -> IResult<Value> {
+        let v = self.module_export_call_slot_target(receiver, slot, name, line)?;
+        self.call_value_with_args(&v, args, line)
+    }
+
+    fn module_export_call_slot_target(&self, receiver: &Value, slot: u16, name: &str, line: usize) -> IResult<Value> {
+        if let Value::Module(mv) = receiver {
+            if mv.interpreter_id == self.id {
+                if let Some(env) = self.loader.modules.get(mv.id) {
+                    if &*env.identity == mv.identity.as_str() {
+                        if let Some(v) = env.export_get_slot_named(slot as usize, name) {
+                            return Ok(v.clone());
+                        }
+                    }
+                }
+            }
+        }
+        self.module_export_call_target(receiver, name, line)
+    }
+
     /// Resolve a module namespace's exported callable or raise the standard
     /// private/missing-export error for `receiver.name`.
     fn module_export_call_target(&self, receiver: &Value, name: &str, line: usize) -> IResult<Value> {
@@ -54,7 +83,7 @@ impl Interpreter {
             _ => unreachable!("module export call on non-module"),
         };
         if let Some(env) = self.loader.modules.get(mv.id) {
-            if let Some(v) = env.exports.get(name) {
+            if let Some(v) = env.export_get(name) {
                 return Ok(v.clone());
             }
         }
@@ -196,7 +225,7 @@ impl Interpreter {
         // Builtins are positional-only; keywords are rejected before the
         // arity check (SPEC §6.3, §8; kind "arity", §11.4).
         if !keywords.is_empty() {
-            return Err(err_kind(line, "arity", format!("{}() does not accept keyword arguments", name)));
+            return Err(levitas_stdlib::builtin_keyword_error(name, line));
         }
         call_builtin_on_stdio(&mut self.stdio, name, positional, line, &self.script_args)
     }
@@ -292,9 +321,8 @@ impl Interpreter {
             env.display = stem.clone();
             env.identity = Rc::from(identity.as_str());
             env.globals_clear();
-            env.imports.clear();
-            env.import_sources.clear();
-            env.exports.clear();
+            env.imports_clear();
+            env.exports_clear();
             env.initialized = false;
         }
         self.loader.module_cache.insert(identity.clone(), 0);
@@ -364,7 +392,7 @@ impl Interpreter {
     /// function values defined by a run entry point.
     pub fn get_global(&self, name: &str) -> Option<Value> {
         let env = self.loader.modules.get(0)?;
-        env.global_get(name).or_else(|| env.imports.get(name)).cloned()
+        env.global_get(name).or_else(|| env.import_get(name)).cloned()
     }
 
     /// Read exported binding 'name' from a module namespace value owned

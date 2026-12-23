@@ -2,6 +2,7 @@
 //! instruction decoding. `fast_path` is the fused optimization strategy.
 
 use super::*;
+use levitas_core::Number;
 use super::construct::{
     cannot_construct_record, enum_has_no_variant, enum_type_requires_variant,
     record_type_has_no_variants, variant_has_no_field,
@@ -159,6 +160,28 @@ pub(in crate::interpreter) fn sign_extend16(raw: u32) -> i32 {
     } else {
         v as i32
     }
+}
+
+/// Compute the key of a computed index expression. Constant-integer
+/// Add/Sub metas carry a compile-time signed displacement: an integer lhs
+/// takes one checked_add with no generic BinaryOp/Value dispatch. Every
+/// other shape (non-int lhs, mixed int/float, overflow, non-Add/Sub ops)
+/// falls through to apply_binary so kind, message and line stay identical.
+#[inline]
+pub(in crate::interpreter) fn computed_index_key(
+    meta: &IndexComputedMeta,
+    l: &Value,
+    r: &Value,
+    line: usize,
+) -> IResult<Value> {
+    if let Some(delta) = meta.offset {
+        if let Value::Number(Number::Int(x)) = l {
+            if let Some(out) = x.checked_add(delta) {
+                return Ok(Value::int(out));
+            }
+        }
+    }
+    apply_binary(meta.op, l, r, line)
 }
 
 impl Interpreter {
@@ -466,13 +489,14 @@ impl Interpreter {
                 self.loader.modules[module_id].global_slots[slot] = value;
             }
             OP_LOAD_IMPORT => {
-                let name = &proto.names[b as usize];
+                let name = &proto.names[c as usize];
                 let module_id = self.vm_frames[fi].module_id;
-                let value = self.loader.modules[module_id]
-                    .imports
-                    .get(name)
-                    .cloned()
-                    .ok_or_else(|| err_kind(line, "undefined", format!("undefined variable '{}'", name)))?;
+                let slot = if b == IMPORT_SLOT_NONE as u32 {
+                    None
+                } else {
+                    Some(b as u16)
+                };
+                let value = self.vm_import_value(module_id, slot, name, line)?;
                 self.reg_set(fi, a, value);
             }
             OP_LOAD_NAME => {
@@ -482,9 +506,9 @@ impl Interpreter {
                     let env = &self.loader.modules[module_id];
                     if let Some(v) = env.global_get(&name) {
                         Some(v.clone())
-                    } else if let Some(v) = env.imports.get(&name) {
+                    } else if let Some(v) = env.import_get(&name) {
                         Some(v.clone())
-                    } else if let Some(s) = builtin_static(&name) {
+                    } else if let Some((_, s)) = builtin_static(&name) {
                         Some(Value::BuiltinRef(s))
                     } else {
                         None
@@ -759,8 +783,17 @@ impl Interpreter {
                 let meta = &proto.attr_paths[c as usize];
                 let first_line = meta.steps.first().map(|s| s.line as usize).unwrap_or(line);
                 let mut value = self.reg_get_named(fi, proto, b, first_line)?;
-                for step in &meta.steps {
-                    value = self.vm_attr_lookup(value, &step.name, step.line as usize)?;
+                for (i, step) in meta.steps.iter().enumerate() {
+                    let step_line = step.line as usize;
+                    value = if i == 0 {
+                        if let Some(slot) = step.export_slot {
+                            self.vm_attr_lookup_export_slot(value, slot, &step.name, step_line)?
+                        } else {
+                            self.vm_attr_lookup(value, &step.name, step_line)?
+                        }
+                    } else {
+                        self.vm_attr_lookup(value, &step.name, step_line)?
+                    };
                 }
                 self.vm_frames[fi].registers[a as usize] = Some(value);
             }
@@ -780,6 +813,22 @@ impl Interpreter {
                 };
                 self.vm_frames[fi].registers[a as usize] = Some(value);
             }
+            OP_GET_ATTR_EXPORT => {
+                let meta = &proto.attr_exports[c as usize];
+                let name = &proto.names[meta.name as usize];
+                let value = match &self.vm_frames[fi].registers[b as usize] {
+                    Some(Value::Module(mv)) => {
+                        self.module_export_slot(mv, meta.slot, name, line)?
+                    }
+                    Some(Value::Host(_)) => {
+                        let base = self.vm_frames[fi].registers[b as usize].clone().expect("checked");
+                        self.host_property(&base, name, line)?
+                    }
+                    Some(base) => get_attribute(base, name, line)?,
+                    None => return Err(unset_reg_error(proto, b, line)),
+                };
+                self.vm_frames[fi].registers[a as usize] = Some(value);
+            }
             OP_GET_INDEX_COMPUTED => {
                 let meta = &proto.index_computed[c as usize];
                 let key = {
@@ -787,15 +836,23 @@ impl Interpreter {
                     let l = frame.registers[meta.lhs as usize].as_ref().ok_or_else(|| {
                         unset_reg_error(proto, meta.lhs as u32, meta.inner_line as usize)
                     })?;
-                    apply_binary(
-                        meta.op,
+                    computed_index_key(
+                        meta,
                         l,
                         &proto.constants[meta.k as usize],
                         meta.inner_line as usize,
                     )?
                 };
-                let base = self.reg_get_named(fi, proto, b, line)?;
-                let value = index_value(&base, &key, line)?;
+                // Borrow the base register directly (same scoped pattern
+                // as OP_GET_INDEX) instead of cloning it; index_value
+                // returns an owned snapshot before the destination write.
+                // The base is read after the key arithmetic, so inner
+                // errors still win at inner_line while an unset base
+                // reports at the instruction line.
+                let value = {
+                    let base = self.reg_ref_named(fi, proto, b, line)?;
+                    index_value(base, &key, line)?
+                };
                 self.vm_frames[fi].registers[a as usize] = Some(value);
             }
             OP_GET_INDEX | OP_GET_INDEX_CONST => {
@@ -898,6 +955,15 @@ impl Interpreter {
                 {
                     self.exec_counters.calls += 1;
                 }
+                if op == OP_CALL_STATIC {
+                    let dest = a as u16;
+                    let meta = &proto.calls[b as usize];
+                    if let Some(StaticCallee::Builtin(id)) = meta.callee.as_ref() {
+                        let id = *id;
+                        self.vm_call_static_builtin(fi, proto, meta, id, dest, line)?;
+                        return Ok(Step::Continue);
+                    }
+                }
                 let (callee, dest, meta) = if op == OP_CALL {
                     let callee = self.reg_get(fi, a)?;
                     let dest = b as u16;
@@ -907,7 +973,9 @@ impl Interpreter {
                     let dest = a as u16;
                     let meta = &proto.calls[b as usize];
                     let callee = match meta.callee.as_ref().expect("static call metadata") {
-                        StaticCallee::BuiltinRef(name) => Value::BuiltinRef(name),
+                        StaticCallee::Builtin(_) => {
+                            unreachable!("static builtin calls are handled above")
+                        }
                         StaticCallee::Local(slot) => self.vm_frames[fi]
                             .registers
                             .get(*slot as usize)
@@ -939,18 +1007,9 @@ impl Interpreter {
                                 }
                             }
                         }
-                        StaticCallee::Import(name) => {
+                        StaticCallee::ImportSlot { slot, name } => {
                             let module_id = self.vm_frames[fi].module_id;
-                            match self.loader.modules.get(module_id).and_then(|env| env.imports.get(name).cloned()) {
-                                Some(value) => value,
-                                None => {
-                                    return Err(err_kind(
-                                        meta.callee_line as usize,
-                                        "undefined",
-                                        format!("undefined variable '{}'", name),
-                                    ));
-                                }
-                            }
+                            self.vm_import_value(module_id, *slot, name, meta.callee_line as usize)?
                         }
                     };
                     (callee, dest, meta)

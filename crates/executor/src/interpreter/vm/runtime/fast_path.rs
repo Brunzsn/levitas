@@ -11,6 +11,7 @@ use crate::interpreter::vm::bytecode::*;
 use levitas_core::Number;
 use levitas_core::value::{Captures, Value};
 use levitas_core::ops::BinaryOp;
+use levitas_stdlib::{call_builtin_id_pure_borrowed, BuiltinId};
 use std::rc::Rc;
 
 use super::{loop_snapshot_next, sign_extend16, sign_extend24};
@@ -251,6 +252,118 @@ pub(in crate::interpreter) fn fast_arg_ref<'a>(
     }
 }
 
+/// Stack-backed borrowed argument list for static builtin calls: zero to
+/// eight arguments need no heap allocation, matching `SmallArgs` while
+/// holding references instead of cloned Values.
+pub(in crate::interpreter) enum SmallArgRefs<'a> {
+    Empty,
+    One([&'a Value; 1]),
+    Two([&'a Value; 2]),
+    Three([&'a Value; 3]),
+    Four([&'a Value; 4]),
+    Five([&'a Value; 5]),
+    Six([&'a Value; 6]),
+    Seven([&'a Value; 7]),
+    Eight([&'a Value; 8]),
+    Many(Vec<&'a Value>),
+}
+
+impl<'a> SmallArgRefs<'a> {
+    pub(in crate::interpreter) fn as_slice(&self) -> &[&'a Value] {
+        match self {
+            SmallArgRefs::Empty => &[],
+            SmallArgRefs::One(values) => values,
+            SmallArgRefs::Two(values) => values,
+            SmallArgRefs::Three(values) => values,
+            SmallArgRefs::Four(values) => values,
+            SmallArgRefs::Five(values) => values,
+            SmallArgRefs::Six(values) => values,
+            SmallArgRefs::Seven(values) => values,
+            SmallArgRefs::Eight(values) => values,
+            SmallArgRefs::Many(values) => values.as_slice(),
+        }
+    }
+}
+
+/// Resolve all call argument sources left-to-right to borrowed references.
+/// Returns None on the first unset register/capture so the caller delegates
+/// to the slow path with the exact error kind/message/line.
+#[inline]
+pub(in crate::interpreter) fn fast_arg_refs<'a>(
+    regs: &'a [Option<Value>],
+    captures: &'a Captures,
+    proto: &'a Proto,
+    args: &[ArgSource],
+) -> Option<SmallArgRefs<'a>> {
+    match args.len() {
+        0 => Some(SmallArgRefs::Empty),
+        1 => Some(SmallArgRefs::One([fast_arg_ref(regs, captures, proto, &args[0])?])),
+        2 => {
+            let a0 = fast_arg_ref(regs, captures, proto, &args[0])?;
+            let a1 = fast_arg_ref(regs, captures, proto, &args[1])?;
+            Some(SmallArgRefs::Two([a0, a1]))
+        }
+        3 => {
+            let a0 = fast_arg_ref(regs, captures, proto, &args[0])?;
+            let a1 = fast_arg_ref(regs, captures, proto, &args[1])?;
+            let a2 = fast_arg_ref(regs, captures, proto, &args[2])?;
+            Some(SmallArgRefs::Three([a0, a1, a2]))
+        }
+        4 => {
+            let a0 = fast_arg_ref(regs, captures, proto, &args[0])?;
+            let a1 = fast_arg_ref(regs, captures, proto, &args[1])?;
+            let a2 = fast_arg_ref(regs, captures, proto, &args[2])?;
+            let a3 = fast_arg_ref(regs, captures, proto, &args[3])?;
+            Some(SmallArgRefs::Four([a0, a1, a2, a3]))
+        }
+        5 => {
+            let a0 = fast_arg_ref(regs, captures, proto, &args[0])?;
+            let a1 = fast_arg_ref(regs, captures, proto, &args[1])?;
+            let a2 = fast_arg_ref(regs, captures, proto, &args[2])?;
+            let a3 = fast_arg_ref(regs, captures, proto, &args[3])?;
+            let a4 = fast_arg_ref(regs, captures, proto, &args[4])?;
+            Some(SmallArgRefs::Five([a0, a1, a2, a3, a4]))
+        }
+        6 => {
+            let a0 = fast_arg_ref(regs, captures, proto, &args[0])?;
+            let a1 = fast_arg_ref(regs, captures, proto, &args[1])?;
+            let a2 = fast_arg_ref(regs, captures, proto, &args[2])?;
+            let a3 = fast_arg_ref(regs, captures, proto, &args[3])?;
+            let a4 = fast_arg_ref(regs, captures, proto, &args[4])?;
+            let a5 = fast_arg_ref(regs, captures, proto, &args[5])?;
+            Some(SmallArgRefs::Six([a0, a1, a2, a3, a4, a5]))
+        }
+        7 => {
+            let a0 = fast_arg_ref(regs, captures, proto, &args[0])?;
+            let a1 = fast_arg_ref(regs, captures, proto, &args[1])?;
+            let a2 = fast_arg_ref(regs, captures, proto, &args[2])?;
+            let a3 = fast_arg_ref(regs, captures, proto, &args[3])?;
+            let a4 = fast_arg_ref(regs, captures, proto, &args[4])?;
+            let a5 = fast_arg_ref(regs, captures, proto, &args[5])?;
+            let a6 = fast_arg_ref(regs, captures, proto, &args[6])?;
+            Some(SmallArgRefs::Seven([a0, a1, a2, a3, a4, a5, a6]))
+        }
+        8 => {
+            let a0 = fast_arg_ref(regs, captures, proto, &args[0])?;
+            let a1 = fast_arg_ref(regs, captures, proto, &args[1])?;
+            let a2 = fast_arg_ref(regs, captures, proto, &args[2])?;
+            let a3 = fast_arg_ref(regs, captures, proto, &args[3])?;
+            let a4 = fast_arg_ref(regs, captures, proto, &args[4])?;
+            let a5 = fast_arg_ref(regs, captures, proto, &args[5])?;
+            let a6 = fast_arg_ref(regs, captures, proto, &args[6])?;
+            let a7 = fast_arg_ref(regs, captures, proto, &args[7])?;
+            Some(SmallArgRefs::Eight([a0, a1, a2, a3, a4, a5, a6, a7]))
+        }
+        _ => {
+            let mut values = Vec::with_capacity(args.len());
+            for arg in args {
+                values.push(fast_arg_ref(regs, captures, proto, arg)?);
+            }
+            Some(SmallArgRefs::Many(values))
+        }
+    }
+}
+
 /// Resolve a metadata value source, preferring direct borrowed reads.
 /// Returns None for unsupported/unset sources so callers delegate to the
 /// slow path for exact diagnostics and evaluation order.
@@ -414,6 +527,28 @@ pub(in crate::interpreter) fn fast_index_path(
         }
     }
     fast_index_path_computed(regs, captures, global_slots, proto, path)
+}
+
+/// Fast computed-index key: the constant-int offset form (Add/Sub)
+/// uses one checked_add on an integer lhs; other shapes use the
+/// success-only fast_binary_value arm. Returns None for unset operands,
+/// errors, overflow, or unsupported shapes so the caller delegates to
+/// vm_step for exact apply_binary behavior and line attribution.
+#[inline(always)]
+pub(in crate::interpreter) fn fast_index_computed_key(
+    regs: &[Option<Value>],
+    proto: &Proto,
+    meta: &IndexComputedMeta,
+) -> Option<Value> {
+    let l = regs.get(meta.lhs as usize).and_then(|s| s.as_ref())?;
+    if let Some(delta) = meta.offset {
+        if let Value::Number(Number::Int(x)) = l {
+            return x.checked_add(delta).map(Value::int);
+        }
+    }
+    let opc = binary_opcode_of(meta.op)?;
+    let r = proto.constants.get(meta.k as usize)?;
+    fast_binary_value(opc, l, r)
 }
 
 /// Evaluate a fused short-circuit comparison chain without mutating state.
@@ -708,7 +843,7 @@ pub(in crate::interpreter) fn try_fast_step(
                             None => return false,
                         }
                     }
-                    GlobalRhs::Import { .. } => return false,
+                    GlobalRhs::ImportSlot { .. } => return false,
                     GlobalRhs::Capture { idx, .. } => {
                         match captures.get(idx as usize).and_then(|s| s.as_ref()) {
                             Some(v) => v,
@@ -924,6 +1059,32 @@ pub(in crate::interpreter) fn try_fast_step(
             *ip = next;
             true
         }
+        OP_GET_INDEX_COMPUTED => {
+            // Compute the key first (inner errors/lines win), then index
+            // the borrowed base like OP_GET_INDEX/OP_GET_INDEX_CONST. Only
+            // complete when the result is identical to index_value and no
+            // error can occur; unset operands, overflow, non-integer keys,
+            // maps, non-ASCII strings, and out-of-range indices delegate
+            // to vm_step for exact diagnostics.
+            let Some(meta) = proto.index_computed.get(c) else { return false };
+            let out = {
+                let Some(key) = fast_index_computed_key(&*regs, proto, meta) else {
+                    return false;
+                };
+                let Value::Number(Number::Int(i)) = key else { return false };
+                let Some(base) = regs.get(b).and_then(|s| s.as_ref()) else {
+                    return false;
+                };
+                let Some(out) = fast_index_const_value(base, i) else {
+                    return false;
+                };
+                out
+            };
+            let Some(slot) = regs.get_mut(a) else { return false; };
+            *slot = Some(out);
+            *ip = next;
+            true
+        }
         OP_GET_INDEX_PATH => {
             let Some(meta) = proto.index_paths.get(b) else { return false };
             let Some(out) = fast_index_path(&*regs, captures, &*global_slots, proto, meta) else {
@@ -1022,32 +1183,89 @@ pub(in crate::interpreter) fn try_fast_step(
             true
         }
         OP_CALL_STATIC => {
+            // Static builtin calls carry their compile-time BuiltinId.
+            // Pure builtins run directly on borrowed argument references
+            // (no Value clones, no name-string match); error/keyword/stdio
+            // cases delegate untouched to vm_step so exact diagnostics and
+            // evaluation order are preserved.
             let Some(meta) = proto.calls.get(b) else { return false };
-            if !meta.keywords.is_empty() || meta.args.len() != 1 {
+            if !meta.keywords.is_empty() {
                 return false;
             }
-            let Some(StaticCallee::BuiltinRef("length")) = meta.callee.as_ref() else {
+            let Some(StaticCallee::Builtin(id)) = meta.callee.as_ref() else {
                 return false;
             };
-            let arg = match &meta.args[0] {
-                ArgSource::Reg(r) => regs.get(*r as usize).and_then(|s| s.as_ref()),
-                ArgSource::Const(k) => proto.constants.get(*k as usize),
-                ArgSource::Local { slot, .. } => {
-                    regs.get(*slot as usize).and_then(|s| s.as_ref())
+            let id = *id;
+            // Dedicated success arms for the hottest fixed-arity pure
+            // builtins, resolved directly on the borrowed operand without
+            // entering the error formatter (the length type-error message
+            // renders arg.repr(), which for Host values invokes a host
+            // display callback that must not run twice when delegating).
+            match id {
+                BuiltinId::Length => {
+                    if meta.args.len() != 1 {
+                        return false;
+                    }
+                    let Some(arg) = fast_arg_ref(&*regs, captures, proto, &meta.args[0]) else {
+                        return false;
+                    };
+                    let len = match arg {
+                        Value::List(items) => items.len(),
+                        Value::Str(s) => s.char_len(),
+                        Value::Bytes(data) => data.len(),
+                        Value::Map(pairs) => pairs.len(),
+                        _ => return false,
+                    };
+                    let Some(slot) = regs.get_mut(a) else { return false };
+                    *slot = Some(Value::int(len as i64));
+                    *ip = next;
+                    return true;
                 }
-                ArgSource::Capture { idx, .. } => {
-                    captures.get(*idx as usize).and_then(|s| s.as_ref())
+                BuiltinId::Type | BuiltinId::Boolean | BuiltinId::Abs => {
+                    if meta.args.len() != 1 {
+                        return false;
+                    }
+                    let Some(arg) = fast_arg_ref(&*regs, captures, proto, &meta.args[0]) else {
+                        return false;
+                    };
+                    let value = match id {
+                        BuiltinId::Type => arg.type_name_value(),
+                        BuiltinId::Boolean => Value::Bool(arg.truthy()),
+                        BuiltinId::Abs => match arg {
+                            Value::Number(Number::Int(i)) => match i.checked_abs() {
+                                Some(v) => Value::int(v),
+                                None => return false,
+                            },
+                            Value::Number(Number::Float(f)) => Value::float(f.abs()),
+                            _ => return false,
+                        },
+                        _ => unreachable!(),
+                    };
+                    let Some(slot) = regs.get_mut(a) else { return false };
+                    *slot = Some(value);
+                    *ip = next;
+                    return true;
                 }
+                _ => {
+                    if !id.is_pure() {
+                        return false;
+                    }
+                    if a >= regs.len() {
+                        return false;
+                    }
+                }
+            }
+            let Some(args) = fast_arg_refs(&*regs, captures, proto, &meta.args) else {
+                return false;
             };
-            let Some(arg) = arg else { return false };
-            let len = match arg {
-                Value::List(items) => items.len(),
-                Value::Str(s) => s.char_len(),
-                Value::Bytes(data) => data.len(),
-                _ => return false,
+            let line = proto.line_for(start_ip);
+            let Ok(value) = call_builtin_id_pure_borrowed(id, args.as_slice(), line) else {
+                // Error arms delegate so vm_step builds the identical
+                // kind/message/line without mutating any state here.
+                return false;
             };
             let Some(slot) = regs.get_mut(a) else { return false };
-            *slot = Some(Value::int(len as i64));
+            *slot = Some(value);
             *ip = next;
             true
         }

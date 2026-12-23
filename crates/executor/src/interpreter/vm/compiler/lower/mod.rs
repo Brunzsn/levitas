@@ -180,6 +180,7 @@ pub(crate) struct FunctionBuilder<'a> {
     pub(crate) slices: Vec<SliceMeta>,
     pub(crate) formats: Vec<FormatMeta>,
     pub(crate) attr_paths: Vec<AttrPathMeta>,
+    pub(crate) attr_exports: Vec<AttrExportMeta>,
     pub(crate) index_computed: Vec<IndexComputedMeta>,
     pub(crate) binary_srcs: Vec<BinarySrcMeta>,
     pub(crate) raises: Vec<RaiseMeta>,
@@ -306,6 +307,33 @@ impl SharedCtx<'_> {
             return Ok(BindingTarget::Global(*slot));
         }
         Err(err_kind(0, "value", format!("internal error: no binding slot for '{}'", name)))
+    }
+
+    /// Dense import slot for `name` when the compile context carries the
+    /// module environment's slot map; `None` keeps name-based fallback.
+    #[inline]
+    pub(crate) fn import_slot(&self, name: &str) -> Option<u16> {
+        self.module.import_slot(name)
+    }
+
+    /// Dense export slot for a statically known namespace import root
+    /// variable `binding`. Local/capture shadowing resolves away from any
+    /// module import, matching the compiler's name resolution order.
+    pub(crate) fn namespace_export_slot(&self, binding: &str, attr: &str) -> Option<u16> {
+        if self.scope.local_slot(binding).is_some()
+            || self.scope.capture_map.contains_key(binding)
+        {
+            return None;
+        }
+        self.module.namespace_export_slot(binding, attr)
+    }
+
+    /// Dense export slot when `expr` is an unshadowed namespace import
+    /// binding and `attr` is a frozen export of its dependency.
+    pub(crate) fn export_slot_for_expr(&self, expr: &Expr, attr: &str) -> Option<u16> {
+        let e = strip_parens(expr);
+        let ExprKind::Var(name) = &e.kind else { return None };
+        self.namespace_export_slot(name, attr)
     }
 }
 
@@ -553,6 +581,7 @@ pub(crate) fn compile_proto(
         slices: Vec::with_capacity((node_est / 16).max(1)),
         formats: Vec::with_capacity((node_est / 16).max(1)),
         attr_paths: Vec::new(),
+        attr_exports: Vec::new(),
         index_computed: Vec::new(),
         binary_srcs: Vec::new(),
         raises: Vec::new(),
@@ -828,6 +857,27 @@ impl<'a> FunctionBuilder<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Emit a module export attribute read: direct dense slot when the
+    /// receiver is a statically linked namespace import and the export is
+    /// known at compile time, otherwise the generic name-keyed `OP_GET_ATTR`.
+    pub(crate) fn emit_get_attr(
+        &mut self,
+        dest: u16,
+        obj_reg: u16,
+        name: &str,
+        export_slot: Option<u16>,
+        line: usize,
+    ) {
+        let name_idx = self.add_name(name);
+        if let Some(slot) = export_slot {
+            let meta_idx = self.attr_exports.len() as u32;
+            self.attr_exports.push(AttrExportMeta { name: name_idx, slot });
+            self.emit(OP_GET_ATTR_EXPORT, dest as u32, obj_reg as u32, meta_idx, line);
+        } else {
+            self.emit(OP_GET_ATTR, dest as u32, obj_reg as u32, name_idx, line);
+        }
     }
 
     pub(crate) fn compile_root(&mut self, stmts: &[Stmt]) -> IResult<()> {
@@ -1113,6 +1163,7 @@ impl<'a> FunctionBuilder<'a> {
             slices: self.slices,
             formats: self.formats,
             attr_paths: self.attr_paths,
+            attr_exports: self.attr_exports,
             index_computed: self.index_computed,
             binary_srcs: self.binary_srcs,
             raises: self.raises,

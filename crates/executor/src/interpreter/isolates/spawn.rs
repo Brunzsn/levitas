@@ -133,10 +133,10 @@ impl Interpreter {
             for slot in env.global_slots.iter().flatten() {
                 visit(slot, &mut records, &mut enums);
             }
-            for value in env.exports.values() {
+            for value in env.export_values() {
                 visit(value, &mut records, &mut enums);
             }
-            for value in env.imports.values() {
+            for value in env.import_values() {
                 visit(value, &mut records, &mut enums);
             }
         }

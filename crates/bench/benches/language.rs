@@ -39,6 +39,7 @@ fn module_context_for(stmts: &[levitas_syntax::ast::Stmt]) -> ModuleContext {
         globals,
         imports: Default::default(),
         dynamic: false,
+        ..Default::default()
     }
 }
 

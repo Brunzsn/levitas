@@ -72,6 +72,10 @@ pub(crate) use resolver::{
 #[derive(Debug, Clone)]
 struct ImportEntry {
     binding: String,
+    /// Dense import slot in the source module environment. Transfer
+    /// preserves this slot so compiled protos shared with the destination
+    /// resolve import slot operands to the same binding.
+    slot: Option<u16>,
     /// Source module id of the dependency.
     dep: usize,
     /// `Some(name)` for a `from ... import` binding; `None` for a
@@ -305,7 +309,7 @@ impl Interpreter {
         let mut env_bound: HashSet<(usize, String, usize)> = HashSet::new();
         for &source_id in &st.included {
             let env = &self.loader.modules[source_id];
-            for binding in env.imports.keys() {
+            for binding in env.import_names() {
                 if !env.import_sources.contains_key(binding) {
                     return Err(HostError::host(format!(
                         "module '{}' import binding '{}' has no symbolic source",
@@ -330,10 +334,10 @@ impl Interpreter {
             }
             let mut export_roots: Vec<(String, usize)> = Vec::new();
             if env.initialized {
-                let mut names: Vec<String> = env.exports.keys().cloned().collect();
+                let mut names: Vec<String> = env.export_names().cloned().collect();
                 names.sort();
                 for name in names {
-                    let value = env.exports[&name].clone();
+                    let value = env.export_get(&name).expect("listed export exists").clone();
                     export_roots.push((name.clone(), roots.len()));
                     roots.push(value.clone());
                     if let Value::VmFunction(func) = &value {
@@ -353,8 +357,10 @@ impl Interpreter {
                 } else {
                     None
                 };
+                let slot = env.import_index.get(&binding).copied();
                 imports.push(ImportEntry {
                     binding,
+                    slot,
                     dep,
                     export,
                     native_name,

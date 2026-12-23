@@ -255,7 +255,7 @@ impl Interpreter {
         // already exists there (from an earlier input) cannot be rebound,
         // whether by the same or a different module (\u00a79.7).
         for binding in decls.iter().flat_map(|d| d.bindings()) {
-            if self.loader.modules[0].imports.contains_key(&binding) {
+            if self.loader.modules[0].import_contains(&binding) {
                 return Err(err_kind(0, "value", format!("duplicate import binding '{}'", binding)));
             }
             if self.loader.modules[0].global_contains(&binding) {

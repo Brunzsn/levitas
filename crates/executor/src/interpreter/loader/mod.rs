@@ -146,7 +146,7 @@ impl ModuleLoader {
     /// does not bind that proto under that name.
     pub(in crate::interpreter) fn env_bound_function(&self, module_id: usize, name: &str, proto_id: usize) -> Option<Value> {
         let env = self.modules.get(module_id)?;
-        for candidate in [env.global_get(name), env.exports.get(name), env.imports.get(name)] {
+        for candidate in [env.global_get(name), env.export_get(name), env.import_get(name)] {
             if let Some(Value::VmFunction(func)) = candidate {
                 if func.proto_id == proto_id {
                     return candidate.cloned();
@@ -197,7 +197,7 @@ impl ModuleLoader {
             if &*env.identity != mv.identity.as_str() {
                 return Err(err_kind(line, "host", "module belongs to a different interpreter"));
             }
-            if let Some(v) = env.exports.get(name) { return Ok(v.clone()); }
+            if let Some(v) = env.export_get(name) { return Ok(v.clone()); }
         } else if !mv.identity.is_empty() {
             return Err(err_kind(line, "host", "module belongs to a different interpreter"));
         }
@@ -206,6 +206,27 @@ impl ModuleLoader {
         } else {
             Err(err_kind(line, "key", format!("module '{}' has no exported name '{}'", mv.display, name)))
         }
+    }
+
+    /// Dense export-slot lookup for a statically linked module receiver:
+    /// validates interpreter/identity exactly like `module_export_value`
+    /// and returns the slot value on a hit, falling back to the name-keyed
+    /// path for stale slots and exact private/missing diagnostics.
+    pub(in crate::interpreter) fn module_export_slot(&self, mv: &ModuleVal, slot: u16, name: &str, line: usize, interpreter_id: u64) -> IResult<Value> {
+        if mv.interpreter_id != interpreter_id {
+            return Err(err_kind(line, "host", "module belongs to a different interpreter"));
+        }
+        if let Some(env) = self.modules.get(mv.id) {
+            if &*env.identity != mv.identity.as_str() {
+                return Err(err_kind(line, "host", "module belongs to a different interpreter"));
+            }
+            if let Some(v) = env.export_get_slot_named(slot as usize, name) {
+                return Ok(v.clone());
+            }
+        } else if !mv.identity.is_empty() {
+            return Err(err_kind(line, "host", "module belongs to a different interpreter"));
+        }
+        self.module_export_value(mv, name, line, interpreter_id)
     }
 
     pub(in crate::interpreter) fn namespace_value(&self, module_id: usize, interpreter_id: u64) -> Value {
@@ -220,17 +241,16 @@ impl ModuleLoader {
 
     pub(in crate::interpreter) fn freeze_exports(&mut self, module_id: usize) {
         let env = &mut self.modules[module_id];
-        let mut exports: levitas_core::fast_hash::FastHashMap<String, Value> =
-            levitas_core::fast_hash::FastHashMap::default();
+        let mut exports: Vec<(String, Value)> = Vec::new();
         for (idx, name) in env.global_names.iter().enumerate() {
             if name.starts_with('_') {
                 continue;
             }
             if let Some(Some(value)) = env.global_slots.get(idx) {
-                exports.insert(name.clone(), value.clone());
+                exports.push((name.clone(), value.clone()));
             }
         }
-        env.exports = exports;
+        env.set_exports(exports);
         env.initialized = true;
     }
 
@@ -239,14 +259,14 @@ impl ModuleLoader {
         match &decl.kind {
             ImportKind::Import { binding } => {
                 let value = self.namespace_value(dep_id, interpreter_id);
-                self.modules[importer_id].imports.insert(binding.clone(), value);
+                self.modules[importer_id].import_bind(binding.clone(), value);
                 self.modules[importer_id].import_sources.insert(binding.clone(), (dep_id, None));
                 Ok(())
             }
             ImportKind::From { items } => {
                 let dep_display = self.modules[dep_id].display.clone();
                 for (export_name, binding) in items {
-                    let value = match self.modules[dep_id].exports.get(export_name) {
+                    let value = match self.modules[dep_id].export_get(export_name) {
                         Some(v) => v.clone(),
                         None => {
                             if export_name.starts_with('_') {
@@ -255,7 +275,7 @@ impl ModuleLoader {
                             return Err(err_kind(0, "key", format!("module '{}' has no exported name '{}'", dep_display, export_name)));
                         }
                     };
-                    self.modules[importer_id].imports.insert(binding.clone(), value);
+                    self.modules[importer_id].import_bind(binding.clone(), value);
                     self.modules[importer_id].import_sources.insert(binding.clone(), (dep_id, Some(export_name.clone())));
                 }
                 Ok(())
@@ -353,10 +373,12 @@ impl Interpreter {
         }
         let id = self.loader.modules.len();
         let mut env = ModuleEnv::new(dotted.to_string(), Rc::from(identity.as_str()));
-        env.exports = exports
-            .into_iter()
-            .filter(|(name, _)| !name.starts_with('_'))
-            .collect();
+        env.set_exports(
+            exports
+                .into_iter()
+                .filter(|(name, _)| !name.starts_with('_'))
+                .collect(),
+        );
         env.initialized = true;
         self.loader.modules.push(env);
         self.loader.module_cache.insert(identity, id);

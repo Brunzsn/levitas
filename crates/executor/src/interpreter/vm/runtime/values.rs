@@ -113,8 +113,11 @@ impl Interpreter {
             GlobalRhs::Global { slot, line } => {
                 (ValueSource::Global { slot: *slot, line: *line }, instr_line)
             }
-            GlobalRhs::Import { name, line } => {
-                (ValueSource::Import { name: *name, line: *line }, instr_line)
+            GlobalRhs::ImportSlot { slot, name, line } => {
+                (
+                    ValueSource::ImportSlot { slot: *slot, name: *name, line: *line },
+                    instr_line,
+                )
             }
             GlobalRhs::Capture { idx, line } => {
                 (ValueSource::Capture { idx: *idx, line: *line }, instr_line)
@@ -146,6 +149,104 @@ impl Interpreter {
                 ))
             }
         }
+    }
+
+    /// Static builtin call resolved to its compile-time `BuiltinId`.
+    /// Keyword calls evaluate every argument in source order on the generic
+    /// owned path (preserving error precedence) and then reject keywords by
+    /// id without matching the builtin name; plain calls resolve argument
+    /// sources to borrowed references so read-only operands are never cloned
+    /// into `SmallArgs`, falling back to the owned path only to produce the
+    /// exact unset-register/capture errors.
+    pub(in crate::interpreter) fn vm_call_static_builtin(
+        &mut self,
+        fi: usize,
+        proto: &Proto,
+        meta: &CallMeta,
+        id: BuiltinId,
+        dest: u16,
+        line: usize,
+    ) -> IResult<()> {
+        if meta.has_deferred_args {
+            self.vm_validate_deferred_args(fi, proto, &meta.args)?;
+        }
+        if !meta.keywords.is_empty() {
+            let _args = self.vm_build_args(fi, proto, meta, line)?;
+            return Err(levitas_stdlib::builtin_keyword_error(id.name(), line));
+        }
+        let borrowed_result = {
+            // Split borrows: frame registers/captures stay immutably
+            // borrowed while stdio/script_args are read from other fields.
+            let frame = &self.vm_frames[fi];
+            match fast_arg_refs(&frame.registers, &frame.captures, proto, &meta.args) {
+                Some(borrowed) => Some(call_builtin_id_borrowed_on_stdio(
+                    &mut self.stdio,
+                    id,
+                    borrowed.as_slice(),
+                    line,
+                    &self.script_args,
+                )?),
+                None => None,
+            }
+        };
+        let result = match borrowed_result {
+            Some(result) => result,
+            None => {
+                let small_args = self.vm_small_args(fi, proto, &meta.args, line)?;
+                call_builtin_id_on_stdio(
+                    &mut self.stdio,
+                    id,
+                    small_args.as_slice(),
+                    line,
+                    &self.script_args,
+                )?
+            }
+        };
+        self.reg_set(fi, dest as u32, result);
+        Ok(())
+    }
+
+    /// Dense import slot read without diagnostics: returns None for a
+    /// sentinel/stale slot so the cold helper resolves by name with the
+    /// exact undefined-variable error.
+    #[inline(always)]
+    fn vm_import_slot_value(&self, module_id: usize, slot: u16, name: &str) -> Option<Value> {
+        let env = self.loader.modules.get(module_id)?;
+        let idx = slot as usize;
+        if env.import_slot_names.get(idx).map(|n| n == name) != Some(true) {
+            return None;
+        }
+        env.import_slots.get(idx).and_then(|v| v.as_ref()).cloned()
+    }
+
+    #[cold]
+    fn vm_import_value_by_name(&self, module_id: usize, name: &str, line: usize) -> IResult<Value> {
+        let value = self
+            .loader
+            .modules
+            .get(module_id)
+            .and_then(|env| env.import_get(name))
+            .cloned();
+        value.ok_or_else(|| err_kind(line, "undefined", format!("undefined variable '{}'", name)))
+    }
+
+    /// Resolve an immutable import binding from its dense slot, falling
+    /// back to the name index for stale/sentinel slots so missing-binding
+    /// diagnostics keep the exact kind, message, and line.
+    #[inline]
+    pub(in crate::interpreter) fn vm_import_value(
+        &self,
+        module_id: usize,
+        slot: Option<u16>,
+        name: &str,
+        line: usize,
+    ) -> IResult<Value> {
+        if let Some(slot) = slot {
+            if let Some(value) = self.vm_import_slot_value(module_id, slot, name) {
+                return Ok(value);
+            }
+        }
+        self.vm_import_value_by_name(module_id, name, line)
     }
 
     pub(in crate::interpreter) fn vm_value_source(
@@ -182,14 +283,10 @@ impl Interpreter {
                     }
                 }
             }
-            ValueSource::Import { name, line } => {
+            ValueSource::ImportSlot { slot, name, line } => {
                 let name = &proto.names[*name as usize];
                 let module_id = self.vm_frames[fi].module_id;
-                self.loader.modules[module_id]
-                    .imports
-                    .get(name)
-                    .cloned()
-                    .ok_or_else(|| err_kind(*line as usize, "undefined", format!("undefined variable '{}'", name)))
+                self.vm_import_value(module_id, *slot, name, *line as usize)
             }
             ValueSource::Index(idx) => {
                 let path = &proto.index_paths[*idx as usize];
@@ -347,6 +444,26 @@ impl Interpreter {
     pub(in crate::interpreter) fn vm_attr_lookup(&mut self, value: Value, name: &str, line: usize) -> IResult<Value> {
         if let Value::Module(mv) = &value {
             return self.module_export_value(mv, name, line);
+        }
+        if matches!(&value, Value::Host(_)) {
+            return self.host_property(&value, name, line);
+        }
+        get_attribute(&value, name, line)
+    }
+
+    /// Attribute read with a statically linked dense export slot: module
+    /// receivers hit the slot after the exact interpreter/identity checks
+    /// (falling back to the name-keyed path for stale/missing slots), and
+    /// non-module receivers keep their ordinary attribute semantics.
+    pub(in crate::interpreter) fn vm_attr_lookup_export_slot(
+        &mut self,
+        value: Value,
+        slot: u16,
+        name: &str,
+        line: usize,
+    ) -> IResult<Value> {
+        if let Value::Module(mv) = &value {
+            return self.module_export_slot(mv, slot, name, line);
         }
         if matches!(&value, Value::Host(_)) {
             return self.host_property(&value, name, line);

@@ -34,10 +34,19 @@ pub fn compile_for_disassembly(stmts: &[Stmt]) -> IResult<(Vec<Rc<Proto>>, Vec<S
         .enumerate()
         .map(|(i, n)| (n.clone(), i as u16))
         .collect();
+    let mut import_names: Vec<String> = imports.iter().cloned().collect();
+    import_names.sort();
+    let import_slots: HashMap<String, u16> = import_names
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| (name, i as u16))
+        .collect();
     let ctx = ModuleContext {
         globals,
         imports,
+        import_slots,
         dynamic: false,
+        ..Default::default()
     };
     let protos = compile_program(stmts, &ctx, RootOptions::default(), 0)?;
     Ok((protos, names))
@@ -333,7 +342,8 @@ fn format_insn(proto: &Proto, globals: &[String], ins: &Decoded) -> String {
         OP_LOAD_CAPTURE => format!("{}, {}", reg(a), capture(proto, b)),
         OP_LOAD_GLOBAL => format!("{}, {}", reg(a), global_ref(globals, b)),
         OP_STORE_GLOBAL => format!("{}, {}", global_ref(globals, a), reg(b)),
-        OP_LOAD_IMPORT | OP_LOAD_NAME => format!("{}, {}", reg(a), name_ref(proto, b)),
+        OP_LOAD_IMPORT => format!("{}, {}", reg(a), name_ref(proto, c)),
+        OP_LOAD_NAME => format!("{}, {}", reg(a), name_ref(proto, b)),
         OP_LOAD_UNDEFINED | OP_BIND_CAUGHT_IMPORTED => name_ref(proto, a),
         OP_CLEAR_TEMPS => {
             if b == 0 {
@@ -398,6 +408,7 @@ fn format_insn(proto: &Proto, globals: &[String], ins: &Decoded) -> String {
         OP_MAKE_CLOSURE => format!("{}, proto#{b}", reg(a)),
         OP_BINARY_SRC => format!("{}, {}", reg(a), binary_src_meta(proto, b)),
         OP_GET_ATTR => format!("{}, {}, {}", reg(a), reg(b), name_ref(proto, c)),
+        OP_GET_ATTR_EXPORT => format!("{}, {}, {}", reg(a), reg(b), attr_export_meta(proto, c)),
         OP_GET_ATTR_PATH => format!("{}, {}, {}", reg(a), reg(b), attr_path_meta(proto, c)),
         OP_GET_INDEX => format!("{}, {}, {}", reg(a), reg(b), reg(c)),
         OP_GET_INDEX_CONST => format!("{}, {}, {}", reg(a), reg(b), konst(proto, c)),
@@ -501,6 +512,13 @@ fn binary_op_text(op: BinaryOp) -> &'static str {
         BinaryOp::In => "in",
         BinaryOp::And => "and",
         BinaryOp::Or => "or",
+    }
+}
+
+fn attr_export_meta(proto: &Proto, idx: u32) -> String {
+    match proto.attr_exports.get(idx as usize) {
+        Some(m) => format!("{}@s{}", name_ref(proto, m.name), m.slot),
+        None => format!("attr_export#{idx}"),
     }
 }
 
@@ -680,6 +698,10 @@ fn root_ref(proto: &Proto, root: &RootRef) -> String {
     match root {
         RootRef::Local(slot) => local(proto, *slot as u32),
         RootRef::Capture(idx) => capture(proto, *idx as u32),
+        RootRef::Import { slot, name } => match slot {
+            Some(slot) => format!("import({name})@s{slot}"),
+            None => format!("import({name})"),
+        },
         RootRef::Name(name) => format!("name({name})"),
     }
 }
@@ -774,10 +796,10 @@ fn call_meta(proto: &Proto, idx: u32) -> String {
             let mut s = format!("call#{idx}");
             if let Some(callee) = &m.callee {
                 match callee {
-                    StaticCallee::BuiltinRef(name) => {
-                        let _ = write!(s, " builtin={name}");
+                    StaticCallee::Builtin(id) => {
+                        let _ = write!(s, " builtin={}", id.name());
                     }
-                    StaticCallee::Import(name) => {
+                    StaticCallee::ImportSlot { name, .. } => {
                         let _ = write!(s, " import={name}");
                     }
                     StaticCallee::Local(slot) => {
@@ -836,7 +858,7 @@ fn compound_global_meta(proto: &Proto, globals: &[String], idx: u32) -> String {
                 GlobalRhs::Reg(r) => reg(r as u32),
                 GlobalRhs::DirectReg { reg: r, .. } => reg(r as u32),
                 GlobalRhs::Global { slot, .. } => format!("global=g{slot}"),
-                GlobalRhs::Import { name, .. } => name_ref(proto, name),
+                GlobalRhs::ImportSlot { name, .. } => name_ref(proto, name),
                 GlobalRhs::Capture { idx, .. } => capture(proto, idx as u32),
             };
             if m.rhs_first {
@@ -855,7 +877,7 @@ fn value_source_text(proto: &Proto, src: &ValueSource) -> String {
         ValueSource::Const(k) => konst(proto, *k),
         ValueSource::Capture { idx, .. } => capture(proto, *idx as u32),
         ValueSource::Global { slot, .. } => format!("global=g{}", slot),
-        ValueSource::Import { name, .. } => name_ref(proto, *name),
+        ValueSource::ImportSlot { name, .. } => name_ref(proto, *name),
         ValueSource::Index(idx) => index_path_text(proto, *idx),
         ValueSource::Length { arg, call_line } => {
             format!("length({})@L{}", arg_source(proto, arg), call_line)
@@ -881,12 +903,18 @@ fn binary_src_meta(proto: &Proto, idx: u32) -> String {
 
 fn index_computed_meta(proto: &Proto, idx: u32) -> String {
     match proto.index_computed.get(idx as usize) {
-        Some(m) => format!(
-            "{} {} {}",
-            reg(m.lhs as u32),
-            binary_op_text(m.op),
-            konst(proto, m.k)
-        ),
+        Some(m) => {
+            let base = format!(
+                "{} {} {}",
+                reg(m.lhs as u32),
+                binary_op_text(m.op),
+                konst(proto, m.k)
+            );
+            match m.offset {
+                Some(delta) => format!("{base} (offset {delta})"),
+                None => base,
+            }
+        }
         None => format!("index#{idx}"),
     }
 }
