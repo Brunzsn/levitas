@@ -291,10 +291,9 @@ mod tests {
         let record_ty = Rc::new(RecordTypeVal::new("P", vec!["x".to_string()]));
         let enum_ty = Rc::new(EnumTypeVal::new("E", vec![]));
         let channel_core = Arc::new(ChannelShared::new(3));
-        // Nested NaN containers are excluded: `Value` equality never matches
-        // them (NaN != NaN), so no canonical key represents them; there
-        // `add_const`'s `same_constant` check on a key hit falls through and
-        // appends a fresh entry, preserving the scan behavior.
+        // Container equality is recursive and order/subtype preserving:
+        // nested NaN floats match only with identical payload bits, and
+        // nested int/float subtypes stay distinct even when numerically equal.
         let corpus: Vec<Value> = vec![
             Value::None,
             Value::Bool(true),
@@ -313,15 +312,17 @@ mod tests {
             Value::bytes(vec![1, 2]),
             Value::Builtin("print".to_string()),
             Value::BuiltinRef("print"),
-            // Nested numbers follow `Value` equality: 2 and 2.0 match here.
+            // Nested numbers preserve subtype: 2 and 2.0 are distinct.
             Value::list(vec![Value::int(2)]),
             Value::list(vec![Value::float(2.0)]),
             Value::list(vec![Value::float(1.5)]),
             Value::list(vec![Value::float(1.5)]),
             Value::list(vec![Value::int(1), Value::str("x")]),
+            Value::list(vec![Value::float(nan_a)]),
+            Value::list(vec![Value::float(nan_b)]),
             Value::map(vec![(Value::int(1), Value::str("a")), (Value::str("k"), Value::int(3))])
                 .unwrap(),
-            // Map equality is order-insensitive and 1.0 matches the int key 1.
+            // Map order and key subtype are part of constant identity.
             Value::map(vec![(Value::str("k"), Value::int(3)), (Value::float(1.0), Value::str("a"))])
                 .unwrap(),
             Value::error("value", "boom"),
@@ -370,6 +371,61 @@ mod tests {
         assert!(same_constant(&Value::float(nan_a), &Value::float(nan_a)));
         assert!(!same_constant(&Value::float(nan_a), &Value::float(nan_b)));
         assert!(!same_constant(&Value::float(-0.0), &Value::float(0.0)));
+        // The same rules apply recursively inside folded containers.
+        assert!(!same_constant(
+            &Value::list(vec![Value::int(2)]),
+            &Value::list(vec![Value::float(2.0)])
+        ));
+        assert_ne!(
+            const_key(&Value::list(vec![Value::int(2)])),
+            const_key(&Value::list(vec![Value::float(2.0)]))
+        );
+        assert!(same_constant(
+            &Value::list(vec![Value::float(nan_a)]),
+            &Value::list(vec![Value::float(nan_a)])
+        ));
+        assert!(!same_constant(
+            &Value::list(vec![Value::float(nan_a)]),
+            &Value::list(vec![Value::float(nan_b)])
+        ));
+        let forward = Value::map(vec![
+            (Value::str("x"), Value::int(1)),
+            (Value::str("y"), Value::int(2)),
+        ])
+        .unwrap();
+        let reverse = Value::map(vec![
+            (Value::str("y"), Value::int(2)),
+            (Value::str("x"), Value::int(1)),
+        ])
+        .unwrap();
+        assert!(!same_constant(&forward, &reverse));
+        assert_ne!(const_key(&forward), const_key(&reverse));
+        let float_key = Value::map(vec![(Value::float(1.0), Value::str("v"))]).unwrap();
+        let int_key = Value::map(vec![(Value::int(1), Value::str("v"))]).unwrap();
+        assert!(!same_constant(&float_key, &int_key));
+        assert_ne!(const_key(&float_key), const_key(&int_key));
+    }
+
+    #[test]
+    fn folded_container_constants_preserve_order_and_subtype_in_pool() {
+        let protos = compile_source(
+            "a = {\"x\": 1, \"y\": 2}\nb = {\"y\": 2, \"x\": 1}\nc = [2]\nd = [2.0]\ne = [3]\nf = [3]\n",
+        );
+        let constants = &protos[0].constants;
+        assert_eq!(constants.len(), 5);
+        let keys = |value: &Value| match value {
+            Value::Map(map) => map
+                .pairs()
+                .iter()
+                .map(|(k, _)| k.repr())
+                .collect::<Vec<_>>(),
+            other => panic!("expected map constant, got {}", other.repr()),
+        };
+        assert_eq!(keys(&constants[0]), vec!["\"x\"", "\"y\""]);
+        assert_eq!(keys(&constants[1]), vec!["\"y\"", "\"x\""]);
+        assert!(matches!(&constants[2], Value::List(v) if matches!(v[0], Value::Number(Number::Int(2)))));
+        assert!(matches!(&constants[3], Value::List(v) if matches!(v[0], Value::Number(Number::Float(f)) if f.to_bits() == 2.0f64.to_bits())));
+        assert!(matches!(&constants[4], Value::List(v) if matches!(v[0], Value::Number(Number::Int(3)))));
     }
 
     #[test]

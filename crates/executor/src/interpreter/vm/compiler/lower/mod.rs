@@ -239,9 +239,12 @@ pub(crate) struct FunctionBuilder<'a> {
 
 /// Canonical hash key for the constant pool: two values share a key
 /// iff `same_constant` considers them the same constant, for every value
-/// shape the compiler can emit (scalars, builtin references, and
-/// record/enum type declarations) and, recursively, for containers under
-/// `Value` equality. The pool vectors stay in first-encounter order; keys
+/// shape the compiler can emit (scalars, builtin references, record/enum
+/// type declarations, and recursively all-literal list/map containers).
+/// Container keys preserve element/pair order and each nested number's
+/// subtype/bit pattern, so substituting one folded template for another
+/// is unobservable (insertion order, retained first key subtype, NaN
+/// payload bits). The pool vectors stay in first-encounter order; keys
 /// only index them, so bytecode indices and disassembly are unchanged.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum ConstKey {
@@ -256,14 +259,16 @@ pub(crate) enum ConstKey {
     Bytes(Rc<Vec<u8>>),
     /// `Builtin` and `BuiltinRef` compare equal by name, so they share a key.
     Builtin(Rc<str>),
-    /// Nested numbers follow `Value` equality (`numbers_eq`), which is what
-    /// `same_constant` falls back to inside containers: an exact integral
-    /// float keys like the integer it equals (`2.0` like `2`, `-0.0` like
-    /// `0`); any other float keys by bit pattern.
+    /// Nested integers stay distinct from nested floats even when
+    /// numerically equal, exactly like top-level numbers: folded container
+    /// templates must retain each element/key number's subtype.
     NestedInt(i64),
+    /// Nested floats by bit pattern: NaN payloads and -0.0 stay distinct,
+    /// exactly like top-level floats.
     NestedFloat(u64),
     List(Vec<ConstKey>),
-    /// Pairs sorted by key: map equality is order-insensitive.
+    /// Ordered pairs: map insertion order is observable, so pair order is
+    /// part of a folded map constant's identity.
     Map(Vec<(ConstKey, ConstKey)>),
     VmFunction(usize),
     NativeFunction(usize),
@@ -346,23 +351,23 @@ pub(crate) fn encode_const_key(value: &Value, top: bool) -> ConstKey {
     match value {
         Value::None => ConstKey::None,
         Value::Bool(b) => ConstKey::Bool(*b),
-        Value::Number(n) => {
-            if top {
-                match n {
-                    Number::Int(i) => ConstKey::Int(*i),
-                    Number::Float(f) => ConstKey::Float(f.to_bits()),
-                }
-            } else {
-                match n.to_i64() {
-                    // Exact integral floats (including -0.0) key as the int.
-                    Some(i) => ConstKey::NestedInt(i),
-                    None => match n {
-                        Number::Float(f) => ConstKey::NestedFloat(f.to_bits()),
-                        Number::Int(i) => ConstKey::NestedInt(*i),
-                    },
+        Value::Number(n) => match n {
+            Number::Int(i) => {
+                if top {
+                    ConstKey::Int(*i)
+                } else {
+                    ConstKey::NestedInt(*i)
                 }
             }
-        }
+            Number::Float(f) => {
+                let bits = f.to_bits();
+                if top {
+                    ConstKey::Float(bits)
+                } else {
+                    ConstKey::NestedFloat(bits)
+                }
+            }
+        },
         Value::Str(s) => ConstKey::Str(s.clone()),
         Value::Bytes(b) => ConstKey::Bytes(b.clone()),
         Value::Builtin(s) => ConstKey::Builtin(Rc::from(s.as_str())),
@@ -370,14 +375,12 @@ pub(crate) fn encode_const_key(value: &Value, top: bool) -> ConstKey {
         Value::List(items) => {
             ConstKey::List(items.iter().map(|v| encode_const_key(v, false)).collect())
         }
-        Value::Map(pairs) => {
-            let mut keyed: Vec<(ConstKey, ConstKey)> = pairs
+        Value::Map(pairs) => ConstKey::Map(
+            pairs
                 .iter()
                 .map(|(k, v)| (encode_const_key(k, false), encode_const_key(v, false)))
-                .collect();
-            keyed.sort();
-            ConstKey::Map(keyed)
-        }
+                .collect(),
+        ),
         Value::VmFunction(rc) => ConstKey::VmFunction(Rc::as_ptr(rc) as usize),
         Value::NativeFunction(rc) => ConstKey::NativeFunction(Rc::as_ptr(rc) as usize),
         Value::Host(_) => ConstKey::Host,
@@ -403,14 +406,43 @@ pub(crate) fn encode_const_key(value: &Value, top: bool) -> ConstKey {
     }
 }
 
-/// Constant-pool equality preserves numeric subtypes: Value equality treats
-/// 2 and 2.0 as equal, but the constant pool must keep them distinct.
+/// Constant-pool equality preserves numeric subtypes and bit patterns
+/// (Value equality treats 2 and 2.0 as equal, but the pool keeps them
+/// distinct) and compares containers recursively with order preserved so
+/// distinct folded templates are never merged across insertion-order,
+/// first-key subtype, or nested-number differences.
 pub(crate) fn same_constant(a: &Value, b: &Value) -> bool {
     use levitas_core::Number;
     match (a, b) {
         (Value::Number(Number::Int(x)), Value::Number(Number::Int(y))) => x == y,
         (Value::Number(Number::Float(x)), Value::Number(Number::Float(y))) => x.to_bits() == y.to_bits(),
         (Value::Number(_), Value::Number(_)) => false,
+        (Value::List(x), Value::List(y)) => {
+            x.len() == y.len() && x.iter().zip(y.iter()).all(|(a, b)| same_constant(a, b))
+        }
+        (Value::Map(x), Value::Map(y)) => {
+            x.len() == y.len()
+                && x.pairs()
+                    .iter()
+                    .zip(y.pairs().iter())
+                    .all(|((ak, av), (bk, bv))| same_constant(ak, bk) && same_constant(av, bv))
+        }
+        (Value::Record(x), Value::Record(y)) => {
+            Rc::ptr_eq(&x.typ, &y.typ)
+                && x.fields.len() == y.fields.len()
+                && x.fields
+                    .iter()
+                    .zip(y.fields.iter())
+                    .all(|(a, b)| same_constant(a, b))
+        }
+        (Value::EnumValue(x), Value::EnumValue(y)) => {
+            Rc::ptr_eq(x.enum_type(), y.enum_type())
+                && x.variant() == y.variant()
+                && x.field_count() == y.field_count()
+                && x.iter_fields().zip(y.iter_fields()).all(|((an, av), (bn, bv))| {
+                    an == bn && same_constant(av, bv)
+                })
+        }
         _ => a == b,
     }
 }

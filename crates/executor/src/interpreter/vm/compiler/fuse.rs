@@ -4,9 +4,11 @@
 use super::*;
 use super::lower::FunctionBuilder;
 
-/// Compile-time evaluation of pure scalar literal expressions. Returns None
-/// for anything with effects, non-scalar literals, or operations that would
-/// error (those fall back to runtime so line/error behavior is unchanged).
+/// Compile-time evaluation of pure literal expressions: scalars and
+/// recursively all-constant list/map literals. Returns None for anything
+/// with effects, non-constant elements, or operations/map construction
+/// that would error (those fall back to runtime so evaluation order and
+/// line/error behavior are unchanged).
 pub(crate) fn try_const_eval(expr: &Expr) -> Option<Value> {
     let scalar_ok = |v: &Value| {
         matches!(
@@ -21,6 +23,26 @@ pub(crate) fn try_const_eval(expr: &Expr) -> Option<Value> {
         ExprKind::StrLit(s) => Some(Value::str(s)),
         ExprKind::BytesLit(data) => Some(Value::bytes(data.clone())),
         ExprKind::Paren(inner) => try_const_eval(inner),
+        ExprKind::List(items) => {
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                values.push(try_const_eval(item)?);
+            }
+            Some(Value::list(values))
+        }
+        ExprKind::Map(pairs) => {
+            let mut values = Vec::with_capacity(pairs.len());
+            for (key_expr, value_expr) in pairs {
+                let key = try_const_eval(key_expr)?;
+                let value = try_const_eval(value_expr)?;
+                values.push((key, value));
+            }
+            // Fold only when checked map construction succeeds (duplicate
+            // equal keys fold with first-key retention, NaN keys reject);
+            // rejected maps fall back to the runtime MAKE_MAP path so the
+            // validation error keeps its exact kind/message/line.
+            Value::map(values).ok()
+        }
         ExprKind::Unary(op, operand) if !matches!(op, UnaryOp::Await) => {
             let v = try_const_eval(operand)?;
             if !scalar_ok(&v) {
