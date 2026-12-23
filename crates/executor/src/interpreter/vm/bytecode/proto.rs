@@ -1,7 +1,7 @@
 //! Immutable compiled prototype objects and shared-program constants.
 
 use levitas_core::Number;
-use levitas_core::value::{EnumTypeVal, EnumVariantVal, RecordTypeVal, Value};
+use levitas_core::value::{EnumTypeVal, EnumVariantVal, MapVal, RecordTypeVal, Value};
 use std::rc::Rc;
 
 use super::*;
@@ -100,10 +100,12 @@ impl Proto {
 }
 
 /// Send representation of a proto constant (SPEC 10.7 program sharing):
-/// compiled constants are only simple literals, builtin references, and
-/// record/enum type declarations, so a child isolate can rebuild its
-/// own local Rc-based Value constants from this plain data on its
-/// thread, preserving proto ids and per-constant type identity.
+/// compiled constants are simple literals, recursively all-literal
+/// list/map containers, builtin references, and record/enum type
+/// declarations, so a child isolate can rebuild its own local Rc-based
+/// Value constants from this plain data on its thread, preserving proto
+/// ids and per-constant type identity. Lists keep element order and maps
+/// keep pair order (insertion order and first-key subtype are observable).
 #[derive(Debug, Clone)]
 pub enum SharedConstant {
     None,
@@ -111,6 +113,8 @@ pub enum SharedConstant {
     Number(Number),
     Str(String),
     Bytes(Vec<u8>),
+    List(Vec<SharedConstant>),
+    Map(Vec<(SharedConstant, SharedConstant)>),
     BuiltinRef(&'static str),
     Builtin(String),
     RecordType { name: String, fields: Vec<String> },
@@ -125,6 +129,15 @@ impl SharedConstant {
             Value::Number(n) => SharedConstant::Number(*n),
             Value::Str(s) => SharedConstant::Str((**s).to_owned()),
             Value::Bytes(b) => SharedConstant::Bytes((**b).clone()),
+            Value::List(items) => {
+                SharedConstant::List(items.iter().map(Self::from_value).collect())
+            }
+            Value::Map(map) => SharedConstant::Map(
+                map.pairs()
+                    .iter()
+                    .map(|(k, v)| (Self::from_value(k), Self::from_value(v)))
+                    .collect(),
+            ),
             Value::BuiltinRef(s) => SharedConstant::BuiltinRef(s),
             Value::Builtin(s) => SharedConstant::Builtin(s.clone()),
             Value::RecordType(t) => SharedConstant::RecordType { name: t.name().to_string(), fields: t.fields().to_vec() },
@@ -142,6 +155,13 @@ impl SharedConstant {
             SharedConstant::Number(n) => Value::Number(*n),
             SharedConstant::Str(s) => Value::str(s),
             SharedConstant::Bytes(b) => Value::Bytes(Rc::new(b.clone())),
+            SharedConstant::List(items) => Value::list(items.iter().map(Self::to_value).collect()),
+            SharedConstant::Map(pairs) => Value::Map(Rc::new(MapVal::new(
+                pairs
+                    .iter()
+                    .map(|(k, v)| (k.to_value(), v.to_value()))
+                    .collect(),
+            ))),
             SharedConstant::BuiltinRef(s) => Value::BuiltinRef(s),
             SharedConstant::Builtin(s) => Value::Builtin(s.clone()),
             SharedConstant::RecordType { name, fields } => {

@@ -166,7 +166,14 @@ impl<'a> FunctionBuilder<'a> {
 
     pub(crate) fn compile_expr(&mut self, shared: &SharedCtx<'_>, expr: &Expr, dest: u16) -> IResult<()> {
         let line = expr.line;
-        if matches!(&expr.kind, ExprKind::Unary(_, _) | ExprKind::Binary(_, _, _) | ExprKind::Paren(_)) {
+        if matches!(
+            &expr.kind,
+            ExprKind::Unary(_, _)
+                | ExprKind::Binary(_, _, _)
+                | ExprKind::Paren(_)
+                | ExprKind::List(_)
+                | ExprKind::Map(_)
+        ) {
             if let Some(value) = try_const_eval(expr) {
                 self.load_const(dest, value, line);
                 return Ok(());
