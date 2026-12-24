@@ -487,12 +487,18 @@ pub fn index_slice(base: &Value, start: Option<&Value>, stop: Option<&Value>, st
     let count = slice_output_count(lo, hi, step);
     match base {
         Value::List(items) => {
-            let out = SliceIndexIter::new(lo, hi, step).map(|i| items[i as usize].clone());
-            Ok(Value::list_from_iter_with_len(out, count))
+            let mut out = Vec::with_capacity(count);
+            for i in SliceIndexIter::new(lo, hi, step) {
+                out.push(items[i as usize].clone());
+            }
+            Ok(Value::list(out))
         }
         Value::Bytes(data) => {
-            let out = SliceIndexIter::new(lo, hi, step).map(|i| data[i as usize]);
-            Ok(Value::bytes_from_iter_with_len(out, count))
+            let mut out: Vec<u8> = Vec::with_capacity(count);
+            for i in SliceIndexIter::new(lo, hi, step) {
+                out.push(data[i as usize]);
+            }
+            Ok(Value::bytes(out))
         }
         _ => unreachable!("strings and non-sliceable types were handled above"),
     }
@@ -698,14 +704,14 @@ pub fn repeat(value: &Value, count: i64, line: usize) -> IResult<Value> {
     Ok(match value {
         Value::Str(s) => Value::str_owned(s.repeat(count as usize)),
         Value::Bytes(data) => {
-            let total = data.len() * count as usize;
-            let len = data.len();
-            Value::bytes_from_fn(total, |i| data[i % len])
+            let mut out = Vec::with_capacity(data.len() * count as usize);
+            for _ in 0..count { out.extend(data.iter().copied()); }
+            Value::bytes(out)
         }
         Value::List(items) => {
-            let total = items.len() * count as usize;
-            let len = items.len();
-            Value::list_from_fn(total, |i| items[i % len].clone())
+            let mut out = Vec::with_capacity(items.len() * count as usize);
+            for _ in 0..count { out.extend(items.iter().cloned()); }
+            Value::list(out)
         }
         other => return Err(err_kind(line, "type", format!("cannot repeat {} (type {})", other.repr(), other.type_name()))),
     })
@@ -756,12 +762,16 @@ pub fn apply_binary(op: BinaryOp, l: &Value, r: &Value, line: usize) -> IResult<
                 Ok(Value::str_owned(out))
             }
             (Value::List(a), Value::List(b)) => {
-                let out = a.iter().cloned().chain(b.iter().cloned());
-                Ok(Value::list_from_iter_with_len(out, a.len() + b.len()))
+                let mut out: Vec<Value> = Vec::with_capacity(a.len() + b.len());
+                out.extend(a.iter().cloned());
+                out.extend(b.iter().cloned());
+                Ok(Value::list(out))
             }
             (Value::Bytes(a), Value::Bytes(b)) => {
-                let out = a.iter().copied().chain(b.iter().copied());
-                Ok(Value::bytes_from_iter_with_len(out, a.len() + b.len()))
+                let mut out: Vec<u8> = Vec::with_capacity(a.len() + b.len());
+                out.extend_from_slice(a);
+                out.extend_from_slice(b);
+                Ok(Value::bytes(out))
             }
             _ => Err(err_kind(line, "type", format!("cannot add {} and {}", l.type_name(), r.type_name()))),
         },

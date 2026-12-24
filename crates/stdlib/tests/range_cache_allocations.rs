@@ -86,12 +86,12 @@ fn range_template_allocation_counts() {
         assert_eq!(delta(before).events(), (0, 0), "repeated count-0 range() calls must allocate 0");
     }
 
-    // First call for a novel spec pays the one-allocation inline
-    // materialization cost once (no realloc).
+    // First call for a novel spec pays the materialization cost once
+    // (Vec buffer + `Rc` box, no realloc).
     {
         let before = counts();
         let xs = range_of(&[Value::int(10_000), Value::int(10_512)]);
-        assert_eq!(delta(before).events(), (1, 0), "first call for a distinct spec must allocate one inline list");
+        assert_eq!(delta(before).events(), (2, 0), "first call for a distinct spec must allocate buffer + Rc box");
         assert_eq!(len_of(&xs), 512);
         assert_eq!(xs.list_items().unwrap()[0], Value::int(10_000));
         assert_eq!(xs.list_items().unwrap()[511], Value::int(10_511));
@@ -120,17 +120,17 @@ fn range_template_allocation_counts() {
     }
 
     // Above the per-entry cap (65,536 elements) a spec is never cached:
-    // every call pays the fresh 1 allocation.
+    // every call pays the fresh 2 allocations.
     {
         let before = counts();
         let xs = range_of(&[Value::int(70_000)]);
-        assert_eq!(delta(before).events(), (1, 0), "oversized range() must materialize fresh");
+        assert_eq!(delta(before).events(), (2, 0), "oversized range() must materialize fresh");
         assert_eq!(len_of(&xs), 70_000);
     }
     {
         let before = counts();
         let xs = range_of(&[Value::int(70_000)]);
-        assert_eq!(delta(before).events(), (1, 0), "oversized range() must never hit a cache");
+        assert_eq!(delta(before).events(), (2, 0), "oversized range() must never hit a cache");
         assert_eq!(len_of(&xs), 70_000);
     }
 }

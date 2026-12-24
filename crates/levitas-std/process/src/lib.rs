@@ -316,8 +316,8 @@ mod tests {
         let Value::Record(rec) = &result else {
             panic!("process_result_value must build a record");
         };
-        assert_eq!(rec.typ().name(), "ProcessResult");
-        let names: Vec<&str> = rec.typ().fields().iter().map(String::as_str).collect();
+        assert_eq!(rec.typ.name(), "ProcessResult");
+        let names: Vec<&str> = rec.typ.fields().iter().map(String::as_str).collect();
         assert_eq!(
             names,
             ["exit_code", "signal", "success", "timed_out", "stdout", "stderr"]
@@ -332,10 +332,10 @@ mod tests {
 
     fn field<'a>(rec: &'a RecordVal, name: &str) -> &'a Value {
         let pos = rec
-            .typ()
+            .typ
             .field_position(name)
             .unwrap_or_else(|| panic!("missing record field '{name}'"));
-        &rec.fields()[pos]
+        &rec.fields[pos]
     }
 
     struct MinimalHost;

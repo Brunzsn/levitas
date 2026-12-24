@@ -191,10 +191,10 @@ impl Collector {
         if self.nursery_channels.is_empty() {
             return false;
         }
-        let mut young = std::mem::take(&mut self.nursery_channels);
+        let young = std::mem::take(&mut self.nursery_channels);
         let mut dead_shared: Vec<Arc<ChannelShared>> = Vec::new();
         let mut empty_keys: Vec<usize> = Vec::new();
-        for (shared_key, wrap_key) in young.drain() {
+        for (shared_key, wrap_key) in young {
             let Some(tracked) = self.live_channels.get_mut(&shared_key) else { continue };
             let alive = matches!(tracked.wrappers.get(&wrap_key), Some(w) if w.upgrade().is_some());
             if alive {
@@ -210,7 +210,6 @@ impl Collector {
         for key in empty_keys {
             self.live_channels.remove(&key);
         }
-        self.nursery_channels = young;
         let mut any_zero = false;
         for shared in dead_shared {
             if shared.release_external_ref().reached_zero {

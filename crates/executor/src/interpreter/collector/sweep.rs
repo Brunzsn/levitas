@@ -22,88 +22,6 @@ pub(crate) struct SweepWorld<'a> {
     pub host_async_driver: &'a Option<Arc<dyn HostAsyncDriver>>,
 }
 
-/// A channel wrapper occurrence tallied for one garbage sweep.
-struct ChannelLeafTally {
-    occurrences: usize,
-    shared: Arc<ChannelShared>,
-    wrapper: Rc<ChannelVal>,
-}
-
-/// Reusable per-sweep working storage. Every collection reuses the
-/// same maps/sets/Vec capacities instead of allocating a fresh graph
-/// workspace `O(sweep)` times; `clear()` empties all entries (dropping
-/// temporary Rc/Arc holders) while keeping the allocations for the
-/// next sweep.
-pub(in crate::interpreter) struct SweepScratch {
-    nodes: HashMap<usize, CycleNode>,
-    work: Vec<usize>,
-    seeds: Vec<(usize, CycleNode)>,
-    children: Vec<CycleNode>,
-    child_keys: Vec<usize>,
-    incoming: HashMap<usize, usize>,
-    live: HashSet<usize>,
-    stack: Vec<usize>,
-    forced: HashSet<usize>,
-    nursery_evictable: HashSet<usize>,
-    barrier: Vec<usize>,
-    channel_tally: HashMap<usize, ChannelLeafTally>,
-    dead_channel_wrappers: Vec<(usize, usize, Arc<ChannelShared>)>,
-    evicted_tasks: Vec<usize>,
-    dead_young: Vec<usize>,
-    tasks_keys: HashSet<usize>,
-    retired_runtimes: Vec<Rc<RefCell<vm::TaskRuntime>>>,
-}
-
-impl SweepScratch {
-    pub(in crate::interpreter) fn new() -> Self {
-        Self {
-            nodes: HashMap::new(),
-            work: Vec::new(),
-            seeds: Vec::new(),
-            children: Vec::new(),
-            child_keys: Vec::new(),
-            incoming: HashMap::new(),
-            live: HashSet::new(),
-            stack: Vec::new(),
-            forced: HashSet::new(),
-            nursery_evictable: HashSet::new(),
-            barrier: Vec::new(),
-            channel_tally: HashMap::new(),
-            dead_channel_wrappers: Vec::new(),
-            evicted_tasks: Vec::new(),
-            dead_young: Vec::new(),
-            tasks_keys: HashSet::new(),
-            retired_runtimes: Vec::new(),
-        }
-    }
-
-    fn clear(&mut self) {
-        self.nodes.clear();
-        self.work.clear();
-        self.seeds.clear();
-        self.children.clear();
-        self.child_keys.clear();
-        self.incoming.clear();
-        self.live.clear();
-        self.stack.clear();
-        self.forced.clear();
-        self.nursery_evictable.clear();
-        self.barrier.clear();
-        self.channel_tally.clear();
-        self.dead_channel_wrappers.clear();
-        self.evicted_tasks.clear();
-        self.dead_young.clear();
-        self.tasks_keys.clear();
-        self.retired_runtimes.clear();
-    }
-}
-
-impl Default for SweepScratch {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 pub(super) fn has_user_tasks(tasks: &HashMap<usize, Rc<RefCell<vm::TaskRuntime>>>) -> bool {
     tasks.values().any(|r| !r.try_borrow().map(|t| t.internal).unwrap_or(false))
 }
@@ -176,26 +94,9 @@ impl Collector {
         for key in &evict {
             if let Some(runtime) = world.tasks.remove(key) {
                 clear_task_runtime(&runtime, &driver);
-                self.recycle_task_runtime(runtime);
             }
         }
         self.prune_task_bookkeeping(world);
-    }
-
-    /// Keep an evicted, uniquely-owned task runtime for reuse by the next
-    /// task registration instead of reallocating the whole runtime box.
-    /// Only runtimes with no remaining Rc holder are pooled; borrowed or
-    /// still-referenced runtimes simply drop at the end of their last
-    /// owner. The pool is bounded so a one-shot burst of tasks cannot pin
-    /// an unbounded amount of memory.
-    fn recycle_task_runtime(&mut self, runtime: Rc<RefCell<vm::TaskRuntime>>) {
-        const POOL_CAP: usize = 64;
-        if self.recycled_task_runtimes.len() >= POOL_CAP {
-            return;
-        }
-        if Rc::strong_count(&runtime) == 1 && Rc::weak_count(&runtime) == 0 {
-            self.recycled_task_runtimes.push(runtime);
-        }
     }
 
     /// Drop owner/waiter bookkeeping that references evicted tasks and
@@ -211,17 +112,7 @@ impl Collector {
     /// stale key entries left by nursery evictions are removed
     /// here at the next (geometrically spaced) full sweep.
     pub(in crate::interpreter) fn prune_task_bookkeeping(&mut self, world: &mut SweepWorld<'_>) {
-        let mut tasks_keys: HashSet<usize> = HashSet::new();
-        self.prune_task_bookkeeping_with(world, &mut tasks_keys);
-    }
-
-    fn prune_task_bookkeeping_with(
-        &mut self,
-        world: &mut SweepWorld<'_>,
-        tasks_keys: &mut HashSet<usize>,
-    ) {
-        tasks_keys.clear();
-        tasks_keys.extend(world.tasks.keys().copied());
+        let tasks_keys: HashSet<usize> = world.tasks.keys().copied().collect();
         for (key, runtime) in world.tasks.iter() {
             if let Ok(mut t) = runtime.try_borrow_mut() {
                 // Indexed prune: walks only the owner's present
@@ -234,8 +125,8 @@ impl Collector {
                 // and whose full sweeps are geometrically spaced, so
                 // visiting present bookkeeping here adds no asymptotic
                 // work beyond the sweep itself.
-                let dropped_incomplete = t.children.prune_bookkeeping(tasks_keys);
-                t.waiters.retain_alive(tasks_keys);
+                let dropped_incomplete = t.children.prune_bookkeeping(&tasks_keys);
+                t.waiters.retain_alive(&tasks_keys);
                 // Keep this owner's incomplete-child set in
                 // step incrementally: kept incomplete entries are
                 // already in the set (maintained at attach /
@@ -253,7 +144,13 @@ impl Collector {
             }
         }
         self.incomplete_owned_children.retain(|owner, _| tasks_keys.contains(owner));
-        world.ready_queue.retain(|key| world.tasks.contains_key(key));
+        let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+        for key in world.ready_queue.drain(..) {
+            if world.tasks.contains_key(&key) {
+                queue.push_back(key);
+            }
+        }
+        *world.ready_queue = queue;
         // No parallel queued set to retain: surviving queue
         // entries belong to runtimes still in `tasks`, whose `queued`
         // flag is already true; dropped entries' runtimes are gone
@@ -446,20 +343,6 @@ impl Collector {
     /// local cycles keep their channels alive until swept and
     /// cross-isolate channel cycles cascade from there.
     pub(in crate::interpreter) fn collect_scoped_cycles_inner_impl(&mut self, full: bool, world: &mut SweepWorld<'_>) -> (usize, usize) {
-        let mut scratch = std::mem::take(&mut self.sweep_scratch);
-        scratch.clear();
-        let result = self.collect_scoped_cycles_with_scratch(full, world, &mut scratch);
-        scratch.clear();
-        self.sweep_scratch = scratch;
-        result
-    }
-
-    fn collect_scoped_cycles_with_scratch(
-        &mut self,
-        full: bool,
-        world: &mut SweepWorld<'_>,
-        scratch: &mut SweepScratch,
-    ) -> (usize, usize) {
         self.cell_creations_since_sweep = 0;
         self.task_creations_since_sweep = 0;
         self.channel_creations_since_sweep = 0;
@@ -509,91 +392,86 @@ impl Collector {
             }
             self.nursery_sweep_count += 1;
         }
+        let mut forced: HashSet<usize> = HashSet::new();
         if full {
-            scratch.forced.clear();
             for (key, runtime) in world.tasks.iter() {
                 if matches!(runtime.try_borrow().map(|t| t.state), Ok(vm::TaskState::Running)) {
-                    scratch.forced.insert(*key);
+                    forced.insert(*key);
                 }
             }
-            scratch.forced.extend(world.ready_queue.iter().copied());
+            forced.extend(world.ready_queue.iter().copied());
             if let Some(current) = world.current_task {
-                scratch.forced.insert(current);
+                forced.insert(current);
             }
         }
         // Nursery sweeps check current/queued/running per discovered
         // node instead of scanning every task for running ones.
-        scratch.nodes.clear();
-        scratch.work.clear();
-        scratch.seeds.clear();
+        let mut nodes: HashMap<usize, CycleNode> = HashMap::new();
+        let mut work: Vec<usize> = Vec::new();
         {
+            let mut seeds: Vec<(usize, CycleNode)> = Vec::new();
             if full {
-                for (ptr, weak) in self.live_cells.iter() {
-                    if let Some(cell) = weak.upgrade() {
-                        scratch.seeds.push((*ptr, CycleNode::Cell(cell)));
-                    }
-                }
+                seeds = self.live_cells.iter()
+                    .filter_map(|(ptr, weak)| weak.upgrade().map(|cell| (*ptr, CycleNode::Cell(cell))))
+                    .collect();
                 for (key, runtime) in world.tasks.iter() {
                     if let Ok(t) = runtime.try_borrow() {
                         if let Value::Task(rc) = &t.handle {
-                            scratch.seeds.push((*key, CycleNode::Task { handle: rc.clone(), runtime: runtime.clone() }));
+                            seeds.push((*key, CycleNode::Task { handle: rc.clone(), runtime: runtime.clone() }));
                         }
                     }
                 }
             } else {
                 // Nursery seeds: only handles created since the
-                // last full sweep. Drain the sets without releasing
-                // their map allocations, so surviving young handles
-                // promote out of the nursery and plainly-dead young
-                // cells leave the registry now while the set capacity
-                // stays available for the next generation.
-                let mut young_cells = std::mem::take(&mut self.nursery_cells);
-                scratch.dead_young.clear();
-                for ptr in young_cells.drain() {
-                    match self.live_cells.get(&ptr) {
+                // last full sweep. Membership is consumed here, so
+                // surviving young handles promote out of the nursery;
+                // plainly-dead young cells leave the registry now.
+                let young_cells = std::mem::take(&mut self.nursery_cells);
+                let mut dead_young: Vec<usize> = Vec::new();
+                for ptr in &young_cells {
+                    match self.live_cells.get(ptr) {
                         Some(weak) => match weak.upgrade() {
-                            Some(cell) => scratch.seeds.push((ptr, CycleNode::Cell(cell))),
-                            None => scratch.dead_young.push(ptr),
+                            Some(cell) => seeds.push((*ptr, CycleNode::Cell(cell))),
+                            None => dead_young.push(*ptr),
                         },
                         None => {}
                     }
                 }
-                self.nursery_cells = young_cells;
-                while let Some(ptr) = scratch.dead_young.pop() {
+                for ptr in dead_young {
                     self.live_cells.remove(&ptr);
                 }
-                let mut young_tasks = std::mem::take(&mut self.nursery_tasks);
-                for key in young_tasks.drain() {
-                    if let Some(runtime) = world.tasks.get(&key) {
+                let young_tasks = std::mem::take(&mut self.nursery_tasks);
+                for key in &young_tasks {
+                    if let Some(runtime) = world.tasks.get(key) {
                         if let Ok(t) = runtime.try_borrow() {
                             if let Value::Task(rc) = &t.handle {
-                                scratch.seeds.push((key, CycleNode::Task { handle: rc.clone(), runtime: runtime.clone() }));
+                                seeds.push((*key, CycleNode::Task { handle: rc.clone(), runtime: runtime.clone() }));
                             }
                         }
                     }
                 }
-                self.nursery_tasks = young_tasks;
             }
-            for (ptr, node) in scratch.seeds.drain(..) {
-                if scratch.nodes.insert(ptr, node).is_none() {
+            for (ptr, node) in seeds {
+                if nodes.insert(ptr, node).is_none() {
                     self.collector_nodes_visited += 1;
-                    scratch.work.push(ptr);
+                    work.push(ptr);
                 }
             }
         }
-        while let Some(ptr) = scratch.work.pop() {
-            scratch.children.clear();
-            scratch.child_keys.clear();
-            {
-                let Some(node) = scratch.nodes.get(&ptr) else { continue };
+        while let Some(ptr) = work.pop() {
+            let (children, child_keys): (Vec<CycleNode>, Vec<usize>) = {
+                let Some(node) = nodes.get(&ptr) else { continue };
+                let mut found = Vec::new();
+                let mut keys = Vec::new();
                 node.for_each_child(&mut |value| {
                     if let Some(child) = self.cycle_node_for(value, world.tasks) {
-                        scratch.children.push(child);
+                        found.push(child);
                     }
                 });
-                node.for_each_task_child_key(&mut |key| scratch.child_keys.push(key));
-            }
-            for child in scratch.children.drain(..) {
+                node.for_each_task_child_key(&mut |key| keys.push(key));
+                (found, keys)
+            };
+            for child in children {
                 let child_ptr = child.ptr();
                 // Nursery boundary: promoted (already-live) nodes are
                 // not expanded. Holders outside the
@@ -601,14 +479,14 @@ impl Collector {
                 // stopping here is conservative: it can only delay
                 // collection of a cycle through a promoted node to
                 // the next full sweep, never drop a reachable node.
-                if !scratch.nodes.contains_key(&child_ptr) && (full || !self.promoted_nodes.contains(&child_ptr)) {
-                    scratch.nodes.insert(child_ptr, child);
+                if !nodes.contains_key(&child_ptr) && (full || !self.promoted_nodes.contains(&child_ptr)) {
+                    nodes.insert(child_ptr, child);
                     self.collector_nodes_visited += 1;
-                    scratch.work.push(child_ptr);
+                    work.push(child_ptr);
                 }
             }
-            for key in scratch.child_keys.drain(..) {
-                if scratch.nodes.contains_key(&key) {
+            for key in child_keys {
+                if nodes.contains_key(&key) {
                     continue;
                 }
                 if !full && self.promoted_nodes.contains(&key) {
@@ -623,19 +501,19 @@ impl Collector {
                         }
                     };
                     if let Some(handle) = handle {
-                        scratch.nodes.insert(key, CycleNode::Task { handle, runtime });
+                        nodes.insert(key, CycleNode::Task { handle, runtime });
                         self.collector_nodes_visited += 1;
-                        scratch.work.push(key);
+                        work.push(key);
                     }
                 }
             }
         }
-        scratch.incoming.clear();
-        for node in scratch.nodes.values() {
+        let mut incoming: HashMap<usize, usize> = HashMap::new();
+        for node in nodes.values() {
             node.for_each_child(&mut |value| {
                 if let Some(child_ptr) = CycleNode::ptr_of(value) {
-                    if scratch.nodes.contains_key(&child_ptr) {
-                        *scratch.incoming.entry(child_ptr).or_insert(0) += 1;
+                    if nodes.contains_key(&child_ptr) {
+                        *incoming.entry(child_ptr).or_insert(0) += 1;
                     }
                 }
             });
@@ -644,12 +522,12 @@ impl Collector {
         // incoming value edges minus this sweep's holder reference.
         // Key edges (owner/children/waiters/await target) hold no Rc,
         // so they are deliberately excluded here.
-        scratch.live.clear();
-        for (ptr, node) in &scratch.nodes {
-            let internal = scratch.incoming.get(ptr).copied().unwrap_or(0);
+        let mut live: HashSet<usize> = HashSet::new();
+        for (ptr, node) in &nodes {
+            let internal = incoming.get(ptr).copied().unwrap_or(0);
             let external = node.strong_count().saturating_sub(internal + 1);
             let forced_live = if full {
-                scratch.forced.contains(ptr)
+                forced.contains(ptr)
             } else {
                 // Current, queued, or running:
                 // a task node whose runtime cannot be borrowed right
@@ -662,12 +540,11 @@ impl Collector {
                     })
             };
             if external > 0 || forced_live {
-                scratch.live.insert(*ptr);
+                live.insert(*ptr);
             }
         }
-        scratch.stack.clear();
-        scratch.stack.extend(scratch.live.iter().copied());
-        propagate_live_children(&scratch.nodes, &mut scratch.stack, &mut scratch.live);
+        let mut stack: Vec<usize> = live.iter().copied().collect();
+        propagate_live_children(&nodes, &mut stack, &mut live);
         // Nursery barrier: a garbage task that is not safely
         // evictable (a registered owner still tracks it as an
         // incomplete child, or a registered waiter still awaits it)
@@ -676,22 +553,22 @@ impl Collector {
         // and propagate liveness through them, so their reachable
         // cells are never cleared out from under a suspended frame.
         // Evictable garbage tasks keep the trial-deletion verdict.
+        let mut nursery_evictable: HashSet<usize> = HashSet::new();
         if !full {
-            scratch.nursery_evictable.clear();
-            scratch.barrier.clear();
-            for (ptr, node) in &scratch.nodes {
-                if scratch.live.contains(ptr) {
+            let mut barrier: Vec<usize> = Vec::new();
+            for (ptr, node) in &nodes {
+                if live.contains(ptr) {
                     continue;
                 }
                 if let CycleNode::Task { runtime, .. } = node {
                     if self.nursery_task_evictable(*ptr, runtime, world) {
-                        scratch.nursery_evictable.insert(*ptr);
+                        nursery_evictable.insert(*ptr);
                     } else {
-                        scratch.barrier.push(*ptr);
+                        barrier.push(*ptr);
                     }
                 }
             }
-            propagate_live_children(&scratch.nodes, &mut scratch.barrier, &mut scratch.live);
+            propagate_live_children(&nodes, &mut barrier, &mut live);
         }
         // Channel leaves in garbage (SPEC 10.7 hook): tally every
         // wrapper occurrence reachable from garbage nodes BEFORE
@@ -702,78 +579,72 @@ impl Collector {
         // clones all keep it counted and therefore externally alive.
         // Aliases/duplicates in the garbage tally exactly, so each
         // dead wrapper is released once — never per occurrence.
-        scratch.channel_tally.clear();
-        {
-            let channel_tally = &mut scratch.channel_tally;
-            for (ptr, node) in &scratch.nodes {
-                if scratch.live.contains(ptr) {
-                    continue;
-                }
-                // Nursery tally: only holders this sweep actually
-                // clears (cells, plus evictable tasks) may release a
-                // channel wrapper; a retained task still holding the
-                // wrapper keeps its strong count above the release bar.
-                if !full {
-                    if let CycleNode::Task { .. } = node {
-                        if !scratch.nursery_evictable.contains(ptr) {
-                            continue;
-                        }
+        struct ChannelLeafTally {
+            occurrences: usize,
+            shared: Arc<ChannelShared>,
+            wrapper: Rc<ChannelVal>,
+        }
+        let mut channel_tally: HashMap<usize, ChannelLeafTally> = HashMap::new();
+        for (ptr, node) in &nodes {
+            if live.contains(ptr) {
+                continue;
+            }
+            // Nursery tally: only holders this sweep actually
+            // clears (cells, plus evictable tasks) may release a
+            // channel wrapper; a retained task still holding the
+            // wrapper keeps its strong count above the release bar.
+            if !full {
+                if let CycleNode::Task { .. } = node {
+                    if !nursery_evictable.contains(ptr) {
+                        continue;
                     }
                 }
-                self.on_scoped_channel_leaf_swept(node, &mut |wrap_key, shared, wrapper| {
-                    let entry = channel_tally.entry(wrap_key).or_insert_with(|| ChannelLeafTally {
-                        occurrences: 0,
-                        shared: shared.clone(),
-                        wrapper: wrapper.clone(),
-                    });
-                    entry.occurrences += 1;
-                });
             }
-            scratch.dead_channel_wrappers.clear();
-            for (wrap_key, tally) in channel_tally.iter() {
-                let remaining = Rc::strong_count(&tally.wrapper)
-                    .saturating_sub(tally.occurrences + 1); // +1: tally holder
-                if remaining == 0 {
-                    scratch.dead_channel_wrappers.push((Arc::as_ptr(&tally.shared) as usize, *wrap_key, tally.shared.clone()));
-                }
+            self.on_scoped_channel_leaf_swept(node, &mut |wrap_key, shared, wrapper| {
+                let entry = channel_tally.entry(wrap_key).or_insert_with(|| ChannelLeafTally {
+                    occurrences: 0,
+                    shared: shared.clone(),
+                    wrapper: wrapper.clone(),
+                });
+                entry.occurrences += 1;
+            });
+        }
+        let mut dead_channel_wrappers: Vec<(usize, usize, Arc<ChannelShared>)> = Vec::new();
+        for (wrap_key, tally) in &channel_tally {
+            let remaining = Rc::strong_count(&tally.wrapper)
+                .saturating_sub(tally.occurrences + 1); // +1: tally holder
+            if remaining == 0 {
+                dead_channel_wrappers.push((Arc::as_ptr(&tally.shared) as usize, *wrap_key, tally.shared.clone()));
             }
         }
         let mut cells_reclaimed = 0;
         let mut tasks_reclaimed = 0;
-        scratch.evicted_tasks.clear();
-        scratch.retired_runtimes.clear();
-        {
-            let evicted_tasks = &mut scratch.evicted_tasks;
-            let retired_runtimes = &mut scratch.retired_runtimes;
-            for (ptr, node) in &scratch.nodes {
-                if scratch.live.contains(ptr) {
-                    continue;
+        let mut evicted_tasks: Vec<usize> = Vec::new();
+        for (ptr, node) in &nodes {
+            if live.contains(ptr) {
+                continue;
+            }
+            match node {
+                CycleNode::Cell(cell) => {
+                    cell.clear();
+                    cells_reclaimed += 1;
                 }
-                match node {
-                    CycleNode::Cell(cell) => {
-                        cell.clear();
-                        cells_reclaimed += 1;
+                CycleNode::Task { runtime, .. } => {
+                    if !full && !nursery_evictable.contains(ptr) {
+                        continue;
                     }
-                    CycleNode::Task { runtime, .. } => {
-                        if !full && !scratch.nursery_evictable.contains(ptr) {
-                            continue;
-                        }
-                        let internal = runtime.try_borrow().map(|t| t.internal).unwrap_or(false);
-                        clear_task_runtime(runtime, &world.host_async_driver);
-                        evicted_tasks.push(*ptr);
-                        if let Some(retired) = world.tasks.remove(ptr) {
-                            retired_runtimes.push(retired);
-                        }
-                        if !internal {
-                            tasks_reclaimed += 1;
-                        }
+                    let internal = runtime.try_borrow().map(|t| t.internal).unwrap_or(false);
+                    clear_task_runtime(runtime, &world.host_async_driver);
+                    evicted_tasks.push(*ptr);
+                    if !internal {
+                        tasks_reclaimed += 1;
                     }
-                    _ => {}
                 }
+                _ => {}
             }
         }
         if full {
-            self.live_cells.retain(|ptr, _| scratch.nodes.contains_key(ptr) && scratch.live.contains(ptr));
+            self.live_cells.retain(|ptr, _| nodes.contains_key(ptr) && live.contains(ptr));
         } else {
             // Nursery post-processing: touch only discovered
             // garbage (registry entries for cleared cells, runtimes
@@ -781,20 +652,21 @@ impl Collector {
             // Stale owner/waiter key entries for evicted tasks are
             // removed by prune_task_bookkeeping at the next full
             // sweep; lookups already tolerate missing runtimes.
-            for (ptr, node) in &scratch.nodes {
-                if !scratch.live.contains(ptr) {
+            for (ptr, node) in &nodes {
+                if !live.contains(ptr) {
                     if matches!(node, CycleNode::Cell(_)) {
                         self.live_cells.remove(ptr);
                         self.promoted_nodes.remove(ptr);
                     }
                 }
             }
-            for key in scratch.evicted_tasks.iter() {
+            for key in &evicted_tasks {
+                world.tasks.remove(key);
                 self.incomplete_owned_children.remove(key);
             }
         }
-        for (ptr, node) in &scratch.nodes {
-            if scratch.live.contains(ptr) {
+        for (ptr, node) in &nodes {
+            if live.contains(ptr) {
                 if let CycleNode::Cell(cell) = node {
                     if !self.live_cells.contains_key(ptr) {
                         self.live_cells.insert(*ptr, Rc::downgrade(cell));
@@ -804,24 +676,24 @@ impl Collector {
             }
         }
         if full {
-            world.tasks.retain(|key, _| scratch.live.contains(key));
-            self.prune_task_bookkeeping_with(world, &mut scratch.tasks_keys);
+            world.tasks.retain(|key, _| live.contains(key));
+            self.prune_task_bookkeeping(world);
             self.promoted_nodes.clear();
         }
         // Promotion: every node proven live by this sweep is marked
         // promoted for later nursery sweeps. Full sweeps rebuilt the
         // set above; a reused address can only delay collection to the
         // next full sweep.
-        for ptr in &scratch.live {
-            if scratch.nodes.contains_key(ptr) {
+        for ptr in &live {
+            if nodes.contains_key(ptr) {
                 self.promoted_nodes.insert(*ptr);
             }
         }
         // Release each dead wrapper's one counted external reference
         // (untracking it) and graph-sweep any channel that reached
         // zero, cascading through channel-only cycles (SPEC 10.7).
-        for (shared_key, wrap_key, shared) in scratch.dead_channel_wrappers.drain(..) {
-            if self.release_swept_channel_wrapper(shared_key, wrap_key, &shared) {
+        for (shared_key, wrap_key, shared) in &dead_channel_wrappers {
+            if self.release_swept_channel_wrapper(*shared_key, *wrap_key, shared) {
                 channel_zero = true;
             }
         }
@@ -830,12 +702,6 @@ impl Collector {
         }
         if full {
             self.finish_full_sweep_pacing(world.tasks.len());
-        }
-        // Drop every temporary node/handle holder before pooling the
-        // retired task runtimes, so each candidate is uniquely owned.
-        scratch.nodes.clear();
-        while let Some(runtime) = scratch.retired_runtimes.pop() {
-            self.recycle_task_runtime(runtime);
         }
         (cells_reclaimed, tasks_reclaimed)
     }
@@ -893,10 +759,10 @@ impl Collector {
 
 enum CycleNode {
     Cell(Rc<CellVal>),
-    List(levitas_core::SharedVec<Value>),
+    List(Rc<Vec<Value>>),
     Map(Rc<MapVal>),
-    Record(RecordVal),
-    Enum(EnumVal),
+    Record(Rc<RecordVal>),
+    Enum(Rc<EnumVal>),
     VmFunction(Rc<VmFunctionVal>),
     /// A registered task: `handle` is the shared-handle allocation
     /// (identity/key, strong-counted for trial deletion) and `runtime`
@@ -911,10 +777,10 @@ impl CycleNode {
     fn of(value: &Value) -> Option<CycleNode> {
         match value {
             Value::Cell(rc) => Some(CycleNode::Cell(rc.clone())),
-            Value::List(items) => Some(CycleNode::List(items.clone())),
+            Value::List(rc) => Some(CycleNode::List(rc.clone())),
             Value::Map(rc) => Some(CycleNode::Map(rc.clone())),
-            Value::Record(rec) => Some(CycleNode::Record(rec.clone())),
-            Value::EnumValue(ev) => Some(CycleNode::Enum(ev.clone())),
+            Value::Record(rc) => Some(CycleNode::Record(rc.clone())),
+            Value::EnumValue(rc) => Some(CycleNode::Enum(rc.clone())),
             Value::VmFunction(rc) => Some(CycleNode::VmFunction(rc.clone())),
             // Tasks resolve through the registry in ``cycle_node_for``;
             // channels and host values are opaque leaves.
@@ -924,10 +790,10 @@ impl CycleNode {
     fn ptr_of(value: &Value) -> Option<usize> {
         match value {
             Value::Cell(rc) => Some(Rc::as_ptr(rc) as usize),
-            Value::List(items) => Some(items.ptr_id()),
+            Value::List(rc) => Some(Rc::as_ptr(rc) as usize),
             Value::Map(rc) => Some(Rc::as_ptr(rc) as usize),
-            Value::Record(rec) => Some(rec.ptr_id()),
-            Value::EnumValue(ev) => Some(ev.ptr_id()),
+            Value::Record(rc) => Some(Rc::as_ptr(rc) as usize),
+            Value::EnumValue(rc) => Some(Rc::as_ptr(rc) as usize),
             Value::VmFunction(rc) => Some(Rc::as_ptr(rc) as usize),
             Value::Task(rc) => Some(Rc::as_ptr(rc) as usize),
             _ => None,
@@ -936,10 +802,10 @@ impl CycleNode {
     fn ptr(&self) -> usize {
         match self {
             CycleNode::Cell(rc) => Rc::as_ptr(rc) as usize,
-            CycleNode::List(items) => items.ptr_id(),
+            CycleNode::List(rc) => Rc::as_ptr(rc) as usize,
             CycleNode::Map(rc) => Rc::as_ptr(rc) as usize,
-            CycleNode::Record(rec) => rec.ptr_id(),
-            CycleNode::Enum(ev) => ev.ptr_id(),
+            CycleNode::Record(rc) => Rc::as_ptr(rc) as usize,
+            CycleNode::Enum(rc) => Rc::as_ptr(rc) as usize,
             CycleNode::VmFunction(rc) => Rc::as_ptr(rc) as usize,
             CycleNode::Task { handle, .. } => Rc::as_ptr(handle) as usize,
         }
@@ -947,10 +813,10 @@ impl CycleNode {
     fn strong_count(&self) -> usize {
         match self {
             CycleNode::Cell(rc) => Rc::strong_count(rc),
-            CycleNode::List(items) => items.strong_count(),
+            CycleNode::List(rc) => Rc::strong_count(rc),
             CycleNode::Map(rc) => Rc::strong_count(rc),
-            CycleNode::Record(rec) => rec.strong_count(),
-            CycleNode::Enum(ev) => ev.strong_count(),
+            CycleNode::Record(rc) => Rc::strong_count(rc),
+            CycleNode::Enum(rc) => Rc::strong_count(rc),
             CycleNode::VmFunction(rc) => Rc::strong_count(rc),
             CycleNode::Task { handle, .. } => Rc::strong_count(handle),
         }
@@ -969,7 +835,7 @@ impl CycleNode {
                 for (key, value) in pairs.iter() { f(key); f(value); }
             }
             CycleNode::Record(rec) => {
-                for field in rec.fields() { f(field); }
+                for field in rec.fields.iter() { f(field); }
             }
             CycleNode::Enum(ev) => {
                 for (_, field) in ev.iter_fields() { f(field); }
@@ -1055,9 +921,6 @@ pub(in crate::interpreter) fn clear_task_runtime(
     driver: &Option<Arc<dyn HostAsyncDriver>>,
 ) {
     if let Ok(mut t) = runtime.try_borrow_mut() {
-        // Release the dead handle allocation too: the registry entry is
-        // being evicted, and a pooled runtime must not retain the old task.
-        t.handle = Value::None;
         t.frames.clear();
         t.kind = vm::TaskKind::Orphan;
         t.outcome = None;
@@ -1083,13 +946,6 @@ pub(in crate::interpreter) fn clear_task_runtime(
         t.waiters.clear();
         t.children.clear();
         t.external = None;
-        t.owner = None;
-        t.pending_cancelled = false;
-        t.shielded = false;
-        t.close_started = false;
-        t.cancelled_during_close = false;
-        t.close_final = None;
-        t.internal = false;
         // The runtime is being evicted (or cleared in tests): no
         // ready-queue entry may claim it afterwards. Any
         // stale key still sitting in the queue is filtered by the

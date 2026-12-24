@@ -62,11 +62,14 @@ fn type_builtin_allocations_static_interned_dynamic_result_only() {
     ];
     let dynamic_values: Vec<(Value, &str)> = vec![
         (
-            Value::Record(RecordVal::new(record_type, vec![Value::int(1)],)),
+            Value::Record(Rc::new(RecordVal {
+                typ: record_type,
+                fields: vec![Value::int(1)],
+            })),
             "Point",
         ),
         (
-            Value::EnumValue(EnumVal::new(enum_type, "Red", vec![])),
+            Value::EnumValue(Rc::new(EnumVal::new(enum_type, "Red", vec![]))),
             "Color",
         ),
     ];

@@ -243,8 +243,7 @@ impl<'a, 'i> FunctionBuilder<'a, 'i> {
         line: usize,
     ) {
         let meta_idx = self.binary_srcs.len() as u32;
-        let opcode = binary_opcode(op).expect("binary source op is not short-circuiting");
-        self.binary_srcs.push(BinarySrcMeta { op, opcode, lhs, rhs, rhs_first });
+        self.binary_srcs.push(BinarySrcMeta { op, lhs, rhs, rhs_first });
         self.emit(OP_BINARY_SRC, dest as u32, meta_idx, 0, line);
     }
 

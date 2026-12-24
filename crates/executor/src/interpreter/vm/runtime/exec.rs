@@ -57,7 +57,6 @@ impl VmDispatch {
 
     /// Refresh after a frame push/pop/error-handler transition: the
     /// current frame's proto and saved ip become the dispatch state.
-    #[inline]
     pub(in crate::interpreter) fn refresh(&mut self, interp: &Interpreter) {
         let depth = interp.vm_frames.len();
         self.depth = depth;
@@ -277,56 +276,16 @@ impl Interpreter {
                 let module_id = self.vm_frames[fi].module_id;
                 let interp_id = self.id;
                 let frame = &mut self.vm_frames[fi];
-                // Borrow the frame's module-global slots, import tables,
-                // and frozen export tables for the fast arms; a missing
-                // module (invalid frame state the slow arms would reject)
-                // gets empty slices so every global/import/export arm
-                // delegates. The active module is split out so its mutable
-                // global slots can coexist with shared export lookups.
+                // Borrow the frame's module-global slots for the
+                // global fast arms; a missing module (invalid
+                // frame state the slow arms would reject) gets
+                // an empty slice so every global arm delegates.
                 let mut empty_slots: [Option<Value>; 0] = [];
-                let empty_import_slots: [Option<Value>; 0] = [];
-                let empty_import_names: [String; 0] = [];
-                let (global_slots, imports, exports): (
-                    &mut [Option<Value>],
-                    FastImports<'_>,
-                    FastExports<'_>,
-                ) = {
-                    let modules = &mut self.loader.modules;
-                    if module_id < modules.len() {
-                        let (before, rest) = modules.split_at_mut(module_id);
-                        let (current, after) = rest
-                            .split_first_mut()
-                            .expect("module id bounds checked");
-                        let current_exports = FastExportEnv::from_fields(
-                            current.identity.as_ref(),
-                            &current.export_slots,
-                            &current.export_slot_names,
-                            &current.export_index,
-                        );
-                        (
-                            &mut current.global_slots,
-                            FastImports {
-                                slots: &current.import_slots,
-                                names: &current.import_slot_names,
-                            },
-                            FastExports {
-                                before: &*before,
-                                current_id: module_id,
-                                current: Some(current_exports),
-                                after: &*after,
-                            },
-                        )
-                    } else {
-                        (
-                            &mut empty_slots,
-                            FastImports {
-                                slots: &empty_import_slots,
-                                names: &empty_import_names,
-                            },
-                            FastExports::EMPTY,
-                        )
-                    }
-                };
+                let global_slots: &mut [Option<Value>] =
+                    match self.loader.modules.get_mut(module_id) {
+                        Some(env) => &mut env.global_slots,
+                        None => &mut empty_slots,
+                    };
                 let proto = &d.proto;
                 let mut ip = d.ip;
                 // Run consecutive fast instructions without re-entering
@@ -335,39 +294,13 @@ impl Interpreter {
                 // first slow/wide instruction and let vm_step handle it.
                 loop {
                     let Some(&word) = proto.code.get(ip) else { break };
-                    let op = (word & 0xFF) as u8;
-                    if op == OP_WIDE {
+                    if (word & 0xFF) as u8 == OP_WIDE {
                         break;
-                    }
-                    // Returns and synchronous user-function calls are handled
-                    // by the dispatch-level transition path below; only let
-                    // try_fast_step see call shapes it can complete inline
-                    // (pure builtin values and static builtin calls).
-                    if matches!(op, OP_RETURN | OP_RETURN_CONST | OP_RETURN_NONE) {
-                        break;
-                    }
-                    if op == OP_CALL_STATIC {
-                        let b = ((word >> 16) & 0xFF) as usize;
-                        if !matches!(
-                            proto.calls.get(b).and_then(|m| m.callee.as_ref()),
-                            Some(StaticCallee::Builtin(_))
-                        ) {
-                            break;
-                        }
-                    } else if op == OP_CALL {
-                        let a = ((word >> 8) & 0xFF) as usize;
-                        if matches!(
-                            frame.registers.get(a).and_then(|s| s.as_ref()),
-                            Some(Value::VmFunction(_))
-                        ) {
-                            break;
-                        }
                     }
                     if !try_fast_step(
                         &mut frame.registers,
                         &frame.captures,
                         &mut frame.loop_states,
-                        &frame.bound_params,
                         proto,
                         word,
                         ip,
@@ -375,78 +308,15 @@ impl Interpreter {
                         safepoint_inactive,
                         sweep_armed,
                         global_slots,
-                        imports,
-                        exports,
                         interp_id,
                     ) {
                         break;
                     }
                     #[cfg(feature = "vm-counters")]
-                    self.exec_counters.record_step(op);
+                    self.exec_counters.record_step((word & 0xFF) as u8);
                 }
                 d.ip = ip;
                 start_ip = ip;
-            }
-            // Handle synchronous user-function calls and returns directly in
-            // the dispatch loop instead of round-tripping through vm_step's
-            // full decode/match and refresh path. Unsupported/erroring shapes
-            // fall through untouched to vm_step for exact diagnostics.
-            if d.depth > 0 && self.vm_frames.len() == d.depth {
-                let fi = d.depth - 1;
-                if let Some(&word) = d.proto.code.get(d.ip) {
-                    let op = (word & 0xFF) as u8;
-                    let a = ((word >> 8) & 0xFF) as usize;
-                    let b = ((word >> 16) & 0xFF) as usize;
-                    let c = ((word >> 24) & 0xFF) as usize;
-                    match op {
-                        OP_RETURN | OP_RETURN_CONST | OP_RETURN_NONE => {
-                            let value = match op {
-                                OP_RETURN => self.vm_frames[fi]
-                                    .registers
-                                    .get_mut(a)
-                                    .and_then(|s| s.take()),
-                                OP_RETURN_CONST => d.proto.constants.get(a).cloned(),
-                                _ => Some(Value::None),
-                            };
-                            if let Some(value) = value {
-                                #[cfg(feature = "vm-counters")]
-                                self.exec_counters.record_step(op);
-                                match self.vm_return_frame(value) {
-                                    Ok(Step::Continue) => {
-                                        d.refresh(self);
-                                        continue;
-                                    }
-                                    Ok(Step::Finished(value)) => {
-                                        return DispatchEnd::Finished(value);
-                                    }
-                                    Ok(Step::Suspended) => return DispatchEnd::Suspended,
-                                    Err(err) => return DispatchEnd::Failed(err),
-                                }
-                            }
-                        }
-                        OP_CALL | OP_CALL_STATIC => {
-                            if self.vm_try_push_sync_call(
-                                op,
-                                fi,
-                                &d.proto,
-                                a,
-                                b,
-                                c,
-                                start_ip,
-                                start_ip + 1,
-                            ) {
-                                #[cfg(feature = "vm-counters")]
-                                {
-                                    self.exec_counters.record_step(op);
-                                    self.exec_counters.calls += 1;
-                                }
-                                d.refresh(self);
-                                continue;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
             }
             let result = self.vm_step(&d.proto, &mut d.ip);
             match result {
@@ -914,8 +784,11 @@ impl Interpreter {
             OP_MAKE_LIST => {
                 let base = b as usize;
                 let count = c as usize;
-                let list = Value::try_list_from_fn(count, |i| self.reg_get(fi, (base + i) as u32))?;
-                self.reg_set(fi, a, list);
+                let mut items = Vec::with_capacity(count);
+                for i in 0..count {
+                    items.push(self.reg_get(fi, (base + i) as u32)?);
+                }
+                self.reg_set(fi, a, Value::list(items));
             }
             OP_MAKE_MAP => {
                 let base = b as usize;
@@ -937,12 +810,11 @@ impl Interpreter {
                 for src in &meta.items {
                     self.vm_check_operand_source(fi, proto, src, line)?;
                 }
-                let count = meta.items.len();
-                let items = meta.items.as_slice();
-                let list = Value::try_list_from_fn(count, |i| {
-                    self.vm_operand_value(fi, proto, &items[i], line, true)
-                })?;
-                self.reg_set(fi, a, list);
+                let mut items = Vec::with_capacity(meta.items.len());
+                for src in &meta.items {
+                    items.push(self.vm_operand_value(fi, proto, src, line, true)?);
+                }
+                self.reg_set(fi, a, Value::list(items));
             }
             OP_MAKE_MAP_SRC => {
                 let meta = &proto.map_srcs[b as usize];
@@ -1317,21 +1189,6 @@ impl Interpreter {
                 }
                 let dest = a as u16;
                 let meta = &proto.methods[b as usize];
-                // Bare imported namespace calls resolve directly from the
-                // dense import slot without re-entering the generic
-                // receiver-shape dispatcher.
-                if meta.keywords.is_empty() && !meta.flags.contains(MethodFlags::SORT) {
-                    if let MethodReceiver::Place(place) = &meta.receiver {
-                        if place.segments.is_empty() {
-                            if let RootRef::Import { slot, name } = &place.root {
-                                self.vm_method_call_import(
-                                    fi, proto, meta, *slot, name, dest, line,
-                                )?;
-                                return Ok(Step::Continue);
-                            }
-                        }
-                    }
-                }
                 self.vm_method_call(fi, proto, meta, dest, line)?;
             }
             OP_COMPOUND_GLOBAL => {
@@ -1931,7 +1788,7 @@ impl Interpreter {
                                 }
                             }
                             Some(EnumerateBinding::Pair) | None => {
-                                let pair = Value::list2(Value::int(index as i64), item);
+                                let pair = Value::list(vec![Value::int(index as i64), item]);
                                 self.vm_write_loop_target(fi, meta, base, pair, line)?;
                             }
                         }

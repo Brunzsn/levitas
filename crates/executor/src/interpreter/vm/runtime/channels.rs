@@ -94,12 +94,12 @@ impl Interpreter {
             Ok(TryReceive::Received(snapshot)) => {
                 if let Some((_peek_id, value)) = peek_materialized.filter(|(id, _)| *id == snapshot.id()) {
                     self.note_values_deep(&value);
-                    ChannelStart::Immediate(Ok(Value::list2(Value::Bool(true), value)))
+                    ChannelStart::Immediate(Ok(Value::list(vec![Value::Bool(true), value])))
                 } else {
                     match self.vm_materialize_snapshot_value(&snapshot, line) {
                         Ok(value) => {
                             self.note_values_deep(&value);
-                            ChannelStart::Immediate(Ok(Value::list2(Value::Bool(true), value)))
+                            ChannelStart::Immediate(Ok(Value::list(vec![Value::Bool(true), value])))
                         }
                         Err(e) => {
                             channel.requeue_received_snapshot(snapshot);
@@ -116,7 +116,7 @@ impl Interpreter {
     }
 
     pub(in crate::interpreter) fn channel_closed_empty() -> Value {
-        Value::list2(Value::Bool(false), Value::None)
+        Value::list(vec![Value::Bool(false), Value::None])
     }
 
     /// Materialize one received snapshot into a detached
@@ -147,7 +147,7 @@ impl Interpreter {
                 match self.vm_materialize_snapshot_value(&snapshot, line) {
                     Ok(value) => {
                         self.note_values_deep(&value);
-                        Ok(Value::list2(Value::Bool(true), value))
+                        Ok(Value::list(vec![Value::Bool(true), value]))
                     }
                     Err(e) => {
                         if let Some(channel) = channel {

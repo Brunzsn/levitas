@@ -162,8 +162,8 @@ fn enumerate_loop_allocation_counts() {
     let fallback_delta = fallback_2000.saturating_sub(fallback_1000);
     println!("fallback per-1000-reps delta (32,000 fresh pairs): {fallback_delta}");
     assert_eq!(
-        fallback_delta, 32_000,
-        "fresh-pair fallback must allocate exactly one inline pair list per item"
+        fallback_delta, 64_000,
+        "fresh-pair fallback must allocate exactly one Vec + one Rc per item"
     );
 
     // Warm the ASCII char cache on this thread before measuring, then

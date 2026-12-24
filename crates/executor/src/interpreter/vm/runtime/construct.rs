@@ -480,10 +480,17 @@ impl Interpreter {
             && declared.iter().enumerate().all(|(idx, decl)| !declared[..idx].contains(decl))
         {
             self.vm_validate_construct_field_sources(fi, proto, fields, line)?;
-            let rec = RecordVal::try_from_fn(record_type.clone(), declared.len(), |i| {
-                self.vm_operand_value(fi, proto, &fields[i].source, line, true)
-            })?;
-            return Ok(Value::Record(rec));
+            let mut values: Vec<Value> = Vec::with_capacity(declared.len());
+            for field in fields {
+                values.push(self.vm_operand_value(
+                    fi,
+                    proto,
+                    &field.source,
+                    line,
+                    true,
+                )?);
+            }
+            return Ok(Value::Record(Rc::new(RecordVal { typ: record_type, fields: values })));
         }
         // Field initializers evaluate before construction validation;
         // check deferred source reads in supplied order without
@@ -524,21 +531,22 @@ impl Interpreter {
             .iter()
             .enumerate()
             .all(|(idx, decl)| !declared[..idx].contains(decl));
-        let rec = RecordVal::try_from_fn(record_type.clone(), declared.len(), |i| {
-            let decl = &declared[i];
+        let mut values: Vec<Value> = Vec::with_capacity(declared.len());
+        for decl in declared {
             let field = fields
                 .iter()
                 .find(|field| field.name == *decl)
                 .ok_or_else(|| err_kind(line, "value", format!("missing field '{}' for record {}", decl, record_type.name())))?;
-            self.vm_operand_value(
+            let value = self.vm_operand_value(
                 fi,
                 proto,
                 &field.source,
                 line,
                 declared_unique,
-            )
-        })?;
-        Ok(Value::Record(rec))
+            )?;
+            values.push(value);
+        }
+        Ok(Value::Record(Rc::new(RecordVal { typ: record_type, fields: values })))
     }
 
     pub(in crate::interpreter) fn vm_construct_enum_meta(
@@ -593,10 +601,10 @@ impl Interpreter {
         };
         self.vm_validate_construct_field_sources(fi, proto, fields, line)?;
         // No slot_regs Vec and no (name, value) buffer on this path —
-        // payload variants allocate one inline enum allocation (header and
-        // declaration-order values together); a zero-field variant reuses
-        // the declaration's weak-cached nullary value (no per-evaluation
-        // allocation while a value is live). The
+        // payload variants allocate only the declaration-order values
+        // Vec and the Rc<EnumVal> box (2 total); a zero-field variant
+        // reuses the declaration's weak-cached nullary value (no
+        // per-evaluation Rc allocation while a value is live). The
         // pre-resolved plan supplies declared slots, duplicate flags,
         // missing-slot map and declaration-slot -> supplied source map,
         // so validation and ordering perform no name lookups or rescans.
@@ -624,7 +632,7 @@ impl Interpreter {
         }
         if vdecl.fields().is_empty() {
             // Zero-field variant: reuse the declaration's weak-cached
-            // nullary value (no fresh enum allocation per evaluation).
+            // nullary value (no fresh Rc<EnumVal> per evaluation).
             return Ok(decl.nullary_value(variant_idx));
         }
         let declared_unique = vdecl
@@ -632,21 +640,22 @@ impl Interpreter {
             .iter()
             .enumerate()
             .all(|(idx, decl)| !vdecl.fields()[..idx].contains(decl));
-        let len = vdecl.fields().len();
-        let ev = EnumVal::try_from_fn_declared(decl.clone(), variant_idx, len, |slot| {
+        let mut values: Vec<Value> = Vec::with_capacity(vdecl.fields().len());
+        for slot in 0..vdecl.fields().len() {
             let supplied_idx = plan.slot_sources[slot].expect("missing checked");
             let field = fields
                 .get(supplied_idx)
                 .expect("resolved construction field source");
-            self.vm_operand_value(
+            let value = self.vm_operand_value(
                 fi,
                 proto,
                 &field.source,
                 line,
                 declared_unique,
-            )
-        })?;
-        Ok(Value::EnumValue(ev))
+            )?;
+            values.push(value);
+        }
+        Ok(Value::EnumValue(Rc::new(EnumVal::new_declared(decl.clone(), variant_idx, values))))
     }
 }
 

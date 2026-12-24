@@ -78,7 +78,7 @@ fn divmod_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
     let a = integer_arg(&args[0], "divmod() argument")?;
     let b = integer_arg(&args[1], "divmod() argument")?;
     let (q, r) = floor_divmod_pair(a, b)?;
-    Ok(Value::list2(Value::int(q), Value::int(r)))
+    Ok(Value::list(vec![Value::int(q), Value::int(r)]))
 }
 
 #[derive(Clone, Copy)]

@@ -195,24 +195,24 @@ fn list_method(receiver: &mut Value, id: MethodId, method: &str, args: &[Value],
 fn map_readonly_method(receiver: &Value, id: MethodId, method: &str, args: &[Value], line: usize) -> IResult<Value> {
     match id {
         MethodId::Length => { arity("length()", args, &[0], line)?; Ok(Value::int(receiver.map_pairs().map_err(|e| err_kind(line, "type", e))?.len() as i64)) }
-        MethodId::Keys => {
-            arity("keys()", args, &[0], line)?;
-            let pairs = receiver.map_pairs().map_err(|e| err_kind(line, "type", e))?;
-            Ok(Value::list_from_exact_iter(pairs.iter().map(|(k, _)| k.clone())))
-        }
-        MethodId::Values => {
-            arity("values()", args, &[0], line)?;
-            let pairs = receiver.map_pairs().map_err(|e| err_kind(line, "type", e))?;
-            Ok(Value::list_from_exact_iter(pairs.iter().map(|(_, v)| v.clone())))
-        }
+        MethodId::Keys => { arity("keys()", args, &[0], line)?; Ok(Value::list(receiver.map_pairs().map_err(|e| err_kind(line, "type", e))?.iter().map(|(k, _)| k.clone()).collect())) }
+        MethodId::Values => { arity("values()", args, &[0], line)?; Ok(Value::list(receiver.map_pairs().map_err(|e| err_kind(line, "type", e))?.iter().map(|(_, v)| v.clone()).collect())) }
         MethodId::Items => {
             arity("items()", args, &[0], line)?;
-            // One inline allocation for the outer list and one per pair
-            // list; each pair is an independently mutable fresh list.
+            // Presize the outer list to the entry count and each pair list
+            // to capacity 2: 2 + 2*N allocations and no growth realloc.
+            // Each pair is an independently mutable fresh list (pairs are
+            // never shared across calls), represented as a Vec of 2 plus
+            // its Rc box.
             let pairs = receiver.map_pairs().map_err(|e| err_kind(line, "type", e))?;
-            Ok(Value::list_from_exact_iter(pairs.iter().map(|(key, value)| {
-                Value::list2(key.clone(), value.clone())
-            })))
+            let mut outer = Vec::with_capacity(pairs.len());
+            for (key, value) in pairs.iter() {
+                let mut pair = Vec::with_capacity(2);
+                pair.push(key.clone());
+                pair.push(value.clone());
+                outer.push(Value::list(pair));
+            }
+            Ok(Value::list(outer))
         }
         MethodId::Get => {
             arity("get()", args, &[1, 2], line)?;
@@ -304,8 +304,7 @@ fn bytes_readonly_method(receiver: &Value, id: MethodId, method: &str, args: &[V
         }
         MethodId::ToList => {
             arity("to_list()", args, &[0], line)?;
-            let data = receiver.bytes_items().map_err(|e| err_kind(line, "type", e))?;
-            Ok(Value::list_from_exact_iter(data.iter().map(|b| Value::int(i64::from(*b)))))
+            Ok(Value::list(receiver.bytes_items().map_err(|e| err_kind(line, "type", e))?.iter().map(|b| Value::int(i64::from(*b))).collect()))
         }
         _ => Err(err_kind(line, "type", format!("bytes has no method '{}'", method))),
     }
@@ -375,15 +374,16 @@ fn string_method(receiver: &Value, id: MethodId, method: &str, args: &[Value], l
             arity("split()", args, &[0, 1], line)?;
             if args.is_empty() {
                 let count = text.split_whitespace().count();
-                Ok(Value::list_from_iter_with_len(
-                    text.split_whitespace().map(Value::str),
-                    count,
-                ))
+                let mut out = Vec::with_capacity(count);
+                out.extend(text.split_whitespace().map(Value::str));
+                Ok(Value::list(out))
             } else {
                 let sep = need_str(&args[0], "split() separator", line)?;
                 if sep.is_empty() { return Err(err_kind(line, "value", "split() separator must not be empty")); }
                 let count = text.split(sep).count();
-                Ok(Value::list_from_iter_with_len(text.split(sep).map(Value::str), count))
+                let mut out = Vec::with_capacity(count);
+                out.extend(text.split(sep).map(Value::str));
+                Ok(Value::list(out))
             }
         }
         MethodId::Join => {
@@ -611,7 +611,7 @@ mod tests {
         assert_eq!(call_method_on_value(&mut receiver, "find", &[Value::int(255)], 1).unwrap(), Value::int(-1));
         assert_eq!(call_method_on_value(&mut receiver, "hex", &[], 1).unwrap(), Value::str("68c3a96c6c6f"));
         assert_eq!(call_method_on_value(&mut receiver, "decode", &[], 1).unwrap(), Value::str("héllo"));
-        match &receiver { Value::Bytes(b) => assert!(saved.ptr_eq(b)), _ => panic!("bytes receiver") }
+        match &receiver { Value::Bytes(b) => assert!(Rc::ptr_eq(&saved, b)), _ => panic!("bytes receiver") }
         let mut edge = Value::bytes(vec![0, 15, 16, 255, 171]);
         assert_eq!(call_method_on_value(&mut edge, "hex", &[], 1).unwrap(), Value::str("000f10ffab"));
         let e = call_method_on_value(&mut receiver, "get", &[Value::int(99)], 3).unwrap_err();
@@ -801,9 +801,9 @@ mod tests {
         assert_eq!(second, expected);
         match (&items, &second) {
             (Value::List(a), Value::List(b)) => {
-                assert!(!a.ptr_eq(b), "outer lists must be fresh per call");
+                assert!(!Rc::ptr_eq(a, b), "outer lists must be fresh per call");
                 let (Value::List(pa), Value::List(pb)) = (&a[0], &b[0]) else { panic!("pair must be a list") };
-                assert!(!pa.ptr_eq(pb), "pair lists must be fresh per call");
+                assert!(!Rc::ptr_eq(pa, pb), "pair lists must be fresh per call");
             }
             _ => panic!("items() must return a list"),
         }

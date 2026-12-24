@@ -13,10 +13,8 @@ pub(crate) use sweep::SweepWorld;
 pub(super) use sweep::clear_task_runtime as sweep_clear_task_runtime;
 use channels::TrackedChannel;
 
-use crate::interpreter::vm;
 use levitas_core::value::{CellVal, Value};
 use levitas_core::ChannelGraph;
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, OnceLock};
@@ -108,13 +106,6 @@ pub(crate) struct Collector {
     // adoption or explicit access, so channel-free scripts never
     // initialize the channel collector (SPEC 10.7 zero-cost gate).
     pub(in crate::interpreter) channel_graph: OnceLock<Arc<ChannelGraph>>,
-    // Reusable working storage for scoped collection sweeps: map/set/Vec
-    // capacities survive from one sweep to the next instead of being
-    // reallocated at every collection safepoint.
-    pub(in crate::interpreter) sweep_scratch: sweep::SweepScratch,
-    // Evicted task runtimes with no remaining Rc owner, kept for reuse by
-    // the next task registration (bounded pool; see recycle_task_runtime).
-    pub(in crate::interpreter) recycled_task_runtimes: Vec<Rc<RefCell<vm::TaskRuntime>>>,
 }
 
 impl Collector {
@@ -145,14 +136,7 @@ impl Collector {
             nursery_evictable_evaluations: 0,
             nursery_evictable_owner_steps: 0,
             channel_graph: OnceLock::new(),
-            sweep_scratch: sweep::SweepScratch::new(),
-            recycled_task_runtimes: Vec::new(),
         }
-    }
-
-    /// Take a pooled task runtime for reuse by a new task registration.
-    pub(in crate::interpreter) fn take_recycled_task_runtime(&mut self) -> Option<Rc<RefCell<vm::TaskRuntime>>> {
-        self.recycled_task_runtimes.pop()
     }
 
     /// Record a non-internal (script-visible) task registration at the
@@ -281,7 +265,7 @@ impl Collector {
                     }
                 }
                 Value::List(items) => {
-                    if seen.insert(items.ptr_id()) {
+                    if seen.insert(Rc::as_ptr(items) as usize) {
                         stack.extend(items.iter().cloned());
                     }
                 }
@@ -294,12 +278,12 @@ impl Collector {
                     }
                 }
                 Value::Record(rec) => {
-                    if seen.insert(rec.ptr_id()) {
-                        stack.extend(rec.fields().iter().cloned());
+                    if seen.insert(Rc::as_ptr(rec) as usize) {
+                        stack.extend(rec.fields.iter().cloned());
                     }
                 }
                 Value::EnumValue(ev) => {
-                    if seen.insert(ev.ptr_id()) {
+                    if seen.insert(Rc::as_ptr(ev) as usize) {
                         stack.extend(ev.iter_fields().map(|(_, v)| v.clone()));
                     }
                 }

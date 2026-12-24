@@ -2,12 +2,16 @@
 // counting global allocator below only measures this file's calls.
 //
 // map.items() on an N-entry map allocates exactly the fresh-list
-// materialization its semantics require: one inline outer list +
-// one inline pair list per entry = 1 + N allocations, and zero
-// reallocations. Each returned pair is an independently mutable list,
-// so pairs cannot be shared or cached across calls.
+// materialization its semantics require under the current
+// Value::List(Rc<Vec<Value>>) representation: one outer Vec buffer +
+// one outer Rc box + per entry one pair Vec buffer + one pair Rc box
+// = 2 + 2*N allocations, and zero reallocations (the outer Vec and
+// every pair Vec are presized to their exact final capacity). The
+// per-pair allocations are intrinsic to that representation: each
+// returned pair is an independently mutable list, so pairs cannot be
+// shared or cached across calls.
 //
-// keys()/values() are the control: one inline list = 1.
+// keys()/values() are the control: one Vec buffer + one Rc box = 2.
 //
 // This binary contains exactly one test, so no sibling test can allocate
 // between the counter snapshots (the harness runs this single test thread
@@ -51,30 +55,31 @@ fn map_items_allocation_floor_is_exact_and_realloc_free() {
     let warmed_empty = call_method_on_value(&mut empty, "items", &[], 1).unwrap();
     std::hint::black_box(&warmed_empty);
 
-    // items(): outer inline list (1) + 64 inline pair lists (64) = 65
-    // fresh allocations, 0 reallocations.
+    // items(): outer Vec (1) + outer Rc box (1) + 64 pair Vec buffers
+    // + 64 pair Rc boxes = 130 fresh allocations, 0 reallocations.
     let before = counts();
     let items = call_method_on_value(&mut map64, "items", &[], 1).unwrap();
     std::hint::black_box(&items);
-    assert_eq!(delta(before).events(), (65, 0), "items() must allocate exactly 1 + 64 with no growth");
+    assert_eq!(delta(before).events(), (130, 0), "items() must allocate exactly 2 + 2*64 with no growth");
     assert_eq!(items.list_items().unwrap().len(), 64);
     drop(items);
 
-    // Control: keys() and values() materialize one flat inline list each
-    // -- one allocation, no per-element allocations.
+    // Control: keys() and values() materialize one flat list each --
+    // one Vec buffer + one Rc box, no per-element allocations.
     let before = counts();
     let keys = call_method_on_value(&mut map64, "keys", &[], 1).unwrap();
     std::hint::black_box(&keys);
-    assert_eq!(delta(before).events(), (1, 0), "keys() control must stay at one inline allocation");
+    assert_eq!(delta(before).events(), (2, 0), "keys() control must stay at one Vec + one Rc box");
     drop(keys);
 
     let before = counts();
     let values = call_method_on_value(&mut map64, "values", &[], 1).unwrap();
     std::hint::black_box(&values);
-    assert_eq!(delta(before).events(), (1, 0), "values() control must stay at one inline allocation");
+    assert_eq!(delta(before).events(), (2, 0), "values() control must stay at one Vec + one Rc box");
     drop(values);
 
-    // Empty map: one inline header allocation remains.
+    // Empty map: the presized outer Vec allocates nothing at capacity
+    // 0; only the result Rc box remains.
     let before = counts();
     let empty_items = call_method_on_value(&mut empty, "items", &[], 1).unwrap();
     std::hint::black_box(&empty_items);

@@ -9,17 +9,17 @@
 //! (compile, frame/globals, construct-index cache) is identical in
 //! both runs and cancels out.
 //!
-//! Expected slopes (variant index + inline values in declaration order,
+//! Expected slopes (variant index + `Vec<Value>` in declaration order,
 //! no name Strings):
-//! - one/multi-field construction: 1 allocation per construction
-//! (metadata header and values share one inline allocation);
+//! - one/multi-field construction: 2 allocations per construction
+//! (the exact-capacity fields buffer + the `Rc<EnumVal>` box);
 //! the OP_CONSTRUCT_PREPARE variant name is an interned `Rc<str>`
 //! clone (refcount bump, no allocation) and validation/build
 //! re-scans compile-time metadata instead of allocating a
 //! slot_regs Vec or (name, value) pairs.
 //! - nullary variant evaluation/construction: 0 allocations after
 //! the first construction (the declaration's weak-cached nullary
-//! value is reused while a live value exists).
+//! `Rc<EnumVal>` is reused while a live value exists).
 //! - pattern matching a pre-built value: 0 allocations (field
 //! access is the declared-index lookup, bindings write directly).
 //!
@@ -108,7 +108,7 @@ fn enum_storage_construction_allocations() {
              function run() {{ s = 0 for i in range({n}) {{ e = Expr.Num {{ value: i }} s += 1 }} return s }}\n\
              run()"
         ),
-        1,
+        2,
     );
 
     // Two-field payload in declaration order: still exactly 2.
@@ -119,7 +119,7 @@ fn enum_storage_construction_allocations() {
              function run() {{ s = 0 for i in range({n}) {{ e = Expr.Add {{ left: i, right: i }} s += 1 }} return s }}\n\
              run()"
         ),
-        1,
+        2,
     );
 
     // Three-field payload with supplied fields out of order.
@@ -130,7 +130,7 @@ fn enum_storage_construction_allocations() {
              function run() {{ s = 0 for i in range({n}) {{ e = P.V {{ z: i, x: i, y: i }} s += 1 }} return s }}\n\
              run()"
         ),
-        1,
+        2,
     );
 
     // Nullary variant evaluation (Color.Red): weak-cached, no per-iteration alloc.

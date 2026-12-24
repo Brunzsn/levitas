@@ -299,7 +299,7 @@ pub(crate) enum ConstKey {
     /// exactly as `same_constant` compares them.
     Float(u64),
     Str(Rc<StrVal>),
-    Bytes(Vec<u8>),
+    Bytes(Rc<Vec<u8>>),
     /// `Builtin` and `BuiltinRef` compare equal by name, so they share a key.
     Builtin(Rc<str>),
     /// Nested integers stay distinct from nested floats even when
@@ -412,7 +412,7 @@ pub(crate) fn encode_const_key(value: &Value, top: bool) -> ConstKey {
             }
         },
         Value::Str(s) => ConstKey::Str(s.clone()),
-        Value::Bytes(b) => ConstKey::Bytes(b.as_slice().to_vec()),
+        Value::Bytes(b) => ConstKey::Bytes(b.clone()),
         Value::Builtin(s) => ConstKey::Builtin(Rc::from(s.as_str())),
         Value::BuiltinRef(s) => ConstKey::Builtin(Rc::from(*s)),
         Value::List(items) => {
@@ -430,8 +430,8 @@ pub(crate) fn encode_const_key(value: &Value, top: bool) -> ConstKey {
         Value::EnumType(rc) => ConstKey::EnumType(Rc::as_ptr(rc) as usize),
         Value::RecordType(rc) => ConstKey::RecordType(Rc::as_ptr(rc) as usize),
         Value::Record(rec) => ConstKey::Record(
-            Rc::as_ptr(rec.typ()) as usize,
-            rec.fields().iter().map(|v| encode_const_key(v, false)).collect(),
+            Rc::as_ptr(&rec.typ) as usize,
+            rec.fields.iter().map(|v| encode_const_key(v, false)).collect(),
         ),
         Value::EnumValue(ev) => ConstKey::EnumValue(
             Rc::as_ptr(ev.enum_type()) as usize,
@@ -471,11 +471,11 @@ pub(crate) fn same_constant(a: &Value, b: &Value) -> bool {
                     .all(|((ak, av), (bk, bv))| same_constant(ak, bk) && same_constant(av, bv))
         }
         (Value::Record(x), Value::Record(y)) => {
-            Rc::ptr_eq(x.typ(), y.typ())
-                && x.fields().len() == y.fields().len()
-                && x.fields()
+            Rc::ptr_eq(&x.typ, &y.typ)
+                && x.fields.len() == y.fields.len()
+                && x.fields
                     .iter()
-                    .zip(y.fields().iter())
+                    .zip(y.fields.iter())
                     .all(|(a, b)| same_constant(a, b))
         }
         (Value::EnumValue(x), Value::EnumValue(y)) => {

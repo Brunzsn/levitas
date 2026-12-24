@@ -226,7 +226,7 @@ pub(crate) fn parse_options(
                     parsed.stdin_data = match value {
                         Value::None => None,
                         Value::Str(s) => Some(s.as_bytes().to_vec()),
-                        Value::Bytes(data) => Some(data.as_slice().to_vec()),
+                        Value::Bytes(data) => Some(data.as_ref().clone()),
                         other => {
                             return Err(HostError::type_error(format!(
                                 "{}() option 'stdin' must be a string, bytes, or none, got {}",
