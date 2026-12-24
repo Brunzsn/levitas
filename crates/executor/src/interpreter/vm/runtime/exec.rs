@@ -277,30 +277,56 @@ impl Interpreter {
                 let module_id = self.vm_frames[fi].module_id;
                 let interp_id = self.id;
                 let frame = &mut self.vm_frames[fi];
-                // Borrow the frame's module-global slots and import
-                // tables for the fast arms; a missing module (invalid
-                // frame state the slow arms would reject) gets empty
-                // slices so every global/import arm delegates.
+                // Borrow the frame's module-global slots, import tables,
+                // and frozen export tables for the fast arms; a missing
+                // module (invalid frame state the slow arms would reject)
+                // gets empty slices so every global/import/export arm
+                // delegates. The active module is split out so its mutable
+                // global slots can coexist with shared export lookups.
                 let mut empty_slots: [Option<Value>; 0] = [];
                 let empty_import_slots: [Option<Value>; 0] = [];
                 let empty_import_names: [String; 0] = [];
-                let (global_slots, imports): (&mut [Option<Value>], FastImports<'_>) =
-                    match self.loader.modules.get_mut(module_id) {
-                        Some(env) => (
-                            &mut env.global_slots,
+                let (global_slots, imports, exports): (
+                    &mut [Option<Value>],
+                    FastImports<'_>,
+                    FastExports<'_>,
+                ) = {
+                    let modules = &mut self.loader.modules;
+                    if module_id < modules.len() {
+                        let (before, rest) = modules.split_at_mut(module_id);
+                        let (current, after) = rest
+                            .split_first_mut()
+                            .expect("module id bounds checked");
+                        let current_exports = FastExportEnv::from_fields(
+                            current.identity.as_ref(),
+                            &current.export_slots,
+                            &current.export_slot_names,
+                            &current.export_index,
+                        );
+                        (
+                            &mut current.global_slots,
                             FastImports {
-                                slots: &env.import_slots,
-                                names: &env.import_slot_names,
+                                slots: &current.import_slots,
+                                names: &current.import_slot_names,
                             },
-                        ),
-                        None => (
+                            FastExports {
+                                before: &*before,
+                                current_id: module_id,
+                                current: Some(current_exports),
+                                after: &*after,
+                            },
+                        )
+                    } else {
+                        (
                             &mut empty_slots,
                             FastImports {
                                 slots: &empty_import_slots,
                                 names: &empty_import_names,
                             },
-                        ),
-                    };
+                            FastExports::EMPTY,
+                        )
+                    }
+                };
                 let proto = &d.proto;
                 let mut ip = d.ip;
                 // Run consecutive fast instructions without re-entering
@@ -350,6 +376,7 @@ impl Interpreter {
                         sweep_armed,
                         global_slots,
                         imports,
+                        exports,
                         interp_id,
                     ) {
                         break;

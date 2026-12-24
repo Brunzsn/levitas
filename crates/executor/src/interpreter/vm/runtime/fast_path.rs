@@ -6,10 +6,12 @@
 //! owns no interpreter state and must preserve the slow path's exact error
 //! behavior by falling back on any unsupported/erroring case.
 
+use crate::interpreter::loader::ModuleEnv;
 use crate::interpreter::vm::*;
 use crate::interpreter::vm::bytecode::*;
 use levitas_core::Number;
-use levitas_core::value::{contains_nan, Captures, Value};
+use levitas_core::fast_hash::FastHashMap;
+use levitas_core::value::{contains_nan, Captures, ModuleVal, Value};
 use levitas_core::ops::{bytes_find_arg, resolve_index, BinaryOp, MethodId};
 use levitas_stdlib::{call_builtin_id_pure_borrowed, BuiltinId};
 use std::rc::Rc;
@@ -31,6 +33,149 @@ impl<'a> FastImports<'a> {
         slots: &[],
         names: &[],
     };
+}
+
+/// Borrowed frozen export tables for fast module-export attribute reads.
+/// The active frame's module is split out (its global slots are mutably
+/// borrowed by the same dispatch) so lookups by module id serve every
+/// module without cloning export tables or hashing on the dense-slot path.
+#[derive(Clone, Copy)]
+pub(in crate::interpreter) struct FastExportEnv<'a> {
+    pub identity: &'a str,
+    pub export_slots: &'a [Value],
+    pub export_slot_names: &'a [String],
+    pub export_index: &'a FastHashMap<String, u16>,
+}
+
+impl<'a> FastExportEnv<'a> {
+    #[inline(always)]
+    pub(in crate::interpreter) fn from_fields(
+        identity: &'a str,
+        export_slots: &'a [Value],
+        export_slot_names: &'a [String],
+        export_index: &'a FastHashMap<String, u16>,
+    ) -> Self {
+        Self { identity, export_slots, export_slot_names, export_index }
+    }
+
+    #[inline(always)]
+    fn get_slot_named(&self, slot: usize, name: &str) -> Option<&'a Value> {
+        if self.export_slot_names.get(slot).map(|n| n == name) != Some(true) {
+            return None;
+        }
+        self.export_slots.get(slot)
+    }
+
+    #[inline(always)]
+    fn get(&self, name: &str) -> Option<&'a Value> {
+        let slot = *self.export_index.get(name)? as usize;
+        self.export_slots.get(slot)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::interpreter) struct FastExports<'a> {
+    pub before: &'a [ModuleEnv],
+    pub current_id: usize,
+    pub current: Option<FastExportEnv<'a>>,
+    pub after: &'a [ModuleEnv],
+}
+
+impl FastExports<'_> {
+    pub(in crate::interpreter) const EMPTY: FastExports<'static> = FastExports {
+        before: &[],
+        current_id: 0,
+        current: None,
+        after: &[],
+    };
+}
+
+impl<'a> FastExports<'a> {
+    #[inline(always)]
+    fn get(&self, id: usize) -> Option<FastExportEnv<'a>> {
+        if id == self.current_id {
+            return self.current;
+        }
+        let env = if id < self.current_id {
+            let before: &'a [ModuleEnv] = self.before;
+            before.get(id)?
+        } else {
+            let offset = id.checked_sub(self.current_id)?.checked_sub(1)?;
+            let after: &'a [ModuleEnv] = self.after;
+            after.get(offset)?
+        };
+        Some(FastExportEnv::from_fields(
+            env.identity.as_ref(),
+            &env.export_slots,
+            &env.export_slot_names,
+            &env.export_index,
+        ))
+    }
+}
+
+/// Validate interpreter ownership and module identity before returning a
+/// borrowed export environment. Any mismatch returns None so the caller
+/// delegates to the slow path for exact cross-interpreter diagnostics.
+#[inline(always)]
+fn fast_module_export_env<'a>(
+    exports: FastExports<'a>,
+    mv: &ModuleVal,
+    interp_id: u64,
+) -> Option<FastExportEnv<'a>> {
+    if mv.interpreter_id != interp_id {
+        return None;
+    }
+    let env = exports.get(mv.id)?;
+    if env.identity != mv.identity.as_str() {
+        return None;
+    }
+    Some(env)
+}
+
+#[inline(always)]
+fn fast_module_export_slot(
+    exports: FastExports<'_>,
+    mv: &ModuleVal,
+    slot: u16,
+    name: &str,
+    interp_id: u64,
+) -> Option<Value> {
+    let env = fast_module_export_env(exports, mv, interp_id)?;
+    env.get_slot_named(slot as usize, name).cloned()
+}
+
+#[inline(always)]
+fn fast_module_export_name(
+    exports: FastExports<'_>,
+    mv: &ModuleVal,
+    name: &str,
+    interp_id: u64,
+) -> Option<Value> {
+    let env = fast_module_export_env(exports, mv, interp_id)?;
+    env.get(name).cloned()
+}
+
+/// Success-only attribute read for record fields, map string keys, module
+/// exports, and error message/kind. Unsupported shapes and missing
+/// fields/keys return None so the slow path raises the exact diagnostic.
+#[inline(always)]
+fn fast_attr_value(
+    base: &Value,
+    name: &str,
+    exports: FastExports<'_>,
+    interp_id: u64,
+) -> Option<Value> {
+    match base {
+        Value::Record(rec) => {
+            let pos = rec.typ.field_position(name)?;
+            rec.fields.get(pos).cloned()
+        }
+        Value::Map(_) => base.map_get_str(name).cloned(),
+        Value::Module(mv) => fast_module_export_name(exports, mv, name, interp_id),
+        Value::Error(payload) if name == "message" => Some(payload.message_value()),
+        Value::Error(payload) if name == "kind" => Some(payload.kind_value()),
+        _ => None,
+    }
 }
 
 /// Borrow an import binding from its dense slot only when the slot still
@@ -997,6 +1142,7 @@ pub(in crate::interpreter) fn try_fast_step(
     sweep_armed: bool,
     global_slots: &mut [Option<Value>],
     imports: FastImports<'_>,
+    exports: FastExports<'_>,
     interp_id: u64,
 ) -> bool {
     let op = (word & 0xFF) as u8;
@@ -1068,6 +1214,99 @@ pub(in crate::interpreter) fn try_fast_step(
             let Some(value) = global_slots.get(b).and_then(|s| s.clone()) else { return false };
             let Some(slot) = regs.get_mut(a) else { return false };
             *slot = Some(value);
+            *ip = next;
+            true
+        }
+        OP_LOAD_IMPORT => {
+            // Dense slot hits validate the binding name like
+            // ModuleEnv::import_get_slot_named; sentinel/stale/missing
+            // slots delegate to vm_import_value's exact diagnostics.
+            let value = match fast_import_ref(imports, proto, Some(b as u16), c as u32) {
+                Some(value) => value.clone(),
+                None => return false,
+            };
+            let Some(slot) = regs.get_mut(a) else { return false };
+            *slot = Some(value);
+            *ip = next;
+            true
+        }
+        OP_GET_ATTR => {
+            let Some(name) = proto.names.get(c) else { return false };
+            let out = {
+                let Some(base) = regs.get(b).and_then(|s| s.as_ref()) else { return false };
+                match fast_attr_value(base, name, exports, interp_id) {
+                    Some(value) => value,
+                    None => return false,
+                }
+            };
+            let Some(slot) = regs.get_mut(a) else { return false };
+            *slot = Some(out);
+            *ip = next;
+            true
+        }
+        OP_GET_ATTR_EXPORT => {
+            let Some(meta) = proto.attr_exports.get(c) else { return false };
+            let Some(name) = proto.names.get(meta.name as usize) else { return false };
+            let out = {
+                let Some(base) = regs.get(b).and_then(|s| s.as_ref()) else { return false };
+                match base {
+                    Value::Module(mv) => {
+                        match fast_module_export_slot(exports, mv, meta.slot, name, interp_id) {
+                            Some(value) => value,
+                            None => return false,
+                        }
+                    }
+                    _ => match fast_attr_value(base, name, exports, interp_id) {
+                        Some(value) => value,
+                        None => return false,
+                    },
+                }
+            };
+            let Some(slot) = regs.get_mut(a) else { return false };
+            *slot = Some(out);
+            *ip = next;
+            true
+        }
+        OP_GET_ATTR_PATH => {
+            let Some(meta) = proto.attr_paths.get(c) else { return false };
+            let Some(first) = meta.steps.first() else { return false };
+            let out = {
+                let Some(base) = regs.get(b).and_then(|s| s.as_ref()) else { return false };
+                let mut value = if let Some(export_slot) = first.export_slot {
+                    match base {
+                        Value::Module(mv) => {
+                            match fast_module_export_slot(
+                                exports,
+                                mv,
+                                export_slot,
+                                &first.name,
+                                interp_id,
+                            ) {
+                                Some(value) => value,
+                                None => return false,
+                            }
+                        }
+                        _ => match fast_attr_value(base, &first.name, exports, interp_id) {
+                            Some(value) => value,
+                            None => return false,
+                        },
+                    }
+                } else {
+                    match fast_attr_value(base, &first.name, exports, interp_id) {
+                        Some(value) => value,
+                        None => return false,
+                    }
+                };
+                for step in &meta.steps[1..] {
+                    match fast_attr_value(&value, &step.name, exports, interp_id) {
+                        Some(next_value) => value = next_value,
+                        None => return false,
+                    }
+                }
+                value
+            };
+            let Some(slot) = regs.get_mut(a) else { return false };
+            *slot = Some(out);
             *ip = next;
             true
         }
@@ -1911,6 +2150,64 @@ pub(in crate::interpreter) fn try_fast_step(
                     None => return false,
                 },
             };
+            // Record/map single-key place writes stay on the fast path
+            // when the local root is the target container and the record
+            // field exists. Any missing field/shape delegates before the
+            // RHS temporary is consumed, preserving exact diagnostics and
+            // COW behavior through the same Value mutators.
+            if segs.len() == 1 {
+                if let SegmentDesc::Key(name) = &segs[0] {
+                    let record_pos = {
+                        let Some(root) = regs.get(slot_idx).and_then(|s| s.as_ref()) else {
+                            return false;
+                        };
+                        match root {
+                            Value::Record(rec) => match rec.typ.field_position(name) {
+                                Some(pos) => Some(pos),
+                                None => return false,
+                            },
+                            Value::Map(_) => None,
+                            _ => return false,
+                        }
+                    };
+                    let rhs = match rhs_owned.take() {
+                        Some(value) => value,
+                        None => match &meta.rhs {
+                            ArgSource::Reg(reg)
+                                if (*reg as usize) >= proto.local_count as usize =>
+                            {
+                                let Some(value) = regs
+                                    .get_mut(*reg as usize)
+                                    .and_then(|s| s.take())
+                                else {
+                                    return false;
+                                };
+                                value
+                            }
+                            _ => return false,
+                        },
+                    };
+                    let Some(root_slot) = regs.get_mut(slot_idx) else { return false };
+                    match record_pos {
+                        Some(pos) => {
+                            let Some(Value::Record(rc)) = root_slot.as_mut() else {
+                                return false;
+                            };
+                            let rec = Rc::make_mut(rc);
+                            rec.fields[pos] = rhs;
+                        }
+                        None => {
+                            let Some(root_value) = root_slot.as_mut() else { return false };
+                            let Value::Map(_) = root_value else { return false };
+                            if root_value.map_insert_str(name, rhs).is_err() {
+                                return false;
+                            }
+                        }
+                    }
+                    *ip = next;
+                    return true;
+                }
+            }
             let mut raw_keys = [0i64; 2];
             let mut seg_count = 0usize;
             for seg in segs {
