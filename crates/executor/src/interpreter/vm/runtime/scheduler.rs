@@ -523,6 +523,36 @@ pub(crate) struct TaskRuntime {
     pub external: Option<std::sync::Arc<IsolateShared>>,
 }
 
+impl TaskRuntime {
+    fn new(handle: Value, kind: TaskKind, internal: bool) -> Self {
+        TaskRuntime {
+            handle,
+            state: TaskState::Unstarted,
+            kind,
+            queued: false,
+            frames: Vec::new(),
+            owner: None,
+            children: OwnedChildren::new(),
+            waiters: TaskWaiters::new(),
+            outcome: None,
+            pending_await: None,
+            channel_wait: None,
+            channel_delivery: None,
+            host_op: None,
+            body_outcome: None,
+            pending_cancelled: false,
+            shielded: false,
+            cancel_at_start: false,
+            close_started: false,
+            cancelled_during_close: false,
+            close_final: None,
+            init: None,
+            internal,
+            external: None,
+        }
+    }
+}
+
 impl Interpreter {
     pub(in crate::interpreter) fn vm_task_key_of(handle: &Value) -> usize {
         match handle {
@@ -547,32 +577,17 @@ impl Interpreter {
 
     pub(in crate::interpreter) fn vm_register_task(&mut self, handle: Value, kind: TaskKind, internal: bool) -> usize {
         let key = Self::vm_task_key_of(&handle);
-        let runtime = TaskRuntime {
-            handle,
-            state: TaskState::Unstarted,
-            kind,
-            queued: false,
-            frames: Vec::new(),
-            owner: None,
-            children: OwnedChildren::new(),
-            waiters: TaskWaiters::new(),
-            outcome: None,
-            pending_await: None,
-            channel_wait: None,
-            channel_delivery: None,
-            host_op: None,
-            body_outcome: None,
-            pending_cancelled: false,
-            shielded: false,
-            cancel_at_start: false,
-            close_started: false,
-            cancelled_during_close: false,
-            close_final: None,
-            init: None,
-            internal,
-            external: None,
+        // Reuse an evicted runtime box when one is pooled; otherwise
+        // allocate a fresh TaskRuntime. Pooled runtimes are reset in place
+        // with the same constructor fields as a fresh registration.
+        let runtime = match self.collector.take_recycled_task_runtime() {
+            Some(runtime) => {
+                *runtime.borrow_mut() = TaskRuntime::new(handle, kind, internal);
+                runtime
+            }
+            None => Rc::new(RefCell::new(TaskRuntime::new(handle, kind, internal))),
         };
-        self.tasks.insert(key, Rc::new(RefCell::new(runtime)));
+        self.tasks.insert(key, runtime);
         if !internal {
             // Sole user-task registration chokepoint: updates the
             // collector's nursery/pacing bookkeeping.

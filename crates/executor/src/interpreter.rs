@@ -639,6 +639,13 @@ impl Interpreter {
     }
 
     fn register_cells_deep(&mut self, value: &Value) {
+        // Bare task handles are common native results (e.g. yield_now):
+        // registering one needs no traversal workspace at all, so bypass
+        // the scan and its found-tasks Vec.
+        if matches!(value, Value::Task(_)) {
+            self.ensure_task_registered(value);
+            return;
+        }
         self.scan_values_deep(&[value], false, false);
     }
 

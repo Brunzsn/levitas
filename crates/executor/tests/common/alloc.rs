@@ -8,15 +8,17 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub static COUNTING: AtomicBool = AtomicBool::new(false);
 pub static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+pub static BYTES: AtomicUsize = AtomicUsize::new(0);
 
-/// Global allocator wrapper that counts allocation and reallocation calls
-/// while `COUNTING` is enabled. Deallocations are not counted.
+/// Global allocator wrapper that counts allocation/reallocation calls and
+/// allocated bytes while `COUNTING` is enabled. Deallocations are not counted.
 pub struct CountingAlloc;
 
 #[inline]
-fn bump() {
+fn bump(size: usize) {
     if COUNTING.load(Ordering::SeqCst) {
         ALLOCS.fetch_add(1, Ordering::SeqCst);
+        BYTES.fetch_add(size, Ordering::SeqCst);
     }
 }
 
@@ -24,12 +26,12 @@ fn bump() {
 // arguments and only updates the gated counter alongside.
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        bump();
+        bump(layout.size());
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        bump();
+        bump(layout.size());
         unsafe { System.alloc_zeroed(layout) }
     }
 
@@ -38,7 +40,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        bump();
+        bump(new_size);
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
