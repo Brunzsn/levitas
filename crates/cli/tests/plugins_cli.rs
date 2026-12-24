@@ -43,11 +43,11 @@ fn cli_loads_plugins_from_project_src_by_default_and_honors_no_plugins() {
     assert!(out.status.success(), "stderr={}", stderr(&out));
     assert_eq!(stdout(&out), "42\n");
 
-    // The old direct-file shorthand is not accepted.
+    // Bare script path works as run shorthand.
     let out = run_cli_in(&["main.lv"], &project.dir, None);
-    assert_eq!(out.status.code(), Some(2));
-    assert_eq!(stdout(&out), "");
-    assert!(stderr(&out).contains("usage:"), "{}", stderr(&out));
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(stdout(&out), "42\n");
+    assert_eq!(stderr(&out), "");
 
     // --no-plugins opts out for run.
     let out = run_cli_in(&["run", "--no-plugins", "main.lv"], &project.dir, None);
