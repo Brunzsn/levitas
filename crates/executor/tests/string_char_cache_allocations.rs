@@ -199,24 +199,24 @@ fn string_char_cache_sharing_and_allocation_counts() {
     println!("non-ASCII string index loop: {non_ascii_index_allocs} allocations for 500 indexes");
     assert_eq!(non_ascii_index_allocs, 500, "non-ASCII indexing must allocate only its one box per char");
 
-    // ---- enumerate(string): warmed ASCII is outer Vec+Rc (2) +
-    // 10 pairs x (Vec+Rc) = 22 with zero char boxes (see also
+    // ---- enumerate(string): warmed ASCII is outer inline list (1) +
+    // 10 inline pairs = 11 with zero char boxes (see also
     // enumerate_allocations.rs); the mixed string adds exactly one
-    // box per non-ASCII char: base for 5 pairs is 2 + 2 x 5 = 12,
-    // plus 3 non-ASCII boxes = 15. ----
+    // box per non-ASCII char: base for 5 pairs is 1 + 1 x 5 = 6,
+    // plus 3 non-ASCII boxes = 9. ----
     let start = open_window();
     let enumerated = call_builtin("enumerate", &[ascii.clone()], 1, &[]).expect("enumerate");
     let enumerate_allocs = close_window(start);
     black_box(&enumerated);
     println!("enumerate(ascii10): {enumerate_allocs} allocations");
-    assert_eq!(enumerate_allocs, 22, "warmed enumerate(string) must allocate no per-char boxes");
+    assert_eq!(enumerate_allocs, 11, "warmed enumerate(string) must allocate no per-char boxes");
 
     let start = open_window();
     let enumerated_unicode = call_builtin("enumerate", &[unicode.clone()], 1, &[]).expect("enumerate");
     let enumerate_unicode_allocs = close_window(start);
     black_box(&enumerated_unicode);
     println!("enumerate(mixed5): {enumerate_unicode_allocs} allocations");
-    assert_eq!(enumerate_unicode_allocs, 15, "enumerate must allocate only for non-ASCII chars (3) plus pairs/outer");
+    assert_eq!(enumerate_unicode_allocs, 9, "enumerate must allocate only for non-ASCII chars (3) plus pairs/outer");
 
     // ---- String iteration (OP_FOR_NEXT): the 1,000- and
     // 2,000-rep runs differ only in the rep-count literal (same

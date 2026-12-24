@@ -65,7 +65,7 @@ fn record_type(name: &str, fields: &[&str]) -> Rc<RecordTypeVal> {
 }
 
 fn record_value(typ: &Rc<RecordTypeVal>, fields: Vec<Value>) -> Value {
-    Value::Record(Rc::new(RecordVal { typ: typ.clone(), fields }))
+    Value::Record(RecordVal::new(typ.clone(), fields))
 }
 
 fn enum_type(name: &str, variants: Vec<(&str, Vec<&str>)>) -> Rc<EnumTypeVal> {
@@ -79,7 +79,7 @@ fn enum_type(name: &str, variants: Vec<(&str, Vec<&str>)>) -> Rc<EnumTypeVal> {
 }
 
 fn enum_value(typ: &Rc<EnumTypeVal>, variant: &str, fields: Vec<(&str, Value)>) -> Value {
-    Value::EnumValue(Rc::new(EnumVal::new(typ.clone(), variant, fields.into_iter().map(|(n, v)| (n.to_string(), v)).collect())))
+    Value::EnumValue(EnumVal::new(typ.clone(), variant, fields.into_iter().map(|(n, v)| (n.to_string(), v)).collect()))
 }
 
 struct NoopCtx;
@@ -264,17 +264,17 @@ fn nested_containers_records_and_enums_round_trip() {
     // Destination nominal identity: fresh types (not the source Rc) but
     // internally shared within the one materialization.
     if let Value::Record(drec) = &dest[1] {
-        assert!(!Rc::ptr_eq(&drec.typ, &point));
-        assert_eq!(drec.typ.name(), "Point");
-        assert_eq!(drec.typ.fields().to_vec(), vec!["x".to_string(), "y".to_string()]);
+        assert!(!Rc::ptr_eq(drec.typ(), &point));
+        assert_eq!(drec.typ().name(), "Point");
+        assert_eq!(drec.typ().fields().to_vec(), vec!["x".to_string(), "y".to_string()]);
         if let Value::RecordType(dtype) = &dest[4] {
-            assert!(Rc::ptr_eq(&drec.typ, dtype));
+            assert!(Rc::ptr_eq(drec.typ(), dtype));
         } else { panic!("expected record type"); }
         // The nested record inside the enum/map shares the same type.
         if let Value::Map(pairs) = &dest[0] {
             let nested = map_get(pairs, &Value::str("point")).expect("point entry");
             if let Value::Record(nrec) = nested {
-                assert!(Rc::ptr_eq(&nrec.typ, &drec.typ));
+                assert!(Rc::ptr_eq(nrec.typ(), drec.typ()));
             } else { panic!("expected nested record"); }
         } else { panic!("expected map"); }
     } else { panic!("expected record"); }
@@ -467,7 +467,7 @@ fn cycles_through_record_enum_and_closure_round_trip() {
     cell_rc(&cell).set(rec);
     let dest = roundtrip(&cell);
     match cell_rc(&dest).get() {
-        Value::Record(drec) => assert!(Rc::ptr_eq(&cell_rc(&drec.fields[0]), &cell_rc(&dest))),
+        Value::Record(drec) => assert!(Rc::ptr_eq(&cell_rc(&drec.fields()[0]), &cell_rc(&dest))),
         other => panic!("expected record, got {}", other.repr()),
     }
 
@@ -815,7 +815,7 @@ fn channels_nested_in_cells_closures_and_containers_are_enumerated() {
     let cell_dest = dcaptured_cell.get();
     assert_eq!(cell_dest.list_items().expect("dest list")[0], ch1);
     if let Value::Record(drec) = &dest[1] {
-        assert_eq!(drec.fields[0], ch1);
+        assert_eq!(drec.fields()[0], ch1);
     } else { panic!("expected record"); }
 }
 

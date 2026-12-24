@@ -265,11 +265,11 @@ fn record_path_write_allocations_and_error_semantics() {
         // Shallow (set_final) and nested (descend_mut + set_final) writes
         // on a uniquely-owned record allocate nothing per iteration. The
         // shared-alias shape allocates exactly its COW RecordVal clone
-        // (fields Vec + Rc box = 2) per iteration, with no typ_name
+        // (one inline record allocation) per iteration, with no typ_name
         // allocation.
         let expected_per_iteration = match label {
             "shallow" | "nested" => 0,
-            "shared_cow" => 2,
+            "shared_cow" => 1,
             _ => unreachable!(),
         };
         assert_eq!(

@@ -9,16 +9,15 @@
 //! (compile, frame/globals, construct-index cache) is identical in
 //! both runs and cancels out. This mirrors enum_storage_alloc.rs.
 //!
-//! Expected slopes (values buffer + Rc<RecordVal> box only; no
+//! Expected slopes (one inline allocation per record value; no
 //! per-literal slot_regs Vec in any path, and the common
 //! declaration-order form also skips the construct-index cache):
 //! - non-empty record literal (in declaration order, reordered,
-//! aliased head, wide): 2 allocations per construction (the
-//! exact-capacity fields buffer + the Rc box).
-//! - nested literals: 2 per literal level (4 for a record wrapping
+//! aliased head, wide): 1 allocation per construction (header and
+//! fields share one allocation).
+//! - nested literals: 1 per literal level (2 for a record wrapping
 //! a record).
-//! - empty record literal: 1 allocation (the Rc box; the empty
-//! fields Vec allocates no buffer).
+//! - empty record literal: 1 allocation (the inline header).
 
 use std::sync::atomic::Ordering;
 
@@ -122,7 +121,7 @@ fn record_construction_allocations() {
         &|n| format!(
             "record Point {{ x, y }}\nfunction run() {{ s = 0 for i in range({n}) {{ p = Point {{ x: i, y: i }} s += 1 }} return s }}\nrun()"
         ),
-        2,
+        1,
     );
 
     // Two-field literal with supplied fields reordered.
@@ -132,7 +131,7 @@ fn record_construction_allocations() {
         &|n| format!(
             "record Point {{ x, y }}\nfunction run() {{ s = 0 for i in range({n}) {{ p = Point {{ y: i, x: i }} s += 1 }} return s }}\nrun()"
         ),
-        2,
+        1,
     );
 
     // One-field literal.
@@ -142,7 +141,7 @@ fn record_construction_allocations() {
         &|n| format!(
             "record P {{ x }}\nfunction run() {{ s = 0 for i in range({n}) {{ p = P {{ x: i }} s += 1 }} return s }}\nrun()"
         ),
-        2,
+        1,
     );
 
     // Aliased (dynamic) head still takes the declaration-order
@@ -153,7 +152,7 @@ fn record_construction_allocations() {
         &|n| format!(
             "record Point {{ x, y }}\nAlias = Point\nfunction run() {{ s = 0 for i in range({n}) {{ p = Alias {{ x: i, y: i }} s += 1 }} return s }}\nrun()"
         ),
-        2,
+        1,
     );
 
     // Nested literal: outer fields buffer + box, inner fields
@@ -164,7 +163,7 @@ fn record_construction_allocations() {
         &|n| format!(
             "record Point {{ x, y }}\nrecord Outer {{ inner, n }}\nfunction run() {{ s = 0 for i in range({n}) {{ o = Outer {{ inner: Point {{ x: i, y: i }}, n: i }} s += 1 }} return s }}\nrun()"
         ),
-        4,
+        2,
     );
 
     // Empty record literal: Rc box only (empty fields Vec allocates
@@ -179,11 +178,11 @@ fn record_construction_allocations() {
     );
 
     // Wide (16-field) literal in declaration order.
-    check_per_iteration_allocations(&mut failures, "wide16_in_order", &|n| wide_source(n, false), 2);
+    check_per_iteration_allocations(&mut failures, "wide16_in_order", &|n| wide_source(n, false), 1);
 
     // Wide (16-field) literal supplied in reverse order: the
     // general path must also allocate no slot_regs buffer.
-    check_per_iteration_allocations(&mut failures, "wide16_reversed", &|n| wide_source(n, true), 2);
+    check_per_iteration_allocations(&mut failures, "wide16_reversed", &|n| wide_source(n, true), 1);
 
     assert!(failures.is_empty(), "allocation slope failures:\n{}", failures.join("\n"));
 }

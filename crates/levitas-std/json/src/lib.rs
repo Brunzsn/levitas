@@ -578,9 +578,9 @@ fn estimated_len(value: &Value, depth: usize) -> usize {
             }
             // Same zip as the writer: pairs are the shorter of the
             // declared fields and the stored values.
-            let pair_count = rec.typ.fields().len().min(rec.fields.len());
+            let pair_count = rec.typ().fields().len().min(rec.fields().len());
             let mut total = 2usize.saturating_add(pair_count.saturating_sub(1));
-            for (field, val) in rec.typ.fields().iter().zip(rec.fields.iter()) {
+            for (field, val) in rec.typ().fields().iter().zip(rec.fields().iter()) {
                 total = total.saturating_add(1);
                 total = total.saturating_add(estimated_string_len(field));
                 total = total.saturating_add(estimated_len(val, depth + 1));
@@ -660,7 +660,7 @@ fn write_value(value: &Value, depth: usize, out: &mut String) -> Result<(), Host
                 return Err(nesting_value_err());
             }
             out.push('{');
-            for (i, (field, val)) in rec.typ.fields().iter().zip(rec.fields.iter()).enumerate() {
+            for (i, (field, val)) in rec.typ().fields().iter().zip(rec.fields().iter()).enumerate() {
                 if i > 0 {
                     out.push(',');
                 }
@@ -1400,16 +1400,10 @@ mod tests {
         let typ = Rc::new(RecordTypeVal::new("Box", vec!["v".to_string()]));
         let mut v = Value::int(0);
         for _ in 0..256 {
-            v = Value::Record(Rc::new(RecordVal {
-                typ: typ.clone(),
-                fields: vec![v],
-            }));
+            v = Value::Record(RecordVal::new(typ.clone(), vec![v],));
         }
         assert!(stringify_json(&v).is_ok());
-        let v = Value::Record(Rc::new(RecordVal {
-            typ,
-            fields: vec![v],
-        }));
+        let v = Value::Record(RecordVal::new(typ, vec![v],));
         let e = stringify_json(&v).expect_err("257 record levels must fail");
         assert_eq!(e.kind(), "value");
         assert_eq!(e.message(), "JSON nesting is too deep (limit 256)");
@@ -1462,7 +1456,7 @@ mod tests {
             &Value::EnumType(enum_type.clone()),
             "cannot serialize enum type as JSON",
         );
-        let enum_value = Value::EnumValue(Rc::new(EnumVal::new(enum_type, "Red", vec![])));
+        let enum_value = Value::EnumValue(EnumVal::new(enum_type, "Red", vec![]));
         assert_stringify_err(&enum_value, "cannot serialize enum as JSON");
         assert_stringify_err(&Value::bytes(vec![1, 2]), "cannot serialize bytes as JSON");
         let host = HostType::<i64>::new("thing").wrap(7).expect("host value");
@@ -1562,27 +1556,18 @@ mod tests {
     #[test]
     fn stringify_record_as_object_in_declaration_order() {
         let typ = Rc::new(RecordTypeVal::new("Point", vec!["y".to_string(), "x".to_string()]));
-        let point = Value::Record(Rc::new(RecordVal {
-            typ: typ.clone(),
-            fields: vec![Value::int(2), Value::int(1)],
-        }));
+        let point = Value::Record(RecordVal::new(typ.clone(), vec![Value::int(2), Value::int(1)],));
         assert_eq!(stringify_ok(&point), r#"{"y":2,"x":1}"#);
         let back = parse_ok(&stringify_ok(&point));
         assert_eq!(back.type_name(), "map");
         assert_eq!(back.repr(), "{\"y\": 2, \"x\": 1}");
-        let empty = Value::Record(Rc::new(RecordVal {
-            typ: Rc::new(RecordTypeVal::new("Empty", vec![])),
-            fields: vec![],
-        }));
+        let empty = Value::Record(RecordVal::new(Rc::new(RecordTypeVal::new("Empty", vec![])), vec![],));
         assert_eq!(stringify_ok(&empty), "{}");
         assert_eq!(
             stringify_ok(&Value::list(vec![point.clone()])),
             r#"[{"y":2,"x":1}]"#
         );
-        let bad = Value::Record(Rc::new(RecordVal {
-            typ,
-            fields: vec![Value::bytes(vec![1]), Value::int(1)],
-        }));
+        let bad = Value::Record(RecordVal::new(typ, vec![Value::bytes(vec![1]), Value::int(1)],));
         assert_stringify_err(&bad, "cannot serialize bytes as JSON");
     }
 
@@ -1595,15 +1580,9 @@ mod tests {
             "Pair",
             vec!["x".to_string(), "y".to_string()],
         ));
-        let short = Value::Record(Rc::new(RecordVal {
-            typ: typ.clone(),
-            fields: vec![Value::int(1)],
-        }));
+        let short = Value::Record(RecordVal::new(typ.clone(), vec![Value::int(1)],));
         assert_eq!(stringify_ok(&short), r#"{"x":1}"#);
-        let long = Value::Record(Rc::new(RecordVal {
-            typ,
-            fields: vec![Value::int(1), Value::int(2), Value::int(3)],
-        }));
+        let long = Value::Record(RecordVal::new(typ, vec![Value::int(1), Value::int(2), Value::int(3)],));
         assert_eq!(stringify_ok(&long), r#"{"x":1,"y":2}"#);
     }
 

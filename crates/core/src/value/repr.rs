@@ -153,19 +153,20 @@ fn write_repr_tasks<W: fmt::Write>(first: ReprTask<'_>, out: &mut W) -> fmt::Res
                 }
                 Value::EnumValue(v) => work.push(ReprTask::Enum(v)),
                 Value::Record(rec) => {
-                    if rec.fields.is_empty() {
-                        write!(out, "{} {{}}", rec.typ.name())?;
+                    let fields = rec.fields();
+                    if fields.is_empty() {
+                        write!(out, "{} {{}}", rec.typ().name())?;
                     } else {
-                        write!(out, "{} {{ ", rec.typ.name())?;
+                        write!(out, "{} {{ ", rec.typ().name())?;
                         work.push(ReprTask::Text(" }"));
                         // Declaration order over the zip of declared field
                         // names with stored values; the zipped length is the
                         // shorter of the two.
-                        let zipped = rec.typ.fields().len().min(rec.fields.len());
+                        let zipped = rec.typ().fields().len().min(fields.len());
                         for i in (0..zipped).rev() {
-                            work.push(ReprTask::Value(&rec.fields[i]));
+                            work.push(ReprTask::Value(&fields[i]));
                             work.push(ReprTask::Text(": "));
-                            work.push(ReprTask::Text(&rec.typ.fields()[i]));
+                            work.push(ReprTask::Text(&rec.typ().fields()[i]));
                             if i > 0 {
                                 work.push(ReprTask::Text(", "));
                             }

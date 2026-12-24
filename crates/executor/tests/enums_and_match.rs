@@ -618,37 +618,37 @@ fn enumtest_make_declared(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeR
         Value::List(items) => items.iter().cloned().collect(),
         other => return Err(HostError::host(format!("expected list, got {}", other.type_name()))),
     };
-    Ok(Value::EnumValue(Rc::new(EnumVal::new_declared(decl, variant_index, values))))
+    Ok(Value::EnumValue(EnumVal::new_declared(decl, variant_index, values)))
 }
 
 fn enumtest_make_custom(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
     let decl = host_enum_type(&args[0])?;
     // Out-of-order fields stay Custom under EnumVal::new.
-    Ok(Value::EnumValue(Rc::new(EnumVal::new(
+    Ok(Value::EnumValue(EnumVal::new(
         decl,
         "V",
         vec![("b".to_string(), Value::int(2)), ("a".to_string(), Value::int(1))],
-    ))))
+    )))
 }
 
 fn enumtest_make_custom_dup(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
     let decl = host_enum_type(&args[0])?;
     // Duplicate stored field names stay Custom; first-match wins.
-    Ok(Value::EnumValue(Rc::new(EnumVal::new(
+    Ok(Value::EnumValue(EnumVal::new(
         decl,
         "V",
         vec![("b".to_string(), Value::int(3)), ("b".to_string(), Value::int(4))],
-    ))))
+    )))
 }
 
 fn enumtest_make_custom_missing(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
     let decl = host_enum_type(&args[0])?;
     // Short stored field list stays Custom; missing field fails matching.
-    Ok(Value::EnumValue(Rc::new(EnumVal::new(
+    Ok(Value::EnumValue(EnumVal::new(
         decl,
         "V",
         vec![("b".to_string(), Value::int(5))],
-    ))))
+    )))
 }
 
 fn enumtest_variant_index(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {

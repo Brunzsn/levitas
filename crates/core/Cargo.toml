@@ -7,3 +7,4 @@ edition.workspace = true
 doctest = false
 
 [dependencies]
+levitas-shared.workspace = true

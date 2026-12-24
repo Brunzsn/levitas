@@ -14,14 +14,14 @@ fn pair(i: i64, v: Value) -> Value {
     Value::list(vec![Value::int(i), v])
 }
 
-/// Mutate the pair list at `index` in place (its Rc must be unique: the
-/// pair lists are fresh allocations owned only by the result) and return
-/// nothing; callers assert the source and the other pairs are untouched.
+/// Mutate the pair list at `index` in place (the fresh result owns the only
+/// references, so COW mutation is in place) and return nothing; callers
+/// assert the source and the other pairs are untouched.
 fn mutate_pair(result: &mut Value, index: usize, mutate: impl FnOnce(&mut Vec<Value>)) {
     let Value::List(outer) = result else { panic!("result is not a list: {result:?}") };
-    let outer = std::rc::Rc::get_mut(outer).expect("outer list Rc must be unique");
-    let Value::List(pair_rc) = &mut outer[index] else { panic!("pair {index} is not a list") };
-    let pair_vec = std::rc::Rc::get_mut(pair_rc).expect("pair list Rc must be unique");
+    let outer = outer.make_mut_reserve(0, 0);
+    let Value::List(pair) = &mut outer[index] else { panic!("pair {index} is not a list") };
+    let pair_vec = pair.make_mut_reserve(0, 0);
     mutate(pair_vec);
 }
 

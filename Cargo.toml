@@ -15,6 +15,7 @@ members = [
     "crates/plugin-fixture",
     "crates/plugin-loader",
     "crates/plugin-test-support",
+    "crates/shared",
     "crates/repl",
     "crates/stdlib",
     "crates/syntax",
@@ -35,6 +36,7 @@ levitas-plugin = { path = "crates/plugin" }
 levitas-plugin-loader = { path = "crates/plugin-loader" }
 levitas-plugin-test-support = { path = "crates/plugin-test-support" }
 levitas-core = { path = "crates/core" }
+levitas-shared = { path = "crates/shared" }
 levitas-diagnostics = { path = "crates/diagnostics" }
 levitas-syntax = { path = "crates/syntax" }
 levitas-stdlib = { path = "crates/stdlib" }

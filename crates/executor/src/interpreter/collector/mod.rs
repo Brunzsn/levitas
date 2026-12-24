@@ -281,7 +281,7 @@ impl Collector {
                     }
                 }
                 Value::List(items) => {
-                    if seen.insert(Rc::as_ptr(items) as usize) {
+                    if seen.insert(items.ptr_id()) {
                         stack.extend(items.iter().cloned());
                     }
                 }
@@ -294,12 +294,12 @@ impl Collector {
                     }
                 }
                 Value::Record(rec) => {
-                    if seen.insert(Rc::as_ptr(rec) as usize) {
-                        stack.extend(rec.fields.iter().cloned());
+                    if seen.insert(rec.ptr_id()) {
+                        stack.extend(rec.fields().iter().cloned());
                     }
                 }
                 Value::EnumValue(ev) => {
-                    if seen.insert(Rc::as_ptr(ev) as usize) {
+                    if seen.insert(ev.ptr_id()) {
                         stack.extend(ev.iter_fields().map(|(_, v)| v.clone()));
                     }
                 }

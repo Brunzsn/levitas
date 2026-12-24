@@ -319,6 +319,9 @@ dependencies = [
 [[package]]
 name = "levitas-core"
 version = "0.1.0"
+dependencies = [
+ "levitas-shared",
+]
 
 [[package]]
 name = "levitas-diagnostics"
@@ -391,6 +394,10 @@ dependencies = [
  "levitas-executor",
  "levitas-syntax",
 ]
+
+[[package]]
+name = "levitas-shared"
+version = "0.1.0"
 
 [[package]]
 name = "levitas-std-cell"

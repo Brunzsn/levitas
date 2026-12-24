@@ -914,11 +914,8 @@ impl Interpreter {
             OP_MAKE_LIST => {
                 let base = b as usize;
                 let count = c as usize;
-                let mut items = Vec::with_capacity(count);
-                for i in 0..count {
-                    items.push(self.reg_get(fi, (base + i) as u32)?);
-                }
-                self.reg_set(fi, a, Value::list(items));
+                let list = Value::try_list_from_fn(count, |i| self.reg_get(fi, (base + i) as u32))?;
+                self.reg_set(fi, a, list);
             }
             OP_MAKE_MAP => {
                 let base = b as usize;
@@ -940,11 +937,12 @@ impl Interpreter {
                 for src in &meta.items {
                     self.vm_check_operand_source(fi, proto, src, line)?;
                 }
-                let mut items = Vec::with_capacity(meta.items.len());
-                for src in &meta.items {
-                    items.push(self.vm_operand_value(fi, proto, src, line, true)?);
-                }
-                self.reg_set(fi, a, Value::list(items));
+                let count = meta.items.len();
+                let items = meta.items.as_slice();
+                let list = Value::try_list_from_fn(count, |i| {
+                    self.vm_operand_value(fi, proto, &items[i], line, true)
+                })?;
+                self.reg_set(fi, a, list);
             }
             OP_MAKE_MAP_SRC => {
                 let meta = &proto.map_srcs[b as usize];
@@ -1933,7 +1931,7 @@ impl Interpreter {
                                 }
                             }
                             Some(EnumerateBinding::Pair) | None => {
-                                let pair = Value::list(vec![Value::int(index as i64), item]);
+                                let pair = Value::list2(Value::int(index as i64), item);
                                 self.vm_write_loop_target(fi, meta, base, pair, line)?;
                             }
                         }

@@ -8,9 +8,9 @@
 //! counted distinctly (alloc/alloc_zeroed vs realloc), matching the
 //! bench PeakAlloc/StatsAlloc distinction.
 //!
-//! Expected counts (output buffer/Rc box, inherent to the result value):
-//! - list/bytes slices with a non-empty result: 2 allocations (one
-//!   exact-capacity output buffer + the Rc box), 0 reallocations.
+//! Expected counts (single inline allocation for the result value):
+//! - list/bytes slices with a non-empty result: 1 allocation (header and
+//!   exact-size elements share one inline allocation), 0 reallocations.
 //!   Step-1 string slices wrap the borrowed slice with `Value::str`:
 //!   inline results (<= 16 bytes) allocate only the `Rc<StrVal>` box (1);
 //!   longer results allocate a heap `String` copy plus the box (2).
@@ -24,11 +24,10 @@
 //!   allocations.
 //! - empty slices/concats/repeats: 1 allocation (the Rc box only;
 //!   with_capacity(0) allocates no buffer), 0 reallocations.
-//! - list/bytes/string concat of non-empty operands: 2 allocations
-//!   (one exact-capacity buffer + Rc box), 0 reallocations.
+//! - list/bytes concat of non-empty operands: 1 allocation; string
+//!   concat remains 2 allocations (buffer + Rc<StrVal> box).
 //! - list/bytes/string repeat with count > 0 and a non-empty operand:
-//!   2 allocations, 0 reallocations (bytes repeat builds directly into
-//!   its output buffer; there is no temporary clone of the source bytes).
+//!   list/bytes use 1 inline allocation; string repeat remains 2.
 //!   Repeat of an empty operand allocates only the Rc box (1).
 
 use std::hint::black_box;
@@ -102,19 +101,19 @@ fn slice_and_concat_buffers_are_presized() {
 
     // List slice [1:32] of 64: buffer capacity exactly 31 + Rc box.
     let (s, r) = measure(|| index_slice(&xs, Some(&Value::int(1)), Some(&Value::int(32)), None, 1).unwrap());
-    check("list[1:32]", &s, 2);
+    check("list[1:32]", &s, 1);
     assert_eq!(list_cap(&r), 31);
     assert_eq!(r, Value::list((1..32).map(Value::int).collect()));
 
     // List slice [::-1] of 64: capacity exactly 64.
     let (s, r) = measure(|| index_slice(&xs, None, None, Some(&Value::int(-1)), 1).unwrap());
-    check("list[::-1]64", &s, 2);
+    check("list[::-1]64", &s, 1);
     assert_eq!(list_cap(&r), 64);
     assert_eq!(r, Value::list((0..64).rev().map(Value::int).collect()));
 
     // List slice [::2] of 64: capacity exactly 32.
     let (s, r) = measure(|| index_slice(&xs, None, None, Some(&Value::int(2)), 1).unwrap());
-    check("list[::2]64", &s, 2);
+    check("list[::2]64", &s, 1);
     assert_eq!(list_cap(&r), 32);
     assert_eq!(r, Value::list((0..64).step_by(2).map(Value::int).collect()));
 
@@ -126,13 +125,13 @@ fn slice_and_concat_buffers_are_presized() {
 
     // Bytes slice [::-1] of 64: capacity exactly 64.
     let (s, r) = measure(|| index_slice(&bs, None, None, Some(&Value::int(-1)), 1).unwrap());
-    check("bytes[::-1]64", &s, 2);
+    check("bytes[::-1]64", &s, 1);
     assert_eq!(bytes_cap(&r), 64);
     assert_eq!(r, Value::bytes((0..64u8).rev().collect()));
 
     // Bytes slice [::3] of 64: capacity exactly 22.
     let (s, r) = measure(|| index_slice(&bs, None, None, Some(&Value::int(3)), 1).unwrap());
-    check("bytes[::3]64", &s, 2);
+    check("bytes[::3]64", &s, 1);
     assert_eq!(bytes_cap(&r), 22);
     assert_eq!(r, Value::bytes((0..64u8).step_by(3).collect()));
 
@@ -144,13 +143,13 @@ fn slice_and_concat_buffers_are_presized() {
 
     // List concat 16 + 16: one capacity-32 buffer + Rc box.
     let (s, r) = measure(|| apply_binary(BinaryOp::Add, &list16a, &list16b, 1).unwrap());
-    check("list concat 16+16", &s, 2);
+    check("list concat 16+16", &s, 1);
     assert_eq!(list_cap(&r), 32);
     assert_eq!(r, Value::list(ints(32)));
 
     // Bytes concat 16 + 16: one capacity-32 buffer + Rc box.
     let (s, r) = measure(|| apply_binary(BinaryOp::Add, &bytes16a, &bytes16b, 1).unwrap());
-    check("bytes concat 16+16", &s, 2);
+    check("bytes concat 16+16", &s, 1);
     assert_eq!(bytes_cap(&r), 32);
     assert_eq!(r, Value::bytes((0..32u8).collect()));
 
@@ -231,13 +230,13 @@ fn slice_and_concat_buffers_are_presized() {
     // are buffer + Rc box.
     let small_list = Value::list(vec![Value::int(1), Value::int(2)]);
     let (s, r) = measure(|| repeat(&small_list, 3, 1).unwrap());
-    check("list repeat x3", &s, 2);
+    check("list repeat x3", &s, 1);
     assert_eq!(list_cap(&r), 6);
     assert_eq!(r, Value::list(vec![Value::int(1), Value::int(2), Value::int(1), Value::int(2), Value::int(1), Value::int(2)]));
 
     let small_bytes = Value::bytes(vec![1, 2]);
     let (s, r) = measure(|| repeat(&small_bytes, 3, 1).unwrap());
-    check("bytes repeat x3", &s, 2);
+    check("bytes repeat x3", &s, 1);
     assert_eq!(bytes_cap(&r), 6);
     assert_eq!(r, Value::bytes(vec![1, 2, 1, 2, 1, 2]));
 

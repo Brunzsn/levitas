@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::fast_hash::{FastHashMap, FastHasher};
+use levitas_shared::WeakSharedArray;
 
 /// First declaration of a name wins for duplicate names, indexed with the
 /// shared deterministic fast hasher.
@@ -69,11 +70,78 @@ impl RecordTypeVal {
     }
 }
 
-/// A record value: `fields` are stored in declaration order.
-#[derive(Debug, Clone)]
+/// Metadata stored in a record allocation: the nominal type handle.
+#[derive(Clone)]
+struct RecordMeta {
+    typ: Rc<RecordTypeVal>,
+}
+
+/// A record value: fields are stored in declaration order in a single
+/// reference-counted allocation together with the type handle.
+/// Copy-on-write field mutation clones the record into one fresh allocation.
 pub struct RecordVal {
-    pub typ: Rc<RecordTypeVal>,
-    pub fields: Vec<Value>,
+    inner: SharedArray<RecordMeta, Value>,
+}
+
+impl Clone for RecordVal {
+    fn clone(&self) -> Self {
+        Self { inner: self.inner.clone() }
+    }
+}
+
+impl fmt::Debug for RecordVal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecordVal")
+            .field("typ", self.typ())
+            .field("fields", &self.fields())
+            .finish()
+    }
+}
+
+impl RecordVal {
+    /// Construct a record from its declaration and declaration-order fields.
+    pub fn new(typ: Rc<RecordTypeVal>, fields: Vec<Value>) -> Self {
+        let inner = SharedArray::from_vec(RecordMeta { typ }, fields);
+        Self { inner }
+    }
+
+    /// Single-allocation construction filling fields via `f(i)`.
+    pub fn try_from_fn<E>(
+        typ: Rc<RecordTypeVal>,
+        len: usize,
+        f: impl FnMut(usize) -> Result<Value, E>,
+    ) -> Result<Self, E> {
+        let inner = SharedArray::try_from_fn(RecordMeta { typ }, len, f)?;
+        Ok(Self { inner })
+    }
+
+    pub fn typ(&self) -> &Rc<RecordTypeVal> {
+        &self.inner.meta().typ
+    }
+
+    pub fn fields(&self) -> &[Value] {
+        self.inner.as_slice()
+    }
+
+    /// Copy-on-write mutable field slice: clones the record payload into a
+    /// single fresh allocation when aliases exist.
+    pub fn fields_mut(&mut self) -> &mut [Value] {
+        self.inner.make_mut().as_mut_slice()
+    }
+
+    /// Copy-on-write unique access to this record.
+    pub fn make_mut(&mut self) -> &mut Self {
+        self.inner.make_mut();
+        self
+    }
+
+    pub fn ptr_id(&self) -> usize {
+        self.inner.ptr_id()
+    }
+
+    pub fn strong_count(&self) -> usize {
+        self.inner.strong_count()
+    }
 }
 
 /// Text storage for an error kind or message: either an owned
@@ -263,11 +331,11 @@ pub struct EnumTypeVal {
     pub(super) variant_positions: FastHashMap<String, usize>,
     /// Weak cache of nullary variant values: nullary variants are
     /// immutable pure values, so repeated access (`Color.Red`) can
-    /// share one `Rc<EnumVal>` while any live value exists. Weak
-    /// slots add no `EnumTypeVal -> EnumVal -> EnumTypeVal` Rc cycle:
+    /// share one enum allocation while any live value exists. Weak
+    /// slots add no `EnumTypeVal -> EnumVal -> EnumTypeVal` strong cycle:
     /// if all callers drop the value the slot expires and the next
     /// access rebuilds it.
-    pub(super) nullary_values: RefCell<Vec<Option<Weak<EnumVal>>>>,
+    pub(super) nullary_values: RefCell<Vec<Option<EnumWeakVal>>>,
 }
 
 impl Clone for EnumTypeVal {
@@ -305,13 +373,13 @@ impl EnumTypeVal {
             .borrow()
             .get(variant_index)
             .and_then(|slot| slot.as_ref())
-            .and_then(Weak::upgrade);
+            .and_then(EnumVal::upgrade);
         if let Some(value) = cached {
             return Value::EnumValue(value);
         }
-        let value = Rc::new(EnumVal::new_declared(self.clone(), variant_index, Vec::new()));
+        let value = EnumVal::new_nullary_declared(self.clone(), variant_index);
         if let Some(slot) = self.nullary_values.borrow_mut().get_mut(variant_index) {
-            *slot = Some(Rc::downgrade(&value));
+            *slot = Some(value.downgrade());
         }
         Value::EnumValue(value)
     }
@@ -336,48 +404,106 @@ impl EnumTypeVal {
     }
 }
 
-/// Storage for an enum value.
-///
-/// `Declared` is the well-formed representation: the variant is an
-/// index into the shared declaration and field values are stored in
-/// declaration order with no name Strings (the `RecordVal` shape).
-/// `Custom` preserves every deviating host-constructed sequence
-/// exactly as supplied (variant name plus (name, value) pairs,
-/// out-of-order, duplicated, short/long, or undeclared names), with
-/// the supplied names moved in — never cloned from the declaration.
-/// Equality, hashing, repr and transfer all operate on the normalized
-/// (variant name, (field name, value) sequence) view, so a Declared
-/// and a Custom value with identical normalized sequences compare
-/// and hash equal regardless of representation.
-///
-/// EnumTypeVal/EnumVariantVal keep their String names (shared once per
-/// declaration; values store an index and never copy descriptor names,
-/// and the String-based transfer-key and bytecode shared-constant
-/// boundaries stay unchanged).
-#[derive(Debug, Clone)]
-pub(super) enum EnumStorage {
-    Declared { variant_index: usize, values: Vec<Value> },
-    Custom { variant: Rc<str>, fields: Vec<(String, Value)> },
+/// Custom (deviating host) enum metadata, boxed so the declared hot-path
+/// allocation header stays compact (a single Rc + discriminant).
+#[derive(Clone)]
+pub(super) struct CustomEnumMeta {
+    variant: Rc<str>,
+    field_names: Vec<String>,
 }
 
-/// An enum value: its declaration plus storage. Immutable pure data
-/// (spec section 4.11). Storage is private; `new` classifies the
-/// supplied sequence once at construction (declared-matching becomes
-/// `Declared`, anything else stays `Custom`), which is what makes
-/// the declared-index fast path in `field_value` exact.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
+pub(super) enum EnumMetaKind {
+    Declared(usize),
+    Custom(Box<CustomEnumMeta>),
+}
+
+/// Metadata stored in an enum allocation. Declared values keep the shared
+/// declaration handle plus variant index; Custom values keep a boxed
+/// description of the supplied variant/field names.
+#[derive(Clone)]
+pub(super) struct EnumMeta {
+    enum_type: Rc<EnumTypeVal>,
+    kind: EnumMetaKind,
+}
+
+impl EnumMeta {
+    fn declared(enum_type: Rc<EnumTypeVal>, variant_index: usize) -> Self {
+        Self { enum_type, kind: EnumMetaKind::Declared(variant_index) }
+    }
+
+    fn custom(enum_type: Rc<EnumTypeVal>, variant: Rc<str>, field_names: Vec<String>) -> Self {
+        Self {
+            enum_type,
+            kind: EnumMetaKind::Custom(Box::new(CustomEnumMeta { variant, field_names })),
+        }
+    }
+}
+
+impl fmt::Debug for EnumMeta {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.kind {
+            EnumMetaKind::Declared(variant_index) => f
+                .debug_struct("Declared")
+                .field("enum_type", &self.enum_type.name())
+                .field("variant_index", variant_index)
+                .finish(),
+            EnumMetaKind::Custom(custom) => f
+                .debug_struct("Custom")
+                .field("enum_type", &self.enum_type.name())
+                .field("variant", &custom.variant)
+                .field("field_names", &custom.field_names)
+                .finish(),
+        }
+    }
+}
+
+/// Weak handle type stored by the declaration's nullary-value cache.
+type EnumWeakVal = WeakSharedArray<EnumMeta, Value>;
+
+/// An enum value: its declaration metadata and field values stored in one
+/// reference-counted allocation. Immutable pure data (spec section 4.11).
 pub struct EnumVal {
-    pub(super) enum_type: Rc<EnumTypeVal>,
-    pub(super) storage: EnumStorage,
+    inner: SharedArray<EnumMeta, Value>,
+}
+
+impl Clone for EnumVal {
+    fn clone(&self) -> Self {
+        Self { inner: self.inner.clone() }
+    }
+}
+
+impl fmt::Debug for EnumVal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnumVal")
+            .field("meta", self.inner.meta())
+            .field("values", &self.values())
+            .finish()
+    }
 }
 
 impl EnumVal {
+    pub(super) fn from_custom(enum_type: Rc<EnumTypeVal>, variant: Rc<str>, pairs: Vec<(String, Value)>) -> Self {
+        let mut field_names = Vec::with_capacity(pairs.len());
+        let mut values = Vec::with_capacity(pairs.len());
+        for (name, value) in pairs {
+            field_names.push(name);
+            values.push(value);
+        }
+        let len = values.len();
+        let mut iter = values.into_iter();
+        let inner = SharedArray::from_fn(
+            EnumMeta::custom(enum_type, variant, field_names),
+            len,
+            |_| iter.next().expect("custom field value"),
+        );
+        Self { inner }
+    }
+
     /// Host/API constructor: accepts any (variant, (name, value)...)
-    /// sequence. A sequence
-    /// exactly matching the declared variant (first declaration of
-    /// that variant name, same length, same names in order) becomes
-    /// `Declared` and drops the supplied name Strings; any other
-    /// sequence is preserved verbatim as `Custom`.
+    /// sequence. A sequence matching the declared variant (first declaration
+    /// of that variant name, same length, same names in order) becomes
+    /// `Declared`; any other sequence is preserved verbatim as `Custom`.
     pub fn new(
         enum_type: Rc<EnumTypeVal>,
         variant: impl Into<String>,
@@ -393,139 +519,173 @@ impl EnumVal {
                     .zip(fields.iter())
                     .all(|(name, (stored, _))| name == stored)
             {
-                let values = fields.into_iter().map(|(_, value)| value).collect();
-                return Self { enum_type, storage: EnumStorage::Declared { variant_index, values } };
+                let len = fields.len();
+                let mut iter = fields.into_iter();
+                let inner = SharedArray::from_fn(
+                    EnumMeta::declared(enum_type, variant_index),
+                    len,
+                    |_| iter.next().expect("declared field value").1,
+                );
+                return Self { inner };
             }
         }
-        Self {
-            enum_type,
-            storage: EnumStorage::Custom { variant: Rc::from(variant.as_str()), fields },
-        }
+        Self::from_custom(enum_type, Rc::from(variant.as_str()), fields)
     }
 
-    /// Hot-path constructor for already-validated VM construction:
-    /// takes the declaration-order values directly, stores no name
-    /// Strings, and allocates nothing beyond the caller's values
-    /// buffer. Precondition: `variant_index` names a declared variant
-    /// and `values` holds exactly its declared fields in order (the
-    /// VM and nullary paths guarantee both). A violating call falls
-    /// back to `Custom` built from the declared names (zipped, hence
-    /// truncated like the record repr) instead of panicking; that
-    /// fallback never runs on a validated path.
+    /// Hot-path constructor for already-validated VM construction: takes the
+    /// declaration-order values directly. Precondition as before; a violating
+    /// call falls back to `Custom` built from the declared names.
     pub fn new_declared(enum_type: Rc<EnumTypeVal>, variant_index: usize, values: Vec<Value>) -> Self {
         let declared_len = enum_type.variants().get(variant_index).map(|v| v.fields().len());
         if declared_len == Some(values.len()) {
-            return Self { enum_type, storage: EnumStorage::Declared { variant_index, values } };
+            let len = values.len();
+            let mut iter = values.into_iter();
+            let inner = SharedArray::from_fn(
+                EnumMeta::declared(enum_type, variant_index),
+                len,
+                |_| iter.next().expect("declared field value"),
+            );
+            return Self { inner };
         }
-        let (variant, fields) = match enum_type.variants().get(variant_index) {
-            Some(declared) => (
-                Rc::from(declared.name()),
-                declared.fields().iter().cloned().zip(values).collect(),
-            ),
-            None => (
-                Rc::from(""),
-                values.into_iter().map(|value| (String::new(), value)).collect(),
-            ),
+        let pairs = match enum_type.variants().get(variant_index) {
+            Some(declared) => declared
+                .fields()
+                .iter()
+                .cloned()
+                .zip(values)
+                .collect::<Vec<_>>(),
+            None => values
+                .into_iter()
+                .map(|value| (String::new(), value))
+                .collect(),
         };
-        Self { enum_type, storage: EnumStorage::Custom { variant, fields } }
+        let variant: Rc<str> = match enum_type.variants().get(variant_index) {
+            Some(declared) => Rc::from(declared.name()),
+            None => Rc::from(""),
+        };
+        Self::from_custom(enum_type, variant, pairs)
+    }
+
+    /// Single-allocation hot constructor filling declared values via `f(i)`.
+    pub fn try_from_fn_declared<E>(
+        enum_type: Rc<EnumTypeVal>,
+        variant_index: usize,
+        len: usize,
+        mut f: impl FnMut(usize) -> Result<Value, E>,
+    ) -> Result<Self, E> {
+        let declared_len = enum_type.variants().get(variant_index).map(|v| v.fields().len());
+        if declared_len == Some(len) {
+            let inner = SharedArray::try_from_fn(
+                EnumMeta::declared(enum_type, variant_index),
+                len,
+                f,
+            )?;
+            return Ok(Self { inner });
+        }
+        let mut values = Vec::with_capacity(len);
+        for i in 0..len {
+            values.push(f(i)?);
+        }
+        Ok(Self::new_declared(enum_type, variant_index, values))
+    }
+
+    /// Nullary declared value in one allocation.
+    pub(super) fn new_nullary_declared(enum_type: Rc<EnumTypeVal>, variant_index: usize) -> Self {
+        let inner = SharedArray::from_fn(EnumMeta::declared(enum_type, variant_index), 0, |_| unreachable!());
+        Self { inner }
+    }
+
+    fn meta(&self) -> &EnumMeta {
+        self.inner.meta()
+    }
+
+    fn values(&self) -> &[Value] {
+        self.inner.as_slice()
     }
 
     pub fn enum_type(&self) -> &Rc<EnumTypeVal> {
-        &self.enum_type
+        &self.meta().enum_type
     }
 
     /// Variant name: resolved through the shared declaration for
     /// `Declared` values, the stored name for `Custom` values.
     pub fn variant(&self) -> &str {
-        match &self.storage {
-            EnumStorage::Declared { variant_index, .. } => self
+        match &self.meta().kind {
+            EnumMetaKind::Declared(variant_index) => self
+                .meta()
                 .enum_type
                 .variants()
                 .get(*variant_index)
                 .map(|variant| variant.name())
                 .unwrap_or(""),
-            EnumStorage::Custom { variant, .. } => variant,
+            EnumMetaKind::Custom(custom) => &custom.variant,
         }
     }
 
     /// Declaration-order variant index for `Declared` values; None
     /// for `Custom` values (whose variant is a stored name).
     pub fn variant_index(&self) -> Option<usize> {
-        match &self.storage {
-            EnumStorage::Declared { variant_index, .. } => Some(*variant_index),
-            EnumStorage::Custom { .. } => None,
+        match &self.meta().kind {
+            EnumMetaKind::Declared(variant_index) => Some(*variant_index),
+            EnumMetaKind::Custom(_) => None,
         }
     }
 
     /// True for `Declared` storage (variant index + values in
     /// declaration order); false for verbatim `Custom` sequences.
     pub fn is_declared(&self) -> bool {
-        matches!(self.storage, EnumStorage::Declared { .. })
+        matches!(&self.meta().kind, EnumMetaKind::Declared(_))
     }
 
     /// Number of fields in the normalized (name, value) sequence.
-    /// For `Declared` values this is the zipped length of declared
-    /// names and stored values (equal by construction invariant).
     pub fn field_count(&self) -> usize {
-        match &self.storage {
-            EnumStorage::Declared { variant_index, values } => self
-                .enum_type
-                .variants()
-                .get(*variant_index)
-                .map_or(0, |declared| declared.fields().len().min(values.len())),
-            EnumStorage::Custom { fields, .. } => fields.len(),
-        }
+        self.values().len()
     }
 
     /// Normalized field at `index`: declared name (for `Declared`)
     /// or stored name (for `Custom`), paired with its value.
     pub fn field_at(&self, index: usize) -> Option<(&str, &Value)> {
-        match &self.storage {
-            EnumStorage::Declared { variant_index, values } => {
-                let declared = self.enum_type.variants().get(*variant_index)?;
+        match &self.meta().kind {
+            EnumMetaKind::Declared(variant_index) => {
+                let declared = self.meta().enum_type.variants().get(*variant_index)?;
                 let name = declared.fields().get(index)?;
-                let value = values.get(index)?;
+                let value = self.values().get(index)?;
                 Some((name.as_str(), value))
             }
-            EnumStorage::Custom { fields, .. } => {
-                fields.get(index).map(|(name, value)| (name.as_str(), value))
+            EnumMetaKind::Custom(custom) => {
+                let name = custom.field_names.get(index)?;
+                let value = self.values().get(index)?;
+                Some((name.as_str(), value))
             }
         }
     }
 
-    /// Normalized (field name, value) iteration in stored order:
-    /// declaration order for `Declared`, supplied order for
-    /// `Custom`. This is the single normalized view equality,
-    /// hashing, repr and transfer snapshot building share.
+    /// Normalized (field name, value) iteration in stored order.
     pub fn iter_fields(&self) -> EnumFieldIter<'_> {
         EnumFieldIter::new(self)
     }
 
     pub fn field_value(&self, name: &str) -> Option<&Value> {
-        // Declared values store values exactly in declared order
-        // (checked once at construction), so the declared field position
-        // indexes the value directly. Custom (deviating host) values use
-        // the first-match scan, preserving every constructible sequence.
-        match &self.storage {
-            EnumStorage::Declared { variant_index, values } => {
-                let declared = self.enum_type.variants().get(*variant_index)?;
+        match &self.meta().kind {
+            EnumMetaKind::Declared(variant_index) => {
+                let declared = self.meta().enum_type.variants().get(*variant_index)?;
                 let position = declared.field_position(name)?;
-                values.get(position)
+                self.values().get(position)
             }
-            EnumStorage::Custom { fields, .. } => {
-                fields.iter().find(|(n, _)| n == name).map(|(_, v)| v)
+            EnumMetaKind::Custom(custom) => {
+                let position = custom.field_names.iter().position(|n| n == name)?;
+                self.values().get(position)
             }
         }
     }
 
     /// Declared-storage field value at a declaration-order index, with no
-    /// name hash lookup. Returns `None` for `Custom` storage (host-built
-    /// values whose fields are stored verbatim) or an out-of-range index;
-    /// callers must use the by-name `field_value` fallback for those.
+    /// name hash lookup. Returns `None` for `Custom` storage or an
+    /// out-of-range index.
     pub fn declared_field_value(&self, index: usize) -> Option<&Value> {
-        match &self.storage {
-            EnumStorage::Declared { values, .. } => values.get(index),
-            EnumStorage::Custom { .. } => None,
+        match &self.meta().kind {
+            EnumMetaKind::Declared(_) => self.values().get(index),
+            EnumMetaKind::Custom(_) => None,
         }
     }
 
@@ -538,35 +698,53 @@ impl EnumVal {
         let _ = write_enum_repr(self, &mut out);
         out
     }
+
+    pub fn ptr_id(&self) -> usize {
+        self.inner.ptr_id()
+    }
+
+    pub fn strong_count(&self) -> usize {
+        self.inner.strong_count()
+    }
+
+    fn downgrade(&self) -> EnumWeakVal {
+        self.inner.downgrade()
+    }
+
+    fn upgrade(weak: &EnumWeakVal) -> Option<Self> {
+        weak.upgrade().map(|inner| Self { inner })
+    }
 }
 
 /// Normalized field iterator for `EnumVal::iter_fields`:
 /// zips declared names with values for `Declared` storage, walks
-/// the stored pairs for `Custom`. Borrows only; allocates nothing.
+/// the stored names/values for `Custom`. Borrows only; allocates nothing.
 pub struct EnumFieldIter<'a> {
     pub(super) inner: EnumFieldIterInner<'a>,
 }
 
 pub(super) enum EnumFieldIterInner<'a> {
     Declared { names: std::slice::Iter<'a, String>, values: std::slice::Iter<'a, Value> },
-    Custom { fields: std::slice::Iter<'a, (String, Value)> },
+    Custom { names: std::slice::Iter<'a, String>, values: std::slice::Iter<'a, Value> },
 }
 
 impl<'a> EnumFieldIter<'a> {
     fn new(value: &'a EnumVal) -> Self {
-        let inner = match &value.storage {
-            EnumStorage::Declared { variant_index, values } => {
+        let values = value.values().iter();
+        let inner = match &value.meta().kind {
+            EnumMetaKind::Declared(variant_index) => {
                 let empty: &'a [String] = &[];
                 let names = value
+                    .meta()
                     .enum_type
                     .variants()
                     .get(*variant_index)
                     .map_or(empty, |declared| declared.fields())
                     .iter();
-                EnumFieldIterInner::Declared { names, values: values.iter() }
+                EnumFieldIterInner::Declared { names, values }
             }
-            EnumStorage::Custom { fields, .. } => {
-                EnumFieldIterInner::Custom { fields: fields.iter() }
+            EnumMetaKind::Custom(custom) => {
+                EnumFieldIterInner::Custom { names: custom.field_names.iter(), values }
             }
         };
         EnumFieldIter { inner }
@@ -578,21 +756,19 @@ impl<'a> Iterator for EnumFieldIter<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         match &mut self.inner {
-            EnumFieldIterInner::Declared { names, values } => {
+            EnumFieldIterInner::Declared { names, values }
+            | EnumFieldIterInner::Custom { names, values } => {
                 let name = names.next()?;
                 let value = values.next()?;
                 Some((name.as_str(), value))
-            }
-            EnumFieldIterInner::Custom { fields } => {
-                fields.next().map(|(name, value)| (name.as_str(), value))
             }
         }
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
         let len = match &self.inner {
-            EnumFieldIterInner::Declared { names, values } => names.len().min(values.len()),
-            EnumFieldIterInner::Custom { fields } => fields.len(),
+            EnumFieldIterInner::Declared { names, values }
+            | EnumFieldIterInner::Custom { names, values } => names.len().min(values.len()),
         };
         (len, Some(len))
     }
@@ -601,18 +777,14 @@ impl<'a> Iterator for EnumFieldIter<'a> {
 impl DoubleEndedIterator for EnumFieldIter<'_> {
     fn next_back(&mut self) -> Option<Self::Item> {
         match &mut self.inner {
-            EnumFieldIterInner::Declared { names, values } => {
+            EnumFieldIterInner::Declared { names, values }
+            | EnumFieldIterInner::Custom { names, values } => {
                 let name = names.next_back()?;
                 let value = values.next_back()?;
                 Some((name.as_str(), value))
-            }
-            EnumFieldIterInner::Custom { fields } => {
-                fields.next_back().map(|(name, value)| (name.as_str(), value))
             }
         }
     }
 }
 
 impl ExactSizeIterator for EnumFieldIter<'_> {}
-
-

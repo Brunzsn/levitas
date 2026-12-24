@@ -350,14 +350,8 @@ mod tests {
                 .unwrap(),
             Value::error("value", "boom"),
             Value::error("value", "boom"),
-            Value::Record(Rc::new(RecordVal {
-                typ: record_ty.clone(),
-                fields: vec![Value::int(1)],
-            })),
-            Value::Record(Rc::new(RecordVal {
-                typ: record_ty.clone(),
-                fields: vec![Value::float(1.0)],
-            })),
+            Value::Record(RecordVal::new(record_ty.clone(), vec![Value::int(1)],)),
+            Value::Record(RecordVal::new(record_ty.clone(), vec![Value::float(1.0)],)),
             Value::EnumType(enum_ty.clone()),
             Value::EnumType(enum_ty.clone()),
             Value::EnumType(Rc::new(EnumTypeVal::new("E", vec![]))),

@@ -2,10 +2,10 @@
 //! list/map/record/enum literals (#183).
 //!
 //! Source-lowered literals must keep the same exact allocation slope as
-//! ordinary runtime construction: a non-empty list/map/record/payload
-//! enum allocates only its result buffer/box (2 allocations for the
-//! collection/record/enum payload), with no temp/metadata allocations
-//! per evaluation; nullary variants stay weak-cached (0 allocations).
+//! ordinary runtime construction: a non-empty list/record/payload enum
+//! allocates one inline result allocation, a map allocates its pair buffer
+//! plus MapVal box (2), with no temp/metadata allocations per evaluation;
+//! nullary variants stay weak-cached (0 allocations).
 //! Each shape is measured at 1,000 vs 2,000 loop iterations after an
 //! uncounted warm-up run on a fresh interpreter, so one-time setup
 //! cancels in the slope.
@@ -75,7 +75,7 @@ fn assert_per_iteration_allocations(
 
 #[test]
 fn literal_operand_source_allocations() {
-    // Simple local/const list elements: Vec + Rc<Vec<Value>> only.
+    // Simple local/const list elements: one inline list allocation.
     assert_per_iteration_allocations(
         "list_simple_sources",
         &|n| {
@@ -83,7 +83,7 @@ fn literal_operand_source_allocations() {
                 "function run() {{ s = 0 for i in range({n}) {{ a = i b = 1 xs = [a, b, 3] s += 1 }} return s }}\nrun()"
             )
         },
-        2,
+        1,
     );
 
     // Complex fallback elements mixed with a trailing constant.
@@ -94,7 +94,7 @@ fn literal_operand_source_allocations() {
                 "function run() {{ s = 0 for i in range({n}) {{ xs = [i, i + 1, 2] s += 1 }} return s }}\nrun()"
             )
         },
-        2,
+        1,
     );
 
     // Dynamic key + constant key map sources: result buffer + MapVal Rc.
@@ -120,7 +120,7 @@ fn literal_operand_source_allocations() {
         2,
     );
 
-    // Pure record construction: fields buffer + RecordVal Rc.
+    // Pure record construction: one inline record allocation.
     assert_per_iteration_allocations(
         "record_simple_sources",
         &|n| {
@@ -128,10 +128,10 @@ fn literal_operand_source_allocations() {
                 "record P {{ x, y }}\nfunction run() {{ s = 0 for i in range({n}) {{ x = i y = 1 p = P {{ x: x, y: y }} s += 1 }} return s }}\nrun()"
             )
         },
-        2,
+        1,
     );
 
-    // Pure dotted enum payload construction: values buffer + EnumVal Rc.
+    // Pure dotted enum payload construction: one inline enum allocation.
     assert_per_iteration_allocations(
         "enum_simple_sources",
         &|n| {
@@ -139,7 +139,7 @@ fn literal_operand_source_allocations() {
                 "enum E {{ V {{ x, y }} }}\nfunction run() {{ s = 0 for i in range({n}) {{ x = i y = 1 e = E.V {{ x: x, y: y }} s += 1 }} return s }}\nrun()"
             )
         },
-        2,
+        1,
     );
 
     // Pure dotted nullary variant construction stays weak-cached.

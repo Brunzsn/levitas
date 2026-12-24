@@ -14,6 +14,7 @@ use levitas_core::fast_hash::FastHashMap;
 use levitas_core::value::{contains_nan, Captures, ModuleVal, Value};
 use levitas_core::ops::{bytes_find_arg, resolve_index, BinaryOp, MethodId};
 use levitas_stdlib::{call_builtin_id_pure_borrowed, BuiltinId};
+#[cfg(test)]
 use std::rc::Rc;
 
 use super::{loop_snapshot_next, sign_extend16, sign_extend24};
@@ -167,8 +168,8 @@ fn fast_attr_value(
 ) -> Option<Value> {
     match base {
         Value::Record(rec) => {
-            let pos = rec.typ.field_position(name)?;
-            rec.fields.get(pos).cloned()
+            let pos = rec.typ().field_position(name)?;
+            rec.fields().get(pos).cloned()
         }
         Value::Map(_) => base.map_get_str(name).cloned(),
         Value::Module(mv) => fast_module_export_name(exports, mv, name, interp_id),
@@ -1765,31 +1766,33 @@ pub(in crate::interpreter) fn try_fast_step(
             if end > regs.len() {
                 return false;
             }
-            let mut items = Vec::with_capacity(count);
             for i in 0..count {
-                let Some(value) = regs.get(base + i).and_then(|s| s.as_ref()) else {
+                if regs.get(base + i).and_then(|s| s.as_ref()).is_none() {
                     return false;
-                };
-                items.push(value.clone());
+                }
             }
+            let list = Value::list_from_fn(count, |i| {
+                regs[base + i].as_ref().expect("validated register").clone()
+            });
             let Some(slot) = regs.get_mut(a) else { return false };
-            *slot = Some(Value::list(items));
+            *slot = Some(list);
             *ip = next;
             true
         }
         OP_MAKE_LIST_SRC => {
             let Some(meta) = proto.list_srcs.get(b) else { return false };
-            let mut items = Vec::with_capacity(meta.items.len());
             for src in &meta.items {
-                let Some(value) =
-                    fast_operand_ref(&*regs, captures, &*global_slots, proto, imports, src)
-                else {
+                if fast_operand_ref(&*regs, captures, &*global_slots, proto, imports, src).is_none() {
                     return false;
-                };
-                items.push(value.clone());
+                }
             }
+            let list = Value::list_from_fn(meta.items.len(), |i| {
+                fast_operand_ref(&*regs, captures, &*global_slots, proto, imports, &meta.items[i])
+                    .expect("validated operand source")
+                    .clone()
+            });
             let Some(slot) = regs.get_mut(a) else { return false };
-            *slot = Some(Value::list(items));
+            *slot = Some(list);
             *ip = next;
             true
         }
@@ -2071,7 +2074,7 @@ pub(in crate::interpreter) fn try_fast_step(
                 // Shared receivers delegate to the slow path so COW
                 // cloning keeps its exact spare-capacity policy; unique
                 // receivers mutate in place without the helper call.
-                if Rc::strong_count(rc) != 1 || Rc::weak_count(rc) != 0 {
+                if rc.strong_count() != 1 {
                     return false;
                 }
                 match id {
@@ -2079,7 +2082,7 @@ pub(in crate::interpreter) fn try_fast_step(
                         if arg.is_none() {
                             return false;
                         }
-                        let items = Rc::get_mut(rc).expect("checked unique receiver");
+                        let items = rc.make_mut_reserve(1, 1);
                         items.push(arg.expect("checked above"));
                         Value::None
                     }
@@ -2102,7 +2105,7 @@ pub(in crate::interpreter) fn try_fast_step(
                             }
                             Some(idx as usize)
                         };
-                        let items = Rc::get_mut(rc).expect("checked unique receiver");
+                        let items = rc.make_mut_reserve(0, 0);
                         match idx {
                             Some(idx) => items.remove(idx),
                             None => items.pop().expect("checked non-empty"),
@@ -2162,7 +2165,7 @@ pub(in crate::interpreter) fn try_fast_step(
                             return false;
                         };
                         match root {
-                            Value::Record(rec) => match rec.typ.field_position(name) {
+                            Value::Record(rec) => match rec.typ().field_position(name) {
                                 Some(pos) => Some(pos),
                                 None => return false,
                             },
@@ -2190,11 +2193,11 @@ pub(in crate::interpreter) fn try_fast_step(
                     let Some(root_slot) = regs.get_mut(slot_idx) else { return false };
                     match record_pos {
                         Some(pos) => {
-                            let Some(Value::Record(rc)) = root_slot.as_mut() else {
+                            let Some(Value::Record(rec)) = root_slot.as_mut() else {
                                 return false;
                             };
-                            let rec = Rc::make_mut(rc);
-                            rec.fields[pos] = rhs;
+                            rec.make_mut();
+                            rec.fields_mut()[pos] = rhs;
                         }
                         None => {
                             let Some(root_value) = root_slot.as_mut() else { return false };
@@ -2255,11 +2258,10 @@ pub(in crate::interpreter) fn try_fast_step(
                 let Some(root) = regs.get(slot_idx).and_then(|s| s.as_ref()) else {
                     return false;
                 };
-                let Value::List(rc) = root else { return false };
-                if Rc::strong_count(rc) != 1 || Rc::weak_count(rc) != 0 {
+                let Value::List(items) = root else { return false };
+                if items.strong_count() != 1 {
                     return false;
                 }
-                let items: &Vec<Value> = rc;
                 let len = items.len() as i64;
                 let i1 = if raw_keys[0] < 0 { raw_keys[0] + len } else { raw_keys[0] };
                 if i1 < 0 || i1 as usize >= items.len() {
@@ -2271,13 +2273,12 @@ pub(in crate::interpreter) fn try_fast_step(
                     let Some(Value::List(row_rc)) = items.get(i1 as usize) else {
                         return false;
                     };
-                    if Rc::strong_count(row_rc) != 1 || Rc::weak_count(row_rc) != 0 {
+                    if row_rc.strong_count() != 1 {
                         return false;
                     }
-                    let row: &Vec<Value> = row_rc;
-                    let rlen = row.len() as i64;
+                    let rlen = row_rc.len() as i64;
                     let i2 = if raw_keys[1] < 0 { raw_keys[1] + rlen } else { raw_keys[1] };
-                    if i2 < 0 || i2 as usize >= row.len() {
+                    if i2 < 0 || i2 as usize >= row_rc.len() {
                         return false;
                     }
                     (i1 as usize, i2 as usize)
@@ -2303,14 +2304,14 @@ pub(in crate::interpreter) fn try_fast_step(
             let Some(root_slot) = regs.get_mut(slot_idx) else { return false };
             let Some(root) = root_slot.as_mut() else { return false };
             let Value::List(rc) = root else { return false };
-            let items = Rc::get_mut(rc).expect("checked unique root");
+            let items = rc.make_mut_reserve(0, 0);
             if seg_count == 1 {
                 items[idx1] = rhs;
             } else {
                 let Some(Value::List(row_rc)) = items.get_mut(idx1) else {
                     return false;
                 };
-                let row_items = Rc::get_mut(row_rc).expect("checked unique row");
+                let row_items = row_rc.make_mut_reserve(0, 0);
                 row_items[idx2] = rhs;
             }
             *ip = next;

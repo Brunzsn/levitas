@@ -43,32 +43,26 @@ pub(crate) fn optional_int_value(value: Option<i32>) -> Value {
 
 pub(crate) fn process_status_value(status: &ProcessStatusData) -> Value {
     PROCESS_STATUS_TYPE.with(|typ| {
-        Value::Record(Rc::new(RecordVal {
-            typ: typ.clone(),
-            fields: vec![
+        Value::Record(RecordVal::new(typ.clone(), vec![
                 optional_int_value(status.exit_code),
                 optional_int_value(status.signal),
                 Value::Bool(status.success),
                 Value::Bool(status.timed_out),
-            ],
-        }))
+            ],))
     })
 }
 
 pub(crate) fn process_result_value(result: ProcessResultData) -> Value {
     let status = result.status;
     PROCESS_RESULT_TYPE.with(|typ| {
-        Value::Record(Rc::new(RecordVal {
-            typ: typ.clone(),
-            fields: vec![
+        Value::Record(RecordVal::new(typ.clone(), vec![
                 optional_int_value(status.exit_code),
                 optional_int_value(status.signal),
                 Value::Bool(status.success),
                 Value::Bool(status.timed_out),
                 Value::bytes(result.stdout),
                 Value::bytes(result.stderr),
-            ],
-        }))
+            ],))
     })
 }
 

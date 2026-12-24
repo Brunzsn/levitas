@@ -292,10 +292,10 @@ pub fn contains_nan(value: &Value) -> bool {
     // non-container values (numbers handled separately) can never contain NaN.
     fn container_ptr(value: &Value) -> Option<usize> {
         match value {
-            Value::List(rc) => Some(Rc::as_ptr(rc) as usize),
+            Value::List(items) => Some(items.ptr_id()),
             Value::Map(rc) => Some(Rc::as_ptr(rc) as usize),
-            Value::EnumValue(rc) => Some(Rc::as_ptr(rc) as usize),
-            Value::Record(rc) => Some(Rc::as_ptr(rc) as usize),
+            Value::EnumValue(ev) => Some(ev.ptr_id()),
+            Value::Record(rec) => Some(rec.ptr_id()),
             _ => None,
         }
     }
@@ -330,7 +330,7 @@ pub fn contains_nan(value: &Value) -> bool {
                 }
             }
             Value::Record(rec) => {
-                for field in rec.fields.iter() {
+                for field in rec.fields().iter() {
                     if let Some(result) = visit(field) {
                         return Some(result);
                     }

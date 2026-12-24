@@ -184,14 +184,14 @@ fn pure_key_step<'a>(base: &'a Value, name: &str, line: usize) -> IResult<PureKe
             None => Err(err_kind(line, "key", format!("key not found: {:?}", name))),
         },
         Value::Record(rec) => {
-            let pos = rec.typ.field_position(name).ok_or_else(|| {
+            let pos = rec.typ().field_position(name).ok_or_else(|| {
                 err_kind(
                     line,
                     "key",
-                    format!("record {} has no field '{}'", rec.typ.name(), name),
+                    format!("record {} has no field '{}'", rec.typ().name(), name),
                 )
             })?;
-            Ok(PureKeyStep::Value(PurePlaceValue::Borrowed(&rec.fields[pos])))
+            Ok(PureKeyStep::Value(PurePlaceValue::Borrowed(&rec.fields()[pos])))
         }
         _ => Ok(PureKeyStep::Value(PurePlaceValue::Owned(get_attribute(
             base, name, line,
@@ -1222,7 +1222,7 @@ mod tests {
         registers[rhs_slot] = Some(Value::List(rhs_rc.clone()));
         registers[idx_slot] = Some(Value::int(0));
         // External probe + the RHS temp register hold two strong refs.
-        assert_eq!(Rc::strong_count(&rhs_rc), 2);
+        assert_eq!(rhs_rc.strong_count(), 2);
 
         let mut interp = interp_with_frame(registers);
         let meta = AssignMeta {
@@ -1241,13 +1241,13 @@ mod tests {
         // register slots are empty and no third RHS Rc clone survives.
         assert!(interp.vm_frames[0].registers[rhs_slot].is_none());
         assert!(interp.vm_frames[0].registers[idx_slot].is_none());
-        assert_eq!(Rc::strong_count(&rhs_rc), 2);
+        assert_eq!(rhs_rc.strong_count(), 2);
         let target = interp.vm_frames[0].registers[target_slot]
             .as_ref()
             .expect("target local");
         let Value::List(items) = target else { unreachable!() };
         let Some(Value::List(stored)) = items.first() else { unreachable!() };
-        assert!(Rc::ptr_eq(stored, &rhs_rc));
+        assert!(stored.ptr_eq(&rhs_rc));
     }
 
     #[test]

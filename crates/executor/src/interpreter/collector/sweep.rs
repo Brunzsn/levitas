@@ -893,10 +893,10 @@ impl Collector {
 
 enum CycleNode {
     Cell(Rc<CellVal>),
-    List(Rc<Vec<Value>>),
+    List(levitas_core::SharedVec<Value>),
     Map(Rc<MapVal>),
-    Record(Rc<RecordVal>),
-    Enum(Rc<EnumVal>),
+    Record(RecordVal),
+    Enum(EnumVal),
     VmFunction(Rc<VmFunctionVal>),
     /// A registered task: `handle` is the shared-handle allocation
     /// (identity/key, strong-counted for trial deletion) and `runtime`
@@ -911,10 +911,10 @@ impl CycleNode {
     fn of(value: &Value) -> Option<CycleNode> {
         match value {
             Value::Cell(rc) => Some(CycleNode::Cell(rc.clone())),
-            Value::List(rc) => Some(CycleNode::List(rc.clone())),
+            Value::List(items) => Some(CycleNode::List(items.clone())),
             Value::Map(rc) => Some(CycleNode::Map(rc.clone())),
-            Value::Record(rc) => Some(CycleNode::Record(rc.clone())),
-            Value::EnumValue(rc) => Some(CycleNode::Enum(rc.clone())),
+            Value::Record(rec) => Some(CycleNode::Record(rec.clone())),
+            Value::EnumValue(ev) => Some(CycleNode::Enum(ev.clone())),
             Value::VmFunction(rc) => Some(CycleNode::VmFunction(rc.clone())),
             // Tasks resolve through the registry in ``cycle_node_for``;
             // channels and host values are opaque leaves.
@@ -924,10 +924,10 @@ impl CycleNode {
     fn ptr_of(value: &Value) -> Option<usize> {
         match value {
             Value::Cell(rc) => Some(Rc::as_ptr(rc) as usize),
-            Value::List(rc) => Some(Rc::as_ptr(rc) as usize),
+            Value::List(items) => Some(items.ptr_id()),
             Value::Map(rc) => Some(Rc::as_ptr(rc) as usize),
-            Value::Record(rc) => Some(Rc::as_ptr(rc) as usize),
-            Value::EnumValue(rc) => Some(Rc::as_ptr(rc) as usize),
+            Value::Record(rec) => Some(rec.ptr_id()),
+            Value::EnumValue(ev) => Some(ev.ptr_id()),
             Value::VmFunction(rc) => Some(Rc::as_ptr(rc) as usize),
             Value::Task(rc) => Some(Rc::as_ptr(rc) as usize),
             _ => None,
@@ -936,10 +936,10 @@ impl CycleNode {
     fn ptr(&self) -> usize {
         match self {
             CycleNode::Cell(rc) => Rc::as_ptr(rc) as usize,
-            CycleNode::List(rc) => Rc::as_ptr(rc) as usize,
+            CycleNode::List(items) => items.ptr_id(),
             CycleNode::Map(rc) => Rc::as_ptr(rc) as usize,
-            CycleNode::Record(rc) => Rc::as_ptr(rc) as usize,
-            CycleNode::Enum(rc) => Rc::as_ptr(rc) as usize,
+            CycleNode::Record(rec) => rec.ptr_id(),
+            CycleNode::Enum(ev) => ev.ptr_id(),
             CycleNode::VmFunction(rc) => Rc::as_ptr(rc) as usize,
             CycleNode::Task { handle, .. } => Rc::as_ptr(handle) as usize,
         }
@@ -947,10 +947,10 @@ impl CycleNode {
     fn strong_count(&self) -> usize {
         match self {
             CycleNode::Cell(rc) => Rc::strong_count(rc),
-            CycleNode::List(rc) => Rc::strong_count(rc),
+            CycleNode::List(items) => items.strong_count(),
             CycleNode::Map(rc) => Rc::strong_count(rc),
-            CycleNode::Record(rc) => Rc::strong_count(rc),
-            CycleNode::Enum(rc) => Rc::strong_count(rc),
+            CycleNode::Record(rec) => rec.strong_count(),
+            CycleNode::Enum(ev) => ev.strong_count(),
             CycleNode::VmFunction(rc) => Rc::strong_count(rc),
             CycleNode::Task { handle, .. } => Rc::strong_count(handle),
         }
@@ -969,7 +969,7 @@ impl CycleNode {
                 for (key, value) in pairs.iter() { f(key); f(value); }
             }
             CycleNode::Record(rec) => {
-                for field in rec.fields.iter() { f(field); }
+                for field in rec.fields() { f(field); }
             }
             CycleNode::Enum(ev) => {
                 for (_, field) in ev.iter_fields() { f(field); }

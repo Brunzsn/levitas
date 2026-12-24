@@ -8,9 +8,8 @@
 //! - split()/split(sep): 1 allocation per piece when the piece fits the
 //!   16-byte inline capacity (`Value::str` over the source slice copies
 //!   into the `Rc<StrVal>` payload box); longer pieces would also allocate
-//!   a heap `String` buffer (2 per piece). Plus the result list's own
-//!   exact-capacity Vec buffer allocation and its Rc box (pre-sized, no
-//!   growth reallocs).
+//!   a heap `String` buffer (2 per piece). Plus one inline allocation for
+//!   the result list (pre-sized, no growth reallocs).
 //! - lower()/upper()/replace(): 2 allocations (the transformed String
 //!   buffer plus the `Rc<StrVal>` payload box from `str_owned`; long
 //!   results move the buffer into the heap variant, short ones inline it).
@@ -105,14 +104,13 @@ fn string_method_result_allocation_counts() {
             black_box(call_method_on_value(&mut recv, "split", &[], 1).unwrap());
         }
     });
-    // Per call: 9 piece Rc<StrVal> payload boxes + 1 exact-capacity result-Vec
-    // buffer alloc + 1 list Rc box = 11 allocations, 0 reallocs
-    // (the piece count is known before filling the Vec).
+    // Per call: 9 piece Rc<StrVal> payload boxes + 1 inline result list =
+    // 10 allocations, 0 reallocs (the piece count is known before filling).
     println!(
         "split(): allocs={} reallocs={} over {ITERATIONS} calls",
         s.allocations, s.reallocations
     );
-    assert_eq!(s.allocations, 11 * ITERATIONS, "split(): allocations per call");
+    assert_eq!(s.allocations, 10 * ITERATIONS, "split(): allocations per call");
     assert_eq!(s.reallocations, 0, "split(): must not reallocate");
     let pieces = {
         let mut recv = sentence.clone();
@@ -132,7 +130,7 @@ fn string_method_result_allocation_counts() {
         "split(sep): allocs={} reallocs={} over {ITERATIONS} calls",
         s.allocations, s.reallocations
     );
-    assert_eq!(s.allocations, 11 * ITERATIONS, "split(sep): allocations per call");
+    assert_eq!(s.allocations, 10 * ITERATIONS, "split(sep): allocations per call");
     assert_eq!(s.reallocations, 0, "split(sep): must not reallocate");
 
     // lower()/upper(): transformed String buffer + Rc<StrVal> payload box = 2.

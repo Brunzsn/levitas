@@ -572,7 +572,7 @@ impl Interpreter {
 
     fn vm_sort_list_items(base: &Value, line: usize) -> IResult<Vec<Value>> {
         match base {
-            Value::List(items) => Ok((**items).clone()),
+            Value::List(items) => Ok(items.to_vec()),
             other => Err(err_kind(
                 line,
                 "type",
@@ -656,7 +656,7 @@ impl Interpreter {
                     // Aliases keep the existing `Rc` either way, so the
                     // COW isolation is identical.
                     if matches!(target, Value::List(_)) {
-                        *target = Value::List(Rc::new(sorted));
+                        *target = Value::list(sorted);
                         Ok(())
                     } else {
                         Err(err_kind(line, "type", format!("expected list, got {}", target.type_name())))

@@ -137,7 +137,7 @@ impl SharedConstant {
             Value::Bool(b) => SharedConstant::Bool(*b),
             Value::Number(n) => SharedConstant::Number(*n),
             Value::Str(s) => SharedConstant::Str((**s).to_owned()),
-            Value::Bytes(b) => SharedConstant::Bytes((**b).clone()),
+            Value::Bytes(b) => SharedConstant::Bytes(b.as_slice().to_vec()),
             Value::List(items) => {
                 SharedConstant::List(items.iter().map(Self::from_value).collect())
             }
@@ -163,7 +163,7 @@ impl SharedConstant {
             SharedConstant::Bool(b) => Value::Bool(*b),
             SharedConstant::Number(n) => Value::Number(*n),
             SharedConstant::Str(s) => Value::str(s),
-            SharedConstant::Bytes(b) => Value::Bytes(Rc::new(b.clone())),
+            SharedConstant::Bytes(b) => Value::bytes_from_slice(b),
             SharedConstant::List(items) => Value::list(items.iter().map(Self::to_value).collect()),
             SharedConstant::Map(pairs) => Value::Map(Rc::new(MapVal::new(
                 pairs

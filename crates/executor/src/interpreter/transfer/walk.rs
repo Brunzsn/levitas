@@ -57,7 +57,7 @@ pub(crate) fn walk_value(interp: &Interpreter, st: &mut WalkState, value: &Value
             Ok(())
         }
         Value::List(items) => {
-            if !st.visited.insert(Rc::as_ptr(items) as usize) {
+            if !st.visited.insert(items.ptr_id()) {
                 return Ok(());
             }
             for item in items.iter() {
@@ -76,16 +76,16 @@ pub(crate) fn walk_value(interp: &Interpreter, st: &mut WalkState, value: &Value
             Ok(())
         }
         Value::Record(rec) => {
-            if !st.visited.insert(Rc::as_ptr(rec) as usize) {
+            if !st.visited.insert(rec.ptr_id()) {
                 return Ok(());
             }
-            for field in &rec.fields {
+            for field in rec.fields() {
                 walk_value(interp, st, field)?;
             }
             Ok(())
         }
         Value::EnumValue(ev) => {
-            if !st.visited.insert(Rc::as_ptr(ev) as usize) {
+            if !st.visited.insert(ev.ptr_id()) {
                 return Ok(());
             }
             for (_, field) in ev.iter_fields() {

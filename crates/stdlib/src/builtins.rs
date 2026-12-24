@@ -6,7 +6,6 @@ use levitas_core::host::{ProcessStdio, ScriptStdio};
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::fmt::Write as _;
-use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -222,7 +221,7 @@ const RANGE_CACHE_MAX_ENTRY_ELEMENTS: usize = 65_536;
 /// validated `RangeSpec`. Equal `(start, step, count)` specs produce the
 /// identical sequence; all empty sequences share one normalized key.
 struct RangeCache {
-    entries: Vec<(RangeSpec, Rc<Vec<Value>>)>, // front is oldest
+    entries: Vec<(RangeSpec, Value)>, // front is oldest
     total_elements: usize,
 }
 
@@ -269,18 +268,15 @@ fn range_list(spec: RangeSpec) -> Value {
             .map(|(_, template)| template.clone())
     });
     if let Some(template) = hit {
-        return Value::List(template);
+        return template;
     }
-    let mut out = Vec::with_capacity(key.count);
-    let mut cur = key.start as i128;
-    for _ in 0..key.count {
-        out.push(Value::int(cur as i64));
-        cur += key.step as i128;
-    }
+    let template = Value::list_from_fn(key.count, |i| {
+        let cur = key.start as i128 + key.step as i128 * i as i128;
+        Value::int(cur as i64)
+    });
     if key.count > RANGE_CACHE_MAX_ENTRY_ELEMENTS {
-        return Value::list(out);
+        return template;
     }
-    let template = Rc::new(out);
     RANGE_TEMPLATE_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         // The build above runs no user code and this is a single-threaded
@@ -299,7 +295,7 @@ fn range_list(spec: RangeSpec) -> Value {
         cache.total_elements += key.count;
         cache.entries.push((key, template.clone()));
     });
-    Value::List(template)
+    template
 }
 
 /// Static builtin lookup: the compile-time id plus its interned name for
@@ -464,11 +460,10 @@ fn call_builtin_pure_impl<A: BuiltinArg>(id: BuiltinId, args: &[A], line: usize)
             arity_len(id.arity_label(), args.len(), &[1], line)?;
             let arg = args[0].value();
             match arg {
-                Value::Str(s) => Ok(Value::bytes(s.as_bytes().to_vec())),
+                Value::Str(s) => Ok(Value::bytes_from_slice(s.as_bytes())),
                 Value::List(items) => {
-                    let mut out = Vec::with_capacity(items.len());
-                    for item in items.iter() { out.push(to_byte(item, line)?); }
-                    Ok(Value::bytes(out))
+                    let len = items.len();
+                    Value::try_bytes_from_fn(len, |i| to_byte(&items[i], line))
                 }
                 Value::Bytes(_) => Ok(arg.clone()),
                 other => Err(err_kind(line, "type", format!("cannot convert {} to bytes", other.type_name()))),
@@ -518,39 +513,27 @@ fn call_builtin_pure_impl<A: BuiltinArg>(id: BuiltinId, args: &[A], line: usize)
             // For strings, each one-char value comes from Value::char_str:
             // ASCII chars clone the bounded cached payload, while
             // non-ASCII chars allocate their one inline Rc<StrVal> box.
-            let out: Vec<Value> = match args[0].value() {
-                Value::List(items) => {
-                    let mut out = Vec::with_capacity(items.len());
-                    for (i, v) in items.iter().enumerate() {
-                        out.push(Value::list(vec![Value::int(i as i64), v.clone()]));
-                    }
-                    out
-                }
+            match args[0].value() {
+                Value::List(items) => Ok(Value::list_from_exact_iter(items.iter().enumerate().map(
+                    |(i, v)| Value::list2(Value::int(i as i64), v.clone()),
+                ))),
                 Value::Str(s) => {
                     // Cached scalar count: O(1) here, no rescan.
-                    let mut out = Vec::with_capacity(s.char_len());
-                    for (i, c) in s.chars().enumerate() {
-                        out.push(Value::list(vec![Value::int(i as i64), Value::char_str(c)]));
-                    }
-                    out
+                    let len = s.char_len();
+                    let pairs = s
+                        .chars()
+                        .enumerate()
+                        .map(|(i, c)| Value::list2(Value::int(i as i64), Value::char_str(c)));
+                    Ok(Value::list_from_iter_with_len(pairs, len))
                 }
-                Value::Bytes(data) => {
-                    let mut out = Vec::with_capacity(data.len());
-                    for (i, b) in data.iter().enumerate() {
-                        out.push(Value::list(vec![Value::int(i as i64), Value::int(i64::from(*b))]));
-                    }
-                    out
-                }
-                Value::Map(pairs) => {
-                    let mut out = Vec::with_capacity(pairs.len());
-                    for (i, (k, _)) in pairs.iter().enumerate() {
-                        out.push(Value::list(vec![Value::int(i as i64), k.clone()]));
-                    }
-                    out
-                }
-                other => return Err(err_kind(line, "type", format!("enumerate() expects a list, string, map or bytes, got {}", other.type_name()))),
-            };
-            Ok(Value::list(out))
+                Value::Bytes(data) => Ok(Value::list_from_exact_iter(data.iter().enumerate().map(
+                    |(i, b)| Value::list2(Value::int(i as i64), Value::int(i64::from(*b))),
+                ))),
+                Value::Map(pairs) => Ok(Value::list_from_exact_iter(pairs.iter().enumerate().map(
+                    |(i, (key, _))| Value::list2(Value::int(i as i64), key.clone()),
+                ))),
+                other => Err(err_kind(line, "type", format!("enumerate() expects a list, string, map or bytes, got {}", other.type_name()))),
+            }
         }
         BuiltinId::Range => {
             // Shared immutable templates with COW on mutation; see
@@ -600,10 +583,11 @@ fn display_capacity_estimate_at(value: &Value, depth: usize) -> usize {
                 .saturating_add(4)
         }),
         Value::Record(rec) => {
-            let zipped = rec.typ.fields().len().min(rec.fields.len());
-            (0..zipped).fold(rec.typ.name().len().saturating_add(5), |acc, i| {
-                acc.saturating_add(rec.typ.fields()[i].len())
-                    .saturating_add(display_capacity_estimate_at(&rec.fields[i], depth + 1))
+            let fields = rec.fields();
+            let zipped = rec.typ().fields().len().min(fields.len());
+            (0..zipped).fold(rec.typ().name().len().saturating_add(5), |acc, i| {
+                acc.saturating_add(rec.typ().fields()[i].len())
+                    .saturating_add(display_capacity_estimate_at(&fields[i], depth + 1))
                     .saturating_add(4)
             })
         }
@@ -778,14 +762,11 @@ mod tests {
             (Value::EnumType(enum_type.clone()), "type"),
             (Value::RecordType(record_type.clone()), "type"),
             (
-                Value::Record(Rc::new(RecordVal {
-                    typ: record_type,
-                    fields: vec![Value::int(1)],
-                })),
+                Value::Record(RecordVal::new(record_type, vec![Value::int(1)],)),
                 "Point",
             ),
             (
-                Value::EnumValue(Rc::new(EnumVal::new(enum_type, "Red", vec![]))),
+                Value::EnumValue(EnumVal::new(enum_type, "Red", vec![])),
                 "Color",
             ),
         ];
@@ -879,15 +860,12 @@ mod tests {
         assert_eq!(s(&list), Value::str("[1, \"a\", none, true, 1.5]"));
         let map = Value::map(vec![(Value::str("k"), Value::list(vec![Value::int(1), Value::int(2)]))]).unwrap();
         assert_eq!(s(&map), Value::str("{\"k\": [1, 2]}"));
-        let record = Value::Record(Rc::new(RecordVal {
-            typ: Rc::new(RecordTypeVal::new("Point", vec!["x".to_string(), "y".to_string()])),
-            fields: vec![Value::int(1), Value::int(2)],
-        }));
+        let record = Value::Record(RecordVal::new(Rc::new(RecordTypeVal::new("Point", vec!["x".to_string(), "y".to_string()])), vec![Value::int(1), Value::int(2)],));
         assert_eq!(s(&record), Value::str("Point { x: 1, y: 2 }"));
         let enum_type = Rc::new(EnumTypeVal::new("Expr", vec![EnumVariantVal::new("Num", vec!["value".to_string()]), EnumVariantVal::new("Unit", vec![])]));
-        let enum_with_fields = Value::EnumValue(Rc::new(EnumVal::new(enum_type.clone(), "Num", vec![("value".to_string(), Value::int(5))])));
+        let enum_with_fields = Value::EnumValue(EnumVal::new(enum_type.clone(), "Num", vec![("value".to_string(), Value::int(5))]));
         assert_eq!(s(&enum_with_fields), Value::str("Expr.Num { value: 5 }"));
-        let enum_unit = Value::EnumValue(Rc::new(EnumVal::new(enum_type, "Unit", vec![])));
+        let enum_unit = Value::EnumValue(EnumVal::new(enum_type, "Unit", vec![]));
         assert_eq!(s(&enum_unit), Value::str("Expr.Unit"));
     }
 
@@ -946,9 +924,9 @@ mod tests {
             .collect()
     }
 
-    fn list_rc_ptr(value: &Value) -> *const Vec<Value> {
+    fn list_rc_ptr(value: &Value) -> usize {
         match value {
-            Value::List(rc) => Rc::as_ptr(rc),
+            Value::List(items) => items.ptr_id(),
             other => panic!("expected list, got {}", other.type_name()),
         }
     }

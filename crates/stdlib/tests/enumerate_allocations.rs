@@ -6,9 +6,8 @@
 //! `enumerate` iterates the source directly into a pre-sized outer Vec, so
 //! the counted allocations are inherent to the returned representation:
 //!
-//! - outer result list: Vec buffer (1) + `Rc<Vec>` box (1) = 2 (a
-//!   zero-capacity outer Vec for empty inputs needs no buffer: 1 total);
-//! - each pair list: Vec buffer (1) + `Rc<Vec>` box (1) = 2 per pair;
+//! - outer result list: one inline allocation (1), including empty lists;
+//! - each pair list: one inline allocation (1) per pair;
 //! - each string char value: ASCII chars clone the bounded thread-local
 //!   cached Rc<StrVal> payload (0 allocations after the warm-up below
 //!   builds the 128-entry cache on this test's thread), while non-ASCII
@@ -63,44 +62,44 @@ fn enumerate_allocates_only_the_returned_pair_lists() {
         black_box(call_builtin("enumerate", &[arg.clone()], 1, &[]).expect("enumerate"));
     }
 
-    // Sanity: the counter really counts -- one pair list on its own is
-    // a Vec buffer plus an Rc box (2 allocations). The exact deltas
-    // below are therefore not vacuous, and 2 is the inherent per-pair
+    // Sanity: the counter really counts -- one inline pair list is one
+    // allocation (header and two elements in one block). The exact deltas
+    // below are therefore not vacuous, and 1 is the inherent per-pair
     // cost every expectation below is built from.
     let (pair_cost, ()) = GLOBAL.measure(|| {
-        black_box(Value::list(vec![Value::int(0), Value::int(1)]));
+        black_box(Value::list2(Value::int(0), Value::int(1)));
     });
-    assert_eq!(pair_cost.events(), (2, 0), "one pair list must be buffer + Rc box");
+    assert_eq!(pair_cost.events(), (1, 0), "one pair list must be one inline allocation");
 
-    // List: 32 elements. Outer (buffer + Rc) 2 + 32 pairs x 2 = 66.
+    // List: 32 elements. Outer 1 + 32 pairs x 1 = 33.
     // No element here is a reference type, so the per-element Value
     // clones into the pairs allocate nothing.
     let delta = enumerate_allocations("list32", &list32);
-    assert_eq!(delta.events(), (66, 0));
+    assert_eq!(delta.events(), (33, 0));
 
-    // Bytes: 32 elements, same shape: 2 + 32 x 2 = 66.
+    // Bytes: 32 elements, same shape: 1 + 32 x 1 = 33.
     let delta = enumerate_allocations("bytes32", &bytes32);
-    assert_eq!(delta.events(), (66, 0));
+    assert_eq!(delta.events(), (33, 0));
 
-    // Map: 16 entries, keys only: 2 + 16 x 2 = 34. Keys here are ints,
+    // Map: 16 entries, keys only: 1 + 16 x 1 = 17. Keys here are ints,
     // so cloning a key allocates nothing.
     let delta = enumerate_allocations("map16", &map16);
-    assert_eq!(delta.events(), (34, 0));
+    assert_eq!(delta.events(), (17, 0));
 
     // String: 10 ASCII chars, all warmed into the ASCII char cache by
-    // the warm-up call above (this test's single thread). Outer 2 + per
-    // char (pair Vec buffer + pair Rc box) 2 x 10 = 22, with zero
-    // per-char Rc<StrVal> allocations.
+    // the warm-up call above (this test's single thread). Outer 1 + per
+    // char (inline pair list) 1 x 10 = 11, with zero per-char Rc<StrVal>
+    // allocations.
     let delta = enumerate_allocations("string10", &string10);
-    assert_eq!(delta.events(), (22, 0));
+    assert_eq!(delta.events(), (11, 0));
 
     // Multibyte string: 5 Unicode scalar chars -- 'a' and 'b' are
     // cached ASCII (0 char allocations) and the 2-, 3- and 4-byte
-    // scalars still pay their one inline Rc<StrVal> box each: counted
-    // per char, not per byte, 2 (outer) + 2 x 5 (pairs) + 3 (non-ASCII
-    // char boxes) = 15.
+    // scalars pay their one inline Rc<StrVal> box each: counted per
+    // char, not per byte, 1 (outer) + 1 x 5 (pairs) + 3 (non-ASCII
+    // char boxes) = 9.
     let delta = enumerate_allocations("string_multibyte_5chars", &string_multibyte);
-    assert_eq!(delta.events(), (15, 0));
+    assert_eq!(delta.events(), (9, 0));
 
     // Empty inputs: a zero-capacity outer Vec allocates no buffer, so
     // only the outer Rc box remains: exactly 1 per kind, and no pairs.

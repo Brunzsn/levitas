@@ -1,6 +1,7 @@
 use crate::channel::ChannelInner;
 use crate::host::{HostError, HostValue, NativeFnVal};
 use crate::number::{float_to_i64, numbers_eq, write_number, Number};
+use levitas_shared::{SharedArray, SharedVec};
 #[cfg(test)]
 use crate::number::numbers_cmp;
 use std::cell::{Cell as StdCell, RefCell};
@@ -8,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::fmt;
 use std::ops::{Deref, Index};
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 use std::sync::Arc;
 
 
@@ -33,8 +34,8 @@ pub enum Value {
     Bool(bool),
     Number(Number),
     Str(Rc<StrVal>),
-    Bytes(Rc<Vec<u8>>),
-    List(Rc<Vec<Value>>),
+    Bytes(SharedVec<u8>),
+    List(SharedVec<Value>),
     /// Insertion-ordered map: pairs stay in first-insertion order, and that
     /// order is what `keys()`/`values()`/`items()` and iteration expose.
     /// (Replacing an existing key keeps its original position.)
@@ -47,10 +48,10 @@ pub enum Value {
     /// equal to the corresponding owned `Builtin` name.
     BuiltinRef(&'static str),
     EnumType(Rc<EnumTypeVal>),
-    EnumValue(Rc<EnumVal>),
+    EnumValue(EnumVal),
     Module(Rc<ModuleVal>),
     RecordType(Rc<RecordTypeVal>),
-    Record(Rc<RecordVal>),
+    Record(RecordVal),
     Error(Rc<ErrorVal>),
     /// std.cell shared box (SPEC 10.5): copies share the same cell.
     Cell(Rc<CellVal>),
@@ -188,34 +189,6 @@ fn cow_spare_capacity(len: usize) -> usize {
     }
 }
 
-/// Custom `Rc::make_mut` for the growable containers: a
-/// uniquely owned `Rc` (no other strong or weak pointers, exactly
-/// `Rc::get_mut`'s condition) is returned untouched; otherwise the
-/// elements are cloned into a fresh `Vec` with `spare` extra slots,
-/// the `Rc` is repointed at it, and the fresh allocation (strong
-/// count 1, no weaks) is returned. The source buffer is cloned
-/// fully before the `Rc` is replaced, so existing aliases keep
-/// observing the untouched original -- identical COW isolation to
-/// `Rc::make_mut`, whose `Clone`-based copy cannot reserve the
-/// spare capacity.
-fn cow_make_mut<T: Clone>(rc: &mut Rc<Vec<T>>, spare: usize) -> &mut Vec<T> {
-    // `strong_count == 1 && weak_count == 0` is exactly the condition
-    // under which `Rc::get_mut` returns `Some` (it fails when any
-    // other strong OR weak pointer exists); testing the counts first
-    // keeps the clone branch free of the `get_mut` borrow.
-    if Rc::strong_count(rc) == 1 && Rc::weak_count(rc) == 0 {
-        return Rc::get_mut(rc).expect("strong=1 and weak=0 means uniquely owned");
-    }
-    let capacity = rc
-        .len()
-        .checked_add(spare)
-        .expect("capacity overflow");
-    let mut cloned = Vec::with_capacity(capacity);
-    cloned.extend_from_slice(rc);
-    *rc = Rc::new(cloned);
-    Rc::get_mut(rc).expect("a freshly allocated Rc is uniquely owned")
-}
-
 
 /// COW-unique access to a map payload with the same spare-capacity
 /// clone policy as cow_make_mut, except the result is the
@@ -326,7 +299,25 @@ impl Value {
             Value::str(ch.encode_utf8(&mut buf))
         }
     }
-    pub fn bytes(data: Vec<u8>) -> Value { Value::Bytes(Rc::new(data)) }
+    pub fn bytes(data: Vec<u8>) -> Value { Value::Bytes(SharedVec::from_vec(data)) }
+    /// Bytes built by cloning a borrowed slice into one inline allocation.
+    pub fn bytes_from_slice(data: &[u8]) -> Value { Value::Bytes(SharedVec::from_slice_cloned(data)) }
+    /// Bytes built from exactly `len` elements of `iter` in one allocation.
+    pub fn bytes_from_iter_with_len<I: Iterator<Item = u8>>(iter: I, len: usize) -> Value {
+        Value::Bytes(SharedVec::from_iter_with_len(iter, len))
+    }
+    /// Bytes built from an exact-size iterator in one allocation.
+    pub fn bytes_from_exact_iter<I: ExactSizeIterator<Item = u8>>(iter: I) -> Value {
+        Value::Bytes(SharedVec::from_exact_iter(iter))
+    }
+    /// Bytes built by calling `f(i)` for `i in 0..len` in one allocation.
+    pub fn bytes_from_fn(len: usize, f: impl FnMut(usize) -> u8) -> Value {
+        Value::Bytes(SharedVec::from_fn(len, f))
+    }
+    /// Fallible bytes construction; on error, partial output is discarded.
+    pub fn try_bytes_from_fn<E>(len: usize, f: impl FnMut(usize) -> Result<u8, E>) -> Result<Value, E> {
+        SharedVec::try_from_fn(len, f).map(Value::Bytes)
+    }
     pub fn error(kind: impl Into<String>, message: impl Into<String>) -> Value {
         Value::Error(Rc::new(ErrorVal::new(kind, message)))
     }
@@ -356,7 +347,29 @@ impl Value {
             _ => None,
         }
     }
-    pub fn list(items: Vec<Value>) -> Value { Value::List(Rc::new(items)) }
+    pub fn list(items: Vec<Value>) -> Value { Value::List(SharedVec::from_vec(items)) }
+    /// List built by cloning a borrowed slice into one inline allocation.
+    pub fn list_from_slice(items: &[Value]) -> Value { Value::List(SharedVec::from_slice_cloned(items)) }
+    /// Two-element list in one inline allocation (pair/result-list hot path).
+    pub fn list2(first: Value, second: Value) -> Value {
+        Value::List(SharedVec::from_exact_iter([first, second].into_iter()))
+    }
+    /// List built from exactly `len` elements of `iter` in one allocation.
+    pub fn list_from_iter_with_len<I: Iterator<Item = Value>>(iter: I, len: usize) -> Value {
+        Value::List(SharedVec::from_iter_with_len(iter, len))
+    }
+    /// List built from an exact-size iterator in one allocation.
+    pub fn list_from_exact_iter<I: ExactSizeIterator<Item = Value>>(iter: I) -> Value {
+        Value::List(SharedVec::from_exact_iter(iter))
+    }
+    /// List built by calling `f(i)` for `i in 0..len` in one allocation.
+    pub fn list_from_fn(len: usize, f: impl FnMut(usize) -> Value) -> Value {
+        Value::List(SharedVec::from_fn(len, f))
+    }
+    /// Fallible list construction; on error, partial output is discarded.
+    pub fn try_list_from_fn<E>(len: usize, f: impl FnMut(usize) -> Result<Value, E>) -> Result<Value, E> {
+        SharedVec::try_from_fn(len, f).map(Value::List)
+    }
     /// Checked map construction (SPEC 4.8/10.6): rejects keys that are or
     /// contain NaN and folds duplicate equal keys (first position, last value;
     /// the first key object is retained, exactly as `map_insert` leaves it).
@@ -414,7 +427,7 @@ impl Value {
             Value::Error(_) => TypeName::Static("error"),
             Value::EnumType(_) | Value::RecordType(_) => TypeName::Static("type"),
             Value::EnumValue(v) => TypeName::Dynamic(v.enum_type().name()),
-            Value::Record(rec) => TypeName::Dynamic(rec.typ.name()),
+            Value::Record(rec) => TypeName::Dynamic(rec.typ().name()),
         }
     }
 
@@ -446,14 +459,14 @@ impl Value {
     /// Declaration-order index of a record field, if this is a record declaring it.
     pub fn record_field_position(&self, name: &str) -> Option<usize> {
         match self {
-            Value::Record(rec) => rec.typ.field_position(name),
+            Value::Record(rec) => rec.typ().field_position(name),
             _ => None,
         }
     }
 
     pub fn make_record_mut(&mut self) -> Result<&mut RecordVal, String> {
         match self {
-            Value::Record(rc) => Ok(Rc::make_mut(rc)),
+            Value::Record(rec) => Ok(rec.make_mut()),
             other => Err(format!("expected record, got {}", other.type_name())),
         }
     }
@@ -466,13 +479,13 @@ impl Value {
         !matches!(self, Value::None | Value::Bool(false))
     }
 
-    pub fn list_items(&self) -> Result<&Vec<Value>, String> {
+    pub fn list_items(&self) -> Result<&SharedVec<Value>, String> {
         match self { Value::List(v) => Ok(v), other => Err(format!("expected list, got {}", other.type_name())) }
     }
     pub fn map_pairs(&self) -> Result<&Vec<(Value, Value)>, String> {
         match self { Value::Map(v) => Ok(&v.pairs), other => Err(format!("expected map, got {}", other.type_name())) }
     }
-    pub fn bytes_items(&self) -> Result<&Vec<u8>, String> {
+    pub fn bytes_items(&self) -> Result<&SharedVec<u8>, String> {
         match self { Value::Bytes(v) => Ok(v), other => Err(format!("expected bytes, got {}", other.type_name())) }
     }
 
@@ -494,7 +507,10 @@ impl Value {
     /// list is returned untouched, as in `make_list_mut`.
     pub fn make_list_mut_reserve(&mut self, extra: usize) -> Result<&mut Vec<Value>, String> {
         match self {
-            Value::List(rc) => Ok(cow_make_mut(rc, cow_spare_capacity(rc.len()).max(extra))),
+            Value::List(items) => {
+                let shared_extra = cow_spare_capacity(items.len()).max(extra);
+                Ok(items.make_mut_reserve(extra, shared_extra))
+            }
             other => Err(format!("expected list, got {}", other.type_name())),
         }
     }
@@ -507,7 +523,10 @@ impl Value {
     /// slots after a shared clone; see `make_list_mut_reserve`.
     pub fn make_bytes_mut_reserve(&mut self, extra: usize) -> Result<&mut Vec<u8>, String> {
         match self {
-            Value::Bytes(rc) => Ok(cow_make_mut(rc, cow_spare_capacity(rc.len()).max(extra))),
+            Value::Bytes(data) => {
+                let shared_extra = cow_spare_capacity(data.len()).max(extra);
+                Ok(data.make_mut_reserve(extra, shared_extra))
+            }
             other => Err(format!("expected bytes, got {}", other.type_name())),
         }
     }
@@ -878,13 +897,13 @@ fn value_equality_hash(value: &Value) -> Option<u64> {
         Value::Str(s) => Some(str_bytes_equality_hash(s.as_bytes())),
         Value::Bytes(data) => {
             let mut seed = TAG_BYTES;
-            eq_hash_add(&mut seed, eq_hash_bytes(data));
+            eq_hash_add(&mut seed, eq_hash_bytes(data.as_slice()));
             Some(eq_hash_finish(seed))
         }
         Value::List(items) => {
             let mut seed = TAG_LIST;
             eq_hash_add(&mut seed, items.len() as u64);
-            for item in items.iter() {
+            for item in items.as_slice() {
                 eq_hash_add(&mut seed, value_equality_hash(item)?);
             }
             Some(eq_hash_finish(seed))
@@ -971,9 +990,10 @@ fn value_equality_hash(value: &Value) -> Option<u64> {
         }
         Value::Record(record) => {
             let mut seed = TAG_RECORD;
-            eq_hash_add(&mut seed, Rc::as_ptr(&record.typ) as usize as u64);
-            eq_hash_add(&mut seed, record.fields.len() as u64);
-            for field in record.fields.iter() {
+            eq_hash_add(&mut seed, Rc::as_ptr(record.typ()) as usize as u64);
+            let fields = record.fields();
+            eq_hash_add(&mut seed, fields.len() as u64);
+            for field in fields.iter() {
                 eq_hash_add(&mut seed, value_equality_hash(field)?);
             }
             Some(eq_hash_finish(seed))
@@ -1080,7 +1100,7 @@ impl PartialEq for Value {
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::Number(a), Value::Number(b)) => numbers_eq(*a, *b),
             (Value::Str(a), Value::Str(b)) => **a == **b,
-            (Value::Bytes(a), Value::Bytes(b)) => **a == **b,
+            (Value::Bytes(a), Value::Bytes(b)) => a.as_slice() == b.as_slice(),
             (Value::List(a), Value::List(b)) => {
                 a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x == y)
             }
@@ -1105,9 +1125,9 @@ impl PartialEq for Value {
             }
             (Value::RecordType(a), Value::RecordType(b)) => Rc::ptr_eq(a, b),
             (Value::Record(a), Value::Record(b)) => {
-                Rc::ptr_eq(&a.typ, &b.typ)
-                    && a.fields.len() == b.fields.len()
-                    && a.fields.iter().zip(b.fields.iter()).all(|(x, y)| x == y)
+                Rc::ptr_eq(a.typ(), b.typ())
+                    && a.fields().len() == b.fields().len()
+                    && a.fields().iter().zip(b.fields().iter()).all(|(x, y)| x == y)
             }
             (Value::EnumValue(a), Value::EnumValue(b)) => {
                 // Normalized equality: same declaration, same variant
@@ -1428,7 +1448,7 @@ mod tests {
         // First list key object retained (same Rc allocation), even
         // though the duplicate arrived as [1.0].
         assert!(
-            matches!(&built[2].0, Value::List(rc) if matches!(&first_list, Value::List(first_rc) if Rc::ptr_eq(rc, first_rc))),
+            matches!(&built[2].0, Value::List(rc) if matches!(&first_list, Value::List(first_rc) if rc.ptr_eq(first_rc))),
             "first list key object retained"
         );
         assert_eq!(built[2].1, Value::str("l2"));
@@ -2127,7 +2147,7 @@ mod tests {
             (Value::RecordType(record_type.clone()), "type"),
             (record_value("Point", &["x"], vec![Value::int(1)]), "Point"),
             (
-                Value::EnumValue(Rc::new(EnumVal::new(enum_type, "Red", vec![]))),
+                Value::EnumValue(EnumVal::new(enum_type, "Red", vec![])),
                 "Color",
             ),
         ];
@@ -2203,21 +2223,18 @@ mod tests {
     }
 
     fn record_value(name: &str, field_names: &[&str], values: Vec<Value>) -> Value {
-        Value::Record(Rc::new(RecordVal {
-            typ: Rc::new(RecordTypeVal::new(name, field_names.iter().map(|f| f.to_string()).collect())),
-            fields: values,
-        }))
+        Value::Record(RecordVal::new(Rc::new(RecordTypeVal::new(name, field_names.iter().map(|f| f.to_string()).collect())), values,))
     }
 
     fn enum_value(name: &str, variant: &str, fields: Vec<(&str, Value)>) -> Value {
-        Value::EnumValue(Rc::new(EnumVal::new(
+        Value::EnumValue(EnumVal::new(
             Rc::new(EnumTypeVal::new(
                 name,
                 vec![EnumVariantVal::new(variant, fields.iter().map(|(n, _)| n.to_string()).collect())],
             )),
             variant,
             fields.into_iter().map(|(n, v)| (n.to_string(), v)).collect(),
-        )))
+        ))
     }
 
     #[test]
@@ -2277,13 +2294,10 @@ mod tests {
         let b = Rc::new(RecordTypeVal::new("P", vec!["x".into()]));
         assert!(!Rc::ptr_eq(&a, &b));
         assert_eq!(a.field_position("x"), b.field_position("x"));
-        let rec = Value::Record(Rc::new(RecordVal {
-            typ: Rc::new(RecordTypeVal::new(
+        let rec = Value::Record(RecordVal::new(Rc::new(RecordTypeVal::new(
                 "W",
                 (0..8).map(|i| format!("f{i}")).collect(),
-            )),
-            fields: (0..8).map(|i| Value::int(i)).collect(),
-        }));
+            )), (0..8).map(|i| Value::int(i)).collect(),));
         assert_eq!(rec.record_field_position("f7"), Some(7));
         assert_eq!(rec.record_field_position("f8"), None);
     }
@@ -2300,10 +2314,7 @@ mod tests {
         for (index, name) in wide_fields.iter().enumerate() {
             assert_eq!(wide_typ.field_position(name), Some(index));
         }
-        let rec = Value::Record(Rc::new(RecordVal {
-            typ: Rc::new(RecordTypeVal::new("R", vec!["x".to_string(), "x".to_string(), "y".to_string()])),
-            fields: vec![Value::int(1), Value::int(2), Value::int(3)],
-        }));
+        let rec = Value::Record(RecordVal::new(Rc::new(RecordTypeVal::new("R", vec!["x".to_string(), "x".to_string(), "y".to_string()])), vec![Value::int(1), Value::int(2), Value::int(3)],));
         assert_eq!(rec.record_field_position("y"), Some(2));
         assert_eq!(rec.record_field_position("z"), None);
         assert_eq!(Value::int(1).record_field_position("x"), None);
@@ -2381,19 +2392,17 @@ mod tests {
         // Public ::new classifies matching sequences as Declared, so
         // this representation is built directly here; normalization
         // must still make it equal/hash-equal to Declared.
-        let custom = EnumVal {
-            enum_type: enum_type.clone(),
-            storage: EnumStorage::Custom {
-                variant: Rc::from("V"),
-                fields: vec![("a".to_string(), Value::int(1)), ("b".to_string(), Value::int(2))],
-            },
-        };
+        let custom = EnumVal::from_custom(
+            enum_type.clone(),
+            Rc::from("V"),
+            vec![("a".to_string(), Value::int(1)), ("b".to_string(), Value::int(2))],
+        );
         assert!(!custom.is_declared());
         assert_eq!(custom.variant_index(), None);
         assert_eq!(custom.variant(), "V");
-        let dv = Value::EnumValue(Rc::new(declared));
-        let hv = Value::EnumValue(Rc::new(host_declared));
-        let cv = Value::EnumValue(Rc::new(custom));
+        let dv = Value::EnumValue(declared);
+        let hv = Value::EnumValue(host_declared);
+        let cv = Value::EnumValue(custom);
         assert_eq!(dv, cv);
         assert_eq!(cv, dv);
         assert_eq!(dv, hv);
@@ -2425,13 +2434,14 @@ mod tests {
         // A deviating Custom order is a different normalized sequence.
         let reordered = EnumVal::new(enum_type.clone(), "V", vec![("b".to_string(), Value::int(2)), ("a".to_string(), Value::int(1))]);
         assert!(!reordered.is_declared());
-        assert_ne!(Value::EnumValue(Rc::new(reordered)), dv);
+        assert_ne!(Value::EnumValue(reordered), dv);
         // Nullary Declared vs Custom with an empty normalized sequence.
-        let null_declared = Value::EnumValue(Rc::new(EnumVal::new_declared(enum_type.clone(), 1, Vec::new())));
-        let null_custom = Value::EnumValue(Rc::new(EnumVal {
-            enum_type: enum_type.clone(),
-            storage: EnumStorage::Custom { variant: Rc::from("U"), fields: vec![] },
-        }));
+        let null_declared = Value::EnumValue(EnumVal::new_declared(enum_type.clone(), 1, Vec::new()));
+        let null_custom = Value::EnumValue(EnumVal::from_custom(
+            enum_type.clone(),
+            Rc::from("U"),
+            vec![],
+        ));
         assert_eq!(null_declared, null_custom);
         assert_eq!(value_equality_hash(&null_declared), value_equality_hash(&null_custom));
         assert_eq!(null_declared.repr(), "AB.U");
@@ -2442,8 +2452,8 @@ mod tests {
             EnumVariantVal::new("V", vec!["x".to_string()]),
             EnumVariantVal::new("V", vec!["x".to_string()]),
         ]));
-        let slot0 = Value::EnumValue(Rc::new(EnumVal::new_declared(dup_type.clone(), 0, vec![Value::int(7)])));
-        let slot1 = Value::EnumValue(Rc::new(EnumVal::new_declared(dup_type, 1, vec![Value::int(7)])));
+        let slot0 = Value::EnumValue(EnumVal::new_declared(dup_type.clone(), 0, vec![Value::int(7)]));
+        let slot1 = Value::EnumValue(EnumVal::new_declared(dup_type, 1, vec![Value::int(7)]));
         assert_eq!(slot0, slot1);
         assert_eq!(value_equality_hash(&slot0), value_equality_hash(&slot1));
         assert_eq!(slot0.repr(), slot1.repr());
@@ -2849,10 +2859,7 @@ mod tests {
         // then field-wise equality (mixed numeric fields included).
         let point_typ = Rc::new(RecordTypeVal::new("Point", vec!["x".to_string(), "y".to_string()]));
         let record = |typ: &Rc<RecordTypeVal>, x: Value, y: Value| {
-            Value::Record(Rc::new(RecordVal {
-                typ: typ.clone(),
-                fields: vec![x, y],
-            }))
+            Value::Record(RecordVal::new(typ.clone(), vec![x, y],))
         };
         let r1 = record(&point_typ, Value::int(1), Value::float(2.0));
         let r2 = record(&point_typ, Value::float(1.0), Value::int(2));
@@ -2876,7 +2883,7 @@ mod tests {
         // Enums: same enum-type allocation, variant, and named fields.
         let shape_typ = Rc::new(EnumTypeVal::new("Shape", vec![EnumVariantVal::new("Rect", vec!["w".to_string(), "h".to_string()])]));
         let enum_val = |typ: &Rc<EnumTypeVal>, variant: &str, w: Value, h: Value| {
-            Value::EnumValue(Rc::new(EnumVal::new(typ.clone(), variant, vec![("w".to_string(), w), ("h".to_string(), h)])))
+            Value::EnumValue(EnumVal::new(typ.clone(), variant, vec![("w".to_string(), w), ("h".to_string(), h)]))
         };
         let e1 = enum_val(&shape_typ, "Rect", Value::int(1), Value::float(2.0));
         let e2 = enum_val(&shape_typ, "Rect", Value::float(1.0), Value::int(2));
@@ -3119,10 +3126,7 @@ mod tests {
         );
         let box_typ = Rc::new(RecordTypeVal::new("Box", vec!["m".to_string()]));
         let record_with = |inner: Value| {
-            Value::Record(Rc::new(RecordVal {
-                typ: box_typ.clone(),
-                fields: vec![inner],
-            }))
+            Value::Record(RecordVal::new(box_typ.clone(), vec![inner],))
         };
         assert_eq!(
             padded_map(vec![(Value::str("k"), record_with(inner_a.clone()))]),

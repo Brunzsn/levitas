@@ -826,9 +826,9 @@ impl<'a> Builder<'a> {
             Value::Bool(b) => Ok(self.alloc(TransferNode::Bool(*b))),
             Value::Number(n) => Ok(self.alloc(TransferNode::Number(*n))),
             Value::Str(s) => Ok(self.alloc(TransferNode::Str(s.as_str().to_owned()))),
-            Value::Bytes(data) => Ok(self.alloc(TransferNode::Bytes((**data).clone()))),
+            Value::Bytes(data) => Ok(self.alloc(TransferNode::Bytes(data.as_slice().to_vec()))),
             Value::List(items) => {
-                let ptr = Rc::as_ptr(items) as usize;
+                let ptr = items.ptr_id();
                 if let Some(id) = self.lists.get(&ptr) {
                     return Ok(*id);
                 }
@@ -858,22 +858,22 @@ impl<'a> Builder<'a> {
                 Ok(id)
             }
             Value::Record(rec) => {
-                let ptr = Rc::as_ptr(rec) as usize;
+                let ptr = rec.ptr_id();
                 if let Some(id) = self.records.get(&ptr) {
                     return Ok(*id);
                 }
-                let typ_id = self.record_type_node(&rec.typ)?;
+                let typ_id = self.record_type_node(rec.typ())?;
                 let id = self.alloc(TransferNode::Record { typ: typ_id, fields: Vec::new() });
                 self.records.insert(ptr, id);
-                let mut fields = Vec::with_capacity(rec.fields.len());
-                for field in &rec.fields {
+                let mut fields = Vec::with_capacity(rec.fields().len());
+                for field in rec.fields() {
                     fields.push(self.build(field)?);
                 }
                 self.replace(id, TransferNode::Record { typ: typ_id, fields });
                 Ok(id)
             }
             Value::EnumValue(ev) => {
-                let ptr = Rc::as_ptr(ev) as usize;
+                let ptr = ev.ptr_id();
                 if let Some(id) = self.enums.get(&ptr) {
                     return Ok(*id);
                 }
@@ -1112,7 +1112,7 @@ impl<'a> Materializer<'a> {
                 for &field_id in fields {
                     field_values.push(self.materialize_node(field_id)?);
                 }
-                Ok(self.remember(id, Value::Record(Rc::new(RecordVal { typ: rec_type, fields: field_values }))))
+                Ok(self.remember(id, Value::Record(RecordVal::new(rec_type, field_values))))
             }
             TransferNode::Enum { typ, variant, fields } => {
                 let typ_id = *typ;
@@ -1145,7 +1145,7 @@ impl<'a> Materializer<'a> {
                 }
                 Ok(self.remember(
                     id,
-                    Value::EnumValue(Rc::new(EnumVal::new_declared(enum_type, variant_index, field_values))),
+                    Value::EnumValue(EnumVal::new_declared(enum_type, variant_index, field_values)),
                 ))
             }
             TransferNode::RecordType(_) => {
