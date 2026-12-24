@@ -9,6 +9,7 @@
 use std::ops::{BitOr, BitOrAssign};
 
 pub mod hir;
+pub mod lir;
 pub mod passes;
 pub mod ssa;
 
