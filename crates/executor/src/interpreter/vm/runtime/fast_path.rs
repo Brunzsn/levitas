@@ -10,7 +10,7 @@ use crate::interpreter::vm::*;
 use crate::interpreter::vm::bytecode::*;
 use levitas_core::Number;
 use levitas_core::value::{contains_nan, Captures, Value};
-use levitas_core::ops::BinaryOp;
+use levitas_core::ops::{bytes_find_arg, resolve_index, BinaryOp, MethodId};
 use levitas_stdlib::{call_builtin_id_pure_borrowed, BuiltinId};
 use std::rc::Rc;
 
@@ -807,6 +807,182 @@ pub(in crate::interpreter) fn fast_arg_source(
     fast_arg_ref(regs, captures, global_slots, proto, imports, src).cloned()
 }
 
+/// Pure read-only method call on a bare local receiver: length() on
+/// list/map/bytes/string, map get()/has()/contains(), string/bytes
+/// search methods, and map/string contains. Returns None for unsupported
+/// methods, wrong receiver/argument kinds, missing operands, or invalid
+/// keys/indices so the caller delegates to the slow path for exact
+/// diagnostics and source-order evaluation.
+#[inline]
+fn fast_readonly_method_value(
+    regs: &[Option<Value>],
+    captures: &Captures,
+    global_slots: &[Option<Value>],
+    proto: &Proto,
+    imports: FastImports<'_>,
+    meta: &MethodMeta,
+) -> Option<Value> {
+    let MethodReceiver::Place(place) = &meta.receiver else {
+        return None;
+    };
+    if !place.segments.is_empty() {
+        return None;
+    }
+    let RootRef::Local(slot) = place.root else {
+        return None;
+    };
+    let receiver = regs.get(slot as usize)?.as_ref()?;
+    let args = &meta.args;
+    match meta.id {
+        MethodId::Length => {
+            if !args.is_empty() {
+                return None;
+            }
+            let len = match receiver {
+                Value::List(items) => items.len(),
+                Value::Map(pairs) => pairs.len(),
+                Value::Bytes(data) => data.len(),
+                Value::Str(s) => s.char_len(),
+                _ => return None,
+            };
+            Some(Value::int(len as i64))
+        }
+        MethodId::Copy => {
+            // Shared-handle cell receivers take the slow path, which keeps
+            // the cell-registration hook on that dispatch shape.
+            if !args.is_empty() || matches!(receiver, Value::Cell(_)) {
+                return None;
+            }
+            Some(receiver.clone())
+        }
+        MethodId::Get => {
+            if args.is_empty() || args.len() > 2 {
+                return None;
+            }
+            let key = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[0])?;
+            match receiver {
+                Value::Map(_) => {
+                    if contains_nan(key) {
+                        return None;
+                    }
+                    // Resolve a supplied default before the lookup so deferred
+                    // argument reads keep left-to-right error ordering.
+                    let fallback = if args.len() == 2 {
+                        Some(fast_arg_ref(regs, captures, global_slots, proto, imports, &args[1])?)
+                    } else {
+                        None
+                    };
+                    match receiver.map_get(key) {
+                        Some(value) => Some(value.clone()),
+                        None => Some(match fallback {
+                            Some(value) => value.clone(),
+                            None => Value::None,
+                        }),
+                    }
+                }
+                Value::List(items) if args.len() == 1 => {
+                    let pos = resolve_index(key, items.len(), 0).ok()?;
+                    Some(items[pos].clone())
+                }
+                Value::Bytes(data) if args.len() == 1 => {
+                    let pos = resolve_index(key, data.len(), 0).ok()?;
+                    Some(Value::int(i64::from(data[pos])))
+                }
+                _ => None,
+            }
+        }
+        MethodId::Index | MethodId::Count => {
+            if args.len() != 1 {
+                return None;
+            }
+            let Value::List(items) = receiver else {
+                return None;
+            };
+            let key = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[0])?;
+            if meta.id == MethodId::Index {
+                items.iter().position(|v| v == key).map(|pos| Value::int(pos as i64))
+            } else {
+                let count = items.iter().filter(|v| *v == key).count();
+                Some(Value::int(count as i64))
+            }
+        }
+        MethodId::Contains | MethodId::Has => {
+            if args.len() != 1 {
+                return None;
+            }
+            let arg = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[0])?;
+            match receiver {
+                Value::Map(_) => {
+                    if contains_nan(arg) {
+                        return None;
+                    }
+                    Some(Value::Bool(receiver.map_get(arg).is_some()))
+                }
+                Value::Str(text) if meta.id == MethodId::Contains => {
+                    let Value::Str(needle) = arg else {
+                        return None;
+                    };
+                    Some(Value::Bool(text.as_str().contains(needle.as_str())))
+                }
+                Value::Bytes(data) if meta.id == MethodId::Contains => {
+                    let found = bytes_find_arg(data, arg, 0, || String::new()).ok()?;
+                    Some(Value::Bool(found.is_some()))
+                }
+                _ => None,
+            }
+        }
+        MethodId::Find => {
+            if args.len() != 1 {
+                return None;
+            }
+            let arg = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[0])?;
+            match receiver {
+                Value::Str(s) => {
+                    let Value::Str(needle) = arg else {
+                        return None;
+                    };
+                    let text = s.as_str();
+                    let index = match text.find(needle.as_str()) {
+                        Some(byte) => {
+                            if s.is_ascii() {
+                                byte as i64
+                            } else {
+                                text[..byte].chars().count() as i64
+                            }
+                        }
+                        None => -1,
+                    };
+                    Some(Value::int(index))
+                }
+                Value::Bytes(data) => {
+                    let found = bytes_find_arg(data, arg, 0, || String::new()).ok()?;
+                    Some(Value::int(found.map(|i| i as i64).unwrap_or(-1)))
+                }
+                _ => None,
+            }
+        }
+        MethodId::StartsWith | MethodId::EndsWith => {
+            if args.len() != 1 {
+                return None;
+            }
+            let Value::Str(text) = receiver else {
+                return None;
+            };
+            let arg = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[0])?;
+            let Value::Str(needle) = arg else {
+                return None;
+            };
+            let matched = if meta.id == MethodId::StartsWith {
+                text.as_str().starts_with(needle.as_str())
+            } else {
+                text.as_str().ends_with(needle.as_str())
+            };
+            Some(Value::Bool(matched))
+        }
+        _ => None,
+    }
+}
+
 #[inline]
 pub(in crate::interpreter) fn try_fast_step(
     regs: &mut [Option<Value>],
@@ -1436,6 +1612,36 @@ pub(in crate::interpreter) fn try_fast_step(
             *ip = next;
             true
         }
+        OP_CALL => {
+            // Dynamic call of a first-class builtin value: a pure builtin id
+            // is evaluated directly on borrowed operand registers; every
+            // non-builtin callee, keyword call, unset operand, and error case
+            // delegates so evaluation order and diagnostics stay exact.
+            let Some(meta) = proto.calls.get(c) else { return false; };
+            if !meta.keywords.is_empty() {
+                return false;
+            }
+            let Some(callee) = regs.get(a).and_then(|s| s.as_ref()) else { return false; };
+            let name = match callee {
+                Value::BuiltinRef(name) => *name,
+                Value::Builtin(name) => name.as_str(),
+                _ => return false,
+            };
+            let Some(id) = BuiltinId::from_name(name) else { return false; };
+            if !id.is_pure() {
+                return false;
+            }
+            let Some(args) = fast_arg_refs(&*regs, captures, &*global_slots, proto, imports, &meta.args) else {
+                return false;
+            };
+            let Ok(value) = call_builtin_id_pure_borrowed(id, args.as_slice(), 0) else {
+                return false;
+            };
+            let Some(slot) = regs.get_mut(b) else { return false; };
+            *slot = Some(value);
+            *ip = next;
+            true
+        }
         OP_CALL_STATIC => {
             // Static builtin calls carry their compile-time BuiltinId.
             // Pure builtins run directly on borrowed argument references
@@ -1525,7 +1731,23 @@ pub(in crate::interpreter) fn try_fast_step(
         }
         OP_METHOD_CALL => {
             let Some(meta) = proto.methods.get(b) else { return false };
-            if !meta.keywords.is_empty() || meta.args.len() > 1 {
+            if !meta.keywords.is_empty() {
+                return false;
+            }
+            if let Some(out) = fast_readonly_method_value(
+                &*regs,
+                captures,
+                &*global_slots,
+                proto,
+                imports,
+                meta,
+            ) {
+                let Some(slot) = regs.get_mut(a) else { return false };
+                *slot = Some(out);
+                *ip = next;
+                return true;
+            }
+            if meta.args.len() > 1 {
                 return false;
             }
             let id = meta.id;
@@ -2100,6 +2322,110 @@ mod tests {
         assert!(
             fast_binary_src_eval(&regs, &Captures::Empty, &[], proto, stale, meta).is_none(),
             "stale imported length argument must delegate to the slow path"
+        );
+    }
+
+    #[test]
+    fn local_readonly_method_fast_path_handles_shapes_and_delegates() {
+        let protos = compile_protos(
+            "function use_get(m, k) { return m.get(k) }\n             function use_find(s) { return s.find(\"l\") }\n             function use_len(xs) { return xs.length() }\n",
+        );
+        let find = |method: &str| {
+            protos
+                .iter()
+                .find_map(|proto| {
+                    proto
+                        .methods
+                        .iter()
+                        .find(|meta| meta.method == method)
+                        .map(|meta| (proto.as_ref(), meta))
+                })
+                .expect("method meta")
+        };
+
+        // Map get resolves deferred local keys; a missing operand or NaN key
+        // delegates to the slow path for exact source-order diagnostics.
+        let (proto, meta) = find("get");
+        let m_slot = proto.local_names.iter().position(|name| name == "m").expect("m");
+        let k_slot = proto.local_names.iter().position(|name| name == "k").expect("k");
+        let mut regs: Vec<Option<Value>> = vec![None; proto.max_registers as usize];
+        regs[m_slot] = Some(
+            Value::map(vec![
+                (Value::str("a"), Value::int(1)),
+                (Value::str("b"), Value::int(2)),
+            ])
+            .expect("map"),
+        );
+        regs[k_slot] = Some(Value::str("a"));
+        assert_eq!(
+            fast_readonly_method_value(&regs, &Captures::Empty, &[], proto, FastImports::EMPTY, meta),
+            Some(Value::int(1))
+        );
+        regs[k_slot] = Some(Value::str("missing"));
+        assert_eq!(
+            fast_readonly_method_value(&regs, &Captures::Empty, &[], proto, FastImports::EMPTY, meta),
+            Some(Value::None)
+        );
+        regs[k_slot] = Some(Value::float(f64::NAN));
+        assert_eq!(
+            fast_readonly_method_value(&regs, &Captures::Empty, &[], proto, FastImports::EMPTY, meta),
+            None
+        );
+        regs[k_slot] = None;
+        assert_eq!(
+            fast_readonly_method_value(&regs, &Captures::Empty, &[], proto, FastImports::EMPTY, meta),
+            None
+        );
+
+        // String find uses scalar offsets for non-ASCII receivers and
+        // delegates for non-string receivers.
+        let (proto, meta) = find("find");
+        let s_slot = proto.local_names.iter().position(|name| name == "s").expect("s");
+        let mut regs: Vec<Option<Value>> = vec![None; proto.max_registers as usize];
+        regs[s_slot] = Some(Value::str("héllo"));
+        assert_eq!(
+            fast_readonly_method_value(&regs, &Captures::Empty, &[], proto, FastImports::EMPTY, meta),
+            Some(Value::int(2))
+        );
+        regs[s_slot] = Some(Value::int(1));
+        assert_eq!(
+            fast_readonly_method_value(&regs, &Captures::Empty, &[], proto, FastImports::EMPTY, meta),
+            None
+        );
+
+        // Length covers list/bytes/map/string and delegates for other kinds.
+        let (proto, meta) = find("length");
+        let xs_slot = proto.local_names.iter().position(|name| name == "xs").expect("xs");
+        let mut regs: Vec<Option<Value>> = vec![None; proto.max_registers as usize];
+        let shapes = [
+            (Value::list(vec![Value::int(1); 4]), 4),
+            (Value::bytes(vec![0; 7]), 7),
+            (
+                Value::map(vec![
+                    (Value::str("a"), Value::int(1)),
+                    (Value::str("b"), Value::int(2)),
+                ])
+                .expect("map"),
+                2,
+            ),
+            (Value::str("héllo"), 5),
+        ];
+        for (value, expected) in shapes {
+            regs[xs_slot] = Some(value);
+            assert_eq!(
+                fast_readonly_method_value(&regs, &Captures::Empty, &[], proto, FastImports::EMPTY, meta),
+                Some(Value::int(expected))
+            );
+        }
+        regs[xs_slot] = Some(Value::int(9));
+        assert_eq!(
+            fast_readonly_method_value(&regs, &Captures::Empty, &[], proto, FastImports::EMPTY, meta),
+            None
+        );
+        regs[xs_slot] = None;
+        assert_eq!(
+            fast_readonly_method_value(&regs, &Captures::Empty, &[], proto, FastImports::EMPTY, meta),
+            None
         );
     }
 }

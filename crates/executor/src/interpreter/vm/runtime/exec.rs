@@ -1204,6 +1204,21 @@ impl Interpreter {
                 }
                 let dest = a as u16;
                 let meta = &proto.methods[b as usize];
+                // Bare imported namespace calls resolve directly from the
+                // dense import slot without re-entering the generic
+                // receiver-shape dispatcher.
+                if meta.keywords.is_empty() && !meta.flags.contains(MethodFlags::SORT) {
+                    if let MethodReceiver::Place(place) = &meta.receiver {
+                        if place.segments.is_empty() {
+                            if let RootRef::Import { slot, name } = &place.root {
+                                self.vm_method_call_import(
+                                    fi, proto, meta, *slot, name, dest, line,
+                                )?;
+                                return Ok(Step::Continue);
+                            }
+                        }
+                    }
+                }
                 self.vm_method_call(fi, proto, meta, dest, line)?;
             }
             OP_COMPOUND_GLOBAL => {

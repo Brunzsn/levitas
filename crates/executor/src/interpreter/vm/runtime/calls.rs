@@ -97,6 +97,7 @@ impl Interpreter {
     /// then re-read once and common callable receivers dispatch directly,
     /// avoiding the generic place-resolution path. Rare receiver kinds fall
     /// back to the generic inner path with the already-evaluated arguments.
+    #[inline]
     pub(in crate::interpreter) fn vm_method_call_import(
         &mut self,
         fi: usize,
@@ -113,43 +114,57 @@ impl Interpreter {
         let is_copy = meta.flags.contains(MethodFlags::COPY);
         let small_args = self.vm_small_args(fi, proto, &meta.args, line)?;
         let args_slice = small_args.as_slice();
-        let imported = self.loader.modules.get(module_id)
-            .and_then(|env| {
-                slot.and_then(|s| env.import_get_slot_named(s, name))
-                    .or_else(|| env.import_get(name))
-            })
-            .cloned();
-        let Some(receiver_value) = imported else {
-            return self.vm_method_call_inner(fi, proto, meta, dest, line, args_slice, &[]);
-        };
-        if !is_copy {
-            match &receiver_value {
-                Value::Module(_) => {
-                    let out = if let Some(export_slot) = meta.module_export_slot {
-                        self.vm_call_module_export_slot_slice(
-                            &receiver_value,
+        // Borrow the imported binding for module-export dispatch: the
+        // module namespace value itself is never cloned on this path,
+        // only the resolved export callable. Stale/missing slots still
+        // fall through to the generic inner path for exact diagnostics.
+        let (module_callee, imported_receiver) = {
+            let Some(env) = self.loader.modules.get(module_id) else {
+                return self.vm_method_call_inner(fi, proto, meta, dest, line, args_slice, &[]);
+            };
+            let imported = slot
+                .and_then(|s| env.import_get_slot_named(s, name))
+                .or_else(|| env.import_get(name));
+            match imported {
+                Some(Value::Module(mv)) if !is_copy => {
+                    let callee = match meta.module_export_slot {
+                        Some(export_slot) => self.module_export_call_slot_target_for(
+                            mv,
                             export_slot,
                             method,
-                            args_slice,
                             line,
-                        )?
-                    } else {
-                        self.vm_call_module_export_slice(&receiver_value, method, args_slice, line)?
+                        )?,
+                        None => self.module_export_call_target_for(mv, method, line)?,
                     };
-                    self.vm_store_dest(fi, dest, out);
-                    return Ok(());
+                    (Some(callee), None)
                 }
-                Value::Host(_) => {
-                    let out = self.dispatch_host_method(&receiver_value, method, args_slice, line)?;
-                    self.vm_store_dest(fi, dest, out);
-                    return Ok(());
+                Some(other) => (None, Some(other.clone())),
+                None => (None, None),
+            }
+        };
+        if let Some(callee) = module_callee {
+            let out = match &callee {
+                Value::NativeFunction(nf) => self.call_native_function_slice(nf, args_slice, line)?,
+                _ => self.call_value_slice(&callee, args_slice, line)?,
+            };
+            self.vm_store_dest(fi, dest, out);
+            return Ok(());
+        }
+        if let Some(receiver_value) = imported_receiver {
+            if !is_copy {
+                match &receiver_value {
+                    Value::Host(_) => {
+                        let out = self.dispatch_host_method(&receiver_value, method, args_slice, line)?;
+                        self.vm_store_dest(fi, dest, out);
+                        return Ok(());
+                    }
+                    Value::Channel(_) => {
+                        let out = self.vm_channel_method(&receiver_value, id, method, args_slice, line)?;
+                        self.vm_store_dest(fi, dest, out);
+                        return Ok(());
+                    }
+                    _ => {}
                 }
-                Value::Channel(_) => {
-                    let out = self.vm_channel_method(&receiver_value, id, method, args_slice, line)?;
-                    self.vm_store_dest(fi, dest, out);
-                    return Ok(());
-                }
-                _ => {}
             }
         }
         self.vm_method_call_inner(fi, proto, meta, dest, line, args_slice, &[])
@@ -488,10 +503,6 @@ impl Interpreter {
 
     pub(in crate::interpreter) fn vm_call_module_export_slice(&mut self, receiver: &Value, name: &str, args: &[Value], line: usize) -> IResult<Value> {
         self.call_module_export_value_slice(receiver, name, args, line)
-    }
-
-    pub(in crate::interpreter) fn vm_call_module_export_slot_slice(&mut self, receiver: &Value, slot: u16, name: &str, args: &[Value], line: usize) -> IResult<Value> {
-        self.call_module_export_value_slot_slice(receiver, slot, name, args, line)
     }
 
     pub(in crate::interpreter) fn vm_call_module_export_slot_args(

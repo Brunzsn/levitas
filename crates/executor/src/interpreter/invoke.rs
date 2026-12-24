@@ -61,27 +61,54 @@ impl Interpreter {
     }
 
     fn module_export_call_slot_target(&self, receiver: &Value, slot: u16, name: &str, line: usize) -> IResult<Value> {
-        if let Value::Module(mv) = receiver {
-            if mv.interpreter_id == self.id {
-                if let Some(env) = self.loader.modules.get(mv.id) {
-                    if &*env.identity == mv.identity.as_str() {
-                        if let Some(v) = env.export_get_slot_named(slot as usize, name) {
-                            return Ok(v.clone());
-                        }
+        match receiver {
+            Value::Module(mv) => self.module_export_call_slot_target_for(mv, slot, name, line),
+            _ => unreachable!("module export call on non-module"),
+        }
+    }
+
+    /// Dense-slot module-export call target for an already-borrowed module
+    /// namespace value. Same interpreter/identity/slot validation and exact
+    /// fallback diagnostics as the receiver-shaped entry point.
+    #[inline]
+    pub(in crate::interpreter) fn module_export_call_slot_target_for(
+        &self,
+        mv: &ModuleVal,
+        slot: u16,
+        name: &str,
+        line: usize,
+    ) -> IResult<Value> {
+        if mv.interpreter_id == self.id {
+            if let Some(env) = self.loader.modules.get(mv.id) {
+                if &*env.identity == mv.identity.as_str() {
+                    if let Some(v) = env.export_get_slot_named(slot as usize, name) {
+                        return Ok(v.clone());
                     }
                 }
             }
         }
-        self.module_export_call_target(receiver, name, line)
+        self.module_export_call_target_for(mv, name, line)
     }
 
     /// Resolve a module namespace's exported callable or raise the standard
     /// private/missing-export error for `receiver.name`.
     fn module_export_call_target(&self, receiver: &Value, name: &str, line: usize) -> IResult<Value> {
-        let mv = match receiver {
-            Value::Module(mv) => mv,
+        match receiver {
+            Value::Module(mv) => self.module_export_call_target_for(mv, name, line),
             _ => unreachable!("module export call on non-module"),
-        };
+        }
+    }
+
+    /// Name-keyed module-export call target for an already-borrowed module
+    /// namespace value: private and missing-name errors keep the exact
+    /// method-call wording used by the receiver-shaped entry point.
+    #[inline]
+    pub(in crate::interpreter) fn module_export_call_target_for(
+        &self,
+        mv: &ModuleVal,
+        name: &str,
+        line: usize,
+    ) -> IResult<Value> {
         if let Some(env) = self.loader.modules.get(mv.id) {
             if let Some(v) = env.export_get(name) {
                 return Ok(v.clone());
