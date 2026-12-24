@@ -12,7 +12,7 @@ mod common;
 mod enabled {
     use crate::common::{json_array, json_escape, markdown_table, write_report_files};
     use levitas_bench::{parse_program, quiet_interpreter, script_cases};
-    use levitas_executor::vm::bytecode::opcode_name;
+    use levitas_executor::vm::bytecode::core_isa::CoreOp;
     use levitas_executor::vm::ExecCounters;
     use levitas_syntax::ast::Stmt;
 
@@ -64,7 +64,10 @@ mod enabled {
             let mut opcodes: Vec<(&'static str, u64)> = (0..=u8::MAX)
                 .filter_map(|op| {
                     let count = first.opcodes[op as usize];
-                    (count > 0).then(|| (opcode_name(op), count))
+                    (count > 0).then(|| {
+                        let name = CoreOp::from_opcode(op).map(|o| o.name()).unwrap_or("UNKNOWN");
+                        (name, count)
+                    })
                 })
                 .collect();
             opcodes.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));

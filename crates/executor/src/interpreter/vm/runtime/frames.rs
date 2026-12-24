@@ -1,17 +1,7 @@
-//! Frame construction, pooling/recycling, register access, call-frame
-//! setup, returns, and closure-capture assembly for the register VM.
+//! Frame construction, pooling/recycling, register writes, returns, and
+//! shared runtime frame state for the core bytecode VM.
 
 use super::*;
-
-struct CalleeFrameMeta {
-    reg_size: usize,
-    param_count: usize,
-    try_count: usize,
-    self_slot: Option<u16>,
-    reads_self: bool,
-    needs_bound: bool,
-    required_until: u16,
-}
 
 pub(in crate::interpreter) fn unexpected_keyword_error(line: usize, display_name: &str, keyword: &str) -> RuntimeError {
     err_kind(
@@ -41,148 +31,9 @@ pub(in crate::interpreter) fn missing_required_error(line: usize, display_name: 
     )
 }
 
-/// Positional argument storage for the OP_CALL and method-call fast
-/// paths. Each small arity owns exactly-sized slots, so a
-/// zero-, one-, two-, three-, or four-argument call initialises (and
-/// drops) only the Values actually supplied instead of a fixed
-/// four-slot array whose unused slots were written with Value::None
-/// and dropped on every call. Arguments are evaluated in source
-/// order into this storage before the slice reaches the callee;
-/// past four arguments the pre-sized Vec fallback applies. The variants
-/// mirror the sized-enum shape of SegViews.
-pub(in crate::interpreter) enum SmallArgs {
-    Empty,
-    One(Value),
-    Two([Value; 2]),
-    Three([Value; 3]),
-    Four([Value; 4]),
-    Many(Vec<Value>),
-}
-
-impl SmallArgs {
-    pub(in crate::interpreter) fn as_slice(&self) -> &[Value] {
-        match self {
-            SmallArgs::Empty => &[],
-            SmallArgs::One(value) => std::slice::from_ref(value),
-            SmallArgs::Two(values) => values,
-            SmallArgs::Three(values) => values,
-            SmallArgs::Four(values) => values,
-            SmallArgs::Many(values) => values,
-        }
-    }
-}
-
-/// Evaluate one capture source against the defining frame, in proto
-/// order. The slot value -- including the None uninitialized-capture
-/// marker -- comes directly from the defining frame: ParentLocal reads
-/// a defining-frame register, ParentCapture reads the defining frame's
-/// own capture. get(...).cloned() on
-/// the register/capture slot snapshots the Value handle (refcount
-/// bump or scalar copy) and flatten() collapses a missing slot
-/// and an uninitialized marker identically, so later mutation of
-/// the source cannot affect the captured snapshot while Cell/List/
-/// Map handles keep their shared/COW semantics unchanged.
-pub(in crate::interpreter) fn eval_capture_source(frame: &Frame, source: &CaptureSource) -> Option<Value> {
-    match source {
-        CaptureSource::ParentLocal(slot) => frame.registers.get(*slot as usize).cloned().flatten(),
-        CaptureSource::ParentCapture(idx) => frame.captures.get(*idx as usize).cloned().flatten(),
-    }
-}
-
-/// Capture construction for OP_MAKE_CLOSURE: branch on the proto
-/// capture-source count before evaluating anything, so the common
-/// 0/1/2-capture closures never touch a [Option<Value>; 8] array, and
-/// 2..=8 captures initialize only the exact slots used.
-pub(in crate::interpreter) fn captures_from_sources(frame: &Frame, sources: &[CaptureSource]) -> Captures {
-    match sources.len() {
-        0 => Captures::Empty,
-        1 => Captures::One(eval_capture_source(frame, &sources[0])),
-        2 => captures_small::<2>(frame, sources),
-        3 => captures_small::<3>(frame, sources),
-        4 => captures_small::<4>(frame, sources),
-        5 => captures_small::<5>(frame, sources),
-        6 => captures_small::<6>(frame, sources),
-        7 => captures_small::<7>(frame, sources),
-        8 => captures_small::<8>(frame, sources),
-        _ => captures_heap(frame, sources),
-    }
-}
-
-pub(in crate::interpreter) fn captures_small<const N: usize>(frame: &Frame, sources: &[CaptureSource]) -> Captures {
-    debug_assert_eq!(sources.len(), N);
-    // Exact-size array: from_fn evaluates the sources in order and
-    // initializes only the N used slots.
-    let slots: [Option<Value>; N] = std::array::from_fn(|i| eval_capture_source(frame, &sources[i]));
-    Captures::Many(Rc::from(&slots[..]))
-}
-
-pub(in crate::interpreter) fn captures_heap(frame: &Frame, sources: &[CaptureSource]) -> Captures {
-    // >8 sources use the spill Vec with capacity max(source count, 16)
-    // and finish.
-    let mut captures: Vec<Option<Value>> = Vec::with_capacity(sources.len().max(16));
-    for source in sources {
-        captures.push(eval_capture_source(frame, source));
-    }
-    Captures::from(captures)
-}
-
 pub(in crate::interpreter) const VM_FRAME_POOL_MAX_FRAMES: usize = 512;
 pub(in crate::interpreter) const VM_FRAME_POOL_MAX_REGISTER_SLOTS: usize = 8_192;
 pub(in crate::interpreter) const VM_FRAME_POOL_MAX_RETAINED_BYTES: usize = 256 * 1024;
-
-/// Error for reading an unset register. Local slots are directly addressable
-/// operands in optimized bytecode, so an uninitialized local used as an
-/// operand must still report the standard undefined-local error instead of
-/// an internal register error.
-#[cold]
-pub(in crate::interpreter) fn unset_reg_error(proto: &Proto, reg: u32, line: usize) -> RuntimeError {
-    let idx = reg as usize;
-    if idx < proto.local_count as usize {
-        uninitialized_error(
-            line,
-            proto.local_names.get(idx).map(|s| s.as_str()).unwrap_or("<local>"),
-        )
-    } else {
-        err_kind(line, "value", "internal error: unset VM register")
-    }
-}
-
-/// Parameter name -> index lookup for keyword binding at frame build.
-///
-/// Returns `None` (linear scan) when the worst-case scan work
-/// `params * keywords` is at most 64 comparisons -- the common
-/// zero/few-keyword case stays allocation-free. Above that, a
-/// first-wins `HashMap` built once per frame build makes each keyword
-/// lookup O(1), so binding is O(params + keywords) overall instead of
-/// O(params * keywords). First-wins installation (`or_insert`) preserves
-/// `position()` semantics if a parameter name were ever repeated.
-/// Building the map performs no evaluation and cannot fail,
-/// so building it before the keyword loop never changes which error
-/// is reported first.
-pub(in crate::interpreter) fn vm_kw_param_index<'a>(
-    params: &'a [ParamMeta],
-    keyword_count: usize,
-) -> Option<HashMap<&'a str, usize>> {
-    if keyword_count == 0 || params.len().saturating_mul(keyword_count) <= 64 {
-        return None;
-    }
-    let mut index = HashMap::with_capacity(params.len());
-    for (i, p) in params.iter().enumerate() {
-        index.entry(p.name.as_str()).or_insert(i);
-    }
-    Some(index)
-}
-
-pub(in crate::interpreter) fn vm_param_position(
-    params: &[ParamMeta],
-    index: Option<&HashMap<&str, usize>>,
-    keyword: &str,
-) -> Option<usize> {
-    match index {
-        Some(index) => index.get(keyword).copied(),
-        None => params.iter().position(|p| p.name == keyword),
-    }
-}
 
 /// Retained Vec-buffer bytes of one pooled frame: the capacities that
 /// stay allocated while the frame sits in the pool.
@@ -207,76 +58,6 @@ pub(in crate::interpreter) fn vm_frame_pool_retained_bytes(frame: &Frame) -> usi
 }
 
 impl Interpreter {
-    pub(in crate::interpreter) fn vm_compile_unit(
-        &mut self,
-        stmts: &[Stmt],
-        module_id: usize,
-        repl_result: bool,
-        dynamic: bool,
-        flow_line_zero: bool,
-    ) -> IResult<usize> {
-        let bindings = collect_bindings(stmts);
-        {
-            let env = &mut self.loader.modules[module_id];
-            let mut names: Vec<String> = bindings.into_iter().collect();
-            names.sort();
-            for name in names {
-                if !env.import_contains(&name) {
-                    env.ensure_global_slot(&name);
-                }
-            }
-        }
-        let ctx = {
-            let env = &self.loader.modules[module_id];
-            let import_slots: HashMap<String, u16> = env
-                .import_index
-                .iter()
-                .map(|(name, slot)| (name.clone(), *slot))
-                .collect();
-            let imports: HashSet<String> = env.import_names().cloned().collect();
-            let mut namespace_imports: HashMap<String, usize> = HashMap::new();
-            for (binding, (dep_id, export)) in &env.import_sources {
-                if export.is_none() {
-                    namespace_imports.insert(binding.clone(), *dep_id);
-                }
-            }
-            let mut module_export_slots: HashMap<usize, HashMap<String, u16>> = HashMap::new();
-            for &dep_id in namespace_imports.values() {
-                if let Some(dep_env) = self.loader.modules.get(dep_id) {
-                    module_export_slots.entry(dep_id).or_insert_with(|| {
-                        dep_env
-                            .export_index
-                            .iter()
-                            .map(|(name, slot)| (name.clone(), *slot))
-                            .collect()
-                    });
-                }
-            }
-            ModuleContext {
-                globals: env
-                    .global_index
-                    .iter()
-                    .map(|(k, v)| (k.clone(), *v as u16))
-                    .collect(),
-                imports,
-                import_slots,
-                namespace_imports,
-                module_export_slots,
-                dynamic,
-                mutable_globals: module_id == 0 && !dynamic,
-            }
-        };
-        let base = self.vm_protos.len();
-        let protos = compiler::compile_program(
-            stmts,
-            &ctx,
-            RootOptions { flow_line_zero, repl_result },
-            base,
-        )?;
-        self.vm_protos.extend(protos);
-        Ok(base)
-    }
-
     pub(in crate::interpreter) fn vm_recycle_frame(&mut self, mut frame: Frame) {
         // Admission first: Vec capacities (hence both pooled
         // budgets) are identical before and after clearing, so a
@@ -314,16 +95,8 @@ impl Interpreter {
         frame.return_reg = None;
         frame.is_external_root = false;
         frame.call_line = 0;
-        frame.is_core = false;
         frame.ip = 0;
         frame.last_ip = 0;
-        // Retain the cleared frame for reuse only within the pooled
-        // budgets checked above: register slots and retained
-        // bytes account for the Vec capacities that stay allocated
-        // in the pool, and the frame-count ceiling bounds the pooled
-        // Frame structs. A frame that alone exceeds a budget (e.g. a
-        // huge register window) was dropped by the early returns; its
-        // buffers are freed with it.
         self.vm_frame_pool.push(frame);
     }
 
@@ -333,9 +106,6 @@ impl Interpreter {
     pub(in crate::interpreter) fn vm_take_pooled_frame(&mut self) -> Frame {
         match self.vm_frame_pool.pop() {
             Some(f) => {
-                // The frame leaves the pool; its retained buffers are
-                // now the active frame's working storage, so they no
-                // longer count against the retention budgets.
                 self.vm_frame_pool_register_slots -= f.registers.capacity();
                 self.vm_frame_pool_retained_bytes -= vm_frame_pool_retained_bytes(&f);
                 f
@@ -354,14 +124,11 @@ impl Interpreter {
                 return_reg: None,
                 call_line: 0,
                 is_external_root: false,
-            is_core: false,
             },
         }
     }
 
     /// Initialize a taken frame in place for its next activation.
-    /// Shared by the by-value and already-pushed allocation paths so
-    /// both establish identical clean windows.
     pub(in crate::interpreter) fn vm_prepare_frame(
         frame: &mut Frame,
         proto_id: usize,
@@ -376,20 +143,11 @@ impl Interpreter {
         external: bool,
     ) {
         frame.proto_id = proto_id;
-        frame.is_core = false;
         frame.module_id = module_id;
         frame.ip = 0;
         frame.last_ip = 0;
-        // Pooled frames arrive from vm_recycle_frame with every slot
-        // already cleared; fresh frames start with an empty register
-        // vector, so one resize establishes the clean register window.
         frame.registers.resize(reg_size, None);
         frame.registers.truncate(reg_size);
-        // Pooled frames arrive cleared by vm_recycle_frame; clear again
-        // so no loop state can outlive the activation that created it
-        // even if a frame reaches the pool by another path. In
-        // the shared prepare path this covers both the by-value and
-        // already-pushed allocations.
         for state in &mut frame.loop_states {
             *state = None;
         }
@@ -424,51 +182,6 @@ impl Interpreter {
         frame
     }
 
-    /// Allocate a frame directly in its `vm_frames` slot:
-    /// initialization and caller fill then write the pushed slot in
-    /// place instead of filling a local that is pushed afterwards.
-    pub(in crate::interpreter) fn vm_alloc_frame_pushed(
-        &mut self,
-        proto_id: usize,
-        module_id: usize,
-        reg_size: usize,
-        bound_len: usize,
-        bound_fill: bool,
-        try_count: usize,
-        captures: Captures,
-        return_reg: Option<u16>,
-        call_line: usize,
-        external: bool,
-    ) {
-        let mut frame = self.vm_take_pooled_frame();
-        Self::vm_prepare_frame(
-            &mut frame, proto_id, module_id, reg_size, bound_len, bound_fill, try_count, captures,
-            return_reg, call_line, external,
-        );
-        self.vm_frames.push(frame);
-    }
-
-    pub(in crate::interpreter) fn vm_root_frame(&mut self, proto_id: usize, module_id: usize) -> Frame {
-        let (size, try_count) = {
-            let proto = &self.vm_protos[proto_id];
-            (
-                (proto.max_registers.max(proto.local_count).max(1)) as usize,
-                proto.try_count as usize,
-            )
-        };
-        self.vm_alloc_frame(
-            proto_id,
-            module_id,
-            size,
-            0,
-            try_count,
-            self.empty_captures.clone(),
-            None,
-            0,
-            false,
-        )
-    }
-
     pub(in crate::interpreter) fn call_vm_function_with_args(
         &mut self,
         f: Rc<VmFunctionVal>,
@@ -483,23 +196,18 @@ impl Interpreter {
         if is_async {
             // Lazy call (SPEC 6.7): binding checks 1-3 ran while building
             // the frame; defaults and body run only when the task starts.
-            let frame = self.vm_build_callee_frame(&f, positional, keywords, line, None, true)?;
+            let frame = self.vm_build_core_callee_frame(&f, positional, keywords, line, None, true)?;
             return Ok(self.vm_make_task(TaskKind::VmFrame(frame), false));
         }
         // Synchronous VM-function call boundary safepoint (SPEC 6.7):
         // a pending unmasked request is delivered here, before the
         // callee frame executes. Async calls above are lazy creation,
-        // not a boundary. (`OP_CALL` checks the same boundary inline
-        // for its fast path.)
+        // not a boundary.
         if self.safepoint_checks_active {
             self.vm_check_safepoint(line)?;
         }
-        let frame = self.vm_build_callee_frame(&f, positional, keywords, line, None, true)?;
+        let frame = self.vm_build_core_callee_frame(&f, positional, keywords, line, None, true)?;
         if self.current_task.is_none() && !self.driving {
-            // External synchronous entry (embedding call_function or a
-            // host callback invoked outside any task): run the function
-            // as its own task scope so spawns attach to it and its owned
-            // children drain before the call returns (SPEC 6.7).
             let handle = self.vm_make_task(TaskKind::VmFrame(frame), true);
             let key = Self::vm_task_key_of(&handle);
             self.vm_enqueue_task(key);
@@ -508,399 +216,6 @@ impl Interpreter {
         let base = self.vm_frames.len();
         self.vm_frames.push(frame);
         self.vm_run_until(base)
-    }
-
-    pub(in crate::interpreter) fn vm_build_callee_frame(
-        &mut self,
-        f: &Rc<VmFunctionVal>,
-        positional: &[Value],
-        keywords: &[(String, Value)],
-        line: usize,
-        return_reg: Option<u16>,
-        external: bool,
-    ) -> IResult<Frame> {
-        if core_proto_id_of(f.proto_id).is_some() {
-            return self.vm_build_core_callee_frame(
-                f, positional, keywords, line, return_reg, external,
-            );
-        }
-        // Phase A: copy the small call scalars under a short
-        // proto borrow so neither the arity precheck nor allocation
-        // needs an `Rc<Proto>` clone; the fill re-borrows below.
-        let callee = self.callee_frame_meta(f, positional.len(), line)?;
-        // Bound storage exists only when the default prologue can
-        // read it or keywords need duplicate tracking.
-        let bound_sized = callee.needs_bound || !keywords.is_empty();
-        let bound_len = if bound_sized { callee.param_count } else { 0 };
-        let mut frame = self.vm_alloc_frame(
-            f.proto_id,
-            f.module_id,
-            callee.reg_size,
-            bound_len,
-            callee.try_count,
-            f.captures.clone(),
-            return_reg,
-            line,
-            external,
-        );
-        match self.vm_fill_external_frame(
-            &mut frame,
-            f,
-            positional,
-            keywords,
-            line,
-            callee.self_slot,
-            callee.reads_self,
-            bound_sized,
-            callee.required_until,
-        ) {
-            Ok(()) => Ok(frame),
-            // Recycle instead of dropping so a rejected call keeps
-            // its buffers pooled for the next activation.
-            Err(e) => {
-                self.vm_recycle_frame(frame);
-                Err(e)
-            }
-        }
-    }
-
-    /// Fill a freshly allocated external-entry frame. Error
-    /// kinds/messages/lines and check order are exact; the all-supplied
-    /// fast path skips the bound-parameter writes and the
-    /// missing-parameter scan using precomputed proto metadata.
-    pub(in crate::interpreter) fn vm_fill_external_frame(
-        &self,
-        frame: &mut Frame,
-        f: &Rc<VmFunctionVal>,
-        positional: &[Value],
-        keywords: &[(String, Value)],
-        line: usize,
-        self_slot: Option<u16>,
-        reads_self: bool,
-        bound_sized: bool,
-        required_until: u16,
-    ) -> IResult<()> {
-        let proto = self
-            .vm_protos
-            .get(f.proto_id)
-            .ok_or_else(|| err_kind(line, "host", "function bytecode is no longer available"))?;
-        let display_name = || f.name.as_deref().unwrap_or("<function>");
-        if reads_self {
-            if let Some(slot) = self_slot {
-                frame.registers[slot as usize] = Some(Value::VmFunction(f.clone()));
-            }
-        }
-        for (i, arg) in positional.iter().enumerate() {
-            let pm = &proto.params[i];
-            frame.registers[pm.slot as usize] = Some(arg.clone());
-            if bound_sized {
-                frame.bound_params[i] = true;
-            }
-        }
-        let param_index = vm_kw_param_index(&proto.params, keywords.len());
-        for (keyword, value) in keywords {
-            let Some(idx) = vm_param_position(&proto.params, param_index.as_ref(), &keyword) else {
-                return Err(unexpected_keyword_error(line, display_name(), keyword));
-            };
-            if frame.bound_params[idx] {
-                return Err(multiple_values_error(line, display_name(), keyword));
-            }
-            frame.registers[proto.params[idx].slot as usize] = Some(value.clone());
-            frame.bound_params[idx] = true;
-        }
-        let supplied = positional.len() + keywords.len();
-        let covered = supplied == proto.params.len()
-            || (keywords.is_empty() && positional.len() >= required_until as usize);
-        if !covered {
-            let mut missing: Vec<String> = Vec::new();
-            for (i, p) in proto.params.iter().enumerate() {
-                let bound = if bound_sized { frame.bound_params[i] } else { i < positional.len() };
-                if !p.has_default && !bound {
-                    missing.push(format!("'{}'", p.name));
-                }
-            }
-            if !missing.is_empty() {
-                return Err(missing_required_error(line, display_name(), &missing));
-            }
-        }
-        Ok(())
-    }
-
-    /// Resolve the proto-derived call scalars and run the positional arity
-    /// precheck for one callee frame build.
-    fn callee_frame_meta(
-        &self,
-        f: &Rc<VmFunctionVal>,
-        positional_count: usize,
-        line: usize,
-    ) -> IResult<CalleeFrameMeta> {
-        let proto = self
-            .vm_protos
-            .get(f.proto_id)
-            .ok_or_else(|| err_kind(line, "host", "function bytecode is no longer available"))?;
-        if positional_count > proto.params.len() {
-            return Err(err_kind(
-                line,
-                "arity",
-                format!(
-                    "function '{}' expects at most {} argument(s), got {}",
-                    f.name.as_deref().unwrap_or("<function>"),
-                    proto.params.len(),
-                    positional_count
-                ),
-            ));
-        }
-        Ok(CalleeFrameMeta {
-            reg_size: (proto.max_registers.max(proto.local_count).max(1)) as usize,
-            param_count: proto.params.len(),
-            try_count: proto.try_count as usize,
-            self_slot: proto.self_slot,
-            reads_self: proto.reads_self,
-            needs_bound: proto.needs_bound_params,
-            required_until: proto.required_until,
-        })
-    }
-
-    /// Build a callee frame from call-site metadata and return it
-    /// by value (async lazy calls and other task-bound entries).
-    /// The synchronous `OP_CALL` path uses the pushed variant
-    /// directly so the frame is filled in its `vm_frames` slot.
-    pub(in crate::interpreter) fn vm_build_callee_frame_from_meta(
-        &mut self,
-        f: &Rc<VmFunctionVal>,
-        caller_fi: usize,
-        caller_proto: &Proto,
-        meta: &CallMeta,
-        line: usize,
-        return_reg: Option<u16>,
-        external: bool,
-    ) -> IResult<Frame> {
-        self.vm_push_callee_frame_from_meta(f, caller_fi, caller_proto, meta, line, return_reg, external)?;
-        Ok(self.vm_frames.pop().expect("just-pushed callee frame"))
-    }
-
-    /// Push and fill a callee frame in place. On any fill
-    /// error the partially built frame is popped and recycled, so
-    /// the caller's stack is restored to its pre-call state and the
-    /// error (kind/message/line and check order) is unchanged.
-    pub(in crate::interpreter) fn vm_push_callee_frame_from_meta(
-        &mut self,
-        f: &Rc<VmFunctionVal>,
-        caller_fi: usize,
-        caller_proto: &Proto,
-        meta: &CallMeta,
-        line: usize,
-        return_reg: Option<u16>,
-        external: bool,
-    ) -> IResult<()> {
-        let positional_count = meta.positional_count as usize;
-        // Phase A: arity precheck and small-scalar copy under
-        // a short proto borrow -- no `Rc<Proto>` clone per call.
-        let callee = self.callee_frame_meta(f, positional_count, line)?;
-        // Bound storage exists only when the default prologue can
-        // read it or keywords need duplicate tracking. When
-        // every parameter is supplied positionally the default
-        // prologue still needs all-true entries, established with
-        // one fill at allocation instead of per-argument writes.
-        let bound_sized = callee.needs_bound || !meta.keywords.is_empty();
-        let bound_len = if bound_sized { callee.param_count } else { 0 };
-        let bound_fill = callee.needs_bound && meta.keywords.is_empty() && positional_count == callee.param_count;
-        let frame_i = self.vm_frames.len();
-        self.vm_alloc_frame_pushed(
-            f.proto_id,
-            f.module_id,
-            callee.reg_size,
-            bound_len,
-            bound_fill,
-            callee.try_count,
-            f.captures.clone(),
-            return_reg,
-            line,
-            external,
-        );
-        match self.vm_fill_pushed_frame_from_meta(
-            f, frame_i, caller_fi, caller_proto, meta, line, callee.self_slot, callee.reads_self,
-            bound_sized, bound_fill, callee.required_until,
-        ) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                let frame = self.vm_frames.pop().expect("just-pushed callee frame");
-                debug_assert_eq!(self.vm_frames.len(), frame_i);
-                self.vm_recycle_frame(frame);
-                Err(e)
-            }
-        }
-    }
-
-    /// Fill the just-pushed frame at `frame_i` from caller argument
-    /// sources. The callee proto is borrowed from the
-    /// disjoint `vm_protos` field while caller registers are read
-    /// and the pushed frame is written through `vm_frames` indexing;
-    /// check order and errors are exact (per keyword: argument read,
-    /// unexpected-name, then multiple-values).
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::interpreter) fn vm_fill_pushed_frame_from_meta(
-        &mut self,
-        f: &Rc<VmFunctionVal>,
-        frame_i: usize,
-        caller_fi: usize,
-        caller_proto: &Proto,
-        meta: &CallMeta,
-        line: usize,
-        self_slot: Option<u16>,
-        reads_self: bool,
-        bound_sized: bool,
-        bound_fill: bool,
-        required_until: u16,
-    ) -> IResult<()> {
-        let proto = self
-            .vm_protos
-            .get(f.proto_id)
-            .ok_or_else(|| err_kind(line, "host", "function bytecode is no longer available"))?;
-        let display_name = || f.name.as_deref().unwrap_or("<function>");
-        let positional_count = meta.positional_count as usize;
-        if reads_self {
-            if let Some(slot) = self_slot {
-                self.vm_frames[frame_i].registers[slot as usize] = Some(Value::VmFunction(f.clone()));
-            }
-        }
-        for i in 0..positional_count {
-            let arg = self.vm_arg_value(caller_fi, caller_proto, &meta.args[i], line)?;
-            let slot = proto.params[i].slot as usize;
-            self.vm_frames[frame_i].registers[slot] = Some(arg);
-            if bound_sized && !bound_fill {
-                self.vm_frames[frame_i].bound_params[i] = true;
-            }
-        }
-        let param_index = vm_kw_param_index(&proto.params, meta.keywords.len());
-        for (pos, keyword) in &meta.keywords {
-            let value = self.vm_arg_value(caller_fi, caller_proto, &meta.args[*pos as usize], line)?;
-            let Some(idx) = vm_param_position(&proto.params, param_index.as_ref(), keyword) else {
-                return Err(unexpected_keyword_error(line, display_name(), keyword));
-            };
-            if self.vm_frames[frame_i].bound_params[idx] {
-                return Err(multiple_values_error(line, display_name(), keyword));
-            }
-            let slot = proto.params[idx].slot as usize;
-            self.vm_frames[frame_i].registers[slot] = Some(value);
-            self.vm_frames[frame_i].bound_params[idx] = true;
-        }
-        let supplied = positional_count + meta.keywords.len();
-        let covered = supplied == proto.params.len()
-            || (meta.keywords.is_empty() && positional_count >= required_until as usize);
-        if !covered {
-            let mut missing: Vec<String> = Vec::new();
-            for (i, p) in proto.params.iter().enumerate() {
-                let bound = if bound_sized {
-                    self.vm_frames[frame_i].bound_params[i]
-                } else {
-                    i < positional_count
-                };
-                if !p.has_default && !bound {
-                    missing.push(format!("'{}'", p.name));
-                }
-            }
-            if !missing.is_empty() {
-                return Err(missing_required_error(line, display_name(), &missing));
-            }
-        }
-        Ok(())
-    }
-
-    #[inline(always)]
-    pub(in crate::interpreter) fn reg_get(&self, fi: usize, idx: u32) -> IResult<Value> {
-        self.vm_frames[fi]
-            .registers
-            .get(idx as usize)
-            .and_then(|v| v.clone())
-            .ok_or_else(|| err_kind(0, "value", "internal error: read of unset VM register"))
-    }
-
-    /// Borrowed read with the same unset-register error as
-    /// `reg_get` (line 0 internal message), for operands used only by
-    /// reference (pattern heads, scrutinees).
-    #[inline(always)]
-    pub(in crate::interpreter) fn reg_ref(&self, fi: usize, idx: u32) -> IResult<&Value> {
-        self.vm_frames[fi]
-            .registers
-            .get(idx as usize)
-            .and_then(|v| v.as_ref())
-            .ok_or_else(|| err_kind(0, "value", "internal error: read of unset VM register"))
-    }
-
-    /// Move a register value out without cloning so a mutating binding
-    /// pass can borrow the already-taken scrutinee; identical unset
-    /// error to `reg_get`.
-    #[inline]
-    pub(in crate::interpreter) fn reg_take(&mut self, fi: usize, idx: u32) -> IResult<Value> {
-        self.vm_frames[fi]
-            .registers
-            .get_mut(idx as usize)
-            .and_then(|slot| slot.take())
-            .ok_or_else(|| err_kind(0, "value", "internal error: read of unset VM register"))
-    }
-
-    /// Move a direct-local register value out without cloning; identical
-    /// unset error line/kind to `reg_get_named`.
-    #[inline]
-    pub(in crate::interpreter) fn reg_take_named(
-        &mut self,
-        fi: usize,
-        proto: &Proto,
-        idx: u32,
-        line: usize,
-    ) -> IResult<Value> {
-        self.vm_frames[fi]
-            .registers
-            .get_mut(idx as usize)
-            .and_then(|slot| slot.take())
-            .ok_or_else(|| unset_reg_error(proto, idx, line))
-    }
-
-    /// Restore a value moved out by `reg_take`/`reg_take_named` unless
-    /// a binding wrote that slot in the meantime (keeping the binding's
-    /// value matches the previous clone-then-bind semantics).
-    #[inline]
-    pub(in crate::interpreter) fn reg_restore_if_unset(
-        &mut self,
-        fi: usize,
-        idx: u32,
-        value: Value,
-    ) {
-        if let Some(slot) = self.vm_frames[fi].registers.get_mut(idx as usize) {
-            if slot.is_none() {
-                *slot = Some(value);
-            }
-        }
-    }
-
-    /// Checked register read for operands that may be direct local slots.
-    #[inline]
-    pub(in crate::interpreter) fn reg_get_named(&self, fi: usize, proto: &Proto, idx: u32, line: usize) -> IResult<Value> {
-        self.vm_frames[fi]
-            .registers
-            .get(idx as usize)
-            .and_then(|v| v.clone())
-            .ok_or_else(|| unset_reg_error(proto, idx, line))
-    }
-
-    /// Checked register borrow for operands consumed by reference:
-    /// identical unset-register error to [`Self::reg_get_named`]
-    /// but hands out `&Value` so callers (OP_SLICE, OP_FORMAT) never
-    /// clone the register value.
-    #[inline]
-    pub(in crate::interpreter) fn reg_ref_named<'a>(
-        &'a self,
-        fi: usize,
-        proto: &Proto,
-        idx: u32,
-        line: usize,
-    ) -> IResult<&'a Value> {
-        self.vm_frames[fi]
-            .registers
-            .get(idx as usize)
-            .and_then(|v| v.as_ref())
-            .ok_or_else(|| unset_reg_error(proto, idx, line))
     }
 
     #[inline(always)]
@@ -929,26 +244,7 @@ impl Interpreter {
             Ok(Step::Finished(value))
         }
     }
-
-    pub(in crate::interpreter) fn vm_flow_error(&mut self, flow: VmFlow, exit_line: usize, proto: &Proto) -> RuntimeError {
-        let frame = self.vm_frames.pop().expect("active frame");
-        let msg = match flow {
-            VmFlow::Break => "'break' outside a loop",
-            VmFlow::Continue => "'continue' outside a loop",
-            VmFlow::Return => "'return' outside a function",
-        };
-        let line = if frame.return_reg.is_some() || frame.is_external_root {
-            frame.call_line
-        } else if proto.flow_line_zero {
-            0
-        } else {
-            exit_line
-        };
-        self.vm_recycle_frame(frame);
-        err_kind(line, "value", msg)
-    }
 }
-
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Completion {
@@ -1029,7 +325,6 @@ pub enum LoopState {
     },
 }
 
-
 pub struct Frame {
     pub proto_id: usize,
     pub module_id: usize,
@@ -1050,7 +345,4 @@ pub struct Frame {
     pub return_reg: Option<u16>,
     pub call_line: usize,
     pub is_external_root: bool,
-    /// True when `proto_id` indexes `Interpreter::vm_core_protos` (73-op core
-    /// bytecode) rather than the legacy `vm_protos` table.
-    pub is_core: bool,
 }

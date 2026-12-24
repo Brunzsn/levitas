@@ -37,8 +37,8 @@
 //! discarded.
 //!
 //! Compiled program sharing: snapshot identities carry source `proto_id`s
-//! into the shared immutable program. The child isolate receives plain
-//! `SharedProto` snapshots and rebuilds local protos on its thread;
+//! into the shared immutable core program. The child isolate receives plain
+//! `SharedCoreProto` snapshots and rebuilds local core protos on its thread;
 //! `PreparedModuleTransfer` itself is `Send` (snapshot + plain metadata
 //! only) and `materialize_into` verifies the destination shares a program
 //! of the recorded length.
@@ -47,7 +47,6 @@
 use resolver::DestResolver;
 use walk::*;
 use super::{Interpreter, ModuleEnv};
-use crate::interpreter::vm::core_proto_id_of;
 use levitas_core::host::{HostError, NativeExport, NativeFnVal};
 use levitas_core::transfer::{
     DefaultTransferResolver, NativeFunctionIdentity, TransferNode, TransferResolver,
@@ -115,7 +114,6 @@ pub struct PreparedModuleTransfer {
     arg_roots: Vec<usize>,
     /// Dotted names of native modules the graph references, sorted.
     native_modules: Vec<String>,
-    legacy_proto_count: usize,
     core_proto_count: usize,
     /// `(source module id, binding name, proto id)` triples whose
     /// function values are module-environment bindings (a global slot
@@ -232,10 +230,9 @@ impl PreparedModuleTransfer {
     pub fn native_modules(&self) -> &[String] {
         &self.native_modules
     }
-    /// Total length of the source interpreter's compiled program tables
-    /// (legacy plus core protos).
+    /// Total length of the source interpreter's compiled core program table.
     pub fn proto_count(&self) -> usize {
-        self.legacy_proto_count + self.core_proto_count
+        self.core_proto_count
     }
 
     /// The underlying isolate-neutral snapshot.
@@ -400,11 +397,7 @@ impl Interpreter {
                     natives.insert(identity.module.clone());
                 }
                 TransferNode::VmFunction { identity, .. } => {
-                    let missing = match core_proto_id_of(identity.proto_id) {
-                        Some(core_id) => core_id >= self.vm_core_protos.len(),
-                        None => identity.proto_id >= self.vm_protos.len(),
-                    };
-                    if missing {
+                    if identity.proto_id >= self.vm_core_protos.len() {
                         return Err(HostError::host(format!(
                             "function '{}' refers to missing compiled program proto {}",
                             identity.name.clone().unwrap_or_default(),
@@ -448,7 +441,6 @@ impl Interpreter {
             callable_root,
             arg_roots,
             native_modules: natives.into_iter().collect(),
-            legacy_proto_count: self.vm_protos.len(),
             core_proto_count: self.vm_core_protos.len(),
             env_bound,
             channel_edges_registered: false,
@@ -459,24 +451,17 @@ impl Interpreter {
     /// for an in-process destination. Idempotent when the same program is
     /// already installed.
     pub fn share_compiled_program_from(&mut self, source: &Interpreter) -> Result<(), HostError> {
-        if self.vm_protos.is_empty() && self.vm_core_protos.is_empty() {
-            self.vm_protos = source.vm_protos.clone();
+        if self.vm_core_protos.is_empty() {
             self.vm_core_protos = source.vm_core_protos.clone();
             return Ok(());
         }
-        let same_legacy = self.vm_protos.len() == source.vm_protos.len()
-            && self
-                .vm_protos
-                .iter()
-                .zip(source.vm_protos.iter())
-                .all(|(a, b)| Rc::ptr_eq(a, b));
         let same_core = self.vm_core_protos.len() == source.vm_core_protos.len()
             && self
                 .vm_core_protos
                 .iter()
                 .zip(source.vm_core_protos.iter())
                 .all(|(a, b)| Rc::ptr_eq(a, b));
-        if same_legacy && same_core {
+        if same_core {
             Ok(())
         } else {
             Err(HostError::host(

@@ -5,7 +5,7 @@ use super::hir::HirFunction;
 use super::passes::normalize_function;
 use super::ssa::{build_function, verify_function, CFunction};
 use super::{ConstructHead, MethodReceiver, Pattern};
-use crate::interpreter::vm::compiler::{ModuleContext, RootOptions};
+use crate::interpreter::vm::ir::{ModuleContext, RootOptions};
 use levitas_core::Number;
 use levitas_syntax::ast::{ExprKind, Stmt, StmtKind};
 use levitas_syntax::parse_source;

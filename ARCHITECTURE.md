@@ -5,10 +5,9 @@ specification (`SPEC.md`). The spec defines language behavior and compatibility
 contracts; this document defines crate boundaries and data flow so runtime and
 tooling share one front end without adding startup cost to scripts.
 
-The execution architecture below is the target layout for the VM IR/ISA
-refactor. The 0.1.0 tree currently lowers the AST directly to a specialized
-bytecode set; the HIR/SSA/core-ISA pipeline and the removal of the legacy
-fused opcodes are the active architectural direction (§13.4, §14.4).
+The 0.1.0 tree has a single compiler and execution path: AST -> HIR -> HIR
+normalization -> block-parameter SSA CFG -> SSA optimization -> LIR -> 73-op
+immutable core bytecode (`CoreProto`) -> core VM runtime (§13.4, §14.4).
 
 ## Layers
 
@@ -45,9 +44,9 @@ fused opcodes are the active architectural direction (§13.4, §14.4).
                     ▼                 ▼              ▼
         ┌─────────────────────────────────┐  ┌────────────────────────────┐
         │ levitas-executor                │  │ levitas-lint               │
-        │  VM: HIR -> SSA CFG -> core ISA │  │ parse_tool + analysis facts│
-        │   Proto (immutable, shared)     │  │ span-based diagnostics     │
-        │   runtime: frames·scheduler     │  └────────────────────────────┘
+        │  VM: HIR -> SSA -> LIR -> core  │  │ parse_tool + analysis facts│
+        │   73-op CoreProto (immutable)   │  │ span-based diagnostics     │
+        │   core runtime: frames·scheduler│  └────────────────────────────┘
         │   loader·host·isolates·transfer │
         │   collectors (scoped·channel)   │
         └──────┬─────────────┬────────────┘
@@ -69,7 +68,7 @@ Embedding and tooling sit above the executor:
                      ├─► levitas-repl
                      ├─► levitas-test
                      ├─► levitas-lint / levitas-fmt (feature-gated)
-                     └─► disasm (bytecode dump, non-contractual)
+                     └─► lv disasm (core bytecode dump, non-contractual)
 ```
 
 ## Bytecode VM pipeline
@@ -77,118 +76,109 @@ Embedding and tooling sit above the executor:
 The VM separates optimization from execution: a structured, line- and
 effect-aware HIR is normalized, converted to a block-parameter SSA CFG for
 optimization, then lowered to a compact orthogonal register bytecode ISA.
-Compiled program code (`Proto`) is immutable and shared across isolates;
+Compiled program code (`CoreProto`) is immutable and shared across isolates;
 runtime adaptation state, if added later, is per isolate.
 
-1. **Frontend lowering and HIR** (`executor/src/interpreter/vm/ir/`,
-   `compiler/`).
+1. **AST lowering and HIR** (`executor/src/interpreter/vm/ir/context.rs`,
+   `ir/hir/`).
+   - `ModuleContext` supplies module-global slots, dense import slots,
+     namespace imports, frozen module export slots, and REPL/mutable-global
+     flags. AST lowering (`ir/hir/from_ast.rs`) resolves function-wide locals,
+     capture sources (`ParentLocal`/`ParentCapture`), and self-slot usage
+     using `ModuleContext` and the shared binding facts from
+     `levitas-analysis`.
    - HIR is structured (`If`, `While`, `For`, `Match`,
-     `Try`/`Catch`/`Finally`, `Await`, `Return`) and uses explicit value/temp
-     identities rather than stack discipline.
+     `Try`/`Catch`/`Finally`, `Await`, `Return`) and uses explicit
+     value/temp identities rather than stack discipline.
    - Every HIR operation carries its source line, an effect classification
-     (`Pure`, `CanError`, `Writes`, `Calls`, `Safepoint`, `Suspends`,
-     `Allocates`), an ownership class (`Scalar`, `Owned`, `SharedHandle`), and
-     explicit drop/clear regions derived from statement boundaries.
-   - HIR normalization passes perform exact constant folding/evaluation
-     (preserving error kinds, message meaning, and lines); desugar
-     `for`-range and enumerate loops, compound assignments, destructuring and
-     bind-locals assignments, match decision trees, and default-parameter
-     prologues; inline small/known callees with guard nodes for mutable global
-     callees; and resolve modules, imports, exports, and static callee/builtin
-     descriptors.
-   - `ModuleContext` supplies module-global slots, dense import slots, namespace
-     imports, frozen module export slots, and REPL/mutable-global flags. The
-     scope pass continues to build function-wide local slots, capture sources
-     (`ParentLocal`/`ParentCapture`), and self-slot usage.
+     (`Pure`, `CanError`, `ReadsEnv`, `WritesEnv`, `Calls`, `Allocates`,
+     `Safepoint`, `Suspends`), an ownership class (`Scalar`, `Owned`,
+     `Unknown`, `SharedHandle`), and source-derived cleanup/clear markers.
+   - HIR normalization (`ir/passes/`) runs exact constant folding/evaluation
+     (preserving error kinds, message meaning, and lines), then desugars
+     compound assignments, bindings/destructuring, default-parameter
+     prologues, `Match` decision flow, `ForRange`, and `ForEnumerate` into
+     primitive HIR operations and explicit runtime-validation operations.
    - Compiled closures remain `Value::VmFunction` (`VmFunctionVal`), retaining
      the defining module and interpreter identity but no AST. Captures remain
      the compact `Captures` enum (`Empty`, `One(Option<Value>)`, or
      `Many(Rc<[Option<Value>]>)`); `None` is the uninitialized-capture marker.
-2. **SSA CFG optimizer** (`executor/src/interpreter/vm/ir/ssa/`, `passes/`).
+2. **SSA CFG construction and optimization**
+   (`executor/src/interpreter/vm/ir/ssa/`, `ir/ssa/opt/`).
    - Functions are explicit SSA CFG blocks with **block parameters** (not phi
-     nodes, not Sea-of-Nodes). Terminators are `Jump`, `Branch`, `Switch`,
-     `Return`, `Throw`, `Await`, `Suspend`, and `Unreachable`.
-   - Locals, globals, captures, and imports begin as environment/slot loads and
-     stores. A conservative promotion pass lifts a binding to SSA values only
-     when it is proven definite-assigned, non-escaping or value-preserving,
-     drop-equivalent, and not mutated across a capture/alias boundary;
-     everything else stays a slot operation. This preserves uninitialized-read
-     errors, closure captures, REPL globals, and mutable module globals.
-   - Exceptions stay structured in HIR. CFG construction adds explicit
-     exceptional edges and landing blocks with the error as a block parameter
-     only for potentially-throwing operations inside an active
-     try/catch/finally region; outside try regions `CanError(line)` remains an
-     effect so the CFG stays small. Finally lowering produces explicit
-     normal/return/break/continue/error completion paths; no completion-dispatch
-     opcode is exposed in SSA.
-   - `Await` is a suspension terminator with a resume block whose block
-     parameter is the result. Values live across a suspension are marked
-     spill-required and assigned stable frame slots by lowering.
-   - Ownership is a first-class optimization constraint: `Scalar` values may be
-     copied, propagated, and CSE'd freely; `Owned` values are affine, with last
-     use defining their drop point, and no pass may extend a lifetime across a
-     drop/clear marker or effecting operation; `SharedHandle` values also
-     respect safepoint markers. A verifier checks drop/liveness and clear/safepoint
-     placement before and after passes.
-   - Passes include DCE, constant propagation, scalar copy propagation,
-     algebraic simplification, pure CSE/GVN, branch and CFG simplification,
-     known-bool/truthiness elimination, index offset/strength reduction, static
-     call/builtin/resolved-export specialization, loop simplifications, and
-     clear/safepoint placement validation. Inlining operates on SSA functions
-     and records inline cleanup ranges.
+     nodes, not Sea-of-Nodes). Terminators include `Jump`, `Branch`,
+     `Switch`, `Return`, `Throw`, `Await`, and `Unreachable`.
+   - `ir/ssa/build.rs` lowers normalized HIR to the CFG: joins use block
+     parameters, operations inside try regions get explicit exceptional edges
+     and landing blocks, `finally` is expanded into explicit
+     normal/return/break/continue/error completion paths, `Await` has a resume
+     block whose block parameter is the result, primitive `For` loops use a
+     cleared loop-state slot, and linear ownership repair inserts explicit
+     `Clone`/`Drop` where required.
+   - Locals, globals, captures, and imports remain explicit environment/slot
+     operations in HIR/SSA (no hidden mutable-local promotion is required for
+     correctness); uninitialized reads, closure captures, REPL globals, and
+     mutable module globals keep their exact semantics.
+   - The SSA verifier checks definitions/dominance, block-parameter arities,
+     effect/ownership/drop and cleanup discipline, loop safepoint placement,
+     and table ranges.
+   - The verifier-gated optimizer (`ir/ssa/opt/`) runs to a bounded fixed
+     point: `simplify` (scalar constant propagation/folding with exact
+     number/error/line semantics, scalar copy propagation, truthiness/branch
+     simplification, dead pure scalar elimination, unreachable pruning),
+     `cse` (intra-block CSE for pure scalar operations, with effecting and
+     erroring operations as ordering barriers), and `cfg` (unreachable block
+     cleanup and single-edge scalar block-parameter forwarding). Every changed
+     pass is re-verified.
 3. **LIR lowering and bytecode encoding**
-   (`executor/src/interpreter/vm/ir/lower.rs`, `bytecode/`).
-   - Block parameters/phis are eliminated to parallel copies (`MOVE_REG`).
-     Lowering allocates frame slots for locals and temporaries, converts
-     clear/drop regions to `CLEAR_TEMPS`, lowers exception regions to exception
-     tables plus finally completion blocks and caught-binding descriptors,
-     inserts `await` spills/resume points, records inline cleanup ranges, and
-     applies jump relaxation and `WIDE` operand encoding.
-   - The executable ISA is a fixed set of **73 core opcode bytes** (72
-     semantic operations plus the `WIDE` encoding escape):
-     loads/stores/frame, unary/binary/comparison/truthiness,
-     control flow, calls/closures/async/returns, collections/attributes/format,
-     construction/assignment/patterns, exceptions/non-local flow, and generic
-     iteration. Binary/unary operations use register operands; constant
-     operands are materialized by lowering or selected as an encoding form by
-     the backend. `CALL` carries a callee descriptor (register, builtin,
-     import, direct local/global) rather than a separate static-call opcode.
-   - Legacy pattern-specific opcodes are removed: the constant-operand binary
-     family, compare/branch chain and pair-branch fusions, `BINARY_SRC`,
-     index/attribute path and computed-index specializations, range/enumerate
-     loop specializations, list/map source variants, construct prepare/check,
-     default/compound-global/return-const/bind-locals peepholes, inline cleanup
-     and guard artifacts, caught-binding variants, absolute jump variants, and
-     the dead duplicate pattern-test opcode. Those effects are produced by HIR
-     or SSA passes, or later by an optional semantics-preserving backend
-     peephole only when benchmarks justify it.
-   - `Proto` carries constants, names, local/capture names and sources,
-     parameter metadata, fixed-width 32-bit code words with a direct per-word
-     line table, try count, exception handlers, child proto ids, and descriptor
-     side tables for calls, methods, assigns/places, patterns, constructs,
-     slices, formats, loops/finally, raises, variant heads, and inline cleanup
-     ranges. Fusion/deferred-source metadata tables are gone.
-   - `SharedProto` / `SharedConstant` remain the Send mirror used to share
-     immutable program code across child isolates; each isolate rebuilds local
-     `Rc`-based constants. Runtime adaptation/quickening state, if introduced,
-     lives in per-isolate side arrays keyed by function/instruction and never
-     mutates shared proto code.
-   - Opcode/IR operation definitions have one schema source of truth for operand
-     layout, effects, lines, decode/encode, disassembly, verification, and
-     fast-path arms. A proto verifier checks operand bounds, line presence,
-     temp/drop discipline, exception targets, and the core opcode allowlist.
-4. **VM runtime**
-   (`executor/src/interpreter/vm/runtime/mod.rs`, `exec.rs`,
-   `fast_path.rs`, `frames.rs`, `calls.rs`, `places.rs`,
-   `construct.rs`, `enum_plans.rs`, `values.rs`, `modules.rs`,
-   `scheduler.rs`, `waits.rs`, `channels.rs`, `host_bridge.rs`).
+   (`executor/src/interpreter/vm/ir/lir/`, `bytecode/core/`).
+   - `ir/lir/lower.rs` consumes a verified `CFunction`: block parameters are
+     eliminated with parallel copies at predecessor edges (`MOVE_REG`),
+     frame slots are allocated for locals and temporaries, cleanup/drop
+     regions become `CLEAR_TEMPS`/cleanup metadata, exception regions lower
+     to exception tables and try-state records, `Await` records spill/resume
+     metadata, and symbolic labels become word offsets.
+   - `encode_lir` encodes fixed-width 32-bit core words with compact operands,
+     `WIDE` escape prefixes for widened operands or relaxed jump targets, a
+     direct per-word line table, and descriptor side tables on `CoreProto`.
+     `bytecode/core/verify.rs` checks operand bounds, canonical `WIDE`
+     layout, jump targets, line presence, exception/inline range validity,
+     and the core opcode allowlist.
+   - The executable ISA is a fixed set of **73 core opcode bytes** (72 semantic
+     operations plus the `WIDE` encoding escape): loads/stores/frame,
+     unary/binary/comparison/truthiness, control flow, calls/closures/async/
+     returns, collections/attributes/format, construction/assignment/patterns,
+     exceptions/non-local flow, and generic iteration. Binary/unary operations
+     use register operands; constant operands are materialized by lowering.
+     `CALL` carries a callee descriptor rather than a separate static-call
+     opcode.
+   - `CoreProto` carries constants, names, local/capture names and sources,
+     parameter metadata, entry/code/lines, descriptors for calls, methods,
+     assigns/places, patterns, constructs, slices, formats, loops/finally,
+     raises, variant heads, binding targets, and inline cleanup ranges,
+     exception handlers, try states, await metadata, and inline cleanup ranges.
+     Historical legacy opcode dispositions live in `IR.md`.
+   - `SharedCoreProto` / `SharedConstant` are the plain-data `Send` mirror
+     used to share immutable core program code across child isolates; each
+     isolate rebuilds local `Rc`-based constants on its own thread. Runtime
+     adaptation/quickening state, if introduced, lives in per-isolate side
+     arrays keyed by function/instruction and never mutates shared proto code.
+   - `bytecode/core_isa.rs` is the core operation schema source of truth for
+     operands, effects, ownership, encoding/decoding, verification, and
+     disassembly; `bytecode/core/disasm.rs` renders the non-contractual core
+     bytecode dump used by `lv disasm`.
+4. **Core runtime**
+   (`executor/src/interpreter/vm/runtime/core_runtime/mod.rs`, `exec.rs`,
+   `decode.rs`, `frames.rs`, `calls.rs`, `places.rs`, `construct.rs`,
+   `compile.rs`; shared runtime helpers in `runtime/`).
+   - `runtime/core_runtime/compile.rs` is the compilation driver: it builds
+     `ModuleContext` from the module environment, invokes
+     `ir::compile::compile_program_at`, appends the verified `CoreProto`s, and
+     runs them through module-init/REPL/script entry points.
    - Reusable, pool-bounded heap frames hold a register array (locals +
      temporaries), capture snapshot, loop state, bound parameters, try state,
-     and completion state. A safe Rust dispatch loop executes core
-     instructions; calls between VM functions run on the frame stack.
-   - `fast_path.rs` accelerates only core numeric/index/simple-load operations
-     and no longer carries per-fusion arms. An optional backend peephole may
-     re-form hot core sequences without adding semantic IR operations.
+     and completion state. `vm_core_step` decodes and executes core
+     instructions directly; calls between VM functions run on the frame stack.
    - Exception tables map instruction ranges to handlers; finally completion
      records live in frame-side try state and run on every exit path,
      including cancellation. Statement boundaries clear dead temporaries and
@@ -204,13 +194,17 @@ runtime adaptation state, if added later, is per isolate.
      registers, suspended task state, closure captures, module globals, and
      imports are roots for the scoped collector; completed child state is
      pruned when unreachable.
+   - `VmFunctionVal::proto_id` indexes the interpreter's `vm_core_protos`
+     table; core protos are mirrored through `SharedCoreProto` snapshots for
+     isolate program sharing and transfer, where `PreparedModuleTransfer`
+     records/checks the shared core program length.
 5. **Runtime adaptation and future tiers (optional, not part of 0.1.0).**
-   - If profiling shows a need, per-isolate quickening/inline caches are added
-     on top of the immutable core bytecode; they never become new semantic
-     opcodes or mutate shared protos.
+   - If profiling shows a need, per-isolate quickening/inline caches can be
+     added on top of the immutable core bytecode; they never become new
+     semantic opcodes or mutate shared protos.
    - Any future JIT (for example copy-and-patch or Cranelift-based) lowers the
      same SSA CFG/bytecode semantics through one definition; it is deferred
-     until the IR and core ISA are stable.
+     until benchmarks justify it.
 6. **Shared runtime services** (`executor/src/interpreter.rs` and
    `interpreter/` submodules).
    - `loader/`: project-root/manifest discovery, source/module path
@@ -227,8 +221,8 @@ runtime adaptation state, if added later, is per isolate.
      invocation shared by the VM and host callbacks.
    - Module globals live in module-owned slots distinct from local slots;
      imports use dense read-only slots; frozen module exports use dense export
-     slots; namespace imports store dependency module ids. The bytecode VM is
-     the sole execution engine.
+     slots; namespace imports store dependency module ids. The core bytecode VM
+     is the sole execution engine.
 
 ### Isolates, channels, and plugins
 
@@ -249,6 +243,8 @@ runtime adaptation state, if added later, is per isolate.
  shared channels form levitas-core ChannelGraph
    ├── thread-safe send/receive/close and atomic multi-wait registration
    └── channel-graph collector reclaims unreachable cross-isolate cycles
+
+ child isolate compiled program = SharedCoreProto snapshot rebuilt locally
 ```
 
 ```
@@ -275,7 +271,7 @@ runtime adaptation state, if added later, is per isolate.
 - `levitas-analysis` depends on `levitas-syntax` and owns shared semantic
   facts and binding collection (`collect_bindings`,
   `collect_function_locals`, `collect_block_bindings`, `analyze`). The
-  executor's compiler/IR, runtime loader, and disassembler use its binding
+  executor's IR pipeline, runtime loader, and disassembler use its binding
   collection; lint uses its analysis facts.
 - `levitas-fmt` depends on syntax + diagnostics only and must not depend on
   analysis, lint, or executor.
@@ -285,8 +281,11 @@ runtime adaptation state, if added later, is per isolate.
   source spans.
 - `levitas-executor` depends on core, syntax, analysis, stdlib
   (feature-gated bundled modules), and `levitas-plugin-loader`; it never
-  depends on tooling crates. The VM IR, bytecode encoding, and execution
-  engine are internal to the executor. `levitas-repl`, `levitas-test`, and the
+  depends on tooling crates. The `vm::ir` pipeline, core bytecode codec/
+  verifier, and core execution engine are internal to the executor;
+  `vm::ir::{compile_program, ModuleContext, RootOptions}` and
+  `vm::disasm` expose the non-contractual compile/disassembly surface used by
+  benchmarks, tests, and the CLI. `levitas-repl`, `levitas-test`, and the
   public `levitas` embedding crate use syntax directly; tooling crates are only
   invoked by the CLI subcommands.
 - `levitas-abi` has no dependencies. `levitas-plugin` depends on
@@ -298,18 +297,19 @@ runtime adaptation state, if added later, is per isolate.
 
 ## Current boundaries and next steps
 
-The crate boundaries and core data types above are in place. Deliberately left
-for incremental feature work inside these boundaries:
+The crate boundaries, the layered IR/core-ISA pipeline, and the core runtime
+are in place as the only compiler/execution path. Deliberately left for
+incremental feature work inside these boundaries:
 
 - lossless CST/Doc-IR formatter over the existing trivia/token spans;
 - parser error recovery and multiple syntax diagnostics;
 - AST node spans and the full slot/capture/def-use model shared in
-  `levitas-analysis` (the VM currently performs its own slot/capture graph
-  in the executor compiler);
-- VM IR/ISA refactor: replace the direct AST-to-specialized-bytecode compiler
-  (`vm/compiler/`) with the `vm/ir/` HIR, block-parameter SSA CFG, and 73-op
-  core-ISA pipeline above; delete the 48 fused/specialized opcodes and fusion
-  metadata tables; migrate opcode-sequence tests to IR/behavior assertions; and
-  validate with `lang-bench` and allocation/leak regressions;
+  `levitas-analysis` (the IR pipeline still performs its own function-wide
+  local/capture resolution and slot assignment in `ir/hir/from_ast.rs`);
+- optional optimization/tiering on top of the core pipeline if benchmarks
+  justify it: SSA inlining/static specialization, loop/index strengths, backend
+  peepholes, per-isolate quickening/inline caches, or a future JIT over the
+  same core semantics — always preserving observable behavior, lines, drops,
+  and shared-proto immutability;
 - the lint rule registry, configuration, suppression directives, and fixes
   (the `Diagnostic` label/fix fields exist and are reserved for them).

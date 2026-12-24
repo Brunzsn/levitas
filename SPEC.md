@@ -5518,12 +5518,12 @@ bundled `std.cell`, `std.math`, `std.json`, `std.task`, `std.channel`,
 Features listed under Under consideration (§14.2) or as non-goals (§14.3) are
 not implementation gaps.
 
+The execution engine satisfies the layered optimization and stable-core
+requirements of §13.4; compiled program code is immutable and shared across
+isolates.
+
 The following gaps remain in 0.1.0; the specification is authoritative.
 
-- **Execution engine:** the reference implementation currently lowers the AST
-  directly to a specialized bytecode set. The layered optimization pipeline
-  and compact orthogonal execution core described in §13.4 remain to be
-  implemented.
 - **Standard library:** `std.test` and the remaining planned bundled modules
   (`std.random`, `std.regex`) are not yet implemented.
   (Specified in §10.5, §12.5.)

@@ -4,7 +4,6 @@ use super::*;
 
 /// One decoded semantic core instruction (WIDE prefixes folded into operands).
 pub(in crate::interpreter) struct CoreInst {
-    pub start: usize,
     pub next_ip: usize,
     pub op: CoreOp,
     pub a: u32,
@@ -76,7 +75,6 @@ pub(in crate::interpreter) fn decode_core_instruction(
         None
     };
     Ok(CoreInst {
-        start,
         next_ip,
         op,
         a,

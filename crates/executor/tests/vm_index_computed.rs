@@ -1,13 +1,11 @@
-//! Regression tests for OP_GET_INDEX_COMPUTED: borrowing the base
-//! register instead of cloning it, compile-time constant-integer offset
-//! specialization for Add/Sub, the fast-path arm, and exact fallback to
-//! the generic apply_binary/index_value semantics.
+//! Regression tests for computed indexing on the core pipeline: evaluated
+//! base/key order, exact fallback to generic apply_binary/index_value
+//! semantics, COW isolation, and disassembly/shared-proto checks.
 //!
 //! Covered: list/string/bytes/map results, negative and out-of-range
 //! indexes, overflow/division/type/NaN errors with exact kind/message/line,
 //! unset-register line attribution and key-before-base precedence, COW and
-//! destination aliasing, REPL persistence, bytecode metadata/disassembly
-//! checks, and a differential sweep against the generic indexing path.
+//! destination aliasing, REPL persistence, and shared core bytecode checks.
 
 use levitas_core::{RuntimeError, Value};
 use levitas_executor::Interpreter;
@@ -436,11 +434,11 @@ fn computed_index_differential_against_generic_path() {
     }
 }
 
-// ---- Bytecode / metadata / REPL checks ------------------------------------
+// ---- Bytecode / disasm / REPL checks ------------------------------------
 
 #[test]
-fn computed_index_metadata_offsets_disasm_and_shared_roundtrip() {
-    use levitas_core::ops::BinaryOp;
+fn computed_index_core_disasm_and_shared_roundtrip() {
+    use levitas_executor::vm::bytecode::core::CoreProto;
     use levitas_executor::vm::disasm::{compile_for_disassembly, disassemble_protos};
 
     let src = "function f(a, i) {\n  x = a[i - 1]\n  y = a[i + 1]\n  z = a[i % 3]\n  p = a[i - (-1)]\n  q = a[i + 1.0]\n  r = a[i - (-9223372036854775807 - 1)]\n  return [x, y, z, p, q, r]\n}";
@@ -448,41 +446,17 @@ fn computed_index_metadata_offsets_disasm_and_shared_roundtrip() {
     let (protos, globals) = compile_for_disassembly(&stmts).expect("compile");
     let proto = protos
         .iter()
-        .find(|p| !p.index_computed.is_empty())
-        .expect("function proto with computed indexes");
-    assert_eq!(proto.index_computed.len(), 6, "metas: {:?}", proto.index_computed);
-    let ops: Vec<BinaryOp> = proto.index_computed.iter().map(|m| m.op).collect();
-    assert_eq!(
-        ops,
-        vec![
-            BinaryOp::Sub,
-            BinaryOp::Add,
-            BinaryOp::Rem,
-            BinaryOp::Sub,
-            BinaryOp::Add,
-            BinaryOp::Sub
-        ]
-    );
-    let offsets: Vec<Option<i64>> = proto.index_computed.iter().map(|m| m.offset).collect();
-    assert_eq!(
-        offsets,
-        vec![Some(-1), Some(1), None, Some(1), None, None]
-    );
-
+        .find(|p| p.name == "f")
+        .expect("function proto");
     let text = disassemble_protos(&protos, &globals);
-    assert!(text.contains("GET_INDEX_COMPUTED"), "missing opcode:\n{text}");
-    assert!(text.contains("(offset -1)"), "missing negative offset:\n{text}");
-    assert!(text.contains("(offset 1)"), "missing positive offset:\n{text}");
+    assert!(text.contains("GET_INDEX"), "missing GET_INDEX:\n{text}");
+    assert!(!text.contains("GET_INDEX_COMPUTED"), "core ISA has no specialized computed-index opcode:\n{text}");
 
-    // Shared/transferable proto form keeps the compiled displacement.
+    // Shared/transferable proto form keeps code and constants identical.
     let shared = proto.to_shared();
-    assert_eq!(shared.index_computed[0].offset, Some(-1));
-    assert_eq!(shared.index_computed[1].offset, Some(1));
-    assert_eq!(shared.index_computed[2].offset, None);
-    let rebuilt = shared.into_proto();
-    let rebuilt_offsets: Vec<Option<i64>> =
-        rebuilt.index_computed.iter().map(|m| m.offset).collect();
-    assert_eq!(rebuilt_offsets, offsets);
+    let rebuilt = CoreProto::from_shared(shared);
+    assert_eq!(rebuilt.code, proto.code);
+    assert_eq!(rebuilt.constants.len(), proto.constants.len());
 }
 
 #[test]

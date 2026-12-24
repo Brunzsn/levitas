@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::interpreter::vm::bytecode::core_isa::CoreOp;
-use crate::interpreter::vm::compiler::{ModuleContext, RootOptions};
+use crate::interpreter::vm::ir::{ModuleContext, RootOptions};
 use crate::interpreter::vm::ir::hir::HirFunction;
 use crate::interpreter::vm::ir::passes::normalize_function;
 use crate::interpreter::vm::ir::ssa::{

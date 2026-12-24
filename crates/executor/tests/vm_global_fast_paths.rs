@@ -1,11 +1,10 @@
 #![forbid(unsafe_code)]
 
-//! Regression tests: top-level module-global arithmetic/loops get
-//! local-style fused fast paths without changing semantics. Plain
-//! self-assignment (`s = s op rhs`) with a pure rhs reads the lhs first
-//! (same order as separate load and store); compound assignment
-//! (`s op= rhs`) evaluates the rhs first (same order as a
-//! temp-load plus OP_COMPOUND_GLOBAL). Complex rhs expressions are never fused.
+//! Regression tests: top-level module-global arithmetic and loops
+//! preserve evaluation order and semantics on the core pipeline. Plain
+//! self-assignment (`s = s op rhs`) reads the lhs first (same order as
+//! separate load and store); compound assignment (`s op= rhs`) evaluates
+//! the rhs first.
 
 use levitas_core::Value;
 use levitas_executor::Interpreter;
@@ -192,19 +191,20 @@ fn top_level_global_loops() {
 }
 
 #[test]
-fn plain_self_assign_emits_fused_compound_global() {
+fn core_disasm_reports_global_loads_and_stores() {
     use levitas_executor::vm::disasm::{compile_for_disassembly, disassemble_protos};
-    let root_section = |src: &str| -> String {
+    let compile_text = |src: &str| -> String {
         let stmts = parse(src);
         let (protos, globals) = compile_for_disassembly(&stmts).expect("compile");
-        let text = disassemble_protos(&protos, &globals);
-        text.split("\nproto #1").next().unwrap_or(&text).to_string()
+        disassemble_protos(&protos, &globals)
     };
-    let fused = root_section("s = s + 1\n");
-    assert!(fused.contains("COMPOUND_GLOBAL"), "plain self-assign must fuse:\n{fused}");
-    assert!(!fused.contains("BINARY_SRC"), "plain self-assign must not emit BINARY_SRC:\n{fused}");
-    assert!(!fused.contains("STORE_GLOBAL"), "plain self-assign must not emit STORE_GLOBAL:\n{fused}");
-    let complex = root_section("s = 1\nfunction f() { return 1 }\ns = s + f()\n");
-    assert!(!complex.contains("COMPOUND_GLOBAL"), "complex rhs must not fuse:\n{complex}");
-    assert!(complex.contains("STORE_GLOBAL"), "complex rhs keeps the store:\n{complex}");
+    let self_assign = compile_text("s = s + 1\n");
+    assert!(self_assign.contains("LOAD_GLOBAL"), "{self_assign}");
+    assert!(self_assign.contains("ADD"), "{self_assign}");
+    assert!(self_assign.contains("STORE_GLOBAL"), "{self_assign}");
+    assert!(!self_assign.contains("COMPOUND_GLOBAL"), "{self_assign}");
+
+    let complex = compile_text("s = 1\nfunction f() { return 1 }\ns = s + f()\n");
+    assert!(complex.contains("CALL"), "{complex}");
+    assert!(complex.contains("STORE_GLOBAL"), "{complex}");
 }

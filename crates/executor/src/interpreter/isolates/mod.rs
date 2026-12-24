@@ -4,10 +4,10 @@
 //! FIFO scheduler. No threads exist until the first spawn, and a
 //! synchronous/no-isolate script never starts one (SPEC 13.3).
 //!
-//! Program sharing: immutable compiled protos are sent to the child
-//! thread as plain-data `SharedProto` snapshots and rebuilt as local
-//! `Rc<Proto>` values there, preserving proto ids/code identity
-//! while sharing no heap state (see `vm::bytecode`).
+//! Program sharing: immutable compiled core protos are sent to the child
+//! thread as plain-data `SharedCoreProto` snapshots and rebuilt as local
+//! `Rc<CoreProto>` values there, preserving proto ids/code identity
+//! while sharing no heap state (see `vm::bytecode::core`).
 //!
 //! Embedding intercept (SPEC 10.6): `IsolateSpawner` replaces thread
 //! creation. The default spawner creates one dedicated OS thread per

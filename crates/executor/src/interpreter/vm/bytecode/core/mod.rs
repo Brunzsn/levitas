@@ -37,9 +37,8 @@
 //!   point at the first word of the target instruction's encoding (its first
 //!   `WIDE` prefix, if the target has prefixes).
 //!
-//! The encoder consumes verified LIR (`LFunction`) and produces a `CoreProto`.
-//! This step intentionally does not wire the runtime: legacy `Proto`/`OP_*`
-//! and the runtime decoder remain unchanged.
+//! The encoder consumes verified LIR (`LFunction`) and produces a `CoreProto`
+//! that the core runtime executes directly.
 //!
 //! # Runtime descriptor-mode assumptions
 //!

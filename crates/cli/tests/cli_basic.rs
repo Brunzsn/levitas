@@ -131,8 +131,11 @@ fn cli_disasm_dumps_bytecode_and_validates_arguments() {
     let out = run_cli(&["disasm", path], None);
     assert!(out.status.success(), "stderr={}", stderr(&out));
     let text = stdout(&out);
-    assert!(text.contains("proto #0 module"), "{text}");
-    assert!(text.contains("proto #1 fn"), "{text}");
+    assert!(text.contains("=== core proto"), "{text}");
+    assert!(text.contains("[function]"), "{text}");
+    assert!(text.contains("[module]"), "{text}");
+    assert!(text.contains("ADD"), "{text}");
+    assert!(text.contains("CALL"), "{text}");
 
     let out = run_cli(&["disasm"], None);
     assert_eq!(out.status.code(), Some(2));

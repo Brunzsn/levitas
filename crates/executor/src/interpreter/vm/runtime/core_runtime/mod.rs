@@ -1,42 +1,31 @@
-//! Core bytecode runtime (73-op core ISA, IR.md §"Core bytecode ISA").
+//! Core bytecode runtime (73-op core ISA, IR.md "Core bytecode ISA").
 //!
 //! Executes immutable `CoreProto` programs encoded by
-//! `bytecode::core::encode_lir`. Legacy `Proto`/`OP_*`/compiler/runtime
-//! behavior is kept intact; core frames are marked with `Frame::is_core` and
-//! use a disjoint core proto table so both engines can coexist on the same
-//! interpreter stack (for example a core script importing a legacy module or
-//! calling native/builtin helpers).
+//! `bytecode::core::encode_lir`. This is the sole execution engine:
+//! `VmFunctionVal::proto_id` indexes the interpreter's core proto table, and
+//! immutable core protos are shared across isolates through
+//! `SharedCoreProto` snapshots.
 //!
-//! Integration limits for this step:
-//! * The engine is opt-in through the experimental `run_core*` entry points;
-//!   legacy `vm_run_repl`/`vm_run_stmts`/compiler/runtime remain the default.
-//! * Core closures are interpreter-local: their `VmFunctionVal::proto_id` uses
-//!   the tagged core id space and is not part of `SharedProto` isolate
-//!   program sharing or transfer snapshots yet.
-//! * `AWAIT` suspends/resumes through the existing scheduler frame save/restore;
+//! Integration notes:
+//! * `AWAIT` suspends/resumes through the scheduler frame save/restore;
 //!   `CoreAwaitMeta::spilled_slots` is retained as metadata, while the whole
 //!   frame is saved.
 //! * `DISPATCH_FINALLY`/try-state operations are implemented for hand-built
 //!   core/LIR programs; the committed SSA pipeline currently expands finally
 //!   into explicit CFG paths.
 
-#![allow(dead_code, unused_imports)]
-
 use super::*;
 use crate::interpreter::vm::bytecode::core::{
-    CoreAssignDesc, CoreAttrDesc, CoreAwaitMeta, CoreBindingTarget, CoreCaptureSource,
-    CoreCleanupPoint, CoreConstructDesc, CoreConstructHead, CoreExceptionHandler, CoreFinallyDesc,
-    CoreFinallyOuter, CoreForDesc, CoreFormatDesc, CoreFormatPart, CoreHandlerAction,
-    CoreInlineCleanupRange, CoreListDesc, CoreMapDesc, CoreMethodDesc, CoreMethodReceiver,
-    CoreParamMeta, CorePattern, CorePatternHeadRoot, CorePlace, CorePlaceSegment, CoreProto,
-    CoreRaiseDesc, CoreSliceDesc, CoreSlotRef, CoreTryState, CoreValue, CoreVariantHeadDesc,
+    CoreAssignDesc, CoreBindingTarget, CoreCaptureSource, CoreConstructDesc, CoreConstructHead,
+    CoreExceptionHandler, CoreFormatPart, CorePattern, CorePatternHeadRoot, CorePlace,
+    CorePlaceSegment, CoreProto, CoreValue,
 };
 use crate::interpreter::vm::bytecode::core_isa::CoreOp;
 use crate::interpreter::vm::bytecode::core::{
     sign_extend_16, sign_extend_24, wide_reserved_bits, wide_slot, word_a, word_b, word_c,
     word_opcode, WIDE_OPCODE,
 };
-use levitas_core::ops::{apply_binary, apply_unary, index_slice, index_value, BinaryOp, UnaryOp};
+use levitas_core::ops::apply_binary;
 use levitas_core::value::{validate_map_key, Captures, EnumTypeVal, Value};
 use std::rc::Rc;
 
@@ -54,33 +43,8 @@ use super::construct::{
     cannot_construct_record, enum_has_no_variant, enum_type_requires_variant,
     record_type_has_no_variants, variant_has_no_field,
 };
-use super::enum_plans::resolve_construct_plan;
-
-#[cfg(test)]
-mod tests;
-
-/// Tag bit set on `VmFunctionVal::proto_id` for functions whose code lives in
-/// `Interpreter::vm_core_protos`. Legacy proto ids are dense indices far below
-/// this bit; the low bits carry the core proto id.
-pub(in crate::interpreter) const CORE_PROTO_TAG: usize = 1 << 30;
-
-#[inline]
-pub(in crate::interpreter) const fn core_function_proto_id(core_id: usize) -> usize {
-    CORE_PROTO_TAG | core_id
-}
-
-#[inline]
-pub(in crate::interpreter) const fn core_proto_id_of(proto_id: usize) -> Option<usize> {
-    if proto_id & CORE_PROTO_TAG != 0 {
-        Some(proto_id & !CORE_PROTO_TAG)
-    } else {
-        None
-    }
-}
-
-/// Exact core counterpart of legacy `unset_reg_error`: local slots report the
-/// uninitialized-local diagnostic; temporaries report the internal register
-/// invariant error.
+/// Unset-register diagnostic: local slots report the uninitialized-local
+/// error; temporaries report the internal register invariant error.
 #[cold]
 pub(in crate::interpreter) fn core_unset_reg_error(
     proto: &CoreProto,
@@ -126,19 +90,6 @@ impl Interpreter {
     }
 
     #[inline]
-    pub(in crate::interpreter) fn core_reg_ref_line0(
-        &self,
-        fi: usize,
-        reg: u32,
-    ) -> IResult<&Value> {
-        self.vm_frames[fi]
-            .registers
-            .get(reg as usize)
-            .and_then(|v| v.as_ref())
-            .ok_or_else(|| err_kind(0, "value", "internal error: read of unset VM register"))
-    }
-
-    #[inline]
     pub(in crate::interpreter) fn core_reg_get_named(
         &self,
         fi: usize,
@@ -150,21 +101,6 @@ impl Interpreter {
             .registers
             .get(reg as usize)
             .and_then(|v| v.clone())
-            .ok_or_else(|| core_unset_reg_error(proto, reg, line))
-    }
-
-    #[inline]
-    pub(in crate::interpreter) fn core_reg_ref_named<'a>(
-        &'a self,
-        fi: usize,
-        proto: &CoreProto,
-        reg: u32,
-        line: usize,
-    ) -> IResult<&'a Value> {
-        self.vm_frames[fi]
-            .registers
-            .get(reg as usize)
-            .and_then(|v| v.as_ref())
             .ok_or_else(|| core_unset_reg_error(proto, reg, line))
     }
 
@@ -217,7 +153,7 @@ impl Interpreter {
 
     /// Resolve a consumed descriptor operand: a temporary register
     /// (`reg >= local_count`) is taken (ownership transfer), while a lexical
-    /// local/parameter slot or constant is cloned, matching the legacy
+    /// local/parameter slot or constant is cloned, preserving the
     /// fallback-temp discipline.
     pub(in crate::interpreter) fn core_value_take_operand(
         &mut self,
@@ -245,37 +181,16 @@ impl Interpreter {
         }
     }
 
-    /// Consume a register operand that is always a temp in lowering; lexical
-    /// slots still clone.
-    pub(in crate::interpreter) fn core_reg_take_or_clone(
-        &mut self,
-        fi: usize,
-        proto: &CoreProto,
-        reg: u16,
-        line: usize,
-    ) -> IResult<Value> {
-        if (reg as usize) >= proto.local_count as usize {
-            self.vm_frames[fi]
-                .registers
-                .get_mut(reg as usize)
-                .and_then(|v| v.take())
-                .ok_or_else(|| core_unset_reg_error(proto, reg as u32, line))
-        } else {
-            self.core_reg_get_named(fi, proto, reg as u32, line)
-        }
-    }
-
     #[inline]
     pub(in crate::interpreter) fn core_is_async_function(&self, f: &Rc<VmFunctionVal>) -> bool {
-        if let Some(core_id) = core_proto_id_of(f.proto_id) {
-            self.vm_core_protos.get(core_id).map(|p| p.is_async).unwrap_or(false)
-        } else {
-            self.vm_protos.get(f.proto_id).map(|p| p.is_async).unwrap_or(false)
-        }
+        self.vm_core_protos
+            .get(f.proto_id)
+            .map(|p| p.is_async)
+            .unwrap_or(false)
     }
 
-    /// Core counterpart of `vm_flow_error`: non-local flow escaping a frame
-    /// pops/recycles the frame and reports the same diagnostics/line policy.
+    /// Non-local flow escaping a frame pops/recycles the frame and reports
+    /// the same diagnostics/line policy.
     pub(in crate::interpreter) fn vm_core_flow_error(
         &mut self,
         flow: VmFlow,

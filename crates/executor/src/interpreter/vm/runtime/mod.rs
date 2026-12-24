@@ -1,34 +1,37 @@
 //! Shared VM runtime prelude and submodule wiring.
 //!
-//! Instruction semantics, frame management, scheduling, and the host bridge
-//! live in the child modules; the imports below are the prelude those modules
+//! Core instruction semantics live in `core_runtime`; frame management,
+//! scheduling, channel waits, host bridge, and module initialization live in
+//! the child modules. The imports below form the shared prelude those modules
 //! pull in through `use super::*;`.
 
-use super::bytecode::*;
-use super::compiler::{self, ModuleContext, RootOptions};
-use super::{channel_task_waker, ChannelWait, Completion, Frame, HostOpStart, InitStep, LoopIterKind, LoopState, ModuleInitProgress, PendingHostOp, Proto, TaskKind, TaskRuntime, TaskState};
+use super::bytecode::{MethodId, IMPORT_SLOT_NONE};
+use super::ir::{ModuleContext, RootOptions};
+use super::{
+    channel_task_waker, ChannelWait, Completion, Frame, HostOpStart, InitStep, LoopIterKind,
+    LoopState, ModuleInitProgress, PendingHostOp, TaskKind, TaskRuntime, TaskState,
+};
 use super::super::{
-    call_builtin_id_borrowed_on_stdio, call_builtin_id_on_stdio, call_builtin_on_stdio,
-    captured_mutation_error, descend_mut, err_kind, get_attribute, host_err, set_final,
-    uninitialized_error, EvaluatedArgs, Interpreter, RootKind, SegRef,
+    call_builtin_on_stdio, captured_mutation_error, descend_mut, err_kind, get_attribute, host_err,
+    set_final, uninitialized_error, EvaluatedArgs, Interpreter, RootKind, SegRef,
 };
 use levitas_analysis::bindings::collect_bindings;
 use levitas_core::error::{IResult, RuntimeError};
-use levitas_core::ops::{apply_binary, apply_unary, arity, index_slice, index_value, resolve_index};
+use levitas_core::ops::{arity, index_value};
 use levitas_core::host::{
     AsyncNativeStart, HostError, HostOpContext, HostWaker, NativeFnVal, NativeResult, Poll,
 };
-use levitas_core::channel::{ChannelOpError, TryReceive, TrySend, UnregisterOutcome, WaitOutcome, WaitToken, SEND_ON_CLOSED_CHANNEL_MESSAGE};
+use levitas_core::channel::{
+    ChannelOpError, TryReceive, TrySend, UnregisterOutcome, WaitOutcome, WaitToken,
+    SEND_ON_CLOSED_CHANNEL_MESSAGE,
+};
 use levitas_core::transfer::TransferSnapshot;
 use levitas_core::value::{
-    validate_map_key, Captures, ChannelShared, EnumTypeVal, EnumVal, RecordTypeVal, RecordVal, Value,
-    VmFunctionVal,
+    Captures, ChannelShared, EnumTypeVal, RecordTypeVal, Value, VmFunctionVal,
 };
 use levitas_stdlib::{
     builtin_static, call_method_on_value_id, call_method_on_value_readonly, range_spec,
-    BuiltinId,
 };
-use levitas_core::ops::{BinaryOp, UnaryOp};
 use levitas_syntax::ast::Stmt;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -36,18 +39,13 @@ use std::fmt::Write as _;
 use std::rc::Rc;
 use std::sync::Arc;
 
-mod fast_path;
-use fast_path::*;
 mod core_runtime;
-pub(in crate::interpreter) use core_runtime::core_proto_id_of;
 pub(super) mod frames;
 use frames::*;
 mod values;
 mod places;
 use places::*;
 pub(super) mod construct;
-pub(super) mod enum_plans;
-use enum_plans::*;
 mod calls;
 mod exec;
 pub(super) use exec::*;
@@ -61,9 +59,8 @@ use scheduler::*;
 
 /// Fetch the next item from a prepared non-host loop snapshot at `idx`,
 /// returning the item value and the next snapshot position. Shared by the
-/// slow and fast enumerate-loop step arms so kind handling (map keys in
-/// insertion order, bytes as integers, string scalar advancement by
-/// UTF-8 width) stays identical.
+/// core iteration arms so kind handling (map keys in insertion order, bytes
+/// as integers, string scalar advancement by UTF-8 width) stays identical.
 pub(in crate::interpreter) fn loop_snapshot_next(
     snapshot: Option<&Value>,
     kind: LoopIterKind,
@@ -132,7 +129,6 @@ mod tests {
             return_reg: None,
             call_line: 0,
             is_external_root: false,
-            is_core: false,
         }
     }
 

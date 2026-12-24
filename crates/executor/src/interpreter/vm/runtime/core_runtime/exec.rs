@@ -19,9 +19,6 @@ pub(in crate::interpreter) struct CoreDispatch {
 impl CoreDispatch {
     pub(in crate::interpreter) fn new(interp: &Interpreter) -> Option<Self> {
         let frame = interp.vm_frames.last()?;
-        if !frame.is_core {
-            return None;
-        }
         let proto = interp.vm_core_protos.get(frame.proto_id)?.clone();
         Some(Self {
             depth: interp.vm_frames.len(),
@@ -35,13 +32,13 @@ impl CoreDispatch {
         let Some(frame) = interp.vm_frames.last() else {
             return false;
         };
-        frame.is_core && interp.vm_frames.len() == self.depth && frame.proto_id == self.proto_id
+        interp.vm_frames.len() == self.depth && frame.proto_id == self.proto_id
     }
 }
 
 impl Interpreter {
     /// Clear inline cleanup ranges covering word `ip` on error propagation,
-    /// innermost-first, matching legacy `vm_clear_active_inline_ranges`.
+    /// innermost-first.
     pub(in crate::interpreter) fn vm_core_clear_active_inline_ranges(
         &mut self,
         fi: usize,

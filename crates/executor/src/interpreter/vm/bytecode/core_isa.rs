@@ -11,8 +11,8 @@
 //! * Each operation carries effect-classification flags, operand descriptors
 //!   (compact word slots A/B/C plus the relaxed/control-flow `Extra` field),
 //!   a result count and result ownership classification, and a short summary.
-//! * [`LEGACY_OPS`] accounts for every one of the 121 legacy opcode bytes
-//!   (0..=120) in the current legacy ISA.
+//! * [`LEGACY_OPS`] accounts for every one of the 121 former legacy opcode
+//!   bytes (0..=120) as historical disposition data.
 //!
 //! # Disposition arithmetic
 //!
@@ -39,9 +39,9 @@
 //!  72 core semantic = 71 surviving legacy + 1 new BIND_CAUGHT
 //! ```
 //!
-//! `WIDE` is kept as both legacy byte 0 and core byte 0. No legacy `OP_*`
-//! constant, legacy `Proto` encoding, compiler, runtime, or disassembler
-//! behavior is changed by this module.
+//! `WIDE` is kept as both legacy byte 0 and core byte 0. The former legacy
+//! `OP_*` constants, proto format, compiler, runtime, and disassembler are
+//! removed; this table is self-contained historical schema documentation.
 
 use std::fmt;
 
@@ -57,7 +57,7 @@ pub const CORE_SEMANTIC_OPCODE_COUNT: usize = 72;
 /// the unified `BIND_CAUGHT`.
 pub const CORE_NEW_SEMANTIC_COUNT: usize = 1;
 
-/// Total number of legacy opcode bytes in the current legacy ISA.
+/// Total number of legacy opcode bytes in the former legacy ISA.
 pub const LEGACY_OPCODE_COUNT: usize = 121;
 
 /// Number of legacy semantic opcode bytes (excluding `WIDE`).
@@ -1867,7 +1867,7 @@ impl LegacyDisposition {
 pub struct LegacyOpDisposition {
     /// Legacy opcode byte (0..=120).
     pub opcode: u8,
-    /// Exact legacy opcode name from `bytecode/mod.rs`.
+    /// Exact historical legacy opcode name.
     pub name: &'static str,
     /// Mutually exclusive disposition.
     pub disposition: LegacyDisposition,
@@ -2427,11 +2427,6 @@ mod tests {
         for (index, entry) in LEGACY_OPS.iter().enumerate() {
             let opcode = index as u8;
             assert_eq!(entry.opcode, opcode, "legacy table index/opcode mismatch");
-            assert_eq!(
-                entry.name,
-                super::super::opcode_name(opcode),
-                "legacy name mismatch for opcode {opcode}"
-            );
             assert!(names.insert(entry.name), "duplicate legacy name {}", entry.name);
             assert!(!entry.reason.trim().is_empty());
             assert_eq!(legacy_disposition(opcode), Some(entry));

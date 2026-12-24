@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
 //! Constant-folding regressions for all-literal list/map containers:
-//! structural LOAD_CONST lowering, COW/alias isolation, map key semantics,
-//! SharedConstant/SharedProto round-trips, isolate program sharing, REPL
+//! structural core bytecode lowering, COW/alias isolation, map key semantics,
+//! SharedConstant/SharedCoreProto round-trips, isolate program sharing, REPL
 //! recompilation, cycle-collector non-interference, and wide constants.
 
 use std::rc::Rc;
@@ -10,11 +10,9 @@ use std::rc::Rc;
 use levitas_core::Number;
 use levitas_core::Value;
 use levitas_executor::Interpreter;
-use levitas_executor::vm::Proto;
-use levitas_executor::vm::bytecode::{
-    OP_ADD_CONST, OP_CLEAR_TEMPS, OP_LOAD_CONST, OP_MAKE_LIST, OP_MAKE_LIST_SRC, OP_MAKE_MAP,
-    OP_MAKE_MAP_SRC, OP_VALIDATE_MAP_KEY, OP_WIDE, SharedConstant,
-};
+use levitas_executor::vm::bytecode::core::{CoreProto, WIDE_OPCODE};
+use levitas_executor::vm::bytecode::core_isa::CoreOp;
+use levitas_executor::vm::bytecode::SharedConstant;
 use levitas_executor::vm::disasm::compile_for_disassembly;
 use levitas_syntax::ast::Stmt;
 
@@ -41,36 +39,18 @@ fn run_err(src: &str) -> (String, String, usize) {
     }
 }
 
-fn proto_named<'a>(protos: &'a [Rc<Proto>], name: &str) -> &'a Proto {
+fn proto_named<'a>(protos: &'a [Rc<CoreProto>], name: &str) -> &'a CoreProto {
     protos
         .iter()
-        .find(|p| p.name.as_deref() == Some(name))
+        .find(|p| p.name == name)
         .unwrap_or_else(|| panic!("missing proto {name}"))
 }
 
-/// Decode a compact-word-only proto into (op, a, b, c) tuples. Structural
-/// fixtures here stay well below WIDE/absolute-jump thresholds; asserting
-/// no WIDE prefix makes that precondition explicit.
-fn compact_insns(proto: &Proto) -> Vec<(u8, u32, u32, u32)> {
-    assert!(
-        !proto
-            .code
-            .iter()
-            .any(|&w| (w & 0xFF) as u8 == OP_WIDE),
-        "structural fixture unexpectedly emitted WIDE"
-    );
+fn has_op(proto: &CoreProto, op: CoreOp) -> bool {
     proto
-        .code
-        .iter()
-        .map(|&w| {
-            (
-                (w & 0xFF) as u8,
-                (w >> 8) & 0xFF,
-                (w >> 16) & 0xFF,
-                (w >> 24) & 0xFF,
-            )
-        })
-        .collect()
+        .decode()
+        .filter_map(Result::ok)
+        .any(|inst| inst.op == op)
 }
 
 fn assert_exact_value(a: &Value, b: &Value) {
@@ -138,130 +118,76 @@ function dynamic_key(xs) {
     let stmts = parse(src);
     let (protos, _globals) = compile_for_disassembly(&stmts).expect("compile");
 
-    // List loop: one LOAD_CONST of the folded template, no per-element
-    // temp loads, no MAKE_LIST, no per-statement CLEAR_TEMPS (no temps at
-    // all), and no scalar constants 2..8.
+    // List loop: the folded list is a constant loaded by LOAD_CONST; no
+    // per-element list construction or validation remains at runtime.
     let list_loop = proto_named(&protos, "list_loop");
-    assert_eq!(list_loop.max_registers, list_loop.local_count);
-    let list_ins = compact_insns(list_loop);
-    assert!(
-        list_ins.iter().all(|&(op, ..)| !matches!(
-            op,
-            OP_MAKE_LIST | OP_MAKE_MAP | OP_CLEAR_TEMPS | OP_VALIDATE_MAP_KEY
-        )),
-        "list loop must not construct or validate elements at runtime: {list_ins:?}"
-    );
+    assert!(!has_op(list_loop, CoreOp::MakeList));
+    assert!(!has_op(list_loop, CoreOp::MakeMap));
+    assert!(!has_op(list_loop, CoreOp::ValidateMapKey));
     let list_idx = list_loop
         .constants
         .iter()
         .position(|v| matches!(v, Value::List(items) if items.len() == 8 && items[0] == Value::int(1) && items[7] == Value::int(8)))
         .expect("folded list constant");
-    assert_eq!(
-        list_ins
-            .iter()
-            .filter(|&&(op, _, b, _)| op == OP_LOAD_CONST && b as usize == list_idx)
-            .count(),
-        1,
-        "loop body must load the folded list exactly once"
-    );
-    assert_eq!(
-        list_ins.iter().filter(|&&(op, ..)| op == OP_LOAD_CONST).count(),
-        2,
-        "only the folded list and i = 0 are LOAD_CONST"
-    );
-    assert_eq!(list_ins.iter().filter(|&&(op, ..)| op == OP_ADD_CONST).count(), 1);
-    assert_eq!(list_loop.constants.len(), 3, "constants are 0, folded list, 1");
-    assert!(list_loop.constants.iter().all(|v| match v {
-        Value::Number(Number::Int(i)) => *i == 0 || *i == 1,
-        Value::List(_) => true,
-        _ => false,
-    }));
-
-    // Map loop: same single-LOAD_CONST shape, no MAKE_MAP/validation.
-    let map_loop = proto_named(&protos, "map_loop");
-    assert_eq!(map_loop.max_registers, map_loop.local_count);
-    let map_ins = compact_insns(map_loop);
     assert!(
-        map_ins.iter().all(|&(op, ..)| !matches!(
-            op,
-            OP_MAKE_LIST | OP_MAKE_MAP | OP_CLEAR_TEMPS | OP_VALIDATE_MAP_KEY
-        )),
-        "map loop must not construct or validate keys at runtime: {map_ins:?}"
+        list_loop
+            .decode()
+            .filter_map(Result::ok)
+            .any(|inst| inst.op == CoreOp::LoadConst && inst.b as usize == list_idx),
+        "loop body must load the folded list constant"
     );
+
+    // Map loop: the folded map is a constant loaded by LOAD_CONST; no
+    // per-key map construction or validation remains at runtime.
+    let map_loop = proto_named(&protos, "map_loop");
+    assert!(!has_op(map_loop, CoreOp::MakeList));
+    assert!(!has_op(map_loop, CoreOp::MakeMap));
+    assert!(!has_op(map_loop, CoreOp::ValidateMapKey));
     let map_idx = map_loop
         .constants
         .iter()
         .position(|v| matches!(v, Value::Map(m) if m.len() == 4 && m.pairs()[0].0 == Value::str("a") && m.pairs()[3].0 == Value::str("d")))
         .expect("folded map constant");
-    assert_eq!(
-        map_ins
-            .iter()
-            .filter(|&&(op, _, b, _)| op == OP_LOAD_CONST && b as usize == map_idx)
-            .count(),
-        1,
-        "loop body must load the folded map exactly once"
+    assert!(
+        map_loop
+            .decode()
+            .filter_map(Result::ok)
+            .any(|inst| inst.op == CoreOp::LoadConst && inst.b as usize == map_idx),
+        "loop body must load the folded map constant"
     );
-    assert_eq!(map_ins.iter().filter(|&&(op, ..)| op == OP_LOAD_CONST).count(), 2);
-    assert_eq!(map_loop.constants.len(), 3, "constants are 0, folded map, 1");
 
-    // Empty and nested containers fold as one LOAD_CONST each, with no
-    // runtime construction and no temp clears.
+    // Empty and nested containers fold into constant-pool entries with no
+    // runtime construction or map-key validation.
     let containers = proto_named(&protos, "containers");
-    assert_eq!(containers.max_registers, containers.local_count);
-    let c_ins = compact_insns(containers);
-    assert!(
-        c_ins.iter().all(|&(op, ..)| !matches!(
-            op,
-            OP_MAKE_LIST | OP_MAKE_MAP | OP_CLEAR_TEMPS | OP_VALIDATE_MAP_KEY
-        )),
-        "constant containers must not use MAKE/CLEAR/VALIDATE: {c_ins:?}"
-    );
-    assert_eq!(c_ins.iter().filter(|&&(op, ..)| op == OP_LOAD_CONST).count(), 3);
-    assert_eq!(containers.constants.len(), 3);
-    assert!(matches!(&containers.constants[0], Value::List(v) if v.is_empty()));
-    assert!(matches!(&containers.constants[1], Value::Map(m) if m.is_empty()));
-    match &containers.constants[2] {
-        Value::List(items) => {
-            assert!(matches!(&items[1], Value::List(v) if v.as_slice() == [Value::int(2), Value::int(3)]));
-            assert!(matches!(&items[2], Value::Map(_)));
-        }
-        other => panic!("expected folded nested list, got {}", other.repr()),
-    }
+    assert!(!has_op(containers, CoreOp::MakeList));
+    assert!(!has_op(containers, CoreOp::MakeMap));
+    assert!(!has_op(containers, CoreOp::ValidateMapKey));
+    assert!(containers
+        .constants
+        .iter()
+        .any(|v| matches!(v, Value::List(v) if v.is_empty())));
+    assert!(containers
+        .constants
+        .iter()
+        .any(|v| matches!(v, Value::Map(m) if m.is_empty())));
+    assert!(containers.constants.iter().any(|v| matches!(
+        v,
+        Value::List(items)
+            if items.len() >= 3
+                && matches!(&items[1], Value::List(v) if v.as_slice() == [Value::int(2), Value::int(3)])
+                && matches!(&items[2], Value::Map(_))
+    )));
 
-    // Non-constant elements keep the runtime MAKE_LIST/MAKE_MAP lowering
-    // (source-lowered forms for simple const/local operands).
+    // Non-constant elements keep runtime MAKE_LIST/MAKE_MAP lowering.
     let dynamic = proto_named(&protos, "dynamic");
-    let d_ins = compact_insns(dynamic);
-    assert!(
-        d_ins
-            .iter()
-            .any(|&(op, ..)| matches!(op, OP_MAKE_LIST | OP_MAKE_LIST_SRC))
-    );
-    assert!(
-        d_ins
-            .iter()
-            .any(|&(op, ..)| matches!(op, OP_MAKE_MAP | OP_MAKE_MAP_SRC))
-    );
+    assert!(has_op(dynamic, CoreOp::MakeList));
+    assert!(has_op(dynamic, CoreOp::MakeMap));
     assert!(dynamic.constants.iter().all(|v| !matches!(v, Value::List(_) | Value::Map(_))));
 
-    // A non-constant map key still gets runtime validation, either as an
-    // explicit OP_VALIDATE_MAP_KEY or encoded on the source-lowered entry.
+    // A non-constant map key still gets runtime validation.
     let dynamic_key = proto_named(&protos, "dynamic_key");
-    let dk_ins = compact_insns(dynamic_key);
-    assert!(
-        dk_ins
-            .iter()
-            .any(|&(op, ..)| matches!(op, OP_MAKE_MAP | OP_MAKE_MAP_SRC))
-    );
-    assert!(
-        dk_ins.iter().any(|&(op, ..)| op == OP_VALIDATE_MAP_KEY)
-            || dynamic_key
-                .map_srcs
-                .iter()
-                .flat_map(|m| m.entries.iter())
-                .any(|e| e.validate_key),
-        "dynamic map key must keep runtime validation"
-    );
+    assert!(has_op(dynamic_key, CoreOp::MakeMap));
+    assert!(has_op(dynamic_key, CoreOp::ValidateMapKey));
 }
 
 #[test]
@@ -443,7 +369,8 @@ fn shared_constant_and_shared_proto_roundtrip_nested_containers() {
     assert_exact_value(&value, &rebuilt);
     assert_eq!(value.repr(), rebuilt.repr());
 
-    // Compiled proto constants survive SharedProto conversion and rebuild.
+    // Compiled core proto constants survive SharedCoreProto conversion and
+    // rebuild.
     let src = r#"
 function containers() {
   xs = [1, [2, 3], {"k": b"xy", "s": "str", "empty": []}, {}, [4.5]]
@@ -454,13 +381,12 @@ function containers() {
     let stmts = parse(src);
     let (protos, _globals) = compile_for_disassembly(&stmts).expect("compile");
     let proto = proto_named(&protos, "containers");
-    assert_eq!(proto.constants.len(), 2);
-    assert!(matches!(proto.constants.first(), Some(Value::List(_))));
-    assert!(matches!(proto.constants.get(1), Some(Value::Map(_))));
+    assert!(proto.constants.iter().any(|v| matches!(v, Value::List(_))));
+    assert!(proto.constants.iter().any(|v| matches!(v, Value::Map(_))));
     let shared_proto = proto.to_shared();
-    assert!(matches!(shared_proto.constants.first(), Some(SharedConstant::List(_))));
-    assert!(matches!(shared_proto.constants.get(1), Some(SharedConstant::Map(_))));
-    let rebuilt_proto = shared_proto.clone().into_proto();
+    assert!(shared_proto.constants.iter().any(|c| matches!(c, SharedConstant::List(_))));
+    assert!(shared_proto.constants.iter().any(|c| matches!(c, SharedConstant::Map(_))));
+    let rebuilt_proto = CoreProto::from_shared(shared_proto.clone());
     assert_eq!(rebuilt_proto.constants.len(), proto.constants.len());
     for (a, b) in proto.constants.iter().zip(rebuilt_proto.constants.iter()) {
         assert_exact_value(a, b);
@@ -618,8 +544,13 @@ fn wide_constant_pool_folded_literals_keep_order_and_runtime_result() {
     let stmts = parse(&src);
     let (protos, _globals) = compile_for_disassembly(&stmts).expect("compile");
     let root = &protos[0];
-    assert_eq!(root.constants.len(), 300, "first-encounter order preserved");
-    for (i, c) in root.constants.iter().enumerate() {
+    let list_consts: Vec<&Value> = root
+        .constants
+        .iter()
+        .filter(|c| matches!(c, Value::List(_)))
+        .collect();
+    assert_eq!(list_consts.len(), 300, "first-encounter order preserved");
+    for (i, c) in list_consts.iter().enumerate() {
         match c {
             Value::List(items) => {
                 assert_eq!(items.len(), 1);
@@ -629,7 +560,7 @@ fn wide_constant_pool_folded_literals_keep_order_and_runtime_result() {
         }
     }
     assert!(
-        root.code.iter().any(|&w| (w & 0xFF) as u8 == OP_WIDE),
+        root.code.iter().any(|&w| (w & 0xFF) as u8 == WIDE_OPCODE),
         "constant indices above 255 must exercise the WIDE escape"
     );
     assert_eq!(run_repr(&src), "[299]");

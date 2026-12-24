@@ -1,0 +1,102 @@
+//! Pure AST -> HIR -> SSA -> LIR -> CoreProto compilation driver.
+
+use super::context::{ModuleContext, RootOptions};
+use super::hir::from_ast::lower_program;
+use super::hir::HirFunction;
+use super::lir::{lower_function_owned_verified, verify_lir_function, LFunction, LirOperand};
+use super::passes::normalize_function;
+use super::ssa::build_function_owned;
+use super::ssa::opt::optimize_function_verified;
+use super::FunctionId;
+use crate::interpreter::vm::bytecode::core::{encode_lir, verify_proto, CoreProto};
+use crate::interpreter::vm::bytecode::core_isa::CoreOp;
+use levitas_core::error::{err_kind, IResult, RuntimeError};
+use levitas_syntax::ast::Stmt;
+use std::rc::Rc;
+
+fn core_compile_error(context: &str, detail: String) -> RuntimeError {
+    err_kind(
+        0,
+        "value",
+        format!("internal error: core compile failed ({context}): {detail}"),
+    )
+}
+
+fn compile_hir_tree(
+    mut hir: HirFunction,
+    proto_base: usize,
+    out: &mut Vec<Rc<CoreProto>>,
+    is_root: bool,
+    root_options: RootOptions,
+) -> IResult<usize> {
+    let name = hir.name.clone();
+    let children = std::mem::take(&mut hir.children);
+    let mut child_ids = Vec::with_capacity(children.len());
+    for child in children {
+        let id = compile_hir_tree(child, proto_base, out, false, root_options)?;
+        child_ids.push(id);
+    }
+    let mut cfn = build_function_owned(hir)
+        .map_err(|e| core_compile_error("HIR -> SSA", format!("function '{name}': {e:?}")))?;
+    optimize_function_verified(&mut cfn)
+        .map_err(|e| core_compile_error("SSA optimize", format!("function '{name}': {e:?}")))?;
+    let mut lir: LFunction = lower_function_owned_verified(cfn)
+        .map_err(|e| core_compile_error("SSA -> LIR", format!("function '{name}': {e:?}")))?;
+    for inst in &mut lir.insts {
+        if inst.op == CoreOp::MakeClosure {
+            if let LirOperand::Proto(FunctionId(local)) = inst.b {
+                let Some(&global_id) = child_ids.get(local as usize) else {
+                    return Err(core_compile_error(
+                        "LIR child proto remap",
+                        format!("function '{name}': MakeClosure child {} out of range", local),
+                    ));
+                };
+                inst.b = LirOperand::Proto(FunctionId(global_id as u32));
+            }
+        }
+    }
+    verify_lir_function(&lir).map_err(|errors| {
+        core_compile_error("LIR verify", format!("function '{name}': {errors:?}"))
+    })?;
+    let mut proto = encode_lir(&lir)
+        .map_err(|e| core_compile_error("LIR -> CoreProto", format!("function '{name}': {e}")))?;
+    if is_root {
+        proto.flow_line_zero = root_options.flow_line_zero;
+        proto.repl_result = root_options.repl_result;
+    }
+    verify_proto(&proto).map_err(|errors| {
+        core_compile_error("CoreProto verify", format!("function '{name}': {errors:?}"))
+    })?;
+    let global_id = proto_base + out.len();
+    out.push(Rc::new(proto));
+    Ok(global_id)
+}
+
+/// Compile one source unit through HIR normalization, SSA construction and
+/// optimization, LIR lowering, and core encoding. Child function protos are
+/// appended in deterministic pre-order and the root proto is appended last;
+/// returns the compiled list together with the root's global proto id.
+pub(crate) fn compile_program_at(
+    stmts: &[Stmt],
+    module: &ModuleContext,
+    options: RootOptions,
+    proto_base: usize,
+) -> IResult<(Vec<Rc<CoreProto>>, usize)> {
+    let mut hir = lower_program(stmts, module, options)
+        .map_err(|e| core_compile_error("AST -> HIR", format!("{e:?}")))?;
+    normalize_function(&mut hir);
+    let mut compiled: Vec<Rc<CoreProto>> = Vec::new();
+    let root_id = compile_hir_tree(hir, proto_base, &mut compiled, true, options)?;
+    Ok((compiled, root_id))
+}
+
+/// Compile one standalone source unit to immutable core protos with proto id
+/// base 0. The root proto is the last entry in pre-order child-first layout.
+pub fn compile_program(
+    stmts: &[Stmt],
+    module: &ModuleContext,
+    options: RootOptions,
+) -> IResult<Vec<Rc<CoreProto>>> {
+    let (compiled, _root_id) = compile_program_at(stmts, module, options, 0)?;
+    Ok(compiled)
+}

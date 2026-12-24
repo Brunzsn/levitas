@@ -1,21 +1,21 @@
 //! Register-based bytecode VM (SPEC §13.4).
 //!
-//! The compiler lives in `bytecode`/`compiler`; runtime execution and host
-//! integration live in `runtime`. Both share the interpreter's module loading,
-//! host-callback bridge, and Cell-rooted cycle collector.
+//! The `ir` pipeline compiles AST through HIR, block-parameter SSA CFG, and
+//! LIR into immutable 73-op `CoreProto` code (`bytecode::core`). Runtime
+//! execution and host integration live in `runtime`, sharing the
+//! interpreter's module loading, host-callback bridge, and Cell-rooted cycle
+//! collector.
 
 pub mod bytecode;
-pub mod compiler;
 pub mod disasm;
 pub mod ir;
 mod runtime;
 
-pub use bytecode::{Proto, SharedProto};
 pub use bytecode::core::{CoreProto, SharedCoreProto};
+pub use ir::{ModuleContext, RootOptions};
 
 pub use runtime::frames::{Completion, Frame, LoopIterKind, LoopState, TryState};
 pub(crate) use runtime::construct::ConstructIndexCache;
-pub(crate) use runtime::enum_plans::{ConstructPlanCache, PatternPlanCache};
 pub(crate) use runtime::scheduler::{TaskKind, TaskRuntime, TaskState};
 #[cfg(test)]
 use runtime::scheduler::{OwnedChildren, TaskWaiters};
@@ -23,12 +23,11 @@ pub(crate) use runtime::host_bridge::{HostOpStart, PendingHostOp};
 pub(crate) use runtime::waits::{channel_task_waker, ChannelWakeQueue, HostWakeQueue};
 pub(crate) use runtime::channels::ChannelWait;
 pub(in crate::interpreter) use runtime::modules::{InitStep, ModuleInitProgress};
-pub(in crate::interpreter) use runtime::core_proto_id_of;
 
 /// Deterministic VM work counters (`vm-counters` feature).
 ///
 /// `steps` counts logical instructions executed (a `WIDE` prefix and its
-/// operand count as one instruction, matching `decode_instruction`), `opcodes`
+/// operand count as one instruction, matching the core decoder), `opcodes`
 /// is the per-opcode histogram, and the remaining fields count selected
 /// instruction classes at dispatch time.
 #[derive(Debug, Clone)]

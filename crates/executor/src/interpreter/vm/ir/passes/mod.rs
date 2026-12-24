@@ -1,7 +1,7 @@
 //! HIR normalization passes (IR.md §HIR normalization).
 //!
-//! These passes operate purely on the structured HIR data model and are not
-//! wired into the legacy compiler/runtime yet.
+//! These passes operate on the structured HIR data model in the default
+//! AST -> HIR -> SSA -> LIR -> CoreProto pipeline.
 //!
 //! - fold performs exact constant folding/evaluation of pure
 //!   literal/scalar/container expressions using levitas_core semantics,

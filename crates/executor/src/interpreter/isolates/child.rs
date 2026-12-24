@@ -240,11 +240,6 @@ fn run_child_isolate_inner(
         });
         return;
     }
-    child.vm_protos = shared_program
-        .legacy
-        .iter()
-        .map(|proto| Rc::new(proto.clone().into_proto()))
-        .collect();
     child.vm_core_protos = shared_program
         .core
         .iter()

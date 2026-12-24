@@ -124,17 +124,13 @@ fn entry_module_range_loop_shadowing_and_errors() {
 
 #[cfg(feature = "vm-counters")]
 #[test]
-fn entry_module_range_loop_uses_counted_opcodes() {
-    use levitas_executor::vm::bytecode::{
-        OP_BIND_PATTERN, OP_FOR_NEXT, OP_FOR_PREPARE, OP_FOR_RANGE_NEXT, OP_FOR_RANGE_PREPARE,
-    };
+fn entry_module_range_loop_uses_core_iteration_opcodes() {
+    use levitas_executor::vm::bytecode::core_isa::CoreOp;
     let mut vm = Interpreter::new();
     vm.run_parsed_source(&parsed("s = 0\nfor i in range(4) { s += i }\n"), "entry-steps")
         .expect("run");
     let counts = vm.vm_counters();
-    assert_eq!(counts.opcodes[OP_FOR_RANGE_PREPARE as usize], 1);
-    assert!(counts.opcodes[OP_FOR_RANGE_NEXT as usize] >= 4);
-    assert_eq!(counts.opcodes[OP_FOR_PREPARE as usize], 0);
-    assert_eq!(counts.opcodes[OP_FOR_NEXT as usize], 0);
-    assert_eq!(counts.opcodes[OP_BIND_PATTERN as usize], 0);
+    assert_eq!(counts.opcodes[CoreOp::ForPrepare.opcode() as usize], 1);
+    assert!(counts.opcodes[CoreOp::ForNext.opcode() as usize] >= 4);
+    assert_eq!(counts.opcodes[CoreOp::BindPattern.opcode() as usize], 0);
 }

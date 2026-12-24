@@ -498,47 +498,13 @@ result = await main()
 }
 
 #[test]
-fn disasm_emits_fused_opcodes_for_direct_and_pair_modes() {
-    let section = |src: &str| -> String {
-        let stmts = parse(src);
-        let (protos, globals) = compile_for_disassembly(&stmts).expect("compile");
-        disassemble_protos(&protos, &globals)
-    };
-
-    let direct = section(
-        "function f(xs) {\n  s = 0\n  for [i, x] in enumerate(xs) { s += x }\n  return s\n}\n",
-    );
-    assert!(direct.contains("FOR_ENUMERATE_PREPARE"), "{direct}");
-    assert!(direct.contains("FOR_ENUMERATE_NEXT"), "{direct}");
-    assert!(direct.contains("enumerate=index:"), "{direct}");
-    assert!(!direct.contains("FOR_PREPARE"), "{direct}");
-    assert!(!direct.contains("FOR_NEXT"), "{direct}");
+fn core_disasm_reports_enumerate_loops_without_legacy_specializations() {
+    let stmts = parse("function f(xs) {\n  s = 0\n  for [i, x] in enumerate(xs) { s += x }\n  return s\n}\n");
+    let (protos, globals) = compile_for_disassembly(&stmts).expect("compile");
+    let direct = disassemble_protos(&protos, &globals);
+    assert!(direct.contains("=== core proto"), "{direct}");
+    assert!(direct.contains("BIND_PATTERN") || direct.contains("ASSIGN_PLACE"), "{direct}");
+    assert!(!direct.contains("FOR_ENUMERATE_PREPARE"), "{direct}");
+    assert!(!direct.contains("FOR_ENUMERATE_NEXT"), "{direct}");
     assert!(!direct.contains("CALL_STATIC"), "{direct}");
-
-    let nested = section(
-        "function f(xs) {\n  s = 0\n  for [i, [a, b]] in enumerate(xs) { s += a + b }\n  return s\n}\n",
-    );
-    assert!(nested.contains("FOR_ENUMERATE_NEXT"), "{nested}");
-    assert!(nested.contains("value:r(base+3)"), "{nested}");
-    assert!(nested.contains("BIND_PATTERN"), "{nested}");
-    assert!(!nested.contains("CALL_STATIC"), "{nested}");
-
-    let pair = section(
-        "function f(xs) {\n  for pr in enumerate(xs) { }\n}\n",
-    );
-    assert!(pair.contains("FOR_ENUMERATE_PREPARE"), "{pair}");
-    assert!(pair.contains("enumerate=pair"), "{pair}");
-    assert!(!pair.contains("CALL_STATIC"), "{pair}");
-
-    let pair_complex = section(
-        "function f(xs) {\n  for [i] in enumerate(xs) { }\n}\n",
-    );
-    assert!(pair_complex.contains("enumerate=pair"), "{pair_complex}");
-    assert!(pair_complex.contains("BIND_PATTERN"), "{pair_complex}");
-
-    let shadowed = section(
-        "enumerate = (xs) => xs\nfunction f(xs) {\n  for [i, x] in enumerate(xs) { }\n}\n",
-    );
-    assert!(!shadowed.contains("FOR_ENUMERATE_PREPARE"), "{shadowed}");
-    assert!(shadowed.contains("CALL"), "{shadowed}");
 }

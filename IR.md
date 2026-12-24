@@ -5,9 +5,11 @@ representation and its lowering to the bytecode VM. It is subordinate to
 `SPEC.md` (language behavior and conformance requirements) and expands on the
 VM pipeline in `ARCHITECTURE.md`.
 
-Status: target design for the VM IR/ISA refactor. The 0.1.0 implementation
-still lowers the AST directly to the legacy specialized bytecode set (§14.4 of
-`SPEC.md`).
+Status: current implementation design. The 0.1.0 compiler and runtime use this
+layered path as their only path: AST -> HIR -> HIR normalization ->
+block-parameter SSA CFG -> verifier-gated SSA optimization -> LIR -> 73-op
+immutable `CoreProto` bytecode -> core VM runtime. The historical legacy
+opcode disposition is retained near the end of this document for rationale.
 
 ## Goals and non-goals
 
@@ -52,10 +54,10 @@ SSA CFG                 explicit blocks, block parameters, effect/drop verificat
 LIR / lowering          block-param elimination, frame slots, exceptions, await
       │
       ▼
-Proto                   immutable core bytecode + descriptor tables
+CoreProto               immutable 73-op core bytecode + descriptor tables
       │
       ▼
-VM runtime              frames, dispatch, fast_path, scheduler, collector
+VM runtime              frames, core dispatch, scheduler, collector
 ```
 
 There is one semantic definition of every operation. Decode/encode,
@@ -208,7 +210,7 @@ structural; `Match` normalizes them into tests, binds, and control flow.
 
 ### Faithful lowering extensions
 
-The implementation extends the minimal HIR shape above where exact legacy
+The implementation extends the minimal HIR shape above where exact language
 semantics require it:
 
 - Structured statements carry source lines; `Bind`, `If`, `While`, `For`,
@@ -245,18 +247,20 @@ semantics require it:
 
 ### HIR normalization passes
 
-These run after AST lowering and before CFG construction:
+AST lowering resolves function-wide locals, captures, module globals,
+imports, builtin references, static module-export slots, and REPL/dynamic
+flags using `ModuleContext` and the shared binding facts; unresolved names
+become `LoadName` in dynamic modules or `LoadUndefined` otherwise.
 
-1. **Scope/name resolution** — function-wide locals, captures, module globals,
-   imports, builtin references, static module-export slots, and REPL/dynamic
-   flags are resolved using `ModuleContext` and the shared binding facts.
-   Unresolved names become `LoadName` in dynamic modules or `LoadUndefined`
-   otherwise.
-2. **Constant folding/evaluation** — recursive pure scalar/container literal
-   evaluation using exact Levitas number/equality/map-key semantics. Folding is
-   applied only when runtime evaluation would succeed and produce the same
-   value; all error cases remain runtime operations with original lines.
-3. **Desugaring**
+After AST lowering and before CFG construction, the committed normalization
+passes run in `ir/passes/`:
+
+1. **Constant folding/evaluation** (`fold`) — recursive pure scalar/container
+   literal evaluation using exact Levitas number/equality/map-key semantics.
+   Folding is applied only when runtime evaluation would succeed and produce
+   the same value; all error cases remain runtime operations with original
+   lines.
+2. **Desugaring** (`desugar`)
    - `ForRange` → counted loop over primitive iteration/arith operations.
    - `ForEnumerate` → primitive indexed-enumeration loop.
    - Compound assignment → ordered read/rhs/binary/write sequence preserving
@@ -267,13 +271,13 @@ These run after AST lowering and before CFG construction:
      behavior and no-match error site preserved.
    - Default parameters → explicit prologue bound checks/binds; no dedicated
      default-constant opcode is required.
-4. **Inlining (initial)** — tiny single-assignment non-recursive user
-   functions can be expanded here or after SSA construction; mutable global
-   callees get an explicit guard operation instead of a special guard opcode.
-   Expansion records inline cleanup/error waterline ranges.
-5. **Ownership annotation** — statement-boundary cleanup points, value
-   ownership classes, explicit copy/borrow/move modes, and shared-handle
-   safepoint markers are attached.
+   - Map keys and enumerate sources → explicit runtime validation operations
+     preserving source order and diagnostic lines.
+
+Value ownership classes, source-derived cleanup points, and shared-handle
+safepoint markers are attached during lowering/SSA construction. Inlining is
+not enabled in the 0.1.0 pipeline; `InlineRegion` and inline cleanup ranges
+remain modeled for an optional future pass without adding semantic opcodes.
 
 ## SSA CFG
 
@@ -417,36 +421,33 @@ Rules:
 ## SSA optimization passes
 
 Passes operate on whole functions; each pass must preserve the verifier
-invariants. A typical pipeline:
+invariants. The committed pipeline in `ir/ssa/opt/` is verifier-gated before
+optimization, after every changed pass, and at the end:
 
-1. **Build CFG** — lower structured HIR to blocks, block params, try landing
-   pads, await resume blocks, and finally-expanded exits.
-2. **Build SSA / promote locals** — block-parameter SSA construction and
-   conservative mem2reg; split critical edges where needed for block-param
-   lowering.
-3. **Verify** — operands defined/dominating, block-param arities, ownership
-   linearity, cleanup/safepoint barriers, effect ordering metadata.
-4. **Simplify** — constant propagation/folding, scalar copy propagation,
-   algebraic simplification, known-bool/truthiness elimination, branch and CFG
-   simplification, dead-block and unreachable removal.
-5. **CSE/GVN** — pure non-erroring scalar operations only; calls/effects are
-   ordering barriers.
-6. **Specialize static targets** — replace generic `LoadName`/place/attr/call
-   forms with resolved descriptors for builtins, imports, frozen exports,
-   statically known locals/params; preserve error precedence and lines.
-7. **Inline** — expand known small/callee functions at SSA level with guard
-   nodes; re-run simplify/CSE and drop verification. Record inline cleanup
-   ranges for lowering.
-8. **Loop/index optimization** — index offset/strength reduction, loop
-   simplification; do not move erroring or allocating operations without
-   effect proof.
-9. **Cleanup/safepoint placement** — verify and normalize clear ranges,
-   cleanup points, safepoints, and drop points.
-10. **Final verify and lower** — run the verifier, then lower to LIR.
+1. **Build CFG** — `ir/ssa/build.rs` lowers normalized HIR to blocks with
+   block parameters, try landing pads, await resume blocks, and
+   finally-expanded exits; assertions arrive as explicit instruction-count
+   tables and linear ownership/drop repair adds explicit `Clone`/`Drop`
+   where required.
+2. **Verify** — operands defined/dominating, block-param arities, ownership
+   linearity, cleanup/safepoint barriers, and effect/line metadata.
+3. **Simplify** — scalar constant propagation/folding with exact number/error/
+   line semantics, scalar copy propagation, truthiness/branch simplification,
+   dead pure scalar instruction elimination, and unreachable pruning.
+4. **CSE** — intra-block common-subexpression elimination for pure scalar
+   non-erroring operations only; effecting, ownership, erroring, and marker
+   operations are ordering barriers.
+5. **CFG cleanup** — unreachable block cleanup and single-edge scalar
+   block-parameter forwarding.
+6. **Iterate to fixed point** — deterministic bounded iteration
+   (simplify -> CSE -> CFG cleanup), then final verification and LIR lowering.
 
-All passes must be deterministic and iterate to a fixed point or bounded count
-where they rewrite CFG/values; every rewrite keeps the owning instruction's
-line and effect/ownership behavior.
+Locals, globals, captures, and imports remain explicit slot operations rather
+than being promoted to SSA values by a mem2reg pass. Optional future passes
+(static target specialization, inlining, loop/index strength reduction, and
+additional algebraic simplification) must preserve the same verifier
+invariants and semantics; every rewrite keeps the owning instruction's line
+and effect/ownership behavior.
 
 ## Lowering to LIR and bytecode
 
@@ -472,8 +473,11 @@ line and effect/ownership behavior.
 - Try/finally completion uses frame-side try-state records and
   `SET_TRY_NORMAL`/`SET_TRY_RETURN`/`SET_TRY_JUMP`/`DISPATCH_FINALLY` emitted by
   lowering. The optimizer sees only explicit CFG/cleanup effects.
-- Error waterlines and inline cleanup ranges are recorded in proto metadata so
-  unwinding drops callee/inner values before caller values.
+- The committed SSA builder expands `finally` into explicit CFG completion
+  paths; lowering still emits exception tables and try-state descriptors for
+  unwinding and future finally-dispatch support. Error waterlines and inline
+  cleanup ranges are recorded in proto metadata so unwinding drops callee/inner
+  values before caller values.
 
 ### Await
 
@@ -488,17 +492,18 @@ line and effect/ownership behavior.
   `WIDE` escape prefix followed by one raw word per widened operand. Jumps are
   relaxed from compact relative offsets to wide/absolute encodings; absolute
   jump opcodes are not separate semantic operations.
-- Each `Proto` keeps a direct per-word instruction-to-line table and
+- Each `CoreProto` keeps a direct per-word instruction-to-line table and
   descriptor side tables only:
   - calls, methods, assigns/places, patterns, constructs, slices, formats,
-    loops/finally, raises, variant heads, inline cleanup ranges.
-  - Fusion/deferred-source tables from the legacy compiler (`cmp_branches`,
-    `cmp_chains`, `value_branches`, `pair_branches`, `index_paths`,
-    `index_computed`, `binary_srcs`, `compound_globals`, `bind_locals`,
-    `list_srcs`, `map_srcs`, `attr_paths`, `attr_exports`, inline guard state)
-    are not part of the new proto format.
-- `SharedProto`/`SharedConstant` remain the Send mirror for sharing immutable
-  code across isolates. Runtime adaptation state, if ever introduced, is
+    loops/finally, raises, variant heads, binding targets, inline cleanup
+    ranges, exception handlers, try states, and await metadata.
+  - Fusion/deferred-source tables from the superseded legacy compiler
+    (`cmp_branches`, `cmp_chains`, `value_branches`, `pair_branches`,
+    `index_paths`, `index_computed`, `binary_srcs`, `compound_globals`,
+    `bind_locals`, `list_srcs`, `map_srcs`, `attr_paths`, `attr_exports`,
+    inline guard state) are not part of the core proto format.
+- `SharedCoreProto`/`SharedConstant` are the Send mirror for sharing immutable
+  core code across isolates. Runtime adaptation state, if ever introduced, is
   per-isolate and indexed separately; shared code is never mutated.
 
 ### Core bytecode ISA (73 opcode bytes)
@@ -599,7 +604,7 @@ A single schema per HIR/SSA operation and bytecode opcode records:
 - effect set and whether it can throw/suspend,
 - line/error behavior,
 - decoder/encoder/disassembler hooks,
-- fast-path support,
+- core dispatch support,
 - verifier constraints.
 
 The verifier runs in debug builds after every pass and at proto finalization:
@@ -618,7 +623,7 @@ The verifier runs in debug builds after every pass and at proto finalization:
 
 - Runtime quickening/inline caching is optional and lives in per-isolate side
   state keyed by function/instruction. It is not an IR or semantic bytecode
-  operation and never mutates shared `Proto`.
+  operation and never mutates shared `CoreProto`.
 - A future baseline JIT may lower the same SSA CFG/bytecode semantics through a
   single definition (for example copy-and-patch stencils or Cranelift with
   `regalloc2`). It is deferred until the IR and core ISA are stable and
@@ -629,53 +634,55 @@ The verifier runs in debug builds after every pass and at proto finalization:
 
 ## Implementation layout
 
-Target modules inside `crates/executor/src/interpreter/vm/`:
+Modules inside `crates/executor/src/interpreter/vm/`:
 
 - `ir/mod.rs` — arena ids, function/value/block structures, shared helpers.
-- `ir/hir/` — HIR statements/ops, AST lowering, resolution/annotation.
-- `ir/passes/` — HIR normalization (`fold`, `desugar`, `inline`,
-  `annotate`) and SSA passes (`build`, `promote`, `simplify`, `cse`,
-  `specialize`, `inline`, `cleanup`).
-- `ir/ssa/` — CFG/SSA data model, block-parameter builder, verifier.
-- `ir/lower.rs` — out-of-SSA elimination, slot allocation, exception/finally
-  /await lowering, proto emission.
-- `ir/schema.rs` (or a proc-macro/build-generated module) — operation/opcode
-  metadata consumed by decoder, encoder, disassembler, verifier, and
-  fast-path tests.
-- `bytecode/` — the 73-op core encoding, `Proto`/`SharedProto`, descriptor
-  side tables, line table, exception tables.
-- `runtime/` — unchanged responsibilities; `fast_path.rs` limited to core
-  operations.
+- `ir/context.rs` — `ModuleContext` and `RootOptions`.
+- `ir/compile.rs` — `compile_program` / `compile_program_at` driver from AST
+  to verified core protos.
+- `ir/hir/` — HIR statements/ops and AST lowering with name/capture
+  resolution.
+- `ir/passes/` — HIR normalization (`fold`, `desugar`).
+- `ir/ssa/` — CFG/SSA data model, block-parameter builder, verifier; `opt/`
+  holds the verifier-gated `simplify`, `cse`, and `cfg` passes.
+- `ir/lir/` — LIR data model, out-of-SSA/slot/exception/await lowering
+  (`lower.rs`), and LIR verifier (`verify.rs`).
+- `ir/dump.rs` — deterministic HIR/SSA/LIR diagnostic dumps.
+- `bytecode/core_isa.rs` — the 73-op core operation schema and the historical
+  legacy disposition table consumed by tests.
+- `bytecode/core/` — `CoreProto`/`SharedCoreProto`, descriptor side tables,
+  line/exception tables, encoder, decoder, verifier, and core disassembler.
+- `bytecode/mod.rs` — `SharedConstant`, `IMPORT_SLOT_NONE`, and method
+  id/flag exports.
+- `runtime/core_runtime/` — `vm_core_step`, core compile driver, core
+  frame/call/place/construct helpers, and runtime decoder.
+- `runtime/` — shared frame pooling, scheduler, channels/waits, host bridge,
+  module initialization, places/values helpers, and the core dispatch loop.
+- `disasm.rs` — `lv disasm` support: compiles through the core pipeline and
+  delegates to `bytecode/core/disasm.rs`.
 
-`disasm` prints HIR, SSA, and core bytecode modes for debugging and tests; only
-the core bytecode dump is non-contractual.
+`ir/dump.rs` prints HIR, SSA, and LIR diagnostic views; `lv disasm` prints
+core bytecode. Only the core bytecode dump is non-contractual.
 
-## Migration and validation
+## Implementation status and validation
 
-Migration proceeds in small, behavior-preserving steps:
-
-1. Add IR data model, value/effect/ownership annotations, verifier, and
-   `ir-dump` disassembly alongside the legacy compiler.
-2. Lower AST to HIR; move constant folding, static resolution, loop/pattern
-   desugaring, default/compound lowering into HIR passes.
-3. Build block-parameter SSA CFG, conservative promotion, exception/await
-   terminators, and drop/safepoint verification.
-4. Rewrite inline/fuse passes over IR; remove legacy fusion metadata tables.
-5. Lower to the 73-op core ISA; replace legacy `compiler/` and decode paths;
-   update tests that assert exact legacy opcode sequences to assert IR/behavior
-   or the new core opcodes.
-6. Run differential behavior tests, allocation/drop-count tests, scoped
-   collector/reachability tests, async/cancellation tests, and `lang-bench`
-   cold-start/memory gates before enabling the new path as default.
+The IR/core-ISA migration is complete: the legacy specialized compiler,
+legacy opcode set, fusion/deferred-source metadata tables, legacy proto
+format, and legacy runtime dispatch/fast-path are removed. Behavior coverage
+lives in the executor's integration and allocation tests, which now exercise
+the core pipeline directly.
 
 Validation requirements:
 
 - Every pass has verifier assertions and focused unit tests.
-- Differential tests compare legacy and new execution on the same programs
-  (output, diagnostics with lines, error kinds, allocation/drop behavior).
+- Behavior tests compare observable results, diagnostics with lines, error
+  kinds, allocation/drop behavior across language features, modules,
+  isolates, channels, and async/cancellation paths.
 - Async/suspension tests force live values across `await`, cancellation in
   try/finally, and nested finally/break/continue/return paths.
 - Shared-handle tests verify scoped collector reachability is never extended by
   optimization and zero-cost behavior remains when no handles exist.
+- Core codec/verifier tests cover round-trips, `WIDE`/jump relaxation, line
+  tables, descriptor side tables, and shared-proto rebuilds.
 - Benchmarks gate dispatch/throughput; no IR optimization may regress cold
   start or peak memory beyond noise.

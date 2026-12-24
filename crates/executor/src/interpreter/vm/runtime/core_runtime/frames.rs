@@ -3,8 +3,7 @@
 use super::*;
 
 /// Evaluate one core capture source against the defining frame, preserving
-/// uninitialized-capture `None` markers exactly like legacy
-/// `eval_capture_source`.
+/// uninitialized-capture `None` markers.
 pub(in crate::interpreter) fn core_eval_capture_source(
     frame: &Frame,
     source: CoreCaptureSource,
@@ -55,8 +54,7 @@ pub(in crate::interpreter) fn core_captures_small<const N: usize>(
 
 impl Interpreter {
     /// Build and fill a core callee frame from already-evaluated argument
-    /// values. Arity/keyword/default diagnostics and check order mirror the
-    /// legacy VM function call path exactly.
+    /// values, preserving arity/keyword/default diagnostics and check order.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::interpreter) fn vm_build_core_callee_frame(
         &mut self,
@@ -67,8 +65,7 @@ impl Interpreter {
         return_reg: Option<u16>,
         external: bool,
     ) -> IResult<Frame> {
-        let core_id = core_proto_id_of(f.proto_id)
-            .ok_or_else(|| err_kind(line, "host", "function bytecode is no longer available"))?;
+        let core_id = f.proto_id;
         let proto = self
             .vm_core_protos
             .get(core_id)
@@ -116,7 +113,6 @@ impl Interpreter {
             line,
             external,
         );
-        frame.is_core = true;
         let fill: IResult<()> = (|| {
             if let Some(slot) = self_slot {
                 let slot = slot as usize;
@@ -209,14 +205,13 @@ impl Interpreter {
             0,
             false,
         );
-        frame.is_core = true;
         frame.ip = proto.entry as usize;
         Ok(frame)
     }
 
     /// Construct a core closure value for `child_id` capturing from the current
-    /// frame. The function value stores a tagged proto id so all call paths
-    /// route it to the core engine.
+    /// frame. The function value stores the core proto id in
+    /// `VmFunctionVal::proto_id`.
     pub(in crate::interpreter) fn vm_make_core_closure(
         &mut self,
         fi: usize,
@@ -246,7 +241,7 @@ impl Interpreter {
         };
         let func = VmFunctionVal {
             name,
-            proto_id: core_function_proto_id(child_id),
+            proto_id: child_id,
             captures,
             module_id,
             module_identity,

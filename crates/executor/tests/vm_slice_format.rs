@@ -317,61 +317,55 @@ fn format_unset_local_part_reports_uninitialized_local_in_order() {
 // ---- Structural evidence -------------------------------------------
 
 #[test]
-fn format_capacity_is_precomputed_in_meta() {
-    use levitas_executor::vm::bytecode::{FormatMeta, FormatPartMeta};
-    // Constructor computes the execution capacity fold once:
-    // text lengths + 16 per register part.
-    let meta = FormatMeta::new(vec![
-        FormatPartMeta::Text("abcd".to_string()),
-        FormatPartMeta::Reg(3),
-        FormatPartMeta::Reg(4),
-    ]);
-    assert_eq!(meta.capacity, 4 + 16 + 16);
-    assert_eq!(FormatMeta::new(vec![]).capacity, 0);
-
-    // Compiler emission stores the precomputed capacity on the
-    // proto, and it survives the shared-proto round trip.
+fn format_descriptor_survives_core_shared_roundtrip() {
+    use levitas_executor::vm::bytecode::core::CoreProto;
     let stmts = levitas_syntax::parse_source("x = 1\nf\"ab{x}c{x}def\"").expect("parse");
     let (protos, _globals) =
         levitas_executor::vm::disasm::compile_for_disassembly(&stmts).expect("compile");
     let proto = &protos[0];
-    assert_eq!(proto.formats.len(), 1);
-    assert_eq!(proto.formats[0].parts.len(), 5);
-    assert_eq!(proto.formats[0].capacity, 2 + 1 + 3 + 16 + 16);
+    assert_eq!(proto.format_descs.len(), 1);
+    assert_eq!(proto.format_descs[0].parts.len(), 5);
+    let text_bytes: Vec<&str> = proto.format_descs[0]
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            levitas_executor::vm::bytecode::core::CoreFormatPart::Text(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text_bytes, vec!["ab", "c", "def"]);
     let shared = proto.to_shared();
-    assert_eq!(shared.formats[0].capacity, 38);
-    let rebuilt = shared.into_proto();
-    assert_eq!(rebuilt.formats[0].capacity, 38);
+    let rebuilt = CoreProto::from_shared(shared);
+    assert_eq!(rebuilt.format_descs, proto.format_descs);
 }
 
 #[test]
-fn slice_constant_bounds_are_const_metadata() {
-    use levitas_executor::vm::bytecode::SliceBoundMeta;
-    // Literal and constant-folded bounds (including unary minus and
-    // infix literal arithmetic) are stored as constant-pool indices;
-    // variable bounds stay register operands.
+fn slice_constant_bounds_lower_to_core_descriptors() {
+    use levitas_executor::vm::bytecode::core::{CoreSliceDesc, CoreValue};
     let stmts = levitas_syntax::parse_source(
         "function g(xs, a) { return [xs[1:a:-1], xs[1 + 1:4], xs[a:]] }",
     )
     .expect("parse");
     let (protos, _globals) =
         levitas_executor::vm::disasm::compile_for_disassembly(&stmts).expect("compile");
-    let all: Vec<_> = protos.iter().flat_map(|p| p.slices.iter()).collect();
+    let all: Vec<&CoreSliceDesc> = protos.iter().flat_map(|p| p.slice_descs.iter()).collect();
     assert_eq!(all.len(), 3, "proto slices: {all:?}");
-    let const_value = |proto: &levitas_executor::vm::Proto, bound: &SliceBoundMeta| match bound {
-        SliceBoundMeta::Const(k) => proto.constants[*k as usize].clone(),
-        SliceBoundMeta::Reg(r) => panic!("expected const bound, got reg {r}"),
-    };
     let fn_proto = protos
         .iter()
-        .find(|p| p.slices.len() == 3)
+        .find(|p| p.slice_descs.len() == 3)
         .expect("function proto with three slices");
-    assert_eq!(const_value(fn_proto, &fn_proto.slices[0].start.unwrap()), Value::int(1));
-    assert!(matches!(fn_proto.slices[0].stop, Some(SliceBoundMeta::Reg(_))));
-    assert_eq!(const_value(fn_proto, &fn_proto.slices[0].step.unwrap()), Value::int(-1));
-    assert_eq!(const_value(fn_proto, &fn_proto.slices[1].start.unwrap()), Value::int(2));
-    assert_eq!(const_value(fn_proto, &fn_proto.slices[1].stop.unwrap()), Value::int(4));
-    assert!(matches!(fn_proto.slices[2].start, Some(SliceBoundMeta::Reg(_))));
-    assert!(fn_proto.slices[2].stop.is_none());
-    assert!(fn_proto.slices[2].step.is_none());
+    let const_value = |bound: &Option<CoreValue>| match bound {
+        Some(CoreValue::Const(k)) => Some(fn_proto.constants[*k as usize].clone()),
+        Some(CoreValue::Register(_)) => None,
+        None => None,
+    };
+    let slices = &fn_proto.slice_descs;
+    assert_eq!(const_value(&slices[0].start), Some(Value::int(1)));
+    assert!(matches!(slices[0].stop, Some(CoreValue::Register(_))));
+    assert_eq!(const_value(&slices[0].step), Some(Value::int(-1)));
+    assert_eq!(const_value(&slices[1].start), Some(Value::int(2)));
+    assert_eq!(const_value(&slices[1].stop), Some(Value::int(4)));
+    assert!(matches!(slices[2].start, Some(CoreValue::Register(_))));
+    assert!(slices[2].stop.is_none());
+    assert!(slices[2].step.is_none());
 }

@@ -1,18 +1,17 @@
 //! AST -> HIR lowering for the VM IR pipeline (IR.md).
 //!
-//! This module is a standalone front-end step: it converts a parsed Levitas
-//! program or function into the structured, line- and ownership-aware HIR
-//! model in [`super`]. It does not execute code and is not wired into the
-//! legacy bytecode compiler or runtime.
+//! This is the first stage of the default VM pipeline: it converts a parsed
+//! Levitas program or function into the structured, line- and ownership-aware
+//! HIR model in [`super`]. It does not execute code.
 //!
 //! # What is preserved
 //!
 //! - Source lines on every emitted [`HirInst`]: expression operations use the
 //!   expression line; assignment stores / place writes / throws use the
-//!   statement line, matching the legacy compiler's diagnostic lines.
+//!   statement line, preserving the source diagnostic lines.
 //! - Function-wide local slot order, parameter locals, `self_slot`, capture
-//!   order and capture sources, using the same binding walk as
-//!   `levitas_analysis::bindings` and the legacy scope pass.
+//!   order and capture sources, using the shared binding collection in
+//!   `levitas_analysis::bindings`.
 //! - Static name resolution through [`ModuleContext`]: locals, captures,
 //!   imports (with the dense import-slot table when available), module globals,
 //!   static builtins (as `Value::BuiltinRef` constants), dynamic names
@@ -59,7 +58,7 @@ use super::{
     BindTarget, EnumerateBind, HirFunction, HirInst, HirInstKind, HirMatchArm, HirMatchGuard,
     HirStmt, Region,
 };
-use crate::interpreter::vm::compiler::{ModuleContext, RootOptions};
+use crate::interpreter::vm::ir::{ModuleContext, RootOptions};
 use levitas_analysis::bindings::collect_function_locals_ref_sorted;
 use levitas_core::Number;
 use levitas_core::ops::{BinaryOp, MethodFlags, MethodId, UnaryOp, apply_binary, apply_unary};

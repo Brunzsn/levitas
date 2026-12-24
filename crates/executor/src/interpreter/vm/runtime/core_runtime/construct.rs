@@ -232,7 +232,7 @@ impl Interpreter {
         };
         self.core_validate_construct_fields(fi, proto, fields, line)?;
         // Validate supplied fields in order (unknown name, then duplicate)
-        // without building the legacy per-construction plan vectors.
+        // without building per-construction plan vectors.
         for (supplied_idx, (name_idx, _)) in fields.iter().enumerate() {
             let name = field_name(name_idx);
             let Some(slots) = index.declared_slots(variant_idx, name) else {

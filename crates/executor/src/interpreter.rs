@@ -8,10 +8,7 @@ use levitas_core::host::{
 use levitas_core::value::{validate_map_key, write_repr, Captures, ModuleVal, Value};
 use levitas_core::transfer::TransferSnapshot;
 use levitas_core::{ChannelGraph, ChannelGraphSweepReport};
-use levitas_stdlib::{
-    BuiltinId, call_builtin_id_borrowed_with_stdio, call_builtin_id_with_stdio,
-    call_builtin_with_stdio,
-};
+use levitas_stdlib::call_builtin_with_stdio;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -125,43 +122,6 @@ pub(crate) fn call_builtin_on_stdio(
     }
 }
 
-/// Run a builtin resolved to its compile-time id against owned arguments.
-pub(crate) fn call_builtin_id_on_stdio(
-    handle: &mut StdioHandle,
-    id: BuiltinId,
-    args: &[Value],
-    line: usize,
-    script_args: &[String],
-) -> IResult<Value> {
-    match handle {
-        StdioHandle::Shared(arc) => {
-            let mut guard = arc.lock().unwrap_or_else(|e| e.into_inner());
-            call_builtin_id_with_stdio(id, args, line, script_args, &mut **guard)
-        }
-        StdioHandle::Local(stdio) => {
-            call_builtin_id_with_stdio(id, args, line, script_args, &mut **stdio)
-        }
-    }
-}
-
-/// Run a builtin resolved to its compile-time id on borrowed arguments.
-pub(crate) fn call_builtin_id_borrowed_on_stdio(
-    handle: &mut StdioHandle,
-    id: BuiltinId,
-    args: &[&Value],
-    line: usize,
-    script_args: &[String],
-) -> IResult<Value> {
-    match handle {
-        StdioHandle::Shared(arc) => {
-            let mut guard = arc.lock().unwrap_or_else(|e| e.into_inner());
-            call_builtin_id_borrowed_with_stdio(id, args, line, script_args, &mut **guard)
-        }
-        StdioHandle::Local(stdio) => {
-            call_builtin_id_borrowed_with_stdio(id, args, line, script_args, &mut **stdio)
-        }
-    }
-}
 fn host_err(line: usize, e: &HostError) -> RuntimeError {
     err_kind(line, e.kind(), e.message())
 }
@@ -252,10 +212,8 @@ pub struct Interpreter {
     // rebinding needs no per-spawn interpreter-id alias registry.
     next_channel_id: u64,
     channel_wakes: OnceLock<Arc<vm::ChannelWakeQueue>>,
-    vm_protos: Vec<Rc<vm::Proto>>,
     /// Immutable encoded core bytecode protos (73-op core ISA). Functions
-    /// executing these protos are tagged in `VmFunctionVal::proto_id` with
-    /// `CORE_PROTO_TAG`, keeping the legacy `vm_protos` table unchanged.
+    /// executing these protos store their index in `VmFunctionVal::proto_id`.
     vm_core_protos: Vec<Rc<vm::bytecode::core::CoreProto>>,
     /// Lazily interned shared closure names for core protos (parallel to
     /// `vm_core_protos`; entries are created on first closure creation so
@@ -265,12 +223,6 @@ pub struct Interpreter {
     /// built once per type allocation and keyed by that allocation
     /// (weakly, so no type is kept alive by the cache).
     construct_index_cache: vm::ConstructIndexCache,
-    /// Resolved enum pattern-head plans (variant index + field positions)
-    /// keyed weakly by enum declaration allocation and proto site.
-    pattern_plan_cache: vm::PatternPlanCache,
-    /// Resolved enum construction validation/index plans keyed weakly by
-    /// enum declaration allocation and prepare site.
-    construct_plan_cache: vm::ConstructPlanCache,
     /// Shared empty captures (always the Empty variant) reused as the
     /// reset value for recycled frames and capture-free frames/
     /// closures, so recycling never allocates a captures box.
@@ -320,14 +272,11 @@ pub struct Interpreter {
 }
 
 /// Cached immutable compiled-program snapshot shared read-only by every
-/// child isolate spawned from this program (SPEC 10.7): legacy and core
-/// proto tables are mirrored to plain-data `Send` forms and rebuilt on the
-/// child thread.
+/// child isolate spawned from this program (SPEC 10.7): core proto tables
+/// are mirrored to plain-data `Send` forms and rebuilt on the child thread.
 #[derive(Clone)]
 pub(crate) struct SharedProgramCache {
-    pub(crate) legacy_len: usize,
     pub(crate) core_len: usize,
-    pub(crate) legacy: Arc<Vec<vm::SharedProto>>,
     pub(crate) core: Arc<Vec<vm::SharedCoreProto>>,
 }
 
@@ -372,12 +321,9 @@ impl Interpreter {
             collector: collector::Collector::new(),
             next_channel_id: 1,
             channel_wakes: OnceLock::new(),
-            vm_protos: Vec::new(),
             vm_core_protos: Vec::new(),
             core_closure_names: Vec::new(),
             construct_index_cache: vm::ConstructIndexCache::new(),
-            pattern_plan_cache: vm::PatternPlanCache::new(),
-            construct_plan_cache: vm::ConstructPlanCache::new(),
             empty_captures: Captures::Empty,
             shared_program_cache: None,
             vm_frames: Vec::new(),
@@ -864,7 +810,9 @@ mod tests {
             first_counts.steps,
             first_counts.opcodes.iter().sum::<u64>()
         );
-        assert!(first_counts.opcodes[vm::bytecode::OP_LOOP_JUMP as usize] > 0);
+        assert!(
+            first_counts.opcodes[vm::bytecode::core_isa::CoreOp::LoopJump.opcode() as usize] > 0
+        );
         assert!(first_counts.calls > 0);
 
         let mut second = Interpreter::new();

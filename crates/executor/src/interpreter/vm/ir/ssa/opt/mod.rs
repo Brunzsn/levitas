@@ -219,7 +219,7 @@ mod tests {
 
     #[test]
     fn optimize_built_pipeline_functions_preserves_verifier_invariants() {
-        use crate::interpreter::vm::compiler::{ModuleContext, RootOptions};
+        use crate::interpreter::vm::ir::{ModuleContext, RootOptions};
         use crate::interpreter::vm::ir::hir::HirFunction;
         use crate::interpreter::vm::ir::passes::normalize_function;
         use crate::interpreter::vm::ir::ssa::{build_function, verify_function, CFunction};

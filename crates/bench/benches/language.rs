@@ -12,7 +12,7 @@ use levitas_core::value::{
     contains_nan, map_get, map_insert, EnumTypeVal, EnumVal, EnumVariantVal, RecordTypeVal, RecordVal,
 };
 use levitas_core::{Number, TransferSnapshot, Value};
-use levitas_executor::vm::compiler::{compile_program, ModuleContext, RootOptions};
+use levitas_executor::vm::ir::{compile_program, ModuleContext, RootOptions};
 use levitas_stdlib::{call_builtin, call_method_on_value, is_builtin, parse_json, stringify_json};
 use levitas_syntax::{lexer, parse_source, parse_tool, parser};
 use std::collections::HashMap;
@@ -125,7 +125,7 @@ fn frontend_benches(c: &mut Criterion) {
     group.bench_function("compile/small", |b| {
         b.iter(|| {
             black_box(
-                compile_program(&small_stmts, &small_ctx, RootOptions::default(), 0)
+                compile_program(&small_stmts, &small_ctx, RootOptions::default())
                     .expect("compile"),
             )
         })
@@ -133,7 +133,7 @@ fn frontend_benches(c: &mut Criterion) {
     group.bench_function("compile/medium", |b| {
         b.iter(|| {
             black_box(
-                compile_program(&medium_stmts, &medium_ctx, RootOptions::default(), 0)
+                compile_program(&medium_stmts, &medium_ctx, RootOptions::default())
                     .expect("compile"),
             )
         })
@@ -141,7 +141,7 @@ fn frontend_benches(c: &mut Criterion) {
     group.bench_function("compile/large", |b| {
         b.iter(|| {
             black_box(
-                compile_program(&large_stmts, &large_ctx, RootOptions::default(), 0)
+                compile_program(&large_stmts, &large_ctx, RootOptions::default())
                     .expect("compile"),
             )
         })

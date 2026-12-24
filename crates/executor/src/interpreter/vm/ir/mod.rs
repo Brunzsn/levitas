@@ -1,18 +1,24 @@
-//! Standalone IR foundation for the bytecode VM (IR.md).
+//! Layered VM IR and compilation pipeline (IR.md).
 //!
 //! Arena-indexed identifiers, operation effect classification, value
 //! ownership classes, source line metadata, and the shared semantic
-//! descriptors used by HIR and the SSA CFG. This module lives alongside the
-//! legacy compiler and runtime; wiring it does not change execution.
+//! descriptors used by HIR and the SSA CFG. The default and only compiler
+//! path lowers AST -> HIR -> normalized HIR -> block-parameter SSA CFG ->
+//! LIR -> 73-op CoreProto.
 #![allow(dead_code)]
 
 use std::ops::{BitOr, BitOrAssign};
 
+pub mod compile;
+pub mod context;
 pub mod dump;
 pub mod hir;
 pub mod lir;
 pub mod passes;
 pub mod ssa;
+
+pub use compile::compile_program;
+pub use context::{ModuleContext, RootOptions};
 
 #[cfg(test)]
 mod pipeline_tests;

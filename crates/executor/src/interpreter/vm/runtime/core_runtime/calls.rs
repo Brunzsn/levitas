@@ -100,6 +100,10 @@ impl Interpreter {
         start_ip: usize,
         next_ip: usize,
     ) -> IResult<()> {
+        #[cfg(feature = "vm-counters")]
+        {
+            self.exec_counters.calls += 1;
+        }
         let callee = self.core_value_take_operand(fi, proto, &desc.callee, line)?;
         let args = self.core_collect_call_args(fi, proto, &desc.args, &desc.kwargs, line)?;
         match &callee {
@@ -117,7 +121,7 @@ impl Interpreter {
                     ));
                 }
                 if is_async {
-                    let frame = self.vm_build_callee_frame(
+                    let frame = self.vm_build_core_callee_frame(
                         &f,
                         args.positional(),
                         args.keywords(),
@@ -128,7 +132,7 @@ impl Interpreter {
                     let task = self.vm_make_task(TaskKind::VmFrame(frame), false);
                     self.reg_set(fi, dest, task);
                 } else {
-                    let frame = self.vm_build_callee_frame(
+                    let frame = self.vm_build_core_callee_frame(
                         &f,
                         args.positional(),
                         args.keywords(),
@@ -190,6 +194,10 @@ impl Interpreter {
         dest: u32,
         line: usize,
     ) -> IResult<()> {
+        #[cfg(feature = "vm-counters")]
+        {
+            self.exec_counters.method_calls += 1;
+        }
         let method = proto
             .names
             .get(desc.method as usize)

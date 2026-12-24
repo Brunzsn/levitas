@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use super::*;
 use crate::interpreter::vm::bytecode::core_isa::{CoreOp, CORE_OPCODE_COUNT};
-use crate::interpreter::vm::compiler::{ModuleContext, RootOptions};
+use crate::interpreter::vm::ir::{ModuleContext, RootOptions};
 use crate::interpreter::vm::ir::hir::from_ast::lower_program;
 use crate::interpreter::vm::ir::hir::HirFunction;
 use crate::interpreter::vm::ir::lir::{

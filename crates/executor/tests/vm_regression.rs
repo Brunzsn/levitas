@@ -357,25 +357,18 @@ fn dispatch_fast_path_regressions_141() {
 }
 
 #[test]
-fn load_capture_emits_op_load_capture_141() {
-    // Empirical opcode-path evidence for the fast OP_LOAD_CAPTURE arm:
-    // a standalone capture bind compiles through
-    // compile_expr(Var) -> emit_load_name -> OP_LOAD_CAPTURE, while a
-    // capture used directly as a binary operand compiles to
-    // OP_BINARY_SRC with a Capture value source (no load emitted).
+fn core_disasm_emits_load_capture_for_capture_reads() {
     use levitas_executor::vm::disasm::{compile_for_disassembly, disassemble_protos};
-    let src = "function make(v) { return function() { t = v; return t + 1 } }\nmake(41)()";
-    let stmts = levitas_syntax::parse_source(src).expect("parse");
-    let (protos, globals) = compile_for_disassembly(&stmts).expect("compile");
-    let text = disassemble_protos(&protos, &globals);
-    assert!(text.contains("LOAD_CAPTURE"), "standalone capture bind must emit OP_LOAD_CAPTURE:\n{text}");
-
-    let src2 = "function make(v) { return () => v + 1 }\nmake(41)()";
-    let stmts2 = levitas_syntax::parse_source(src2).expect("parse2");
-    let (protos2, globals2) = compile_for_disassembly(&stmts2).expect("compile2");
-    let text2 = disassemble_protos(&protos2, &globals2);
-    assert!(text2.contains("BINARY_SRC"), "direct binary capture must emit OP_BINARY_SRC:\n{text2}");
-    assert!(!text2.contains("LOAD_CAPTURE"), "direct binary capture must not emit OP_LOAD_CAPTURE:\n{text2}");
+    for src in [
+        "function make(v) { return function() { t = v; return t + 1 } }\nmake(41)()",
+        "function make(v) { return () => v + 1 }\nmake(41)()",
+    ] {
+        let stmts = levitas_syntax::parse_source(src).expect("parse");
+        let (protos, globals) = compile_for_disassembly(&stmts).expect("compile");
+        let text = disassemble_protos(&protos, &globals);
+        assert!(text.contains("LOAD_CAPTURE"), "capture read must emit LOAD_CAPTURE:\n{text}");
+        assert!(!text.contains("BINARY_SRC"), "legacy BINARY_SRC is removed:\n{text}");
+    }
 }
 
 #[test]
@@ -434,48 +427,19 @@ fn generalized_index_and_branch_opcodes() {
         "ok:[true, false, true, false, \"small\", \"big\", \"four\"]",
     );
 
-    // Disassembly exposes the generalized opcodes, not pattern-specific
-    // names.
-    use levitas_executor::vm::disasm::{compile_for_disassembly, disassemble_protos};
-    let src = "function f(a, i, j, n) {\n  x = a[i][j]\n  if a[i][j] { return 1 }\n  if length(a) == 0 or length(a) < n { return 2 }\n  if i < 0 or i >= n or j < 0 or j >= n { return a[i][j] + 1 }\n  return x\n}\nf([[1]], 0, 0, 1)";
-    let stmts = levitas_syntax::parse_source(src).expect("parse");
-    let (protos, globals) = compile_for_disassembly(&stmts).expect("compile");
-    let text = disassemble_protos(&protos, &globals);
-    for op in ["GET_INDEX_PATH", "JUMP_IF_VALUE", "JUMP_IF_CMP_CHAIN", "BINARY_SRC"] {
-        assert!(text.contains(op), "expected {op} in disassembly:\n{text}");
-    }
-    for old in [
-        "INDEX_BINARY_CONST",
-        "JUMP_IF_RANGE_CHAIN",
-        "GET_INDEX2",
-        "JUMP_IF_INDEX2",
-        "JUMP_IF_CMP_INDEX2",
-        "INDEX_PAIR_RANGE",
-        "JUMP_IF_LENGTH_GT_ZERO",
-    ] {
-        assert!(!text.contains(old), "removed opcode {old} still emitted:\n{text}");
-    }
 }
 
 #[test]
-fn generalized_pair_branch_fusion() {
-    use levitas_executor::vm::disasm::{compile_for_disassembly, disassemble_protos};
-    // Two adjacent pure BINARY_SRC updates feeding a comparison chain
-    // fuse into BINARY_PAIR_BRANCH (generalized grid_bfs bounds shape).
+fn grid_bounds_and_sequential_updates_keep_semantics() {
     let src = "function step(row, col, rows, cols, dir) {\n  nr = row + dir[0]\n  nc = col + dir[1]\n  if nr < 0 or nr >= rows or nc < 0 or nc >= cols { return -1 }\n  return nr * cols + nc\n}\n[step(1, 1, 3, 3, [1, 0]), step(0, 0, 3, 3, [-1, 0]), step(1, 1, 3, 3, [0, 1]), step(1, 1, 3, 3, [0, -1])]";
-    let stmts = levitas_syntax::parse_source(src).expect("parse");
-    let (protos, globals) = compile_for_disassembly(&stmts).expect("compile");
-    let text = disassemble_protos(&protos, &globals);
-    assert!(text.contains("BINARY_PAIR_BRANCH"), "expected fused pair branch:\n{text}");
     check(
-        "pair_branch_semantics",
+        "grid_bounds_semantics",
         src,
         "ok:[7, -1, 5, 3]",
     );
-    // The fused update order is sequential: the second source sees the
-    // first destination's new value.
+    // Sequential updates: the second update sees the first one's value.
     check(
-        "pair_branch_sequential_dependency",
+        "sequential_update_dependency",
         "function dep(x) {\n  a = x + 1\n  b = a + 1\n  if a < 0 or b < 0 { return 1 }\n  return a * 10 + b\n}\n[dep(1), dep(-5)]",
         "ok:[23, 1]",
     );

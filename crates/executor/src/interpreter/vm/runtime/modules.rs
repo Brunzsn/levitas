@@ -8,14 +8,9 @@ use super::*;
 #[derive(Clone)]
 pub(in crate::interpreter) enum InitStep {
     Bind { importer: usize, decl: crate::interpreter::ImportDeclInfo },
-    /// Default module/unit run step: compiles through HIR -> SSA -> LIR ->
+    /// Module/unit run step: compiles through HIR -> SSA -> LIR ->
     /// CoreProto and executes on the 73-op core runtime.
     Run { module_id: usize, dynamic: bool, flow_line_zero: bool, repl_result: bool },
-    /// Explicit legacy-compiler run step, used only by comparison tests and
-    /// direct legacy bytecode/disassembly tests. Never produced by default
-    /// script/module/REPL paths.
-    #[allow(dead_code)]
-    LegacyRun { module_id: usize, dynamic: bool, flow_line_zero: bool, repl_result: bool },
     Freeze { module_id: usize },
 }
 
@@ -54,7 +49,7 @@ impl Interpreter {
                             return SliceResult::Failed(err_kind(0, "value", "internal error: module not loaded"));
                         };
                         let loaded = &progress.loaded[loaded_pos];
-                        let proto_id = match self.vm_compile_unit_core(&loaded.stmts, module_id, repl_result, dynamic, flow_line_zero) {
+                        let proto_id = match self.vm_compile_unit(&loaded.stmts, module_id, repl_result, dynamic, flow_line_zero) {
                             Ok(id) => id,
                             Err(err) => return SliceResult::Failed(err),
                         };
@@ -62,30 +57,6 @@ impl Interpreter {
                             Ok(frame) => frame,
                             Err(err) => return SliceResult::Failed(err),
                         };
-                        self.vm_frames.push(frame);
-                        progress.frame_started = true;
-                    }
-                    match self.vm_run_segment(base) {
-                        SliceResult::Finished(value) => {
-                            progress.frame_started = false;
-                            progress.result = value;
-                            progress.pos += 1;
-                        }
-                        SliceResult::Suspended => return SliceResult::Suspended,
-                        SliceResult::Failed(err) => return SliceResult::Failed(err),
-                    }
-                }
-                InitStep::LegacyRun { module_id, dynamic, flow_line_zero, repl_result } => {
-                    if !progress.frame_started {
-                        let Some(&loaded_pos) = progress.loaded_by_id.get(&module_id) else {
-                            return SliceResult::Failed(err_kind(0, "value", "internal error: module not loaded"));
-                        };
-                        let loaded = &progress.loaded[loaded_pos];
-                        let proto_id = match self.vm_compile_unit(&loaded.stmts, module_id, repl_result, dynamic, flow_line_zero) {
-                            Ok(id) => id,
-                            Err(err) => return SliceResult::Failed(err),
-                        };
-                        let frame = self.vm_root_frame(proto_id, module_id);
                         self.vm_frames.push(frame);
                         progress.frame_started = true;
                     }

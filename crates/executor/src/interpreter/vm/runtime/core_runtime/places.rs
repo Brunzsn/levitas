@@ -1,7 +1,7 @@
 //! Core-frame place resolution, assignment, and pattern matching/binding.
 //!
-//! These helpers mirror the legacy place/pattern semantics using
-//! `CoreProto` descriptor metadata instead of legacy `Proto` tables.
+//! These helpers implement place/pattern semantics directly from
+//! `CoreProto` descriptor metadata.
 
 use super::*;
 use crate::interpreter::vm::bytecode::core::CoreSlotRef;

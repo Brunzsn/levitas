@@ -1,6 +1,6 @@
 //! Deterministic textual dumps for the three committed IR levels.
 //!
-//! Diagnostic tooling only: nothing in the legacy compiler, runtime, or
+//! Diagnostic tooling only: nothing in the compiler, runtime, or
 //! disassembler calls these printers. The output is self-contained and
 //! stable: every table is printed in index order and every map- or
 //! hash-backed collection (value ownership classes, value registers) is
@@ -2386,7 +2386,7 @@ fn write_lir_metadata(out: &mut String, ctx: &LirCtx<'_>, function: &LFunction, 
 mod tests {
     use super::hir::HirMatchGuard;
     use super::*;
-    use crate::interpreter::vm::compiler::{ModuleContext, RootOptions};
+    use crate::interpreter::vm::ir::{ModuleContext, RootOptions};
     use crate::interpreter::vm::ir::hir::from_ast::lower_program;
     use crate::interpreter::vm::ir::lir::{
         lower_function, lower_functions, verify_lir_function as verify_lir,
