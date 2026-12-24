@@ -16,6 +16,41 @@ use std::rc::Rc;
 
 use super::{loop_snapshot_next, sign_extend16, sign_extend24};
 
+/// Borrowed module import tables for fast-path import resolution.
+/// Dense slots are validated against their binding name (matching
+/// `ModuleEnv::import_get_slot_named`) so reset/rebind and missing-import
+/// fallback diagnostics stay exact.
+#[derive(Clone, Copy)]
+pub(in crate::interpreter) struct FastImports<'a> {
+    pub slots: &'a [Option<Value>],
+    pub names: &'a [String],
+}
+
+impl<'a> FastImports<'a> {
+    pub(in crate::interpreter) const EMPTY: FastImports<'static> = FastImports {
+        slots: &[],
+        names: &[],
+    };
+}
+
+/// Borrow an import binding from its dense slot only when the slot still
+/// names `proto.names[name]`. Any sentinel/missing/stale slot returns
+/// None so the caller delegates to the exact name-fallback diagnostics.
+#[inline(always)]
+fn fast_import_ref<'a>(
+    imports: FastImports<'a>,
+    proto: &Proto,
+    slot: Option<u16>,
+    name: u32,
+) -> Option<&'a Value> {
+    let slot = slot? as usize;
+    let expected = proto.names.get(name as usize)?;
+    if imports.names.get(slot).map(|n| n == expected) != Some(true) {
+        return None;
+    }
+    imports.slots.get(slot).and_then(|v| v.as_ref())
+}
+
 /// Direct numeric fast path for the grouped arithmetic/comparison
 /// opcodes, keyed on the opcode byte itself (register and *_CONST
 /// forms share the normalized operation). Mirrors the success cases
@@ -82,9 +117,11 @@ pub(in crate::interpreter) fn fast_binary_value(op: u8, l: &Value, r: &Value) ->
     }
 }
 
-/// Opcode byte for a meta-carried BinaryOp (compound-global and
-/// binary-source metas), for the opcode-keyed fast_binary_value.
+/// Opcode byte for a meta-carried BinaryOp (compound-global,
+/// comparison, and computed-index metas), for the opcode-keyed
+/// fast_binary_value.
 /// And/Or are short-circuit forms and never reach these metas.
+#[inline(always)]
 pub(in crate::interpreter) fn binary_opcode_of(op: BinaryOp) -> Option<u8> {
     Some(match op {
         BinaryOp::Add => OP_ADD,
@@ -198,6 +235,7 @@ pub(in crate::interpreter) fn fast_source_ref<'a>(
     captures: &'a Captures,
     global_slots: &'a [Option<Value>],
     proto: &'a Proto,
+    imports: FastImports<'a>,
     src: &ValueSource,
 ) -> Option<&'a Value> {
     match src {
@@ -209,19 +247,24 @@ pub(in crate::interpreter) fn fast_source_ref<'a>(
         ValueSource::Global { slot, .. } => {
             global_slots.get(*slot as usize).and_then(|s| s.as_ref())
         }
+        ValueSource::ImportSlot { slot, name, .. } => {
+            fast_import_ref(imports, proto, *slot, *name)
+        }
         _ => None,
     }
 }
 
 /// Borrowed resolver for a collection/construction operand source.
-/// Import slots are not available on the fast path (they need the
-/// module environment) and return None so callers delegate to vm_step.
+/// Dense import slots resolve directly after name validation; sentinel or
+/// stale slots return None so callers delegate to vm_step for exact
+/// diagnostics.
 #[inline(always)]
 pub(in crate::interpreter) fn fast_operand_ref<'a>(
     regs: &'a [Option<Value>],
     captures: &'a Captures,
     global_slots: &'a [Option<Value>],
     proto: &'a Proto,
+    imports: FastImports<'a>,
     src: &OperandSource,
 ) -> Option<&'a Value> {
     match src {
@@ -236,7 +279,9 @@ pub(in crate::interpreter) fn fast_operand_ref<'a>(
         OperandSource::Global { slot, .. } => {
             global_slots.get(*slot as usize).and_then(|s| s.as_ref())
         }
-        OperandSource::ImportSlot { .. } => None,
+        OperandSource::ImportSlot { slot, name, .. } => {
+            fast_import_ref(imports, proto, *slot, *name)
+        }
     }
 }
 
@@ -258,7 +303,7 @@ impl FastValue<'_> {
 }
 
 /// Borrowed resolver for a simple ArgSource. Returns None for unset
-/// registers/captures and context-dependent imports so callers delegate
+/// registers/captures and sentinel/stale import slots so callers delegate
 /// to the slow path for exact diagnostics.
 #[inline(always)]
 pub(in crate::interpreter) fn fast_arg_ref<'a>(
@@ -266,6 +311,7 @@ pub(in crate::interpreter) fn fast_arg_ref<'a>(
     captures: &'a Captures,
     global_slots: &'a [Option<Value>],
     proto: &'a Proto,
+    imports: FastImports<'a>,
     src: &ArgSource,
 ) -> Option<&'a Value> {
     match src {
@@ -280,7 +326,9 @@ pub(in crate::interpreter) fn fast_arg_ref<'a>(
         ArgSource::Global { slot, .. } => {
             global_slots.get(*slot as usize).and_then(|s| s.as_ref())
         }
-        ArgSource::ImportSlot { .. } => None,
+        ArgSource::ImportSlot { slot, name, .. } => {
+            fast_import_ref(imports, proto, *slot, *name)
+        }
     }
 }
 
@@ -326,74 +374,143 @@ pub(in crate::interpreter) fn fast_arg_refs<'a>(
     captures: &'a Captures,
     global_slots: &'a [Option<Value>],
     proto: &'a Proto,
+    imports: FastImports<'a>,
     args: &[ArgSource],
 ) -> Option<SmallArgRefs<'a>> {
     match args.len() {
         0 => Some(SmallArgRefs::Empty),
-        1 => Some(SmallArgRefs::One([fast_arg_ref(regs, captures, global_slots, proto, &args[0])?])),
+        1 => Some(SmallArgRefs::One([fast_arg_ref(regs, captures, global_slots, proto, imports, &args[0])?])),
         2 => {
-            let a0 = fast_arg_ref(regs, captures, global_slots, proto, &args[0])?;
-            let a1 = fast_arg_ref(regs, captures, global_slots, proto, &args[1])?;
+            let a0 = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[0])?;
+            let a1 = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[1])?;
             Some(SmallArgRefs::Two([a0, a1]))
         }
         3 => {
-            let a0 = fast_arg_ref(regs, captures, global_slots, proto, &args[0])?;
-            let a1 = fast_arg_ref(regs, captures, global_slots, proto, &args[1])?;
-            let a2 = fast_arg_ref(regs, captures, global_slots, proto, &args[2])?;
+            let a0 = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[0])?;
+            let a1 = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[1])?;
+            let a2 = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[2])?;
             Some(SmallArgRefs::Three([a0, a1, a2]))
         }
         4 => {
-            let a0 = fast_arg_ref(regs, captures, global_slots, proto, &args[0])?;
-            let a1 = fast_arg_ref(regs, captures, global_slots, proto, &args[1])?;
-            let a2 = fast_arg_ref(regs, captures, global_slots, proto, &args[2])?;
-            let a3 = fast_arg_ref(regs, captures, global_slots, proto, &args[3])?;
+            let a0 = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[0])?;
+            let a1 = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[1])?;
+            let a2 = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[2])?;
+            let a3 = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[3])?;
             Some(SmallArgRefs::Four([a0, a1, a2, a3]))
         }
         5 => {
-            let a0 = fast_arg_ref(regs, captures, global_slots, proto, &args[0])?;
-            let a1 = fast_arg_ref(regs, captures, global_slots, proto, &args[1])?;
-            let a2 = fast_arg_ref(regs, captures, global_slots, proto, &args[2])?;
-            let a3 = fast_arg_ref(regs, captures, global_slots, proto, &args[3])?;
-            let a4 = fast_arg_ref(regs, captures, global_slots, proto, &args[4])?;
+            let a0 = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[0])?;
+            let a1 = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[1])?;
+            let a2 = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[2])?;
+            let a3 = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[3])?;
+            let a4 = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[4])?;
             Some(SmallArgRefs::Five([a0, a1, a2, a3, a4]))
         }
         6 => {
-            let a0 = fast_arg_ref(regs, captures, global_slots, proto, &args[0])?;
-            let a1 = fast_arg_ref(regs, captures, global_slots, proto, &args[1])?;
-            let a2 = fast_arg_ref(regs, captures, global_slots, proto, &args[2])?;
-            let a3 = fast_arg_ref(regs, captures, global_slots, proto, &args[3])?;
-            let a4 = fast_arg_ref(regs, captures, global_slots, proto, &args[4])?;
-            let a5 = fast_arg_ref(regs, captures, global_slots, proto, &args[5])?;
+            let a0 = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[0])?;
+            let a1 = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[1])?;
+            let a2 = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[2])?;
+            let a3 = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[3])?;
+            let a4 = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[4])?;
+            let a5 = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[5])?;
             Some(SmallArgRefs::Six([a0, a1, a2, a3, a4, a5]))
         }
         7 => {
-            let a0 = fast_arg_ref(regs, captures, global_slots, proto, &args[0])?;
-            let a1 = fast_arg_ref(regs, captures, global_slots, proto, &args[1])?;
-            let a2 = fast_arg_ref(regs, captures, global_slots, proto, &args[2])?;
-            let a3 = fast_arg_ref(regs, captures, global_slots, proto, &args[3])?;
-            let a4 = fast_arg_ref(regs, captures, global_slots, proto, &args[4])?;
-            let a5 = fast_arg_ref(regs, captures, global_slots, proto, &args[5])?;
-            let a6 = fast_arg_ref(regs, captures, global_slots, proto, &args[6])?;
+            let a0 = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[0])?;
+            let a1 = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[1])?;
+            let a2 = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[2])?;
+            let a3 = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[3])?;
+            let a4 = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[4])?;
+            let a5 = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[5])?;
+            let a6 = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[6])?;
             Some(SmallArgRefs::Seven([a0, a1, a2, a3, a4, a5, a6]))
         }
         8 => {
-            let a0 = fast_arg_ref(regs, captures, global_slots, proto, &args[0])?;
-            let a1 = fast_arg_ref(regs, captures, global_slots, proto, &args[1])?;
-            let a2 = fast_arg_ref(regs, captures, global_slots, proto, &args[2])?;
-            let a3 = fast_arg_ref(regs, captures, global_slots, proto, &args[3])?;
-            let a4 = fast_arg_ref(regs, captures, global_slots, proto, &args[4])?;
-            let a5 = fast_arg_ref(regs, captures, global_slots, proto, &args[5])?;
-            let a6 = fast_arg_ref(regs, captures, global_slots, proto, &args[6])?;
-            let a7 = fast_arg_ref(regs, captures, global_slots, proto, &args[7])?;
+            let a0 = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[0])?;
+            let a1 = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[1])?;
+            let a2 = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[2])?;
+            let a3 = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[3])?;
+            let a4 = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[4])?;
+            let a5 = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[5])?;
+            let a6 = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[6])?;
+            let a7 = fast_arg_ref(regs, captures, global_slots, proto, imports, &args[7])?;
             Some(SmallArgRefs::Eight([a0, a1, a2, a3, a4, a5, a6, a7]))
         }
         _ => {
             let mut values = Vec::with_capacity(args.len());
             for arg in args {
-                values.push(fast_arg_ref(regs, captures, global_slots, proto, arg)?);
+                values.push(fast_arg_ref(regs, captures, global_slots, proto, imports, arg)?);
             }
             Some(SmallArgRefs::Many(values))
         }
+    }
+}
+
+/// Compute an unshadowed `length(arg)` value without materializing the
+/// argument; unset args and non-container values return None so callers
+/// delegate to the slow path for the exact error/line.
+#[inline(always)]
+fn fast_length_value(
+    regs: &[Option<Value>],
+    captures: &Captures,
+    global_slots: &[Option<Value>],
+    proto: &Proto,
+    imports: FastImports<'_>,
+    arg: &ArgSource,
+) -> Option<Value> {
+    let value = fast_arg_ref(regs, captures, global_slots, proto, imports, arg)?;
+    let n = match value {
+        Value::List(items) => items.len(),
+        Value::Str(s) => s.char_len(),
+        Value::Bytes(data) => data.len(),
+        Value::Map(pairs) => pairs.len(),
+        _ => return None,
+    };
+    Some(Value::int(n as i64))
+}
+
+/// Cold computed-index resolution for a value source (only entered by
+/// generic resolvers after the direct-source lookup missed).
+#[inline(never)]
+fn fast_index_source_value(
+    regs: &[Option<Value>],
+    captures: &Captures,
+    global_slots: &[Option<Value>],
+    proto: &Proto,
+    imports: FastImports<'_>,
+    idx: u32,
+) -> Option<Value> {
+    let path = proto.index_paths.get(idx as usize)?;
+    fast_index_path(regs, captures, global_slots, proto, imports, path)
+}
+
+/// Finish resolving a value source after the caller has already tried
+/// `fast_source_ref` for the same source. Direct operands (register,
+/// constant, capture, global, validated import slot) stay borrowed and
+/// `length(...)` computes inline; index paths fall back to the cold walk.
+#[inline(always)]
+fn fast_resolve_from_direct<'a>(
+    regs: &'a [Option<Value>],
+    captures: &'a Captures,
+    global_slots: &'a [Option<Value>],
+    proto: &'a Proto,
+    imports: FastImports<'a>,
+    direct: Option<&'a Value>,
+    src: &ValueSource,
+) -> Option<FastValue<'a>> {
+    if let Some(v) = direct {
+        return Some(FastValue::Borrowed(v));
+    }
+    match src {
+        ValueSource::Length { arg, .. } => {
+            fast_length_value(regs, captures, global_slots, proto, imports, arg)
+                .map(FastValue::Owned)
+        }
+        ValueSource::Index(idx) => {
+            fast_index_source_value(regs, captures, global_slots, proto, imports, *idx)
+                .map(FastValue::Owned)
+        }
+        _ => None,
     }
 }
 
@@ -406,29 +523,19 @@ pub(in crate::interpreter) fn fast_resolve_value<'a>(
     captures: &'a Captures,
     global_slots: &'a [Option<Value>],
     proto: &'a Proto,
+    imports: FastImports<'a>,
     src: &ValueSource,
 ) -> Option<FastValue<'a>> {
-    if let Some(v) = fast_source_ref(regs, captures, global_slots, proto, src) {
-        return Some(FastValue::Borrowed(v));
-    }
-    match src {
-        ValueSource::Index(idx) => {
-            let path = proto.index_paths.get(*idx as usize)?;
-            fast_index_path(regs, captures, global_slots, proto, path).map(FastValue::Owned)
-        }
-        ValueSource::Length { arg, .. } => {
-            let value = fast_arg_ref(regs, captures, global_slots, proto, arg)?;
-            let n = match value {
-                Value::List(items) => items.len(),
-                Value::Str(s) => s.char_len(),
-                Value::Bytes(data) => data.len(),
-                Value::Map(pairs) => pairs.len(),
-                _ => return None,
-            };
-            Some(FastValue::Owned(Value::int(n as i64)))
-        }
-        _ => None,
-    }
+    let direct = fast_source_ref(regs, captures, global_slots, proto, imports, src);
+    fast_resolve_from_direct(
+        regs,
+        captures,
+        global_slots,
+        proto,
+        imports,
+        direct,
+        src,
+    )
 }
 
 /// Direct integer/float comparison fast path used by fused chains.
@@ -475,25 +582,26 @@ pub(in crate::interpreter) fn fast_index_path_borrowed(
     captures: &Captures,
     global_slots: &[Option<Value>],
     proto: &Proto,
+    imports: FastImports<'_>,
 ) -> Option<Value> {
     let len = steps.len();
     if len == 0 {
         return None;
     }
     if len == 1 {
-        let key = fast_source_ref(regs, captures, global_slots, proto, &steps[0].key)?;
+        let key = fast_source_ref(regs, captures, global_slots, proto, imports, &steps[0].key)?;
         let Value::Number(Number::Int(i)) = key else {
             return None;
         };
         return fast_index_const_value(base, *i);
     }
     if len == 2 {
-        let k1 = fast_source_ref(regs, captures, global_slots, proto, &steps[0].key)?;
+        let k1 = fast_source_ref(regs, captures, global_slots, proto, imports, &steps[0].key)?;
         let Value::Number(Number::Int(i1)) = k1 else {
             return None;
         };
         let row = fast_index_step_int_ref(base, *i1)?;
-        let k2 = fast_source_ref(regs, captures, global_slots, proto, &steps[1].key)?;
+        let k2 = fast_source_ref(regs, captures, global_slots, proto, imports, &steps[1].key)?;
         let Value::Number(Number::Int(i2)) = k2 else {
             return None;
         };
@@ -502,13 +610,13 @@ pub(in crate::interpreter) fn fast_index_path_borrowed(
     let (last, rest) = steps.split_last()?;
     let mut current = base;
     for step in rest {
-        let key = fast_source_ref(regs, captures, global_slots, proto, &step.key)?;
+        let key = fast_source_ref(regs, captures, global_slots, proto, imports, &step.key)?;
         let Value::Number(Number::Int(i)) = key else {
             return None;
         };
         current = fast_index_step_int_ref(current, *i)?;
     }
-    let key = fast_source_ref(regs, captures, global_slots, proto, &last.key)?;
+    let key = fast_source_ref(regs, captures, global_slots, proto, imports, &last.key)?;
     let Value::Number(Number::Int(i)) = key else {
         return None;
     };
@@ -522,19 +630,20 @@ pub(in crate::interpreter) fn fast_index_path_computed(
     captures: &Captures,
     global_slots: &[Option<Value>],
     proto: &Proto,
+    imports: FastImports<'_>,
     path: &IndexPathMeta,
 ) -> Option<Value> {
     let (last, rest) = path.steps.split_last()?;
-    let base_val = fast_resolve_value(regs, captures, global_slots, proto, &path.base)?;
+    let base_val = fast_resolve_value(regs, captures, global_slots, proto, imports, &path.base)?;
     let mut current: &Value = base_val.as_value();
     for step in rest {
-        let key = fast_resolve_value(regs, captures, global_slots, proto, &step.key)?;
+        let key = fast_resolve_value(regs, captures, global_slots, proto, imports, &step.key)?;
         let Value::Number(Number::Int(i)) = key.as_value() else {
             return None;
         };
         current = fast_index_step_int_ref(current, *i)?;
     }
-    let key = fast_resolve_value(regs, captures, global_slots, proto, &last.key)?;
+    let key = fast_resolve_value(regs, captures, global_slots, proto, imports, &last.key)?;
     let Value::Number(Number::Int(i)) = key.as_value() else {
         return None;
     };
@@ -550,16 +659,17 @@ pub(in crate::interpreter) fn fast_index_path(
     captures: &Captures,
     global_slots: &[Option<Value>],
     proto: &Proto,
+    imports: FastImports<'_>,
     path: &IndexPathMeta,
 ) -> Option<Value> {
-    if let Some(base) = fast_source_ref(regs, captures, global_slots, proto, &path.base) {
+    if let Some(base) = fast_source_ref(regs, captures, global_slots, proto, imports, &path.base) {
         if let Some(out) =
-            fast_index_path_borrowed(base, &path.steps, regs, captures, global_slots, proto)
+            fast_index_path_borrowed(base, &path.steps, regs, captures, global_slots, proto, imports)
         {
             return Some(out);
         }
     }
-    fast_index_path_computed(regs, captures, global_slots, proto, path)
+    fast_index_path_computed(regs, captures, global_slots, proto, imports, path)
 }
 
 /// Fast computed-index key: the constant-int offset form (Add/Sub)
@@ -592,18 +702,19 @@ pub(in crate::interpreter) fn fast_cmp_chain_eval(
     captures: &Captures,
     global_slots: &[Option<Value>],
     proto: &Proto,
+    imports: FastImports<'_>,
     meta: &CmpChainMeta,
 ) -> Option<bool> {
     let mut out = meta.all;
     for term in &meta.terms {
         let truthy = if let (Some(l), Some(r)) = (
-            fast_source_ref(regs, captures, global_slots, proto, &term.lhs),
-            fast_source_ref(regs, captures, global_slots, proto, &term.rhs),
+            fast_source_ref(regs, captures, global_slots, proto, imports, &term.lhs),
+            fast_source_ref(regs, captures, global_slots, proto, imports, &term.rhs),
         ) {
             fast_compare_truthy(term.op, l, r)?
         } else {
-            let l = fast_resolve_value(regs, captures, global_slots, proto, &term.lhs)?;
-            let r = fast_resolve_value(regs, captures, global_slots, proto, &term.rhs)?;
+            let l = fast_resolve_value(regs, captures, global_slots, proto, imports, &term.lhs)?;
+            let r = fast_resolve_value(regs, captures, global_slots, proto, imports, &term.rhs)?;
             fast_compare_truthy(term.op, l.as_value(), r.as_value())?
         };
         if meta.all {
@@ -620,35 +731,63 @@ pub(in crate::interpreter) fn fast_cmp_chain_eval(
 }
 
 /// Resolve a binary-source operand pair in the metadata's evaluation
-/// order, using borrowed direct operands on the common path.
-#[inline]
+/// order. Direct/import/constant operands stay borrowed; a computed
+/// `length(...)` side is evaluated inline, and index paths use the cold
+/// resolver. Direct lookups are performed once per operand.
+#[inline(always)]
 pub(in crate::interpreter) fn fast_binary_src_eval(
     regs: &[Option<Value>],
     captures: &Captures,
     global_slots: &[Option<Value>],
     proto: &Proto,
+    imports: FastImports<'_>,
     meta: &BinarySrcMeta,
 ) -> Option<Value> {
-    let opc = binary_opcode_of(meta.op)?;
+    let opc = meta.opcode;
+    let lhs_direct = fast_source_ref(regs, captures, global_slots, proto, imports, &meta.lhs);
+    let rhs_direct = fast_source_ref(regs, captures, global_slots, proto, imports, &meta.rhs);
+    if let (Some(l), Some(r)) = (lhs_direct, rhs_direct) {
+        return fast_binary_value(opc, l, r);
+    }
     if !meta.rhs_first {
-        if let (Some(l), Some(r)) = (
-            fast_source_ref(regs, captures, global_slots, proto, &meta.lhs),
-            fast_source_ref(regs, captures, global_slots, proto, &meta.rhs),
-        ) {
-            return fast_binary_value(opc, l, r);
-        }
-        let lhs = fast_resolve_value(regs, captures, global_slots, proto, &meta.lhs)?;
-        let rhs = fast_resolve_value(regs, captures, global_slots, proto, &meta.rhs)?;
+        let lhs = fast_resolve_from_direct(
+            regs,
+            captures,
+            global_slots,
+            proto,
+            imports,
+            lhs_direct,
+            &meta.lhs,
+        )?;
+        let rhs = fast_resolve_from_direct(
+            regs,
+            captures,
+            global_slots,
+            proto,
+            imports,
+            rhs_direct,
+            &meta.rhs,
+        )?;
         fast_binary_value(opc, lhs.as_value(), rhs.as_value())
     } else {
-        if let (Some(l), Some(r)) = (
-            fast_source_ref(regs, captures, global_slots, proto, &meta.lhs),
-            fast_source_ref(regs, captures, global_slots, proto, &meta.rhs),
-        ) {
-            return fast_binary_value(opc, l, r);
-        }
-        let rhs = fast_resolve_value(regs, captures, global_slots, proto, &meta.rhs)?;
-        let lhs = fast_resolve_value(regs, captures, global_slots, proto, &meta.lhs)?;
+        let rhs = fast_resolve_from_direct(
+            regs,
+            captures,
+            global_slots,
+            proto,
+            imports,
+            rhs_direct,
+            &meta.rhs,
+        )?;
+        let lhs = fast_resolve_from_direct(
+            regs,
+            captures,
+            global_slots,
+            proto,
+            imports,
+            lhs_direct,
+            &meta.lhs,
+        )?;
         fast_binary_value(opc, lhs.as_value(), rhs.as_value())
     }
 }
@@ -662,9 +801,10 @@ pub(in crate::interpreter) fn fast_arg_source(
     captures: &Captures,
     global_slots: &[Option<Value>],
     proto: &Proto,
+    imports: FastImports<'_>,
     src: &ArgSource,
 ) -> Option<Value> {
-    fast_arg_ref(regs, captures, global_slots, proto, src).cloned()
+    fast_arg_ref(regs, captures, global_slots, proto, imports, src).cloned()
 }
 
 #[inline]
@@ -679,6 +819,7 @@ pub(in crate::interpreter) fn try_fast_step(
     safepoint_inactive: bool,
     sweep_armed: bool,
     global_slots: &mut [Option<Value>],
+    imports: FastImports<'_>,
     interp_id: u64,
 ) -> bool {
     let op = (word & 0xFF) as u8;
@@ -919,7 +1060,7 @@ pub(in crate::interpreter) fn try_fast_step(
             // Borrowed-operand fast path: direct sources stay borrowed,
             // computed index/length sources resolve without mutating.
             let Some(meta) = proto.binary_srcs.get(b) else { return false };
-            let Some(out) = fast_binary_src_eval(&*regs, captures, &*global_slots, proto, meta) else {
+            let Some(out) = fast_binary_src_eval(&*regs, captures, &*global_slots, proto, imports, meta) else {
                 return false;
             };
             let Some(dst) = regs.get_mut(a) else { return false };
@@ -930,8 +1071,8 @@ pub(in crate::interpreter) fn try_fast_step(
         OP_JUMP_IF_CMP => {
             let Some(meta) = proto.cmp_branches.get(a) else { return false };
             let out = if let (Some(l), Some(r)) = (
-                fast_source_ref(&*regs, captures, &*global_slots, proto, &meta.lhs),
-                fast_source_ref(&*regs, captures, &*global_slots, proto, &meta.rhs),
+                fast_source_ref(&*regs, captures, &*global_slots, proto, imports, &meta.lhs),
+                fast_source_ref(&*regs, captures, &*global_slots, proto, imports, &meta.rhs),
             ) {
                 let Some(opc) = binary_opcode_of(meta.op) else { return false };
                 match fast_binary_value(opc, l, r) {
@@ -939,10 +1080,10 @@ pub(in crate::interpreter) fn try_fast_step(
                     None => return false,
                 }
             } else {
-                let Some(l) = fast_resolve_value(&*regs, captures, &*global_slots, proto, &meta.lhs) else {
+                let Some(l) = fast_resolve_value(&*regs, captures, &*global_slots, proto, imports, &meta.lhs) else {
                     return false;
                 };
-                let Some(r) = fast_resolve_value(&*regs, captures, &*global_slots, proto, &meta.rhs) else {
+                let Some(r) = fast_resolve_value(&*regs, captures, &*global_slots, proto, imports, &meta.rhs) else {
                     return false;
                 };
                 let Some(opc) = binary_opcode_of(meta.op) else { return false };
@@ -960,7 +1101,7 @@ pub(in crate::interpreter) fn try_fast_step(
         }
         OP_JUMP_IF_CMP_CHAIN => {
             let Some(meta) = proto.cmp_chains.get(a) else { return false };
-            let Some(out) = fast_cmp_chain_eval(&*regs, captures, &*global_slots, proto, meta) else {
+            let Some(out) = fast_cmp_chain_eval(&*regs, captures, &*global_slots, proto, imports, meta) else {
                 return false;
             };
             if out == meta.jump_if_true {
@@ -980,11 +1121,11 @@ pub(in crate::interpreter) fn try_fast_step(
             if d1 >= regs.len() || d2 >= regs.len() || d1 == d2 {
                 return false;
             }
-            let Some(v1) = fast_binary_src_eval(&*regs, captures, &*global_slots, proto, first) else {
+            let Some(v1) = fast_binary_src_eval(&*regs, captures, &*global_slots, proto, imports, first) else {
                 return false;
             };
             let old1 = std::mem::replace(&mut regs[d1], Some(v1));
-            let v2 = match fast_binary_src_eval(&*regs, captures, &*global_slots, proto, second) {
+            let v2 = match fast_binary_src_eval(&*regs, captures, &*global_slots, proto, imports, second) {
                 Some(v) => v,
                 None => {
                     regs[d1] = old1;
@@ -992,7 +1133,7 @@ pub(in crate::interpreter) fn try_fast_step(
                 }
             };
             let old2 = std::mem::replace(&mut regs[d2], Some(v2));
-            let Some(out) = fast_cmp_chain_eval(&*regs, captures, &*global_slots, proto, chain) else {
+            let Some(out) = fast_cmp_chain_eval(&*regs, captures, &*global_slots, proto, imports, chain) else {
                 regs[d1] = old1;
                 regs[d2] = old2;
                 return false;
@@ -1145,7 +1286,7 @@ pub(in crate::interpreter) fn try_fast_step(
         }
         OP_GET_INDEX_PATH => {
             let Some(meta) = proto.index_paths.get(b) else { return false };
-            let Some(out) = fast_index_path(&*regs, captures, &*global_slots, proto, meta) else {
+            let Some(out) = fast_index_path(&*regs, captures, &*global_slots, proto, imports, meta) else {
                 return false;
             };
             let Some(slot) = regs.get_mut(a) else { return false };
@@ -1155,7 +1296,7 @@ pub(in crate::interpreter) fn try_fast_step(
         }
         OP_JUMP_IF_VALUE => {
             let Some(meta) = proto.value_branches.get(a) else { return false };
-            let Some(value) = fast_resolve_value(&*regs, captures, &*global_slots, proto, &meta.value) else {
+            let Some(value) = fast_resolve_value(&*regs, captures, &*global_slots, proto, imports, &meta.value) else {
                 return false;
             };
             if value.as_value().truthy() == meta.jump_if_true {
@@ -1189,7 +1330,7 @@ pub(in crate::interpreter) fn try_fast_step(
             let mut items = Vec::with_capacity(meta.items.len());
             for src in &meta.items {
                 let Some(value) =
-                    fast_operand_ref(&*regs, captures, &*global_slots, proto, src)
+                    fast_operand_ref(&*regs, captures, &*global_slots, proto, imports, src)
                 else {
                     return false;
                 };
@@ -1205,7 +1346,7 @@ pub(in crate::interpreter) fn try_fast_step(
             let mut pairs = Vec::with_capacity(meta.entries.len());
             for entry in &meta.entries {
                 let Some(key) =
-                    fast_operand_ref(&*regs, captures, &*global_slots, proto, &entry.key)
+                    fast_operand_ref(&*regs, captures, &*global_slots, proto, imports, &entry.key)
                 else {
                     return false;
                 };
@@ -1215,7 +1356,7 @@ pub(in crate::interpreter) fn try_fast_step(
                     return false;
                 }
                 let Some(value) =
-                    fast_operand_ref(&*regs, captures, &*global_slots, proto, &entry.value)
+                    fast_operand_ref(&*regs, captures, &*global_slots, proto, imports, &entry.value)
                 else {
                     return false;
                 };
@@ -1319,7 +1460,7 @@ pub(in crate::interpreter) fn try_fast_step(
                     if meta.args.len() != 1 {
                         return false;
                     }
-                    let Some(arg) = fast_arg_ref(&*regs, captures, &*global_slots, proto, &meta.args[0]) else {
+                    let Some(arg) = fast_arg_ref(&*regs, captures, &*global_slots, proto, imports, &meta.args[0]) else {
                         return false;
                     };
                     let len = match arg {
@@ -1338,7 +1479,7 @@ pub(in crate::interpreter) fn try_fast_step(
                     if meta.args.len() != 1 {
                         return false;
                     }
-                    let Some(arg) = fast_arg_ref(&*regs, captures, &*global_slots, proto, &meta.args[0]) else {
+                    let Some(arg) = fast_arg_ref(&*regs, captures, &*global_slots, proto, imports, &meta.args[0]) else {
                         return false;
                     };
                     let value = match id {
@@ -1368,7 +1509,7 @@ pub(in crate::interpreter) fn try_fast_step(
                     }
                 }
             }
-            let Some(args) = fast_arg_refs(&*regs, captures, &*global_slots, proto, &meta.args) else {
+            let Some(args) = fast_arg_refs(&*regs, captures, &*global_slots, proto, imports, &meta.args) else {
                 return false;
             };
             let line = proto.line_for(start_ip);
@@ -1501,12 +1642,12 @@ pub(in crate::interpreter) fn try_fast_step(
                     if *reg as usize == slot_idx {
                         return false;
                     }
-                    if fast_arg_ref(regs, captures, global_slots, proto, &meta.rhs).is_none() {
+                    if fast_arg_ref(regs, captures, global_slots, proto, imports, &meta.rhs).is_none() {
                         return false;
                     }
                     None
                 }
-                _ => match fast_arg_source(regs, captures, global_slots, proto, &meta.rhs) {
+                _ => match fast_arg_source(regs, captures, global_slots, proto, imports, &meta.rhs) {
                     Some(value) => Some(value),
                     None => return false,
                 },
@@ -1525,7 +1666,7 @@ pub(in crate::interpreter) fn try_fast_step(
                     }
                     SegmentDesc::IndexArg(src) => {
                         let Some(Value::Number(Number::Int(i))) =
-                            fast_arg_ref(regs, captures, global_slots, proto, src)
+                            fast_arg_ref(regs, captures, global_slots, proto, imports, src)
                         else {
                             return false;
                         };
@@ -1533,7 +1674,7 @@ pub(in crate::interpreter) fn try_fast_step(
                     }
                     SegmentDesc::IndexComputed { op, lhs, k, .. } => {
                         let Some(opc) = binary_opcode_of(*op) else { return false };
-                        let Some(lhs_value) = fast_arg_ref(regs, captures, global_slots, proto, lhs)
+                        let Some(lhs_value) = fast_arg_ref(regs, captures, global_slots, proto, imports, lhs)
                         else {
                             return false;
                         };
@@ -1767,5 +1908,198 @@ pub(in crate::interpreter) fn try_fast_step(
             true
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn compile_protos(src: &str) -> Vec<Rc<Proto>> {
+        let stmts = levitas_syntax::parse_source(src).expect("parse");
+        let (protos, _) =
+            crate::interpreter::vm::disasm::compile_for_disassembly(&stmts).expect("compile");
+        protos
+    }
+
+    #[test]
+    fn imported_constant_binary_src_fast_path_validates_slot_names() {
+        let protos = compile_protos(
+            "from std.math import pi, e\nfunction math_sum() { return pi + e }\n",
+        );
+        let (proto, meta) = protos
+            .iter()
+            .find_map(|proto| {
+                proto
+                    .binary_srcs
+                    .iter()
+                    .find(|meta| {
+                        matches!(meta.lhs, ValueSource::ImportSlot { .. })
+                            && matches!(meta.rhs, ValueSource::ImportSlot { .. })
+                    })
+                    .map(|meta| (proto.as_ref(), meta))
+            })
+            .expect("imported constant BINARY_SRC meta");
+        let names = vec!["e".to_string(), "pi".to_string()];
+        let slots = vec![
+            Some(Value::float(std::f64::consts::E)),
+            Some(Value::float(std::f64::consts::PI)),
+        ];
+        let regs: Vec<Option<Value>> = vec![None; proto.max_registers as usize];
+        let imports = FastImports {
+            slots: &slots,
+            names: &names,
+        };
+        let out = fast_binary_src_eval(
+            &regs,
+            &Captures::Empty,
+            &[],
+            proto,
+            imports,
+            meta,
+        )
+        .expect("validated import slots must resolve on the fast path");
+        let resolve = |src: &ValueSource| match src {
+            ValueSource::ImportSlot { slot: Some(slot), .. } => {
+                slots[*slot as usize].as_ref().expect("bound import")
+            }
+            other => panic!("expected import source, got {other:?}"),
+        };
+        let expected = fast_binary_value(
+            meta.opcode,
+            resolve(&meta.lhs),
+            resolve(&meta.rhs),
+        )
+        .expect("numeric result");
+        assert_eq!(out, expected);
+
+        // A reset/reused slot with a different binding name must miss so
+        // the slow path can produce the exact name-based diagnostic.
+        let stale_names = vec!["other".to_string(), "pi".to_string()];
+        let stale = FastImports {
+            slots: &slots,
+            names: &stale_names,
+        };
+        assert!(
+            fast_binary_src_eval(&regs, &Captures::Empty, &[], proto, stale, meta).is_none(),
+            "stale import slot must not resolve on the fast path"
+        );
+    }
+
+    #[test]
+    fn length_operand_binary_src_fast_path_matches_container_shapes() {
+        let protos = compile_protos(
+            "function len_sum(xs) { s = 0\ns += length(xs)\nreturn s }\n",
+        );
+        let (proto, meta) = protos
+            .iter()
+            .find_map(|proto| {
+                proto
+                    .binary_srcs
+                    .iter()
+                    .find(|meta| {
+                        matches!(meta.lhs, ValueSource::Length { .. })
+                            || matches!(meta.rhs, ValueSource::Length { .. })
+                    })
+                    .map(|meta| (proto.as_ref(), meta))
+            })
+            .expect("length BINARY_SRC meta");
+        let xs_slot = proto
+            .local_names
+            .iter()
+            .position(|name| name == "xs")
+            .expect("xs local");
+        let s_slot = proto
+            .local_names
+            .iter()
+            .position(|name| name == "s")
+            .expect("s local");
+        let mut regs: Vec<Option<Value>> = vec![None; proto.max_registers as usize];
+        regs[s_slot] = Some(Value::int(0));
+        let shapes = [
+            (Value::list(vec![Value::int(1); 64]), 64),
+            (Value::bytes(vec![0; 7]), 7),
+            (
+                Value::map(vec![
+                    (Value::str("a"), Value::int(1)),
+                    (Value::str("b"), Value::int(2)),
+                    (Value::str("c"), Value::int(3)),
+                ])
+                .expect("map"),
+                3,
+            ),
+            (Value::str("héllo"), 5),
+        ];
+        for (value, expected) in shapes {
+            regs[xs_slot] = Some(value);
+            let out = fast_binary_src_eval(
+                &regs,
+                &Captures::Empty,
+                &[],
+                proto,
+                FastImports::EMPTY,
+                meta,
+            );
+            assert_eq!(out, Some(Value::int(expected)), "length result");
+        }
+        // Unsupported argument types return None so vm_step raises the exact
+        // length() type error with its call line.
+        regs[xs_slot] = Some(Value::int(9));
+        assert!(
+            fast_binary_src_eval(
+                &regs,
+                &Captures::Empty,
+                &[],
+                proto,
+                FastImports::EMPTY,
+                meta
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn length_of_imported_binding_resolves_and_validates_slot_name() {
+        let protos = compile_protos(
+            "from a import xs\nfunction f() { return length(xs) + 1 }\n",
+        );
+        let (proto, meta) = protos
+            .iter()
+            .find_map(|proto| {
+                proto
+                    .binary_srcs
+                    .iter()
+                    .find(|meta| {
+                        matches!(meta.lhs, ValueSource::Length { .. })
+                            || matches!(meta.rhs, ValueSource::Length { .. })
+                    })
+                    .map(|meta| (proto.as_ref(), meta))
+            })
+            .expect("length(import) BINARY_SRC meta");
+        let names = vec!["xs".to_string()];
+        let slots = vec![Some(Value::list(vec![
+            Value::int(1),
+            Value::int(2),
+            Value::int(3),
+        ]))];
+        let regs: Vec<Option<Value>> = vec![None; proto.max_registers as usize];
+        let imports = FastImports {
+            slots: &slots,
+            names: &names,
+        };
+        assert_eq!(
+            fast_binary_src_eval(&regs, &Captures::Empty, &[], proto, imports, meta),
+            Some(Value::int(4)),
+            "length of imported binding resolves on the fast path"
+        );
+        let stale_names = vec!["other".to_string()];
+        let stale = FastImports {
+            slots: &slots,
+            names: &stale_names,
+        };
+        assert!(
+            fast_binary_src_eval(&regs, &Captures::Empty, &[], proto, stale, meta).is_none(),
+            "stale imported length argument must delegate to the slow path"
+        );
     }
 }

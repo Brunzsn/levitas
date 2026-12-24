@@ -328,6 +328,9 @@ pub struct IndexPathMeta {
 #[derive(Debug, Clone)]
 pub struct BinarySrcMeta {
     pub op: BinaryOp,
+    /// Precomputed OP_* opcode for the numeric fast path, so
+    /// OP_BINARY_SRC does not rematch the BinaryOp enum on every run.
+    pub opcode: u8,
     pub lhs: ValueSource,
     pub rhs: ValueSource,
     pub rhs_first: bool,

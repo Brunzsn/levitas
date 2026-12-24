@@ -188,17 +188,26 @@ impl Interpreter {
             // Split borrows: frame registers/captures and module globals stay
             // immutably borrowed while stdio/script_args are read from other fields.
             let frame = &self.vm_frames[fi];
-            let global_slots: &[Option<Value>] = self
+            let (global_slots, imports): (&[Option<Value>], FastImports<'_>) = self
                 .loader
                 .modules
                 .get(frame.module_id)
-                .map(|env| env.global_slots.as_slice())
-                .unwrap_or(&[]);
+                .map(|env| {
+                    (
+                        env.global_slots.as_slice(),
+                        FastImports {
+                            slots: env.import_slots.as_slice(),
+                            names: env.import_slot_names.as_slice(),
+                        },
+                    )
+                })
+                .unwrap_or((&[], FastImports::EMPTY));
             match fast_arg_refs(
                 &frame.registers,
                 &frame.captures,
                 global_slots,
                 proto,
+                imports,
                 &meta.args,
             ) {
                 Some(borrowed) => Some(call_builtin_id_borrowed_on_stdio(
@@ -627,9 +636,7 @@ impl Interpreter {
             let rhs = self.vm_value_source(fi, proto, &meta.rhs, line)?;
             (lhs, rhs)
         };
-        match binary_opcode_of(meta.op)
-            .and_then(|opc| fast_binary_value(opc, &lhs, &rhs))
-        {
+        match fast_binary_value(meta.opcode, &lhs, &rhs) {
             Some(out) => Ok(out),
             None => apply_binary(meta.op, &lhs, &rhs, line),
         }

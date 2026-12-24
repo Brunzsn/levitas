@@ -276,15 +276,29 @@ impl Interpreter {
                 let module_id = self.vm_frames[fi].module_id;
                 let interp_id = self.id;
                 let frame = &mut self.vm_frames[fi];
-                // Borrow the frame's module-global slots for the
-                // global fast arms; a missing module (invalid
-                // frame state the slow arms would reject) gets
-                // an empty slice so every global arm delegates.
+                // Borrow the frame's module-global slots and import
+                // tables for the fast arms; a missing module (invalid
+                // frame state the slow arms would reject) gets empty
+                // slices so every global/import arm delegates.
                 let mut empty_slots: [Option<Value>; 0] = [];
-                let global_slots: &mut [Option<Value>] =
+                let empty_import_slots: [Option<Value>; 0] = [];
+                let empty_import_names: [String; 0] = [];
+                let (global_slots, imports): (&mut [Option<Value>], FastImports<'_>) =
                     match self.loader.modules.get_mut(module_id) {
-                        Some(env) => &mut env.global_slots,
-                        None => &mut empty_slots,
+                        Some(env) => (
+                            &mut env.global_slots,
+                            FastImports {
+                                slots: &env.import_slots,
+                                names: &env.import_slot_names,
+                            },
+                        ),
+                        None => (
+                            &mut empty_slots,
+                            FastImports {
+                                slots: &empty_import_slots,
+                                names: &empty_import_names,
+                            },
+                        ),
                     };
                 let proto = &d.proto;
                 let mut ip = d.ip;
@@ -308,6 +322,7 @@ impl Interpreter {
                         safepoint_inactive,
                         sweep_armed,
                         global_slots,
+                        imports,
                         interp_id,
                     ) {
                         break;
