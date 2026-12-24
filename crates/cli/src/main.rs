@@ -61,6 +61,7 @@ fn run() -> i32 {
         #[cfg(not(feature = "fmt"))]
         "fmt" => unavailable_command("fmt"),
         "disasm" => cmd_disasm(&args[1..]),
+        first if !first.starts_with('-') => cmd_run(&args),
         _ => {
             usage_error();
             2
@@ -74,6 +75,7 @@ fn print_help() {
     #[cfg(feature = "repl")]
     println!("  lv                                   start the interactive REPL");
     println!("  lv run [--root DIR] [--no-plugins] [--] <file.lv> [args...]");
+    println!("  lv <file.lv> [args...]               shorthand for 'lv run <file.lv> [args...]'");
     #[cfg(feature = "repl")]
     println!("  lv repl [--root DIR] [--no-plugins]");
     #[cfg(feature = "lint")]

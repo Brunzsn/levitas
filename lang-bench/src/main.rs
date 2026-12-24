@@ -54,8 +54,8 @@ impl Runtime {
     }
     fn command(self, exe: &Path, script: &Path, extra: &[&str]) -> (PathBuf, Vec<PathBuf>) {
         let mut args: Vec<PathBuf> = match self {
-            Runtime::Python | Runtime::Levitas => vec![script.to_path_buf()],
-            Runtime::Bun => vec![PathBuf::from("run"), script.to_path_buf()],
+            Runtime::Python => vec![script.to_path_buf()],
+            Runtime::Bun | Runtime::Levitas => vec![PathBuf::from("run"), script.to_path_buf()],
         };
         args.extend(extra.iter().map(PathBuf::from));
         (exe.to_path_buf(), args)

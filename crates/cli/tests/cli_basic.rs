@@ -25,6 +25,21 @@ fn cli_help_and_version_flags_and_words() {
 }
 
 #[test]
+fn cli_bare_script_path_is_run_shorthand() {
+    let project = TempProject::new("bare_run");
+    let file = project.write("main.lv", "print(7)\n");
+    let path = file.to_str().expect("path");
+
+    let out = run_cli(&[path], None);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(stdout(&out), "7\n");
+
+    let out = run_cli(&["--definitely-unknown"], None);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).starts_with("usage: lv "), "{}", stderr(&out));
+}
+
+#[test]
 fn cli_rejects_unknown_options_and_missing_values() {
     let out = run_cli(&["--definitely-unknown"], None);
     assert_eq!(out.status.code(), Some(2));

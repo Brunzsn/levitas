@@ -81,14 +81,14 @@ fn run_subcommand_root_override_and_script_args() {
 }
 
 #[test]
-fn single_file_shorthand_is_rejected() {
+fn single_file_shorthand_runs_file() {
     let project = TempProject::new("single");
     project.write("main.lv", "print(41 + 1)\n");
     let entry = project.dir.join("main.lv");
     let out = run_cli(&[entry.to_str().expect("path")], None);
-    assert_eq!(out.status.code(), Some(2));
-    assert_eq!(stdout(&out), "");
-    assert!(stderr(&out).contains("usage:"), "{}", stderr(&out));
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(stdout(&out), "42\n");
+    assert_eq!(stderr(&out), "");
 }
 
 #[test]
