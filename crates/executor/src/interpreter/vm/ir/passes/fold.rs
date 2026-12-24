@@ -138,6 +138,7 @@ fn fold_region(
                 fold_region(body, constants, &mut body_known, stats);
             }
             HirStmt::Return { .. }
+            | HirStmt::ReplResult { .. }
             | HirStmt::Break { .. }
             | HirStmt::Continue { .. }
             | HirStmt::Throw { .. }

@@ -257,6 +257,10 @@ pub struct Interpreter {
     /// executing these protos are tagged in `VmFunctionVal::proto_id` with
     /// `CORE_PROTO_TAG`, keeping the legacy `vm_protos` table unchanged.
     vm_core_protos: Vec<Rc<vm::bytecode::core::CoreProto>>,
+    /// Lazily interned shared closure names for core protos (parallel to
+    /// `vm_core_protos`; entries are created on first closure creation so
+    /// each closure only bumps an Rc refcount instead of allocating a name).
+    core_closure_names: Vec<Option<Rc<str>>>,
     /// Cached per-type field-order indexes for record/enum construction,
     /// built once per type allocation and keyed by that allocation
     /// (weakly, so no type is kept alive by the cache).
@@ -275,7 +279,7 @@ pub struct Interpreter {
     /// child isolate spawned from this program (SPEC 10.7). Rebuilt
     /// only when the compiled program table grows; child isolates
     /// still construct their local Proto wrappers/constants.
-    shared_program_cache: Option<(usize, Arc<Vec<vm::SharedProto>>)>,
+    shared_program_cache: Option<SharedProgramCache>,
     vm_frames: Vec<vm::Frame>,
     vm_frame_pool: Vec<vm::Frame>,
     /// Sum of `registers.capacity()` over the frames currently in
@@ -313,6 +317,18 @@ pub struct Interpreter {
     /// Deterministic VM work counters; only compiled in with `vm-counters`.
     #[cfg(feature = "vm-counters")]
     exec_counters: vm::ExecCounters,
+}
+
+/// Cached immutable compiled-program snapshot shared read-only by every
+/// child isolate spawned from this program (SPEC 10.7): legacy and core
+/// proto tables are mirrored to plain-data `Send` forms and rebuilt on the
+/// child thread.
+#[derive(Clone)]
+pub(crate) struct SharedProgramCache {
+    pub(crate) legacy_len: usize,
+    pub(crate) core_len: usize,
+    pub(crate) legacy: Arc<Vec<vm::SharedProto>>,
+    pub(crate) core: Arc<Vec<vm::SharedCoreProto>>,
 }
 
 impl Default for Interpreter { fn default() -> Self { Self::new() } }
@@ -358,6 +374,7 @@ impl Interpreter {
             channel_wakes: OnceLock::new(),
             vm_protos: Vec::new(),
             vm_core_protos: Vec::new(),
+            core_closure_names: Vec::new(),
             construct_index_cache: vm::ConstructIndexCache::new(),
             pattern_plan_cache: vm::PatternPlanCache::new(),
             construct_plan_cache: vm::ConstructPlanCache::new(),

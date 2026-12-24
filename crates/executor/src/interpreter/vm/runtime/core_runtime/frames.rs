@@ -26,14 +26,31 @@ pub(in crate::interpreter) fn core_captures_from_sources(
     match sources.len() {
         0 => Captures::Empty,
         1 => Captures::One(core_eval_capture_source(frame, sources[0])),
+        2 => core_captures_small::<2>(frame, sources),
+        3 => core_captures_small::<3>(frame, sources),
+        4 => core_captures_small::<4>(frame, sources),
+        5 => core_captures_small::<5>(frame, sources),
+        6 => core_captures_small::<6>(frame, sources),
+        7 => core_captures_small::<7>(frame, sources),
+        8 => core_captures_small::<8>(frame, sources),
         _ => {
-            let mut slots = Vec::with_capacity(sources.len());
+            let mut slots: Vec<Option<Value>> = Vec::with_capacity(sources.len().max(16));
             for &source in sources {
                 slots.push(core_eval_capture_source(frame, source));
             }
             Captures::from(slots)
         }
     }
+}
+
+pub(in crate::interpreter) fn core_captures_small<const N: usize>(
+    frame: &Frame,
+    sources: &[CoreCaptureSource],
+) -> Captures {
+    debug_assert_eq!(sources.len(), N);
+    let slots: [Option<Value>; N] =
+        std::array::from_fn(|i| core_eval_capture_source(frame, sources[i]));
+    Captures::Many(Rc::from(&slots[..]))
 }
 
 impl Interpreter {
@@ -52,12 +69,12 @@ impl Interpreter {
     ) -> IResult<Frame> {
         let core_id = core_proto_id_of(f.proto_id)
             .ok_or_else(|| err_kind(line, "host", "function bytecode is no longer available"))?;
-        let params: Vec<CoreParamMeta> = self
+        let proto = self
             .vm_core_protos
             .get(core_id)
-            .ok_or_else(|| err_kind(line, "host", "function bytecode is no longer available"))?
-            .params
-            .clone();
+            .cloned()
+            .ok_or_else(|| err_kind(line, "host", "function bytecode is no longer available"))?;
+        let params = &proto.params;
         let display_name = || f.name.as_deref().unwrap_or("<function>");
         if positional.len() > params.len() {
             return Err(err_kind(
@@ -71,10 +88,6 @@ impl Interpreter {
                 ),
             ));
         }
-        let proto = self
-            .vm_core_protos
-            .get(core_id)
-            .ok_or_else(|| err_kind(line, "host", "function bytecode is no longer available"))?;
         let reg_size = proto.max_registers.max(proto.local_count).max(1) as usize;
         let self_slot = proto.self_slot;
         let try_count = proto
@@ -218,8 +231,21 @@ impl Interpreter {
         let module_id = self.vm_frames[fi].module_id;
         let captures = core_captures_from_sources(&self.vm_frames[fi], &child.capture_sources);
         let module_identity = self.loader.modules.get(module_id).map(|env| env.identity.clone());
+        let name = if child.name.is_empty() || child.name == "<function>" {
+            None
+        } else {
+            if self.core_closure_names.len() <= child_id {
+                self.core_closure_names.resize(child_id + 1, None);
+            }
+            let entry = &mut self.core_closure_names[child_id];
+            Some(
+                entry
+                    .get_or_insert_with(|| Rc::from(child.name.as_str()))
+                    .clone(),
+            )
+        };
         let func = VmFunctionVal {
-            name: Some(Rc::from(child.name.as_str())),
+            name,
             proto_id: core_function_proto_id(child_id),
             captures,
             module_id,

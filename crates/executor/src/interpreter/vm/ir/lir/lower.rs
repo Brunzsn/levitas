@@ -22,7 +22,7 @@
 
 use super::*;
 use crate::interpreter::vm::bytecode::core_isa::CoreOp;
-use crate::interpreter::vm::ir::ssa::{Block, CFunction, Inst, InstKind, Terminator};
+use crate::interpreter::vm::ir::ssa::{Block, CFunction, FlowKind, Inst, InstKind, Terminator};
 use levitas_core::ops::{BinaryOp, UnaryOp};
 use levitas_core::value::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -258,6 +258,14 @@ impl std::error::Error for LowerError {}
 /// Lower one verified SSA function to LIR.
 pub fn lower_function(function: &CFunction) -> Result<LFunction, LowerError> {
     super::super::ssa::verify_function(function).map_err(LowerError::SsaVerificationFailed)?;
+    Lowerer::new(function.clone())?.run()
+}
+
+/// Lower an SSA function that was already verified by the caller, consuming
+/// it so SSA blocks and metadata can be moved instead of cloned.
+pub(crate) fn lower_function_owned_verified(
+    function: CFunction,
+) -> Result<LFunction, LowerError> {
     Lowerer::new(function)?.run()
 }
 
@@ -333,7 +341,8 @@ fn visit_inst_operands(kind: &InstKind, visit: &mut impl FnMut(Operand)) {
         | InstKind::ClearRange { .. }
         | InstKind::Raise { .. }
         | InstKind::LoadUndefined(_)
-        | InstKind::Safepoint => {}
+        | InstKind::Safepoint
+        | InstKind::SafepointWaived => {}
         InstKind::Clone(value)
         | InstKind::Truthy(value)
         | InstKind::Guard(value)
@@ -438,6 +447,7 @@ fn visit_inst_operands(kind: &InstKind, visit: &mut impl FnMut(Operand)) {
             }
         }
         InstKind::IterPrepare { iter, .. } => visit(*iter),
+        InstKind::Throw(value) => visit(*value),
     }
 }
 
@@ -478,7 +488,7 @@ fn visit_terminator_operands(term: &Terminator, visit: &mut impl FnMut(Operand))
             }
         }
         Terminator::Return(Some(value)) => visit(*value),
-        Terminator::Return(None) | Terminator::Unreachable => {}
+        Terminator::Return(None) | Terminator::Flow { .. } | Terminator::Unreachable => {}
         Terminator::Throw { value, .. } => visit(*value),
         Terminator::Await { task, .. } => visit(*task),
     }
@@ -523,8 +533,10 @@ struct CopyAction {
     src: LirValue,
 }
 
-struct Lowerer<'a> {
-    function: &'a CFunction,
+struct Lowerer {
+    function: CFunction,
+    block_params: Vec<Vec<ValueId>>,
+    block_inst_lens: Vec<usize>,
     value_regs: HashMap<ValueId, Register>,
     local_count: Register,
     temp_base: Register,
@@ -570,8 +582,8 @@ struct Lowerer<'a> {
     pending_cleanup_start: Option<(u32, CleanupId)>,
 }
 
-impl<'a> Lowerer<'a> {
-    fn new(function: &'a CFunction) -> Result<Self, LowerError> {
+impl Lowerer {
+    fn new(function: CFunction) -> Result<Self, LowerError> {
         if function.entry.index() >= function.blocks.len() {
             // SSA verification should have caught this; render it explicitly.
             return Err(LowerError::SsaVerificationFailed(vec![
@@ -579,6 +591,8 @@ impl<'a> Lowerer<'a> {
             ]));
         }
         let entry_params = function.blocks[function.entry.index()].params.clone();
+        let block_params: Vec<Vec<ValueId>> = Vec::new();
+        let block_inst_lens: Vec<usize> = Vec::new();
 
         // Entry block parameters are lexical parameter slots when possible.
         let mut value_regs: HashMap<ValueId, Register> = HashMap::new();
@@ -648,6 +662,7 @@ impl<'a> Lowerer<'a> {
                     check_edge_args(&default.1);
                 }
                 Terminator::Return(_)
+                | Terminator::Flow { .. }
                 | Terminator::Throw { .. }
                 | Terminator::Await { .. }
                 | Terminator::Unreachable => {}
@@ -660,16 +675,36 @@ impl<'a> Lowerer<'a> {
         let copy_scratch_local = need_scratch.then(|| LocalId(function.locals.len() as u16));
 
         // Assign one deterministic frame temp register per remaining defined
-        // SSA value (ValueId order).
-        let mut defined_values: BTreeSet<ValueId> = BTreeSet::new();
+        // SSA value (ValueId order). Dense seen bits avoid a node allocation
+        // per SSA value.
+        let mut max_defined: Option<u32> = None;
         for block in &function.blocks {
-            defined_values.extend(block.params.iter().copied());
+            for &value in &block.params {
+                max_defined = Some(max_defined.map_or(value.0, |max| max.max(value.0)));
+            }
             for inst in &block.insts {
-                defined_values.extend(inst.results.iter().copied());
+                for &value in &inst.results {
+                    max_defined = Some(max_defined.map_or(value.0, |max| max.max(value.0)));
+                }
+            }
+        }
+        let mut defined_values = vec![false; max_defined.map_or(0, |max| max as usize + 1)];
+        for block in &function.blocks {
+            for &value in &block.params {
+                defined_values[value.index()] = true;
+            }
+            for inst in &block.insts {
+                for &value in &inst.results {
+                    defined_values[value.index()] = true;
+                }
             }
         }
         let mut next_register = local_count;
-        for value in defined_values {
+        for (index, is_defined) in defined_values.iter().enumerate() {
+            if !*is_defined {
+                continue;
+            }
+            let value = ValueId(index as u32);
             if value_regs.contains_key(&value) {
                 continue;
             }
@@ -850,7 +885,15 @@ impl<'a> Lowerer<'a> {
         // Await labels and spill metadata.
         let mut await_labels = HashMap::new();
         let mut await_spills = HashMap::new();
-        let live_in = compute_live_in(function);
+        let has_await = function
+            .blocks
+            .iter()
+            .any(|block| matches!(block.term, Terminator::Await { .. }));
+        let live_in = if has_await {
+            compute_live_in(&function)
+        } else {
+            Vec::new()
+        };
         for (bi, block) in function.blocks.iter().enumerate() {
             let block_id = BlockId(bi as u32);
             if let Terminator::Await {
@@ -1073,6 +1116,8 @@ impl<'a> Lowerer<'a> {
 
         Ok(Self {
             function,
+            block_params,
+            block_inst_lens,
             value_regs,
             local_count,
             temp_base,
@@ -1360,7 +1405,7 @@ impl<'a> Lowerer<'a> {
         target_block: BlockId,
         args: &[Operand],
     ) -> Result<(), LowerError> {
-        let params = self.function.blocks[target_block.index()].params.clone();
+        let params = self.block_params[target_block.index()].clone();
         if params.len() != args.len() {
             return Err(LowerError::BlockParamArityMismatch {
                 block: BlockId(0),
@@ -1599,7 +1644,13 @@ impl<'a> Lowerer<'a> {
     // ---- block/slow lowering ---------------------------------------------
 
     fn run(mut self) -> Result<LFunction, LowerError> {
-        let blocks = self.function.blocks.clone();
+        let mut blocks = std::mem::take(&mut self.function.blocks);
+        self.block_params.reserve(blocks.len());
+        self.block_inst_lens.reserve(blocks.len());
+        for block in &mut blocks {
+            self.block_params.push(std::mem::take(&mut block.params));
+            self.block_inst_lens.push(block.insts.len());
+        }
         let entry_index = self.function.entry.index();
         let mut order = Vec::with_capacity(blocks.len());
         order.push(self.function.entry);
@@ -1615,7 +1666,7 @@ impl<'a> Lowerer<'a> {
             let start =
                 u32::try_from(self.insts.len()).map_err(|_| LowerError::DescriptorOverflow)?;
             self.place_label(label)?;
-            let mut pending_safepoint: Option<Line> = None;
+            let mut pending_safepoint: Option<(Line, Option<BlockId>)> = None;
             for (index, inst) in block.insts.iter().enumerate() {
                 if matches!(inst.kind, InstKind::Safepoint) {
                     if pending_safepoint.is_some() {
@@ -1624,7 +1675,10 @@ impl<'a> Lowerer<'a> {
                             index,
                         });
                     }
-                    pending_safepoint = Some(inst.line);
+                    pending_safepoint = Some((inst.line, inst.error_edge));
+                    continue;
+                }
+                if matches!(inst.kind, InstKind::SafepointWaived) {
                     continue;
                 }
                 if pending_safepoint.is_some() {
@@ -1663,7 +1717,20 @@ impl<'a> Lowerer<'a> {
                     Line::INTERNAL,
                 ))?;
             } else {
-                self.lower_terminator(block_id, &block.term, pending_safepoint)?;
+                let terminally_errors = block.insts.last().is_some_and(|inst| {
+                    matches!(
+                        inst.kind,
+                        InstKind::Raise { .. }
+                            | InstKind::LoadUndefined(_)
+                            | InstKind::Throw(_)
+                    )
+                });
+                self.lower_terminator(
+                    block_id,
+                    &block.term,
+                    pending_safepoint,
+                    terminally_errors,
+                )?;
             }
             self.temp_cursor = saved_cursor;
             let end =
@@ -1830,7 +1897,8 @@ impl<'a> Lowerer<'a> {
             });
         }
 
-        let mut locals = self.function.locals.clone();
+        let self_slot = infer_self_slot(&self.function);
+        let mut locals = self.function.locals;
         if let Some(scratch) = self.copy_scratch_local {
             if locals.len() <= scratch.index() {
                 locals.push(LocalDecl {
@@ -1838,28 +1906,27 @@ impl<'a> Lowerer<'a> {
                 });
             }
         }
-        let self_slot = infer_self_slot(self.function);
 
         let awaits = self.await_metas;
 
         Ok(LFunction {
-            name: self.function.name.clone(),
+            name: self.function.name,
             is_function: self.function.is_function,
             is_async: self.function.is_async,
             flow_line_zero: false,
             repl_result: false,
-            params: self.function.param_decls.clone(),
+            params: self.function.param_decls,
             self_slot,
             locals,
-            capture_sources: self.function.captures.clone(),
-            capture_names: self.function.capture_names.clone(),
+            capture_sources: self.function.captures,
+            capture_names: self.function.capture_names,
             local_count: self.local_count,
             temp_base: self.temp_base,
             max_registers,
             copy_scratch_local: self.copy_scratch_local,
-            constants: self.function.constants.clone(),
-            names: self.function.names.clone(),
-            cleanups: self.function.cleanups.clone(),
+            constants: self.function.constants,
+            names: self.function.names,
+            cleanups: self.function.cleanups,
             value_registers: self.value_regs,
             insts: self.insts,
             labels,
@@ -1894,13 +1961,15 @@ impl<'a> Lowerer<'a> {
         &mut self,
         block_id: BlockId,
         term: &Terminator,
-        pending_safepoint: Option<Line>,
+        pending_safepoint: Option<(Line, Option<BlockId>)>,
+        terminally_errors: bool,
     ) -> Result<(), LowerError> {
         match term {
             Terminator::Jump(target, args) => {
                 let target_label = self.block_labels[target.index()];
                 self.emit_parallel_copies(*target, args)?;
-                if let Some(line) = pending_safepoint {
+                if let Some((line, handler)) = pending_safepoint {
+                    let jump_start = self.insts.len();
                     self.push_inst(LirInst::new(
                         CoreOp::LoopJump,
                         LirOperand::None,
@@ -1908,7 +1977,13 @@ impl<'a> Lowerer<'a> {
                         LirOperand::None,
                         Some(target_label),
                         line,
-                    ))
+                    ))?;
+                    if let Some(handler) = handler {
+                        for slot in &mut self.protected[jump_start..] {
+                            *slot = Some(handler);
+                        }
+                    }
+                    Ok(())
                 } else {
                     self.push_inst(LirInst::new(
                         CoreOp::Jump,
@@ -1917,7 +1992,8 @@ impl<'a> Lowerer<'a> {
                         LirOperand::None,
                         Some(target_label),
                         Line::INTERNAL,
-                    ))
+                    ))?;
+                    Ok(())
                 }
             }
             Terminator::Branch {
@@ -1928,7 +2004,7 @@ impl<'a> Lowerer<'a> {
                 if pending_safepoint.is_some() {
                     return Err(LowerError::UnsupportedSafepointPlacement {
                         block: block_id,
-                        index: self.function.blocks[block_id.index()].insts.len(),
+                        index: self.block_inst_lens[block_id.index()],
                     });
                 }
                 if let Some(&(param_index, line)) = self.param_bound_branches.get(&block_id) {
@@ -1976,7 +2052,7 @@ impl<'a> Lowerer<'a> {
                 if pending_safepoint.is_some() {
                     return Err(LowerError::UnsupportedSafepointPlacement {
                         block: block_id,
-                        index: self.function.blocks[block_id.index()].insts.len(),
+                        index: self.block_inst_lens[block_id.index()],
                     });
                 }
                 let saved = self.temp_cursor;
@@ -2017,7 +2093,7 @@ impl<'a> Lowerer<'a> {
                 if pending_safepoint.is_some() {
                     return Err(LowerError::UnsupportedSafepointPlacement {
                         block: block_id,
-                        index: self.function.blocks[block_id.index()].insts.len(),
+                        index: self.block_inst_lens[block_id.index()],
                     });
                 }
                 match value {
@@ -2045,11 +2121,33 @@ impl<'a> Lowerer<'a> {
                 }
                 Ok(())
             }
+            Terminator::Flow { kind, line } => {
+                if pending_safepoint.is_some() {
+                    return Err(LowerError::UnsupportedSafepointPlacement {
+                        block: block_id,
+                        index: self.block_inst_lens[block_id.index()],
+                    });
+                }
+                let op = match kind {
+                    FlowKind::Break => CoreOp::FlowBreak,
+                    FlowKind::Continue => CoreOp::FlowContinue,
+                    FlowKind::Return => CoreOp::FlowReturn,
+                };
+                self.push_inst(LirInst::new(
+                    op,
+                    LirOperand::None,
+                    LirOperand::None,
+                    LirOperand::None,
+                    None,
+                    *line,
+                ))?;
+                Ok(())
+            }
             Terminator::Throw { value, line } => {
                 if pending_safepoint.is_some() {
                     return Err(LowerError::UnsupportedSafepointPlacement {
                         block: block_id,
-                        index: self.function.blocks[block_id.index()].insts.len(),
+                        index: self.block_inst_lens[block_id.index()],
                     });
                 }
                 let saved = self.temp_cursor;
@@ -2074,7 +2172,7 @@ impl<'a> Lowerer<'a> {
                 if pending_safepoint.is_some() {
                     return Err(LowerError::UnsupportedSafepointPlacement {
                         block: block_id,
-                        index: self.function.blocks[block_id.index()].insts.len(),
+                        index: self.block_inst_lens[block_id.index()],
                     });
                 }
                 let saved = self.temp_cursor;
@@ -2141,18 +2239,9 @@ impl<'a> Lowerer<'a> {
                 if pending_safepoint.is_some() {
                     return Err(LowerError::UnsupportedSafepointPlacement {
                         block: block_id,
-                        index: self.function.blocks[block_id.index()].insts.len(),
+                        index: self.block_inst_lens[block_id.index()],
                     });
                 }
-                let terminally_errors = self.function.blocks[block_id.index()]
-                    .insts
-                    .last()
-                    .is_some_and(|inst| {
-                        matches!(
-                            inst.kind,
-                            InstKind::Raise { .. } | InstKind::LoadUndefined(_)
-                        )
-                    });
                 if !terminally_errors {
                     return Err(LowerError::UnsupportedUnreachableBlock { block: block_id });
                 }
@@ -2801,7 +2890,7 @@ impl<'a> Lowerer<'a> {
                 ))?;
             }
             InstKind::RangeNext { .. } => {
-                if inst_index + 1 != self.function.blocks[block_id.index()].insts.len() {
+                if inst_index + 1 != self.block_inst_lens[block_id.index()] {
                     return Err(LowerError::UnsupportedIterationShape {
                         block: block_id,
                         reason: "RangeNext is not the block's final instruction",
@@ -2907,7 +2996,7 @@ impl<'a> Lowerer<'a> {
                 ))?;
             }
             InstKind::IterNext { .. } => {
-                if inst_index + 1 != self.function.blocks[block_id.index()].insts.len() {
+                if inst_index + 1 != self.block_inst_lens[block_id.index()] {
                     return Err(LowerError::UnsupportedIterationShape {
                         block: block_id,
                         reason: "IterNext is not the block's final instruction",
@@ -2941,6 +3030,19 @@ impl<'a> Lowerer<'a> {
                     line,
                 ))?;
             }
+            InstKind::Throw(value) => {
+                let saved = self.temp_cursor;
+                let reg = self.materialize_reg(*value, line)?;
+                self.push_inst(LirInst::new(
+                    CoreOp::Throw,
+                    LirOperand::Register(reg),
+                    LirOperand::None,
+                    LirOperand::None,
+                    None,
+                    line,
+                ))?;
+                self.temp_cursor = saved;
+            }
             InstKind::Raise { kind, message } => {
                 let desc = self.add_raise_desc(RaiseDesc {
                     kind: *kind,
@@ -2973,6 +3075,14 @@ impl<'a> Lowerer<'a> {
                 return Err(LowerError::UnsupportedSafepointPlacement {
                     block: block_id,
                     index: inst_index,
+                });
+            }
+            InstKind::SafepointWaived => {
+                // Handled by the block loop as a loop marker with no runtime
+                // instruction.
+                return Err(LowerError::UnsupportedOperation {
+                    op: "SafepointWaived",
+                    line,
                 });
             }
             InstKind::CleanupPoint(id) => {
@@ -3156,7 +3266,7 @@ fn block_successors(function: &CFunction, block: &Block) -> Vec<usize> {
             }
             push(default.0);
         }
-        Terminator::Return(_) | Terminator::Throw { .. } | Terminator::Unreachable => {}
+        Terminator::Return(_) | Terminator::Flow { .. } | Terminator::Throw { .. } | Terminator::Unreachable => {}
         Terminator::Await {
             resume, error_edge, ..
         } => {

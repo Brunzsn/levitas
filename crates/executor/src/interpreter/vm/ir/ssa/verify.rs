@@ -13,7 +13,7 @@
 //! bytecode proto verifier.
 
 use super::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeSet, HashMap};
 
 /// One structural verifier failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -565,17 +565,33 @@ impl DefSite {
     }
 }
 
-fn collect_defs(function: &CFunction, errors: &mut Vec<VerifyError>) -> BTreeMap<ValueId, DefSite> {
-    let mut defs = BTreeMap::new();
+fn collect_defs(function: &CFunction, errors: &mut Vec<VerifyError>) -> Vec<Option<DefSite>> {
+    let max_value = function
+        .blocks
+        .iter()
+        .flat_map(|block| {
+            block
+                .params
+                .iter()
+                .chain(block.insts.iter().flat_map(|inst| inst.results.iter()))
+        })
+        .map(|value| value.index())
+        .max();
+    let len = max_value.map_or(0, |max| max + 1).max(function.value_classes.len());
+    let mut defs = vec![None; len];
+    let mut insert = |value: ValueId, site: DefSite, errors: &mut Vec<VerifyError>| {
+        let index = value.index();
+        if index >= defs.len() {
+            defs.resize(index + 1, None);
+        }
+        if defs[index].replace(site).is_some() {
+            push_error(errors, VerifyError::DuplicateDefinition(value));
+        }
+    };
     for (bi, block) in function.blocks.iter().enumerate() {
         let block_id = BlockId(bi as u32);
         for &param in &block.params {
-            if defs
-                .insert(param, DefSite::Param { block: block_id })
-                .is_some()
-            {
-                push_error(errors, VerifyError::DuplicateDefinition(param));
-            }
+            insert(param, DefSite::Param { block: block_id }, errors);
         }
         for (ii, inst) in block.insts.iter().enumerate() {
             let expected = inst.kind.result_count();
@@ -591,24 +607,23 @@ fn collect_defs(function: &CFunction, errors: &mut Vec<VerifyError>) -> BTreeMap
                 );
             }
             for &result in &inst.results {
-                if defs
-                    .insert(
-                        result,
-                        DefSite::Inst {
-                            block: block_id,
-                            index: ii,
-                        },
-                    )
-                    .is_some()
-                {
-                    push_error(errors, VerifyError::DuplicateDefinition(result));
-                }
+                insert(
+                    result,
+                    DefSite::Inst {
+                        block: block_id,
+                        index: ii,
+                    },
+                    errors,
+                );
             }
         }
     }
-    for &value in defs.keys() {
-        if !function.value_classes.contains_key(&value) {
-            push_error(errors, VerifyError::MissingValueClass(value));
+    for (index, site) in defs.iter().enumerate() {
+        if site.is_some() {
+            let value = ValueId(index as u32);
+            if !function.value_classes.contains_key(&value) {
+                push_error(errors, VerifyError::MissingValueClass(value));
+            }
         }
     }
     defs
@@ -639,7 +654,7 @@ fn for_each_edge(block: &Block, mut visit: impl FnMut(BlockId)) {
                 visit(target);
             }
         }
-        Terminator::Return(_) | Terminator::Throw { .. } | Terminator::Unreachable => {}
+        Terminator::Return(_) | Terminator::Flow { .. } | Terminator::Throw { .. } | Terminator::Unreachable => {}
     }
     for inst in &block.insts {
         if let Some(target) = inst.error_edge {
@@ -667,39 +682,65 @@ fn compute_reachability(function: &CFunction) -> Vec<bool> {
     reachable
 }
 
-fn compute_predecessors(function: &CFunction) -> Vec<Vec<usize>> {
+struct Predecessors {
+    offsets: Vec<u32>,
+    data: Vec<u32>,
+}
+
+fn compute_predecessors(function: &CFunction) -> Predecessors {
     let n = function.blocks.len();
-    let mut preds = vec![Vec::new(); n];
-    for (bi, block) in function.blocks.iter().enumerate() {
+    let mut offsets = vec![0u32; n + 1];
+    for (_, block) in function.blocks.iter().enumerate() {
         for_each_edge(block, |target| {
             let ti = target.index();
-            if ti < n && !preds[ti].contains(&bi) {
-                preds[ti].push(bi);
+            if ti < n {
+                offsets[ti + 1] += 1;
             }
         });
     }
-    preds
+    for i in 0..n {
+        offsets[i + 1] += offsets[i];
+    }
+    let mut data = vec![0u32; offsets[n] as usize];
+    let mut cursor = offsets.clone();
+    for (bi, block) in function.blocks.iter().enumerate() {
+        for_each_edge(block, |target| {
+            let ti = target.index();
+            if ti < n {
+                let pos = cursor[ti] as usize;
+                data[pos] = bi as u32;
+                cursor[ti] += 1;
+            }
+        });
+    }
+    Predecessors { offsets, data }
+}
+
+fn pred_slice(preds: &Predecessors, block: usize) -> &[u32] {
+    let start = preds.offsets[block] as usize;
+    let end = preds.offsets[block + 1] as usize;
+    &preds.data[start..end]
 }
 
 fn compute_dominators(
     n: usize,
     entry: usize,
     reachable: &[bool],
-    preds: &[Vec<usize>],
-) -> Vec<Vec<bool>> {
-    let mut dom = vec![vec![false; n]; n];
+    preds: &Predecessors,
+) -> Vec<bool> {
+    let mut dom = vec![false; n * n];
     for b in 0..n {
         if reachable[b] {
             for d in 0..n {
                 if reachable[d] {
-                    dom[b][d] = true;
+                    dom[b * n + d] = true;
                 }
             }
-            dom[b][b] = true;
+            dom[b * n + b] = true;
         }
     }
     for d in 0..n {
-        dom[entry][d] = d == entry;
+        dom[entry * n + d] = d == entry;
     }
     loop {
         let mut changed = false;
@@ -707,19 +748,26 @@ fn compute_dominators(
             if b == entry || !reachable[b] {
                 continue;
             }
-            let pred_list: Vec<usize> =
-                preds[b].iter().copied().filter(|&p| reachable[p]).collect();
-            if pred_list.is_empty() {
+            let plist = pred_slice(preds, b);
+            if !plist.iter().any(|&p| reachable[p as usize]) {
                 continue;
             }
-            let mut new_dom = vec![false; n];
             for d in 0..n {
-                new_dom[d] = reachable[d] && pred_list.iter().all(|&p| dom[p][d]);
-            }
-            new_dom[b] = true;
-            if new_dom != dom[b] {
-                dom[b] = new_dom;
-                changed = true;
+                let mut all = d == b || reachable[d];
+                if d != b && all {
+                    for &p in plist {
+                        let p = p as usize;
+                        if reachable[p] && !dom[p * n + d] {
+                            all = false;
+                            break;
+                        }
+                    }
+                }
+                let slot = &mut dom[b * n + d];
+                if *slot != all {
+                    *slot = all;
+                    changed = true;
+                }
             }
         }
         if !changed {
@@ -729,13 +777,18 @@ fn compute_dominators(
     dom
 }
 
+fn is_dominated(dom: &[bool], n: usize, use_idx: usize, def_idx: usize) -> bool {
+    dom.get(use_idx * n + def_idx).copied().unwrap_or(false)
+}
+
 fn check_dominance(
     function: &CFunction,
-    defs: &BTreeMap<ValueId, DefSite>,
+    defs: &[Option<DefSite>],
     reachable: &[bool],
-    dom: &[Vec<bool>],
+    dom: &[bool],
     errors: &mut Vec<VerifyError>,
 ) {
+    let n = function.blocks.len();
     for (bi, block) in function.blocks.iter().enumerate() {
         if !reachable[bi] {
             continue;
@@ -745,19 +798,19 @@ fn check_dominance(
             let use_pos = ii + 1;
             visit_inst_operands(&inst.kind, |operand, _| {
                 if let Operand::Value(value) = operand {
-                    check_use(value, block_id, use_pos, defs, reachable, dom, errors);
+                    check_use(value, block_id, use_pos, defs, reachable, dom, n, errors);
                 }
             });
             visit_inst_pattern_uses(&inst.kind, &function.patterns, &mut |operand, _| {
                 if let Operand::Value(value) = operand {
-                    check_use(value, block_id, use_pos, defs, reachable, dom, errors);
+                    check_use(value, block_id, use_pos, defs, reachable, dom, n, errors);
                 }
             });
         }
         let term_pos = block.insts.len() + 1;
         visit_terminator_operands(&block.term, |operand, _| {
             if let Operand::Value(value) = operand {
-                check_use(value, block_id, term_pos, defs, reachable, dom, errors);
+                check_use(value, block_id, term_pos, defs, reachable, dom, n, errors);
             }
         });
     }
@@ -767,12 +820,13 @@ fn check_use(
     value: ValueId,
     use_block: BlockId,
     use_pos: usize,
-    defs: &BTreeMap<ValueId, DefSite>,
+    defs: &[Option<DefSite>],
     reachable: &[bool],
-    dom: &[Vec<bool>],
+    dom: &[bool],
+    n: usize,
     errors: &mut Vec<VerifyError>,
 ) {
-    let Some(site) = defs.get(&value).copied() else {
+    let Some(site) = defs.get(value.index()).copied().flatten() else {
         push_error(
             errors,
             VerifyError::UnknownValue {
@@ -797,7 +851,7 @@ fn check_use(
     }
     let def_idx = def_block.index();
     let use_idx = use_block.index();
-    if def_idx >= reachable.len() || !reachable[def_idx] || !dom[use_idx][def_idx] {
+    if def_idx >= reachable.len() || !reachable[def_idx] || !is_dominated(dom, n, use_idx, def_idx) {
         push_error(
             errors,
             VerifyError::UseNotDominated {
@@ -812,7 +866,7 @@ fn check_use(
 // ---- operand traversal -------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UseMode {
+pub(super) enum UseMode {
     Borrow,
     Consume,
 }
@@ -865,7 +919,7 @@ fn visit_pattern_uses(pattern: &Pattern, visit: &mut impl FnMut(Operand, UseMode
     }
 }
 
-fn visit_inst_pattern_uses(
+pub(super) fn visit_inst_pattern_uses(
     kind: &InstKind,
     patterns: &[Pattern],
     visit: &mut impl FnMut(Operand, UseMode),
@@ -879,13 +933,14 @@ fn visit_inst_pattern_uses(
     }
 }
 
-fn visit_inst_operands(kind: &InstKind, mut visit: impl FnMut(Operand, UseMode)) {
+pub(super) fn visit_inst_operands(kind: &InstKind, mut visit: impl FnMut(Operand, UseMode)) {
     match kind {
         InstKind::Const(_)
         | InstKind::ParamBound(_)
         | InstKind::LoadSlot(_)
         | InstKind::MakeClosure(_)
         | InstKind::Safepoint
+        | InstKind::SafepointWaived
         | InstKind::CleanupPoint(_)
         | InstKind::ClearRange { .. }
         | InstKind::IterNext { .. }
@@ -992,10 +1047,11 @@ fn visit_inst_operands(kind: &InstKind, mut visit: impl FnMut(Operand, UseMode))
         }
         InstKind::RangeNext { state } => visit(*state, UseMode::Consume),
         InstKind::IterPrepare { iter, .. } => visit(*iter, UseMode::Consume),
+        InstKind::Throw(value) => visit(*value, UseMode::Consume),
     }
 }
 
-fn visit_terminator_operands(term: &Terminator, mut visit: impl FnMut(Operand, UseMode)) {
+pub(super) fn visit_terminator_operands(term: &Terminator, mut visit: impl FnMut(Operand, UseMode)) {
     match term {
         Terminator::Jump(_, args) => {
             for arg in args {
@@ -1032,7 +1088,7 @@ fn visit_terminator_operands(term: &Terminator, mut visit: impl FnMut(Operand, U
             }
         }
         Terminator::Return(Some(value)) => visit(*value, UseMode::Consume),
-        Terminator::Return(None) | Terminator::Unreachable => {}
+        Terminator::Return(None) | Terminator::Flow { .. } | Terminator::Unreachable => {}
         Terminator::Throw { value, .. } => visit(*value, UseMode::Consume),
         Terminator::Await { task, .. } => visit(*task, UseMode::Borrow),
     }
@@ -1056,6 +1112,7 @@ fn visit_arg_targets<'a>(term: &'a Terminator, mut visit: impl FnMut(BlockId, &'
             visit(default.0, &default.1);
         }
         Terminator::Return(_)
+        | Terminator::Flow { .. }
         | Terminator::Throw { .. }
         | Terminator::Await { .. }
         | Terminator::Unreachable => {}
@@ -1087,7 +1144,7 @@ fn visit_terminator_targets(term: &Terminator, mut visit: impl FnMut(BlockId)) {
                 visit(target);
             }
         }
-        Terminator::Return(_) | Terminator::Throw { .. } | Terminator::Unreachable => {}
+        Terminator::Return(_) | Terminator::Flow { .. } | Terminator::Throw { .. } | Terminator::Unreachable => {}
     }
 }
 
@@ -1146,6 +1203,12 @@ fn apply_linear_use(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinearEvent {
+    Use(UseMode),
+    Define,
+}
+
 fn step_linear_block(
     block: &Block,
     function: &CFunction,
@@ -1187,11 +1250,38 @@ fn step_linear_block(
     state
 }
 
+fn step_linear_events(
+    events: Option<&[LinearEvent]>,
+    block_id: BlockId,
+    value: ValueId,
+    mut state: LinearState,
+    check: bool,
+    errors: &mut Vec<VerifyError>,
+) -> LinearState {
+    let Some(events) = events else {
+        return state;
+    };
+    for &event in events {
+        match event {
+            LinearEvent::Use(mode) => {
+                apply_linear_use(value, block_id, &mut state, mode, check, errors);
+            }
+            LinearEvent::Define => {
+                state = LinearState {
+                    live: true,
+                    dead: false,
+                };
+            }
+        }
+    }
+    state
+}
+
 fn check_linear_ownership(
     function: &CFunction,
-    defs: &BTreeMap<ValueId, DefSite>,
+    defs: &[Option<DefSite>],
     reachable: &[bool],
-    preds: &[Vec<usize>],
+    preds: &Predecessors,
     errors: &mut Vec<VerifyError>,
 ) {
     let n = function.blocks.len();
@@ -1230,24 +1320,92 @@ fn check_linear_ownership(
         }
     }
 
-    let linear_values: Vec<ValueId> = defs
-        .keys()
-        .copied()
-        .filter(|value| {
-            function
+    if !defs.iter().enumerate().any(|(index, site)| {
+        site.is_some()
+            && function
                 .value_classes
-                .get(value)
+                .get(&ValueId(index as u32))
                 .is_some_and(|class| class.is_linear())
-        })
-        .collect();
-    if linear_values.is_empty() {
+    }) {
         return;
     }
 
+    // Pre-index linear-value events per block only for large functions where
+    // per-value full-block scanning would be quadratic; small functions use
+    // the allocation-free direct scan. Dataflow state vectors are reused
+    // across values.
+    let total_insts: usize = function.blocks.iter().map(|b| b.insts.len()).sum();
+    let use_index = total_insts > 1024;
+    let mut block_events: Vec<HashMap<ValueId, Vec<LinearEvent>>> = Vec::new();
+    if use_index {
+        block_events = (0..n).map(|_| HashMap::new()).collect();
+        let is_linear = |value: ValueId| {
+            function
+                .value_classes
+                .get(&value)
+                .is_some_and(|class| class.is_linear())
+        };
+        for (bi, block) in function.blocks.iter().enumerate() {
+            let map = &mut block_events[bi];
+            for &param in &block.params {
+                if is_linear(param) {
+                    map.entry(param).or_default().push(LinearEvent::Define);
+                }
+            }
+            for inst in &block.insts {
+                visit_inst_operands(&inst.kind, |operand, mode| {
+                    if let Operand::Value(value) = operand {
+                        if is_linear(value) {
+                            map.entry(value)
+                                .or_default()
+                                .push(LinearEvent::Use(mode));
+                        }
+                    }
+                });
+                visit_inst_pattern_uses(&inst.kind, &function.patterns, &mut |operand, mode| {
+                    if let Operand::Value(value) = operand {
+                        if is_linear(value) {
+                            map.entry(value)
+                                .or_default()
+                                .push(LinearEvent::Use(mode));
+                        }
+                    }
+                });
+                for &result in &inst.results {
+                    if is_linear(result) {
+                        map.entry(result).or_default().push(LinearEvent::Define);
+                    }
+                }
+            }
+            visit_terminator_operands(&block.term, |operand, mode| {
+                if let Operand::Value(value) = operand {
+                    if is_linear(value) {
+                        map.entry(value)
+                            .or_default()
+                            .push(LinearEvent::Use(mode));
+                    }
+                }
+            });
+        }
+    }
+
     let mut sink = Vec::new();
-    for value in linear_values {
-        let mut in_states = vec![LinearState::default(); n];
-        let mut out_states = vec![LinearState::default(); n];
+    let mut in_states = vec![LinearState::default(); n];
+    let mut out_states = vec![LinearState::default(); n];
+    for (index, site) in defs.iter().enumerate() {
+        if site.is_none() {
+            continue;
+        }
+        let value = ValueId(index as u32);
+        if !function
+            .value_classes
+            .get(&value)
+            .is_some_and(|class| class.is_linear())
+        {
+            continue;
+        }
+        in_states.fill(LinearState::default());
+        out_states.fill(LinearState::default());
 
         loop {
             let mut changed = false;
@@ -1256,7 +1414,8 @@ fn check_linear_ownership(
                     continue;
                 }
                 let mut incoming = LinearState::default();
-                for &p in &preds[b] {
+                for &p in pred_slice(preds, b) {
+                    let p = p as usize;
                     if reachable[p] {
                         incoming = incoming.union(out_states[p]);
                     }
@@ -1268,15 +1427,27 @@ fn check_linear_ownership(
                     in_states[b] = incoming;
                     changed = true;
                 }
-                let out = step_linear_block(
-                    &function.blocks[b],
-                    function,
-                    BlockId(b as u32),
-                    value,
-                    in_states[b],
-                    false,
-                    &mut sink,
-                );
+                let out = if use_index {
+                    let events = block_events[b].get(&value).map(Vec::as_slice);
+                    step_linear_events(
+                        events,
+                        BlockId(b as u32),
+                        value,
+                        in_states[b],
+                        false,
+                        &mut sink,
+                    )
+                } else {
+                    step_linear_block(
+                        &function.blocks[b],
+                        function,
+                        BlockId(b as u32),
+                        value,
+                        in_states[b],
+                        false,
+                        &mut sink,
+                    )
+                };
                 if out != out_states[b] {
                     out_states[b] = out;
                     changed = true;
@@ -1292,21 +1463,27 @@ fn check_linear_ownership(
                 continue;
             }
             let block_id = BlockId(b as u32);
-            let out = step_linear_block(
-                &function.blocks[b],
-                function,
-                block_id,
-                value,
-                in_states[b],
-                true,
-                errors,
-            );
+            let out = if use_index {
+                let events = block_events[b].get(&value).map(Vec::as_slice);
+                step_linear_events(events, block_id, value, in_states[b], true, errors)
+            } else {
+                step_linear_block(
+                    &function.blocks[b],
+                    function,
+                    block_id,
+                    value,
+                    in_states[b],
+                    true,
+                    errors,
+                )
+            };
             let block = &function.blocks[b];
             let mut has_successor = false;
             visit_terminator_targets(&block.term, |_| has_successor = true);
             for inst in &block.insts {
                 if inst.error_edge.is_some() {
                     has_successor = true;
+                    break;
                 }
             }
             if !has_successor && out.live {
@@ -1325,9 +1502,10 @@ fn check_linear_ownership(
 fn check_loop_safepoints(
     function: &CFunction,
     reachable: &[bool],
-    dom: &[Vec<bool>],
+    dom: &[bool],
     errors: &mut Vec<VerifyError>,
 ) {
+    let n = function.blocks.len();
     let mut missing = BTreeSet::new();
     for (bi, block) in function.blocks.iter().enumerate() {
         if !reachable[bi] {
@@ -1337,7 +1515,7 @@ fn check_loop_safepoints(
         let mut has_backedge = false;
         visit_terminator_targets(&block.term, |target| {
             let ti = target.index();
-            if ti < reachable.len() && reachable[ti] && dom[bi][ti] {
+            if ti < reachable.len() && reachable[ti] && is_dominated(dom, n, bi, ti) {
                 has_backedge = true;
             }
         });
@@ -1347,7 +1525,7 @@ fn check_loop_safepoints(
         let has_safepoint = block
             .insts
             .iter()
-            .any(|inst| matches!(inst.kind, InstKind::Safepoint));
+            .any(|inst| matches!(inst.kind, InstKind::Safepoint | InstKind::SafepointWaived));
         if !has_safepoint && missing.insert(block_id) {
             push_error(
                 errors,

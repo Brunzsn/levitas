@@ -6,6 +6,7 @@ use crate::interpreter::transfer::{
     named_module_binding, native_export_or_missing, resolve_enum_type_in, resolve_record_type_in,
     vm_function_value,
 };
+use crate::interpreter::SharedProgramCache;
 
 /// Thread-shareable form of a `NativeModule` descriptor: function
 /// exports are fn pointers, host descriptors are `Arc`s, init hooks
@@ -170,7 +171,7 @@ impl Interpreter {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_child_isolate(
     prepared: crate::interpreter::transfer::PreparedModuleTransfer,
-    shared_program: Arc<Vec<SharedProto>>,
+    shared_program: SharedProgramCache,
     config: IsolateChildConfig,
     parent_queue: Arc<ExternalWakeQueue>,
     parent_task_key: usize,
@@ -214,7 +215,7 @@ pub(crate) fn run_child_isolate(
 #[allow(clippy::too_many_arguments)]
 fn run_child_isolate_inner(
     prepared: crate::interpreter::transfer::PreparedModuleTransfer,
-    shared_program: Arc<Vec<SharedProto>>,
+    shared_program: SharedProgramCache,
     config: IsolateChildConfig,
     parent_queue: Arc<ExternalWakeQueue>,
     parent_task_key: usize,
@@ -240,6 +241,12 @@ fn run_child_isolate_inner(
         return;
     }
     child.vm_protos = shared_program
+        .legacy
+        .iter()
+        .map(|proto| Rc::new(proto.clone().into_proto()))
+        .collect();
+    child.vm_core_protos = shared_program
+        .core
         .iter()
         .map(|proto| Rc::new(proto.clone().into_proto()))
         .collect();

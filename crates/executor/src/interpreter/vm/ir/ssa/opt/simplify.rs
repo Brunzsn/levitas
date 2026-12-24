@@ -406,6 +406,7 @@ fn is_dead_removable(
             | InstKind::CleanupPoint(_)
             | InstKind::ClearRange { .. }
             | InstKind::Safepoint
+            | InstKind::SafepointWaived
     ) {
         return false;
     }

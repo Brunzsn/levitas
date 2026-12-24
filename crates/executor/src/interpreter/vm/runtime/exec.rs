@@ -206,49 +206,18 @@ impl Interpreter {
     }
 
     pub(in crate::interpreter) fn vm_run_repl(&mut self, stmts: &[Stmt]) -> IResult<Option<Value>> {
-        let has_trailing_expr = stmts
-            .last()
-            .map(|s| matches!(s.kind, levitas_syntax::ast::StmtKind::Expr(_)))
-            .unwrap_or(false);
-        let (mut loaded, mut steps) = self.prepare_repl_entry(stmts)?;
-        // The REPL input itself runs as the final module-init step of
-        // the same root task, so top-level await in imports and in the
-        // input suspends one task (SPEC 6.7/9.7).
-        loaded.push(crate::interpreter::LoadedModule { id: 0, stmts: stmts.to_vec(), decls: Vec::new() });
-        steps.push(InitStep::Run { module_id: 0, dynamic: true, flow_line_zero: false, repl_result: true });
-        let loaded_ids: Vec<usize> = loaded.iter().map(|m| m.id).collect();
-        match self.vm_drive_module_init(loaded, steps) {
-            Ok(value) => Ok(if has_trailing_expr { Some(value) } else { None }),
-            Err(err) => {
-                // As with load-time failures: modules this input loaded
-                // but never finished initializing leave the session cache
-                // so a retry reloads them; initialized modules stay.
-                self.evict_uninitialized_from_module_cache(&loaded_ids);
-                Err(err)
-            }
-        }
+        // Default execution path: compile through the layered IR pipeline and
+        // execute CoreProto on the core runtime. Kept as the single REPL /
+        // module-init entry for both the REPL and embedding runners.
+        self.vm_run_core_inner(stmts, true, false)
     }
 
     pub(in crate::interpreter) fn vm_run_stmts(&mut self, stmts: &[Stmt]) -> IResult<()> {
         // Like the REPL path (vm_run_repl) minus the trailing-result
-        // reporting: top-level import declarations must be resolved,
-        // their dependencies initialized, and their bindings bound
-        // into module 0 before the statements run, or imported names
-        // are undefined at their first use (the lv test runner drives
-        // scripts through this entry point).
-        let (mut loaded, mut steps) = self.prepare_repl_entry(stmts)?;
-        loaded.push(crate::interpreter::LoadedModule { id: 0, stmts: stmts.to_vec(), decls: Vec::new() });
-        steps.push(InitStep::Run { module_id: 0, dynamic: true, flow_line_zero: true, repl_result: false });
-        let loaded_ids: Vec<usize> = loaded.iter().map(|m| m.id).collect();
-        match self.vm_drive_module_init(loaded, steps) {
-            Ok(_) => Ok(()),
-            Err(err) => {
-                // As in vm_run_repl: modules loaded but never finished
-                // initializing leave the cache so a retry reloads them.
-                self.evict_uninitialized_from_module_cache(&loaded_ids);
-                Err(err)
-            }
-        }
+        // reporting: top-level import declarations are resolved, their
+        // dependencies initialized, and their bindings bound into module 0
+        // before the statements run.
+        self.vm_run_core_inner(stmts, false, true).map(|_| ())
     }
 
     /// The single tight dispatch loop: one envelope serving

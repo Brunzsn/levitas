@@ -5,7 +5,7 @@
 //! exception range validity, descriptor side-table references, and
 //! await/try-state/finally/inline-cleanup metadata consistency.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
 
 use super::decode::{decode_all, DecodeError, DecodedInst};
@@ -99,6 +99,36 @@ pub fn verify_proto(proto: &CoreProto) -> Result<(), Vec<VerifyError>> {
     }
 }
 
+/// Word-offset to decoded-instruction index lookup. Dense and allocation-light
+/// (one Vec sized to the code length) instead of a node-based map.
+struct Starts {
+    entries: Vec<Option<usize>>,
+}
+
+impl Starts {
+    fn new(code_len: usize) -> Self {
+        Self {
+            entries: vec![None; code_len],
+        }
+    }
+
+    fn insert(&mut self, start: u32, index: usize) {
+        if let Some(slot) = self.entries.get_mut(start as usize) {
+            *slot = Some(index);
+        }
+    }
+
+    fn contains_key(&self, start: &u32) -> bool {
+        self.entries
+            .get(*start as usize)
+            .is_some_and(Option::is_some)
+    }
+
+    fn get(&self, start: &u32) -> Option<&usize> {
+        self.entries.get(*start as usize).and_then(Option::as_ref)
+    }
+}
+
 struct Checker<'a> {
     proto: &'a CoreProto,
     errors: Vec<VerifyError>,
@@ -124,7 +154,7 @@ impl<'a> Checker<'a> {
                 return;
             }
         };
-        let mut starts = BTreeMap::new();
+        let mut starts = Starts::new(proto.code.len());
         for (index, inst) in decoded.iter().enumerate() {
             starts.insert(inst.start, index);
         }
@@ -197,14 +227,14 @@ impl<'a> Checker<'a> {
     fn check_instructions(
         &mut self,
         decoded: &[DecodedInst],
-        starts: &BTreeMap<u32, usize>,
+        starts: &Starts,
     ) {
         for inst in decoded {
             self.check_instruction(inst, starts);
         }
     }
 
-    fn check_instruction(&mut self, inst: &DecodedInst, starts: &BTreeMap<u32, usize>) {
+    fn check_instruction(&mut self, inst: &DecodedInst, starts: &Starts) {
         let proto = self.proto;
         let op = inst.op;
         let ip = inst.opcode_word;
@@ -724,7 +754,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn check_descriptor_tables(&mut self, starts: &BTreeMap<u32, usize>) {
+    fn check_descriptor_tables(&mut self, starts: &Starts) {
         let proto = self.proto;
         let names_len = proto.names.len();
 
@@ -1033,7 +1063,7 @@ impl<'a> Checker<'a> {
 
     // ---- exception/try/await/inline metadata ----------------------------
 
-    fn check_metadata(&mut self, decoded: &[DecodedInst], starts: &BTreeMap<u32, usize>) {
+    fn check_metadata(&mut self, decoded: &[DecodedInst], starts: &Starts) {
         let proto = self.proto;
         let max = proto.max_registers as u32;
         let code_end = proto.code.len() as u32;
@@ -1142,7 +1172,7 @@ impl<'a> Checker<'a> {
 
         let mut covered_awaits = BTreeSet::new();
         for index in 0..proto.awaits.len() {
-            let meta = proto.awaits[index].clone();
+            let meta = &proto.awaits[index];
             let await_inst = match starts.get(&meta.await_ip) {
                 Some(&inst_index) => {
                     let inst = &decoded[inst_index];

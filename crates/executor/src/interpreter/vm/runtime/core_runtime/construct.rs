@@ -217,43 +217,41 @@ impl Interpreter {
             .map(|s| s.as_str())
             .unwrap_or("");
         let index = self.construct_index_cache.enum_index(decl);
-        let field_names: Vec<&str> = fields
-            .iter()
-            .map(|(name_idx, _)| {
-                proto
-                    .names
-                    .get(*name_idx as usize)
-                    .map(|s| s.as_str())
-                    .unwrap_or("")
-            })
-            .collect();
-        let plan = resolve_construct_plan(
-            decl,
-            variant_name,
-            field_names.into_iter(),
-            &index,
-            line,
-        )?;
-        let variant_idx = plan.variant_index;
+        let Some(variant_idx) = index.variant_index(variant_name) else {
+            return Err(enum_has_no_variant(line, decl.name(), variant_name));
+        };
         let Some(vdecl) = decl.variants().get(variant_idx) else {
             return Err(enum_has_no_variant(line, decl.name(), variant_name));
         };
-        self.core_validate_construct_fields(fi, proto, fields, line)?;
-        for (supplied, (name_idx, _)) in plan.supplied.iter().zip(fields.iter()) {
-            let name = proto
+        let field_name = |name_idx: &u32| -> &str {
+            proto
                 .names
                 .get(*name_idx as usize)
                 .map(|s| s.as_str())
-                .unwrap_or("");
-            if supplied.slots.is_none() {
+                .unwrap_or("")
+        };
+        self.core_validate_construct_fields(fi, proto, fields, line)?;
+        // Validate supplied fields in order (unknown name, then duplicate)
+        // without building the legacy per-construction plan vectors.
+        for (supplied_idx, (name_idx, _)) in fields.iter().enumerate() {
+            let name = field_name(name_idx);
+            let Some(slots) = index.declared_slots(variant_idx, name) else {
                 return Err(variant_has_no_field(
                     line,
                     decl.name(),
                     variant_name,
                     name,
                 ));
-            }
-            if supplied.duplicate {
+            };
+            let duplicate = fields[..supplied_idx].iter().any(|(prev_idx, _)| {
+                let prev = field_name(prev_idx);
+                index
+                    .declared_slots(variant_idx, prev)
+                    .is_some_and(|prev_slots| {
+                        prev_slots.iter().any(|slot| slots.contains(slot))
+                    })
+            });
+            if duplicate {
                 return Err(err_kind(
                     line,
                     "value",
@@ -266,8 +264,17 @@ impl Interpreter {
                 ));
             }
         }
+        let declared_len = vdecl.fields().len();
+        // First supplied occurrence for each declared slot, computed on demand.
+        let slot_source = |slot: usize| -> Option<usize> {
+            fields.iter().position(|(name_idx, _)| {
+                index
+                    .declared_slots(variant_idx, field_name(name_idx))
+                    .is_some_and(|slots| slots.contains(&slot))
+            })
+        };
         for (slot, field) in vdecl.fields().iter().enumerate() {
-            if plan.slot_sources.get(slot).and_then(|source| *source).is_none() {
+            if slot_source(slot).is_none() {
                 return Err(err_kind(
                     line,
                     "value",
@@ -280,7 +287,7 @@ impl Interpreter {
                 ));
             }
         }
-        if vdecl.fields().is_empty() {
+        if declared_len == 0 {
             return Ok(decl.nullary_value(variant_idx));
         }
         let declared_unique = vdecl
@@ -288,9 +295,9 @@ impl Interpreter {
             .iter()
             .enumerate()
             .all(|(idx, name)| !vdecl.fields()[..idx].contains(name));
-        let mut values = Vec::with_capacity(vdecl.fields().len());
-        for slot in 0..vdecl.fields().len() {
-            let supplied_idx = plan.slot_sources[slot].expect("missing checked");
+        let mut values = Vec::with_capacity(declared_len);
+        for slot in 0..declared_len {
+            let supplied_idx = slot_source(slot).expect("missing checked");
             let field = fields
                 .get(supplied_idx)
                 .expect("resolved construction field source");

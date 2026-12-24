@@ -194,11 +194,33 @@ impl Interpreter {
         // the owner's pending/shielded state, so a child spawned by an
         // already-cancelled owner inherits it at attachment.
         self.apply_external_cancel();
-        let shared_program: Arc<Vec<SharedProto>> = match &self.shared_program_cache {
-            Some((len, cached)) if *len == self.vm_protos.len() => cached.clone(),
+        let shared_program: SharedProgramCache = match &self.shared_program_cache {
+            Some(cached)
+                if cached.legacy_len == self.vm_protos.len()
+                    && cached.core_len == self.vm_core_protos.len() =>
+            {
+                cached.clone()
+            }
             _ => {
-                let built = Arc::new(self.vm_protos.iter().map(|p| p.to_shared()).collect::<Vec<_>>());
-                self.shared_program_cache = Some((self.vm_protos.len(), built.clone()));
+                let legacy = Arc::new(
+                    self.vm_protos
+                        .iter()
+                        .map(|p| p.to_shared())
+                        .collect::<Vec<_>>(),
+                );
+                let core = Arc::new(
+                    self.vm_core_protos
+                        .iter()
+                        .map(|p| p.to_shared())
+                        .collect::<Vec<_>>(),
+                );
+                let built = SharedProgramCache {
+                    legacy_len: self.vm_protos.len(),
+                    core_len: self.vm_core_protos.len(),
+                    legacy,
+                    core,
+                };
+                self.shared_program_cache = Some(built.clone());
                 built
             }
         };

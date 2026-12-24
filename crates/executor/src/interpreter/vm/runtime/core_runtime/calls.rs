@@ -4,6 +4,47 @@ use super::*;
 use crate::interpreter::vm::bytecode::core::{CoreCallDesc, CoreMethodDesc, CoreMethodReceiver, CoreValue};
 use levitas_core::ops::{arity, MethodFlags};
 
+/// Evaluated core call arguments stored on the stack for the common 0..=8
+/// positional / keyword-free case, spilling to a Vec only beyond that.
+pub(in crate::interpreter) struct CoreCallArgs {
+    inline: [Value; 8],
+    inline_len: usize,
+    heap: Option<Vec<Value>>,
+    keywords: Vec<(String, Value)>,
+}
+
+impl CoreCallArgs {
+    #[inline]
+    pub(in crate::interpreter) fn positional(&self) -> &[Value] {
+        match &self.heap {
+            Some(values) => values.as_slice(),
+            None => &self.inline[..self.inline_len],
+        }
+    }
+
+    #[inline]
+    pub(in crate::interpreter) fn keywords(&self) -> &[(String, Value)] {
+        &self.keywords
+    }
+
+    fn into_evaluated(self) -> EvaluatedArgs {
+        let CoreCallArgs {
+            inline,
+            inline_len,
+            heap,
+            keywords,
+        } = self;
+        let positional = match heap {
+            Some(values) => values,
+            None => inline[..inline_len].to_vec(),
+        };
+        EvaluatedArgs {
+            positional,
+            keywords,
+        }
+    }
+}
+
 impl Interpreter {
     pub(in crate::interpreter) fn core_collect_call_args(
         &mut self,
@@ -12,12 +53,27 @@ impl Interpreter {
         args: &[CoreValue],
         kwargs: &[(u32, CoreValue)],
         line: usize,
-    ) -> IResult<EvaluatedArgs> {
-        let mut positional = Vec::with_capacity(args.len());
-        for arg in args {
-            positional.push(self.core_value_take_operand(fi, proto, arg, line)?);
+    ) -> IResult<CoreCallArgs> {
+        let mut inline: [Value; 8] = std::array::from_fn(|_| Value::None);
+        let mut inline_len = 0usize;
+        let mut heap = None;
+        if args.len() <= 8 {
+            for (i, arg) in args.iter().enumerate() {
+                inline[i] = self.core_value_take_operand(fi, proto, arg, line)?;
+                inline_len = i + 1;
+            }
+        } else {
+            let mut positional = Vec::with_capacity(args.len());
+            for arg in args {
+                positional.push(self.core_value_take_operand(fi, proto, arg, line)?);
+            }
+            heap = Some(positional);
         }
-        let mut keywords = Vec::with_capacity(kwargs.len());
+        let mut keywords = if kwargs.is_empty() {
+            Vec::new()
+        } else {
+            Vec::with_capacity(kwargs.len())
+        };
         for (name_idx, value) in kwargs {
             let name = proto
                 .names
@@ -26,8 +82,10 @@ impl Interpreter {
                 .unwrap_or_else(|| "<keyword>".to_string());
             keywords.push((name, self.core_value_take_operand(fi, proto, value, line)?));
         }
-        Ok(EvaluatedArgs {
-            positional,
+        Ok(CoreCallArgs {
+            inline,
+            inline_len,
+            heap,
             keywords,
         })
     }
@@ -61,8 +119,8 @@ impl Interpreter {
                 if is_async {
                     let frame = self.vm_build_callee_frame(
                         &f,
-                        &args.positional,
-                        &args.keywords,
+                        args.positional(),
+                        args.keywords(),
                         line,
                         None,
                         false,
@@ -72,8 +130,8 @@ impl Interpreter {
                 } else {
                     let frame = self.vm_build_callee_frame(
                         &f,
-                        &args.positional,
-                        &args.keywords,
+                        args.positional(),
+                        args.keywords(),
                         line,
                         Some(dest as u16),
                         false,
@@ -83,7 +141,7 @@ impl Interpreter {
                     self.vm_frames.push(frame);
                 }
             }
-            Value::BuiltinRef(_) | Value::Builtin(_) if args.keywords.is_empty() => {
+            Value::BuiltinRef(_) | Value::Builtin(_) if args.keywords().is_empty() => {
                 let name: &str = match &callee {
                     Value::BuiltinRef(n) => n,
                     Value::Builtin(n) => n.as_str(),
@@ -92,18 +150,18 @@ impl Interpreter {
                 let result = call_builtin_on_stdio(
                     &mut self.stdio,
                     name,
-                    &args.positional,
+                    args.positional(),
                     line,
                     &self.script_args,
                 )?;
                 self.reg_set(fi, dest, result);
             }
-            Value::NativeFunction(nf) if args.keywords.is_empty() => {
-                let result = self.call_native_function_slice(nf, &args.positional, line)?;
+            Value::NativeFunction(nf) if args.keywords().is_empty() => {
+                let result = self.call_native_function_slice(nf, args.positional(), line)?;
                 self.reg_set(fi, dest, result);
             }
             _ => {
-                let result = self.call_value_with_args(&callee, args, line)?;
+                let result = self.call_value_with_args(&callee, args.into_evaluated(), line)?;
                 self.reg_set(fi, dest, result);
             }
         }
@@ -153,8 +211,8 @@ impl Interpreter {
                     let out = self.vm_call_module_export_args(
                         &receiver_value,
                         method,
-                        &args.positional,
-                        &args.keywords,
+                        args.positional(),
+                        args.keywords(),
                         line,
                     )?;
                     self.reg_set(fi, dest, out);
@@ -163,7 +221,7 @@ impl Interpreter {
                 if is_cell {
                     self.register_cell_value(&receiver_value);
                 }
-                if !args.keywords.is_empty() {
+                if !args.keywords().is_empty() {
                     return Err(err_kind(
                         line,
                         "arity",
@@ -174,7 +232,7 @@ impl Interpreter {
                     let out = self.dispatch_host_method(
                         &receiver_value,
                         method,
-                        &args.positional,
+                        args.positional(),
                         line,
                     )?;
                     self.reg_set(fi, dest, out);
@@ -185,7 +243,7 @@ impl Interpreter {
                         &receiver_value,
                         id,
                         method,
-                        &args.positional,
+                        args.positional(),
                         line,
                     )?;
                     self.reg_set(fi, dest, out);
@@ -197,7 +255,7 @@ impl Interpreter {
                         &mut owned,
                         id,
                         method,
-                        &args.positional,
+                        args.positional(),
                         line,
                     )?;
                     self.reg_set(fi, dest, out);
@@ -207,7 +265,7 @@ impl Interpreter {
                     &receiver_value,
                     id,
                     method,
-                    &args.positional,
+                    args.positional(),
                     line,
                 )?;
                 self.reg_set(fi, dest, out);
@@ -215,7 +273,7 @@ impl Interpreter {
             }
             CoreMethodReceiver::Place(place) => {
                 let info = self.core_root_info(fi, proto, &place.root);
-                let root_name = info.name.clone();
+                let root_name = info.name;
                 let is_enum = matches!(
                     info.value,
                     Some(Value::EnumType(_)) | Some(Value::EnumValue(_))
@@ -223,11 +281,11 @@ impl Interpreter {
                 let by_value = flags.contains(MethodFlags::COPY) || is_enum;
                 let segments = self.core_place_seg_views(fi, proto, place, line)?;
                 if by_value {
-                    let mut owned = self.core_read_place(&info, &segments, line)?;
+                    let mut owned = self.core_read_place(fi, proto, &info, &segments, line)?;
                     if matches!(owned, Value::Cell(_)) {
                         self.register_cell_value(&owned);
                     }
-                    if !args.keywords.is_empty() {
+                    if !args.keywords().is_empty() {
                         return Err(err_kind(
                             line,
                             "arity",
@@ -238,7 +296,7 @@ impl Interpreter {
                         &mut owned,
                         id,
                         method,
-                        &args.positional,
+                        args.positional(),
                         line,
                     )?;
                     self.reg_set(fi, dest, out);
@@ -246,13 +304,14 @@ impl Interpreter {
                 }
                 let kind = info.kind;
                 if kind == RootKind::BuiltinOnly && flags.contains(MethodFlags::MUTATING_NAME) {
+                    let name = self.core_root_name(fi, proto, root_name);
                     return Err(err_kind(
                         line,
                         "undefined",
-                        format!("undefined variable '{}'", root_name),
+                        format!("undefined variable '{}'", name),
                     ));
                 }
-                let receiver_value = self.core_read_place(&info, &segments, line)?;
+                let receiver_value = self.core_read_place(fi, proto, &info, &segments, line)?;
                 if matches!(receiver_value, Value::Cell(_)) {
                     self.register_cell_value(&receiver_value);
                 }
@@ -262,23 +321,23 @@ impl Interpreter {
                             &receiver_value,
                             slot,
                             method,
-                            &args.positional,
-                            &args.keywords,
+                            args.positional(),
+                            args.keywords(),
                             line,
                         )?
                     } else {
                         self.vm_call_module_export_args(
                             &receiver_value,
                             method,
-                            &args.positional,
-                            &args.keywords,
+                            args.positional(),
+                            args.keywords(),
                             line,
                         )?
                     };
                     self.reg_set(fi, dest, out);
                     return Ok(());
                 }
-                if !args.keywords.is_empty() {
+                if !args.keywords().is_empty() {
                     return Err(err_kind(
                         line,
                         "arity",
@@ -289,7 +348,7 @@ impl Interpreter {
                     let out = self.dispatch_host_method(
                         &receiver_value,
                         method,
-                        &args.positional,
+                        args.positional(),
                         line,
                     )?;
                     self.reg_set(fi, dest, out);
@@ -300,7 +359,7 @@ impl Interpreter {
                         &receiver_value,
                         id,
                         method,
-                        &args.positional,
+                        args.positional(),
                         line,
                     )?;
                     self.reg_set(fi, dest, out);
@@ -311,7 +370,7 @@ impl Interpreter {
                         &receiver_value,
                         id,
                         method,
-                        &args.positional,
+                        args.positional(),
                         line,
                     )?;
                     self.reg_set(fi, dest, out);
@@ -333,12 +392,18 @@ impl Interpreter {
                 drop(info);
                 drop(receiver_value);
                 match kind {
-                    RootKind::Captured => Err(captured_mutation_error(line, &root_name)),
-                    RootKind::Imported => Err(err_kind(
-                        line,
-                        "immutable",
-                        format!("cannot mutate imported binding '{}' (read-only)", root_name),
-                    )),
+                    RootKind::Captured => {
+                        let name = self.core_root_name(fi, proto, root_name);
+                        Err(captured_mutation_error(line, &name))
+                    }
+                    RootKind::Imported => {
+                        let name = self.core_root_name(fi, proto, root_name);
+                        Err(err_kind(
+                            line,
+                            "immutable",
+                            format!("cannot mutate imported binding '{}' (read-only)", name),
+                        ))
+                    }
                     RootKind::Local | RootKind::Global => {
                         let root = place.root;
                         let out = self.core_mutate_root(
@@ -360,7 +425,7 @@ impl Interpreter {
                                     target,
                                     id,
                                     method,
-                                    &args.positional,
+                                    args.positional(),
                                     line,
                                 )
                             },
@@ -369,13 +434,17 @@ impl Interpreter {
                         Ok(())
                     }
                     RootKind::LocalUninitialized | RootKind::CapturedUninitialized => {
-                        Err(uninitialized_error(line, &root_name))
+                        let name = self.core_root_name(fi, proto, root_name);
+                        Err(uninitialized_error(line, &name))
                     }
-                    RootKind::BuiltinOnly | RootKind::Undefined => Err(err_kind(
-                        line,
-                        "undefined",
-                        format!("undefined variable '{}'", root_name),
-                    )),
+                    RootKind::BuiltinOnly | RootKind::Undefined => {
+                        let name = self.core_root_name(fi, proto, root_name);
+                        Err(err_kind(
+                            line,
+                            "undefined",
+                            format!("undefined variable '{}'", name),
+                        ))
+                    }
                 }
             }
         }
@@ -386,7 +455,7 @@ impl Interpreter {
         fi: usize,
         proto: &CoreProto,
         desc: &CoreMethodDesc,
-        args: EvaluatedArgs,
+        args: CoreCallArgs,
         dest: u32,
         line: usize,
     ) -> IResult<()> {
@@ -394,30 +463,32 @@ impl Interpreter {
         match &desc.receiver {
             CoreMethodReceiver::Place(place) => {
                 let info = self.core_root_info(fi, proto, &place.root);
-                let root_name = info.name.clone();
+                let root_name = info.name;
                 let segments = self.core_place_seg_views(fi, proto, place, line)?;
                 if info.kind == RootKind::BuiltinOnly {
+                    let name = self.core_root_name(fi, proto, root_name);
                     return Err(err_kind(
                         line,
                         "undefined",
-                        format!("undefined variable '{}'", root_name),
+                        format!("undefined variable '{}'", name),
                     ));
                 }
-                let base = self.core_read_place(&info, &segments, line)?;
-                if !args.keywords.is_empty() {
+                let base = self.core_read_place(fi, proto, &info, &segments, line)?;
+                if !args.keywords().is_empty() {
                     return Err(err_kind(line, "arity", "sort() does not accept keyword arguments"));
                 }
                 if matches!(base, Value::Module(_)) {
-                    let out = self.vm_call_module_export(&base, "sort", args, line)?;
+                    let out = self
+                        .vm_call_module_export(&base, "sort", args.into_evaluated(), line)?;
                     self.reg_set(fi, dest, out);
                     return Ok(());
                 }
                 if matches!(base, Value::Host(_)) {
-                    let out = self.dispatch_host_method(&base, method, &args.positional, line)?;
+                    let out = self.dispatch_host_method(&base, method, args.positional(), line)?;
                     self.reg_set(fi, dest, out);
                     return Ok(());
                 }
-                arity("sort()", &args.positional, &[0, 1], line)?;
+                arity("sort()", args.positional(), &[0, 1], line)?;
                 let items = match &base {
                     Value::List(items) => (**items).clone(),
                     other => {
@@ -441,19 +512,21 @@ impl Interpreter {
                     }
                 }
                 if info.kind == RootKind::Imported {
+                    let name = self.core_root_name(fi, proto, root_name);
                     return Err(err_kind(
                         line,
                         "immutable",
-                        format!("cannot mutate imported binding '{}' (read-only)", root_name),
+                        format!("cannot mutate imported binding '{}' (read-only)", name),
                     ));
                 }
                 if info.kind == RootKind::Captured {
-                    return Err(captured_mutation_error(line, &root_name));
+                    let name = self.core_root_name(fi, proto, root_name);
+                    return Err(captured_mutation_error(line, &name));
                 }
                 let meta_root = info.meta();
                 drop(base);
                 drop(info);
-                let sorted = self.sorted_items(&items, &args.positional, line)?;
+                let sorted = self.sorted_items(&items, args.positional(), line)?;
                 let root = place.root;
                 self.core_mutate_root(fi, proto, &root, meta_root, line, |_interp, root_value| {
                     let mut target: &mut Value = root_value;
@@ -476,20 +549,21 @@ impl Interpreter {
             }
             CoreMethodReceiver::Value(value) => {
                 let base = self.core_value_take_operand(fi, proto, value, line)?;
-                if !args.keywords.is_empty() {
+                if !args.keywords().is_empty() {
                     return Err(err_kind(line, "arity", "sort() does not accept keyword arguments"));
                 }
                 if matches!(base, Value::Module(_)) {
-                    let out = self.vm_call_module_export(&base, "sort", args, line)?;
+                    let out = self
+                        .vm_call_module_export(&base, "sort", args.into_evaluated(), line)?;
                     self.reg_set(fi, dest, out);
                     return Ok(());
                 }
                 if matches!(base, Value::Host(_)) {
-                    let out = self.dispatch_host_method(&base, method, &args.positional, line)?;
+                    let out = self.dispatch_host_method(&base, method, args.positional(), line)?;
                     self.reg_set(fi, dest, out);
                     return Ok(());
                 }
-                arity("sort()", &args.positional, &[0, 1], line)?;
+                arity("sort()", args.positional(), &[0, 1], line)?;
                 let items = match &base {
                     Value::List(items) => (**items).clone(),
                     other => {
@@ -500,7 +574,7 @@ impl Interpreter {
                         ))
                     }
                 };
-                let sorted = self.sorted_items(&items, &args.positional, line)?;
+                let sorted = self.sorted_items(&items, args.positional(), line)?;
                 drop(sorted);
                 self.reg_set(fi, dest, Value::None);
                 Ok(())

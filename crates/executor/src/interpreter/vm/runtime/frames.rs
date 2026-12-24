@@ -293,9 +293,10 @@ impl Interpreter {
         }
         self.vm_frame_pool_register_slots += register_slots;
         self.vm_frame_pool_retained_bytes += retained_bytes;
-        // Clear only slots holding a value; already-empty slots
-        // need no 24-byte `None` rewrite.
-        for slot in &mut frame.registers {
+        // Clear slots in reverse allocation/slot order so owned values in
+        // later locals/temporaries release before earlier ones on unwinding
+        // and frame exit (deterministic LIFO cleanup).
+        for slot in frame.registers.iter_mut().rev() {
             if slot.is_some() {
                 *slot = None;
             }

@@ -14,19 +14,22 @@ impl PreparedModuleTransfer {
             .nodes()
             .iter()
             .any(|n| matches!(n, TransferNode::VmFunction { .. }));
-        let needs_shared_program = has_vm_function || !dest.vm_protos.is_empty();
-        if needs_shared_program && dest.vm_protos.len() != self.proto_count {
+        let needs_shared_program =
+            has_vm_function || !dest.vm_protos.is_empty() || !dest.vm_core_protos.is_empty();
+        let shared_matches = dest.vm_protos.len() == self.legacy_proto_count
+            && dest.vm_core_protos.len() == self.core_proto_count;
+        if needs_shared_program && !shared_matches {
+            let dest_count = dest.vm_protos.len() + dest.vm_core_protos.len();
+            let expected = self.legacy_proto_count + self.core_proto_count;
             let message = if has_vm_function {
                 format!(
                     "destination interpreter does not share the source compiled program ({} protos, expected {})",
-                    dest.vm_protos.len(),
-                    self.proto_count
+                    dest_count, expected
                 )
             } else {
                 format!(
                     "destination interpreter has an incompatible compiled program ({} protos, expected {})",
-                    dest.vm_protos.len(),
-                    self.proto_count
+                    dest_count, expected
                 )
             };
             return Err(HostError::host(message));

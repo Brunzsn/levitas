@@ -1,9 +1,7 @@
-//! Compilation driver and experimental entry points for core bytecode.
-//!
-//! Pipeline: source/AST -> HIR -> normalize -> SSA CFG -> SSA optimize ->
-//! LIR -> encode -> `CoreProto` -> core runtime. Kept separate from the
-//! legacy `vm_run_repl`/`vm_run_stmts` entry points so legacy behavior and
-//! the default compiler path remain untouched.
+//! Compilation driver and entry points for core bytecode. This is the default
+//! execution path: source/AST -> HIR -> normalize -> SSA CFG -> SSA optimize ->
+//! LIR -> encode -> `CoreProto` -> core runtime. The legacy compiler/runtime
+//! remain available only for explicit disassembly tests and comparison.
 
 use super::*;
 use crate::interpreter::vm::bytecode::core::verify_proto;
@@ -12,11 +10,13 @@ use crate::interpreter::vm::bytecode::core::encode_lir;
 use crate::interpreter::vm::compiler::{ModuleContext, RootOptions};
 use crate::interpreter::vm::ir::hir::from_ast::lower_program;
 use crate::interpreter::vm::ir::hir::HirFunction;
-use crate::interpreter::vm::ir::lir::{lower_function, verify_lir_function, LFunction};
+use crate::interpreter::vm::ir::lir::{
+    lower_function_owned_verified, verify_lir_function, LFunction,
+};
 use crate::interpreter::vm::ir::lir::LirOperand;
 use crate::interpreter::vm::ir::passes::normalize_function;
-use crate::interpreter::vm::ir::ssa::build_function;
-use crate::interpreter::vm::ir::ssa::opt::optimize_function;
+use crate::interpreter::vm::ir::ssa::build_function_owned;
+use crate::interpreter::vm::ir::ssa::opt::optimize_function_verified;
 use crate::interpreter::vm::ir::FunctionId;
 use levitas_syntax::ast::{AssignOp, Expr, ExprKind, Stmt, StmtKind};
 use levitas_syntax::parse_source;
@@ -30,25 +30,27 @@ fn core_compile_error(context: &str, detail: String) -> RuntimeError {
 }
 
 fn compile_hir_tree(
-    hir: &HirFunction,
+    mut hir: HirFunction,
     proto_base: usize,
     out: &mut Vec<Rc<CoreProto>>,
     is_root: bool,
     root_options: RootOptions,
 ) -> IResult<usize> {
-    let mut child_ids = Vec::with_capacity(hir.children.len());
-    for child in &hir.children {
+    let name = hir.name.clone();
+    let children = std::mem::take(&mut hir.children);
+    let mut child_ids = Vec::with_capacity(children.len());
+    for child in children {
         let id = compile_hir_tree(child, proto_base, out, false, root_options)?;
         child_ids.push(id);
     }
-    let mut cfn = build_function(hir).map_err(|e| {
-        core_compile_error("HIR -> SSA", format!("function '{}': {e:?}", hir.name))
+    let mut cfn = build_function_owned(hir).map_err(|e| {
+        core_compile_error("HIR -> SSA", format!("function '{name}': {e:?}"))
     })?;
-    optimize_function(&mut cfn).map_err(|e| {
-        core_compile_error("SSA optimize", format!("function '{}': {e:?}", hir.name))
+    optimize_function_verified(&mut cfn).map_err(|e| {
+        core_compile_error("SSA optimize", format!("function '{name}': {e:?}"))
     })?;
-    let mut lir: LFunction = lower_function(&cfn).map_err(|e| {
-        core_compile_error("SSA -> LIR", format!("function '{}': {e:?}", hir.name))
+    let mut lir: LFunction = lower_function_owned_verified(cfn).map_err(|e| {
+        core_compile_error("SSA -> LIR", format!("function '{name}': {e:?}"))
     })?;
     for inst in &mut lir.insts {
         if inst.op == CoreOp::MakeClosure {
@@ -57,8 +59,8 @@ fn compile_hir_tree(
                     return Err(core_compile_error(
                         "LIR child proto remap",
                         format!(
-                            "function '{}': MakeClosure child {} out of range",
-                            hir.name, local
+                            "function '{name}': MakeClosure child {} out of range",
+                            local
                         ),
                     ));
                 };
@@ -67,10 +69,10 @@ fn compile_hir_tree(
         }
     }
     verify_lir_function(&lir).map_err(|errors| {
-        core_compile_error("LIR verify", format!("function '{}': {errors:?}", hir.name))
+        core_compile_error("LIR verify", format!("function '{name}': {errors:?}"))
     })?;
     let mut proto = encode_lir(&lir).map_err(|e| {
-        core_compile_error("LIR -> CoreProto", format!("function '{}': {e}", hir.name))
+        core_compile_error("LIR -> CoreProto", format!("function '{name}': {e}"))
     })?;
     if is_root {
         proto.flow_line_zero = root_options.flow_line_zero;
@@ -79,7 +81,7 @@ fn compile_hir_tree(
     verify_proto(&proto).map_err(|errors| {
         core_compile_error(
             "CoreProto verify",
-            format!("function '{}': {errors:?}", hir.name),
+            format!("function '{name}': {errors:?}"),
         )
     })?;
     let global_id = proto_base + out.len();
@@ -158,12 +160,12 @@ impl Interpreter {
         normalize_function(&mut hir);
         let proto_base = self.vm_core_protos.len();
         let mut compiled: Vec<Rc<CoreProto>> = Vec::new();
-        let root_id = compile_hir_tree(&hir, proto_base, &mut compiled, true, options)?;
+        let root_id = compile_hir_tree(hir, proto_base, &mut compiled, true, options)?;
         self.vm_core_protos.extend(compiled);
         Ok(root_id)
     }
 
-    fn vm_run_core_inner(
+    pub(in crate::interpreter) fn vm_run_core_inner(
         &mut self,
         stmts: &[Stmt],
         repl_result: bool,
@@ -175,45 +177,12 @@ impl Interpreter {
                 .map(|s| matches!(s.kind, StmtKind::Expr(_)))
                 .unwrap_or(false);
         let (mut loaded, mut steps) = self.prepare_repl_entry(stmts)?;
-        let mut core_stmts = stmts.to_vec();
-        let mut hidden_name: Option<String> = None;
-        if has_trailing_expr {
-            let bindings = collect_bindings(stmts);
-            let existing: HashSet<String> = self.loader.modules[0]
-                .global_index
-                .keys()
-                .cloned()
-                .collect();
-            let mut index = 0usize;
-            let name = loop {
-                let candidate = format!("__levitas_core_result_{index}");
-                if !bindings.contains(&candidate) && !existing.contains(&candidate) {
-                    break candidate;
-                }
-                index += 1;
-            };
-            if let Some(last) = core_stmts.last_mut() {
-                if let StmtKind::Expr(expr) = &last.kind {
-                    let value_expr = expr.clone();
-                    let line = last.line;
-                    last.kind = StmtKind::Assign {
-                        target: Box::new(Expr {
-                            line,
-                            kind: ExprKind::Var(name.clone()),
-                        }),
-                        op: AssignOp::Set,
-                        value: value_expr,
-                    };
-                }
-            }
-            hidden_name = Some(name);
-        }
         loaded.push(crate::interpreter::LoadedModule {
             id: 0,
-            stmts: core_stmts,
+            stmts: stmts.to_vec(),
             decls: Vec::new(),
         });
-        steps.push(InitStep::RunCore {
+        steps.push(InitStep::Run {
             module_id: 0,
             dynamic: true,
             flow_line_zero,
@@ -221,23 +190,9 @@ impl Interpreter {
         });
         let loaded_ids: Vec<usize> = loaded.iter().map(|m| m.id).collect();
         match self.vm_drive_module_init(loaded, steps) {
-            Ok(_) => {
-                if let Some(name) = hidden_name {
-                    let env = &mut self.loader.modules[0];
-                    let value = env
-                        .global_index
-                        .get(&name)
-                        .copied()
-                        .and_then(|slot| {
-                            env.global_slots
-                                .get_mut(slot as usize)
-                                .and_then(|v| v.take())
-                        });
-                    if has_trailing_expr {
-                        Ok(Some(value.unwrap_or(Value::None)))
-                    } else {
-                        Ok(None)
-                    }
+            Ok(value) => {
+                if has_trailing_expr {
+                    Ok(Some(value))
                 } else {
                     Ok(None)
                 }
@@ -285,5 +240,71 @@ impl Interpreter {
         let result = self.vm_run_core_inner(stmts, false, true).map(|_| ());
         self.collect_scoped_cycles();
         result
+    }
+
+    /// Explicit legacy-compiler run helper for differential comparison tests.
+    /// Never used by default script/module/REPL execution.
+    #[cfg(test)]
+    pub(crate) fn vm_run_legacy_inner(
+        &mut self,
+        stmts: &[Stmt],
+        repl_result: bool,
+        flow_line_zero: bool,
+    ) -> IResult<Option<Value>> {
+        let has_trailing_expr = repl_result
+            && stmts
+                .last()
+                .map(|s| matches!(s.kind, StmtKind::Expr(_)))
+                .unwrap_or(false);
+        let (mut loaded, mut steps) = self.prepare_repl_entry(stmts)?;
+        for step in &mut steps {
+            if let InitStep::Run {
+                module_id,
+                dynamic,
+                flow_line_zero,
+                repl_result,
+            } = *step
+            {
+                *step = InitStep::LegacyRun {
+                    module_id,
+                    dynamic,
+                    flow_line_zero,
+                    repl_result,
+                };
+            }
+        }
+        loaded.push(crate::interpreter::LoadedModule {
+            id: 0,
+            stmts: stmts.to_vec(),
+            decls: Vec::new(),
+        });
+        steps.push(InitStep::LegacyRun {
+            module_id: 0,
+            dynamic: true,
+            flow_line_zero,
+            repl_result,
+        });
+        let loaded_ids: Vec<usize> = loaded.iter().map(|m| m.id).collect();
+        match self.vm_drive_module_init(loaded, steps) {
+            Ok(value) => Ok(if has_trailing_expr {
+                Some(value)
+            } else {
+                None
+            }),
+            Err(err) => {
+                self.evict_uninitialized_from_module_cache(&loaded_ids);
+                Err(err)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_legacy_repl_for_test(&mut self, stmts: &[Stmt]) -> IResult<Option<Value>> {
+        self.vm_run_legacy_inner(stmts, true, false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_legacy_stmts_for_test(&mut self, stmts: &[Stmt]) -> IResult<()> {
+        self.vm_run_legacy_inner(stmts, false, true).map(|_| ())
     }
 }

@@ -8,10 +8,14 @@ use super::*;
 #[derive(Clone)]
 pub(in crate::interpreter) enum InitStep {
     Bind { importer: usize, decl: crate::interpreter::ImportDeclInfo },
+    /// Default module/unit run step: compiles through HIR -> SSA -> LIR ->
+    /// CoreProto and executes on the 73-op core runtime.
     Run { module_id: usize, dynamic: bool, flow_line_zero: bool, repl_result: bool },
-    /// Experimental core-bytecode run step (must remain separate from the
-    /// legacy `Run` path until parity is proven).
-    RunCore { module_id: usize, dynamic: bool, flow_line_zero: bool, repl_result: bool },
+    /// Explicit legacy-compiler run step, used only by comparison tests and
+    /// direct legacy bytecode/disassembly tests. Never produced by default
+    /// script/module/REPL paths.
+    #[allow(dead_code)]
+    LegacyRun { module_id: usize, dynamic: bool, flow_line_zero: bool, repl_result: bool },
     Freeze { module_id: usize },
 }
 
@@ -44,7 +48,7 @@ impl Interpreter {
                     Ok(()) => progress.pos += 1,
                     Err(err) => return SliceResult::Failed(err),
                 },
-                InitStep::RunCore { module_id, dynamic, flow_line_zero, repl_result } => {
+                InitStep::Run { module_id, dynamic, flow_line_zero, repl_result } => {
                     if !progress.frame_started {
                         let Some(&loaded_pos) = progress.loaded_by_id.get(&module_id) else {
                             return SliceResult::Failed(err_kind(0, "value", "internal error: module not loaded"));
@@ -71,11 +75,7 @@ impl Interpreter {
                         SliceResult::Failed(err) => return SliceResult::Failed(err),
                     }
                 }
-                InitStep::Freeze { module_id } => {
-                    self.freeze_exports(module_id);
-                    progress.pos += 1;
-                }
-                InitStep::Run { module_id, dynamic, flow_line_zero, repl_result } => {
+                InitStep::LegacyRun { module_id, dynamic, flow_line_zero, repl_result } => {
                     if !progress.frame_started {
                         let Some(&loaded_pos) = progress.loaded_by_id.get(&module_id) else {
                             return SliceResult::Failed(err_kind(0, "value", "internal error: module not loaded"));
@@ -98,6 +98,10 @@ impl Interpreter {
                         SliceResult::Suspended => return SliceResult::Suspended,
                         SliceResult::Failed(err) => return SliceResult::Failed(err),
                     }
+                }
+                InitStep::Freeze { module_id } => {
+                    self.freeze_exports(module_id);
+                    progress.pos += 1;
                 }
             }
         }

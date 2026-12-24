@@ -179,7 +179,11 @@ impl<'a> Iterator for DecodeIter<'a> {
 
 /// Decode every instruction in `code`.
 pub fn decode_all(code: &[u32]) -> Result<Vec<DecodedInst>, DecodeError> {
-    DecodeIter::new(code).collect()
+    let mut decoded = Vec::with_capacity(code.len());
+    for inst in DecodeIter::new(code) {
+        decoded.push(inst?);
+    }
+    Ok(decoded)
 }
 
 fn decode_one(code: &[u32], start: usize) -> Result<DecodedInst, DecodeError> {

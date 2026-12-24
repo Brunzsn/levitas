@@ -266,15 +266,15 @@ impl Interpreter {
                 let name = proto
                     .names
                     .get(c as usize)
-                    .cloned()
-                    .unwrap_or_else(|| "<import>".to_string());
+                    .map(String::as_str)
+                    .unwrap_or("<import>");
                 let module_id = self.vm_frames[fi].module_id;
                 let slot = if b == IMPORT_SLOT_NONE as u32 {
                     None
                 } else {
                     Some(b as u16)
                 };
-                let value = self.vm_import_value(module_id, slot, &name, line)?;
+                let value = self.vm_import_value(module_id, slot, name, line)?;
                 self.reg_set(fi, a, value);
                 Ok(Step::Continue)
             }
@@ -282,16 +282,16 @@ impl Interpreter {
                 let name = proto
                     .names
                     .get(b as usize)
-                    .cloned()
-                    .unwrap_or_else(|| "<name>".to_string());
+                    .map(String::as_str)
+                    .unwrap_or("<name>");
                 let module_id = self.vm_frames[fi].module_id;
                 let value = {
                     let env = &self.loader.modules[module_id];
-                    if let Some(v) = env.global_get(&name) {
+                    if let Some(v) = env.global_get(name) {
                         Some(v.clone())
-                    } else if let Some(v) = env.import_get(&name) {
+                    } else if let Some(v) = env.import_get(name) {
                         Some(v.clone())
-                    } else if let Some((_, s)) = builtin_static(&name) {
+                    } else if let Some((_, s)) = builtin_static(name) {
                         Some(Value::BuiltinRef(s))
                     } else {
                         None
@@ -423,6 +423,9 @@ impl Interpreter {
                 if self.safepoint_checks_active {
                     self.vm_check_safepoint(line)?;
                 }
+                if self.collector.scoped_sweep_armed() {
+                    self.scoped_cycle_safepoint();
+                }
                 *ip = jump_target.expect("jump decoded with target");
                 Ok(Step::Continue)
             }
@@ -457,12 +460,14 @@ impl Interpreter {
                 self.vm_op_await(fi, a as u16, &target, line)
             }
             CoreOp::Return => {
+                let value = self.core_reg_get_named(fi, proto, a, line)?;
                 if !proto.is_function {
-                    let _ = self.core_reg_get_named(fi, proto, a, line)?;
+                    if proto.repl_result {
+                        return self.vm_return_frame(value);
+                    }
                     let err = self.vm_core_flow_error(VmFlow::Return, line, proto);
                     return Err(err);
                 }
-                let value = self.core_reg_get_named(fi, proto, a, line)?;
                 self.vm_return_frame(value)
             }
             CoreOp::ReturnNone => self.vm_return_frame(Value::None),
@@ -1092,10 +1097,16 @@ impl Interpreter {
                                             Some(next_item) => {
                                                 self.reg_set(fi, *item as u32, next_item);
                                             }
-                                            None => *ip = *done as usize,
+                                            None => {
+                                                self.reg_set(fi, *item as u32, Value::None);
+                                                *ip = *done as usize;
+                                            }
                                         }
                                     }
-                                    _ => *ip = *done as usize,
+                                    _ => {
+                                        self.reg_set(fi, *item as u32, Value::None);
+                                        *ip = *done as usize;
+                                    }
                                 }
                             }
                             Some((kind, idx)) => {
@@ -1114,10 +1125,14 @@ impl Interpreter {
                                         });
                                     }
                                 } else {
+                                    self.reg_set(fi, *item as u32, Value::None);
                                     *ip = *done as usize;
                                 }
                             }
-                            None => *ip = *done as usize,
+                            None => {
+                                self.reg_set(fi, *item as u32, Value::None);
+                                *ip = *done as usize;
+                            }
                         }
                     }
                     CoreForDesc::RangeNext {
@@ -1168,7 +1183,10 @@ impl Interpreter {
                                     });
                                 }
                             }
-                            _ => *ip = *done as usize,
+                            _ => {
+                                self.reg_set(fi, *item as u32, Value::None);
+                                *ip = *done as usize;
+                            }
                         }
                     }
                     _ => {

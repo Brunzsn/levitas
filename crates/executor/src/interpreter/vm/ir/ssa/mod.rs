@@ -12,6 +12,7 @@ pub mod build;
 pub mod opt;
 pub mod verify;
 pub use build::{BuildError, build_function};
+pub(crate) use build::build_function_owned;
 pub use verify::{VerifyError, verify_function};
 
 /// One SSA function.
@@ -138,6 +139,18 @@ pub struct SwitchCase {
     pub args: Vec<Operand>,
 }
 
+/// Non-local frame flow operation emitted by an invalid flow transfer
+/// (top-level return, or break/continue outside a loop). Like legacy
+/// `FLOW_RETURN`/`FLOW_BREAK`/`FLOW_CONTINUE`, it exits the frame without
+/// passing through the frame's own try/catch handlers; enclosing finally
+/// bodies are expanded before it in the CFG.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlowKind {
+    Break,
+    Continue,
+    Return,
+}
+
 /// Block terminator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Terminator {
@@ -153,6 +166,10 @@ pub enum Terminator {
         default: (BlockId, Vec<Operand>),
     },
     Return(Option<Operand>),
+    Flow {
+        kind: FlowKind,
+        line: Line,
+    },
     Throw {
         value: Operand,
         line: Line,
@@ -286,10 +303,16 @@ pub enum InstKind {
         message: NameId,
     },
     LoadUndefined(NameId),
+    /// Convert and throw a value inside an active error region; the runtime
+    /// error value flows through the attached error edge.
+    Throw(Operand),
 
     // Guards and cleanup/safepoint markers
     Guard(Operand),
     Safepoint,
+    /// Loop-backedge marker for a `continue` lexically inside a finally
+    /// body that deliberately overrides a pending cancellation (SPEC 6.7).
+    SafepointWaived,
     CleanupPoint(CleanupId),
     ClearRange {
         base: u32,
@@ -335,10 +358,11 @@ impl InstKind {
             Self::RangePrepare { .. } => Effects::CAN_ERROR,
             Self::IterPrepare { .. } => Effects::CAN_ERROR.union(Effects::ALLOCATES),
             Self::IterNext { .. } => Effects::CALL,
-            Self::Raise { .. } | Self::LoadUndefined(_) => Effects::CAN_ERROR,
+            Self::Raise { .. } | Self::LoadUndefined(_) | Self::Throw(_) => Effects::CAN_ERROR,
 
             Self::Guard(_) => Effects::PURE,
-            Self::Safepoint => Effects::SAFEPOINT,
+            Self::Safepoint => Effects::SAFEPOINT.union(Effects::CAN_ERROR),
+            Self::SafepointWaived => Effects::SAFEPOINT,
             Self::CleanupPoint(_) | Self::ClearRange { .. } => Effects::PURE,
         }
     }
@@ -357,8 +381,10 @@ impl InstKind {
             | Self::CheckConstructHead(_)
             | Self::IterPrepare { .. }
             | Self::Raise { .. }
+            | Self::Throw(_)
             | Self::Guard(_)
             | Self::Safepoint
+            | Self::SafepointWaived
             | Self::CleanupPoint(_)
             | Self::ClearRange { .. } => 0,
             Self::PrepareConstructHead { .. } | Self::IterNext { .. } => 2,
@@ -397,7 +423,11 @@ mod tests {
             .effects(),
             Effects::CAN_ERROR
         );
-        assert_eq!(InstKind::Safepoint.effects(), Effects::SAFEPOINT);
+        assert_eq!(
+            InstKind::Safepoint.effects(),
+            Effects::SAFEPOINT | Effects::CAN_ERROR
+        );
+        assert_eq!(InstKind::SafepointWaived.effects(), Effects::SAFEPOINT);
         assert_eq!(InstKind::CleanupPoint(CleanupId(0)).result_count(), 0);
         assert_eq!(
             InstKind::ClearRange { base: 2, end: 6 }.effects(),

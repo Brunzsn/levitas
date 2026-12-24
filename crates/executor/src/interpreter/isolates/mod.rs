@@ -16,8 +16,8 @@
 //! then fails atomically (no isolate, no task handle attached).
 
 
-use super::vm::{SharedProto, TaskKind, TaskState};
-use super::{Interpreter, StdioHandle};
+use super::vm::{TaskKind, TaskState};
+use super::{Interpreter, SharedProgramCache, StdioHandle};
 use levitas_core::error::{err_kind, RuntimeError};
 use levitas_core::host::{
     Arity, AsyncNativeFn, HostAsyncDriver, HostDescriptor, HostError, NativeExport, NativeFn,

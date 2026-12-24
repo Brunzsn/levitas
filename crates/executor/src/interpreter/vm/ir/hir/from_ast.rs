@@ -758,6 +758,10 @@ struct FunctionLowerer<'a> {
     /// Lexical loop nesting depth in this function/root for lowering invalid
     /// break/continue into runtime flow errors (SPEC 6.4/11).
     loop_depth: u32,
+    /// Source line of the enclosing top-level statement while lowering the
+    /// root body. Legacy root flow diagnostics (file/REPL top-level return,
+    /// break, continue) report the line of that top-level statement.
+    root_stmt_line: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -820,6 +824,7 @@ fn lower_function_impl(
         const_index: HashMap::new(),
         name_index: HashMap::new(),
         loop_depth: 0,
+        root_stmt_line: 0,
     };
 
     // Default-value expressions evaluate in the callee's own scope at call
@@ -839,7 +844,11 @@ fn lower_function_impl(
     }
 
     let mut body_region = Region::default();
-    lowerer.lower_statements(&mut body_region, body)?;
+    if is_function {
+        lowerer.lower_statements(&mut body_region, body)?;
+    } else {
+        lowerer.lower_top_statements(&mut body_region, body)?;
+    }
     lowerer.function.body = body_region;
     Ok(lowerer.function)
 }
@@ -1152,6 +1161,39 @@ impl<'a> FunctionLowerer<'a> {
         Ok(())
     }
 
+    /// Lower root-level statements, recording each top-level statement's line
+    /// for root flow diagnostics whose legacy line is the enclosing top-level
+    /// statement's line (SPEC 6.2/11).
+    fn lower_top_statements(&mut self, region: &mut Region, stmts: &[Stmt]) -> LowerResult<()> {
+        let last_index = stmts.len().saturating_sub(1);
+        for (index, stmt) in stmts.iter().enumerate() {
+            self.root_stmt_line = stmt.line;
+            if self.function.repl_result
+                && index == last_index
+                && matches!(stmt.kind, StmtKind::Expr(_))
+            {
+                if let StmtKind::Expr(expr) = &stmt.kind {
+                    let value = self.lower_expr(region, expr)?;
+                    region.stmts.push(HirStmt::ReplResult {
+                        value: value.operand,
+                        line: Line::new(stmt.line as u32),
+                    });
+                    continue;
+                }
+            }
+            self.lower_stmt(region, stmt)?;
+        }
+        Ok(())
+    }
+
+    fn flow_line(&self, stmt_line: usize) -> usize {
+        if self.function.is_function {
+            stmt_line
+        } else {
+            self.root_stmt_line
+        }
+    }
+
     fn lower_stmt(&mut self, region: &mut Region, stmt: &Stmt) -> LowerResult<()> {
         let stmt_line = Line::new(stmt.line as u32);
         match &stmt.kind {
@@ -1263,51 +1305,31 @@ impl<'a> FunctionLowerer<'a> {
                 self.bind_target_value(region, target, value.operand, stmt.line);
             }
             StmtKind::Return(expr) => {
-                if !self.function.is_function {
-                    // A top-level return is not a function-frame exit: evaluate
-                    // the operand for effects/errors, then raise the runtime
-                    // flow diagnostic (preserving catch/finally paths).
-                    if let Some(expr) = expr {
-                        self.lower_expr(region, expr)?;
-                    }
-                    let flow_line = if self.function.flow_line_zero { 0 } else { stmt.line };
-                    self.emit_raise(
-                        region,
-                        "value",
-                        "'return' outside a function",
-                        flow_line,
-                    );
-                } else {
-                    match expr {
-                        Some(expr) => {
-                            let value = self.lower_expr(region, expr)?;
-                            region.stmts.push(HirStmt::Return {
-                                value: Some(value.operand),
-                                line: stmt_line,
-                            });
-                        }
-                        None => region.stmts.push(HirStmt::Return {
-                            value: None,
-                            line: stmt_line,
-                        }),
-                    }
-                }
+                let flow_line = self.flow_line(stmt.line);
+                let value = match expr {
+                    Some(expr) => Some(self.lower_expr(region, expr)?.operand),
+                    None => None,
+                };
+                // Top-level return is modeled as a return terminator as well;
+                // SSA lowering routes it through active finally frames and
+                // emits the frame-exit flow operation, so try/catch cannot
+                // intercept it and the runtime reports the invalid-flow error.
+                region.stmts.push(HirStmt::Return {
+                    value,
+                    line: Line::new(flow_line as u32),
+                });
             }
             StmtKind::Break => {
-                if self.loop_depth == 0 {
-                    let flow_line = if self.function.flow_line_zero { 0 } else { stmt.line };
-                    self.emit_raise(region, "value", "'break' outside a loop", flow_line);
-                } else {
-                    region.stmts.push(HirStmt::Break { line: stmt_line });
-                }
+                let flow_line = self.flow_line(stmt.line);
+                region.stmts.push(HirStmt::Break {
+                    line: Line::new(flow_line as u32),
+                });
             }
             StmtKind::Continue => {
-                if self.loop_depth == 0 {
-                    let flow_line = if self.function.flow_line_zero { 0 } else { stmt.line };
-                    self.emit_raise(region, "value", "'continue' outside a loop", flow_line);
-                } else {
-                    region.stmts.push(HirStmt::Continue { line: stmt_line });
-                }
+                let flow_line = self.flow_line(stmt.line);
+                region.stmts.push(HirStmt::Continue {
+                    line: Line::new(flow_line as u32),
+                });
             }
             StmtKind::Try {
                 try_body,
@@ -1717,13 +1739,28 @@ impl<'a> FunctionLowerer<'a> {
                 else_expr,
             } => self.lower_if_expr(region, cond, then_expr, else_expr, line),
             ExprKind::Index(object, index) => {
-                let object = self.lower_expr(region, object)?;
-                let index = self.lower_expr(region, index)?;
+                // A simple local base is not loaded until the index operation
+                // runs in the legacy compiler; the key is computed first so
+                // key errors/overflow win over an uninitialized base local,
+                // while base expression side effects still precede key effects.
+                let local_base = match &strip_parens(object).kind {
+                    ExprKind::Var(name) => self.scope().local_slot(name).is_some(),
+                    _ => false,
+                };
+                let (base, key) = if local_base {
+                    let index = self.lower_expr(region, index)?;
+                    let object = self.lower_expr(region, object)?;
+                    (object.operand, index.operand)
+                } else {
+                    let object = self.lower_expr(region, object)?;
+                    let index = self.lower_expr(region, index)?;
+                    (object.operand, index.operand)
+                };
                 Ok(self.emit_value(
                     region,
                     HirInstKind::Index {
-                        base: object.operand,
-                        key: index.operand,
+                        base,
+                        key,
                     },
                     line,
                     ValueClass::Unknown,
@@ -2385,6 +2422,7 @@ mod tests {
                         }
                     }
                     HirStmt::Return { .. }
+                    | HirStmt::ReplResult { .. }
                     | HirStmt::Break { .. }
                     | HirStmt::Continue { .. }
                     | HirStmt::Throw { .. }

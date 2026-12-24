@@ -126,7 +126,41 @@ impl std::error::Error for BuildError {}
 /// function on each child; `CFunction` references children by `FunctionId`
 /// (for example through `MakeClosure`).
 pub fn build_function(hir: &HirFunction) -> Result<CFunction, BuildError> {
-    Builder::new(hir)?.build()
+    let max_value = max_hir_value_id(hir);
+    let mut function = CFunction::new(hir.name.clone());
+    function.is_function = hir.is_function;
+    function.is_async = hir.is_async;
+    function.locals = hir.local_decls.clone();
+    function.captures = hir.capture_sources.clone();
+    function.capture_names = hir.capture_names.clone();
+    function.param_decls = hir.params.clone();
+    function.constants = hir.constants.clone();
+    function.names = hir.names.clone();
+    function.patterns = hir.patterns.clone();
+    function.cleanups = hir.cleanups.clone();
+    function.value_classes = hir.value_classes.clone();
+    Builder::from_parts(&hir.body, function, max_value)?.build()
+}
+
+/// Owned-input variant used by the core compiler: move HIR metadata tables
+/// into the SSA function instead of cloning them.
+pub(crate) fn build_function_owned(hir: HirFunction) -> Result<CFunction, BuildError> {
+    let mut hir = hir;
+    let max_value = max_hir_value_id(&hir);
+    let mut function = CFunction::new(std::mem::take(&mut hir.name));
+    function.is_function = hir.is_function;
+    function.is_async = hir.is_async;
+    function.locals = std::mem::take(&mut hir.local_decls);
+    function.captures = std::mem::take(&mut hir.capture_sources);
+    function.capture_names = std::mem::take(&mut hir.capture_names);
+    function.param_decls = std::mem::take(&mut hir.params);
+    function.constants = std::mem::take(&mut hir.constants);
+    function.names = std::mem::take(&mut hir.names);
+    function.patterns = std::mem::take(&mut hir.patterns);
+    function.cleanups = std::mem::take(&mut hir.cleanups);
+    function.value_classes = std::mem::take(&mut hir.value_classes);
+    let body = hir.body;
+    Builder::from_parts(&body, function, max_value)?.build()
 }
 
 #[derive(Clone)]
@@ -164,6 +198,10 @@ struct FlowCtx<'a> {
     /// Prefix length of `pending` whose scopes contain `error_target`; pending
     /// entries at or after this index are exited when transferring to it.
     error_pending_depth: usize,
+    /// Loop-stack depths at entry to each currently lowered finally clone
+    /// body (SPEC 6.7): a `continue` at the same stack depth is lexically
+    /// inside the finally body and overrides pending cancellation.
+    finally_body_loop_depths: Vec<usize>,
 }
 
 impl<'a> FlowCtx<'a> {
@@ -175,6 +213,7 @@ impl<'a> FlowCtx<'a> {
             state_slots: Vec::new(),
             error_target: None,
             error_pending_depth: 0,
+            finally_body_loop_depths: Vec::new(),
         }
     }
 }
@@ -188,8 +227,20 @@ enum FinalAction {
         drop_from: usize,
         /// Emit a `Safepoint` marker before the jump (loop continue backedge).
         safepoint: bool,
+        /// Emit a cancellation-waiving loop marker instead of a real
+        /// safepoint (a `continue` lexically inside a finally body).
+        waive_safepoint: bool,
+        /// Active catch/finally handler for a cancellation error raised at
+        /// the safepoint.
+        safepoint_error: Option<BlockId>,
     },
     Return {
+        drop_from: usize,
+        state_slots: Vec<LocalId>,
+    },
+    Flow {
+        kind: FlowKind,
+        line: Line,
         drop_from: usize,
         state_slots: Vec<LocalId>,
     },
@@ -205,13 +256,14 @@ impl FinalAction {
         match self {
             Self::Jump { drop_from, .. }
             | Self::Return { drop_from, .. }
+            | Self::Flow { drop_from, .. }
             | Self::PropagateError { drop_from, .. } => *drop_from,
         }
     }
 }
 
 struct Builder<'a> {
-    hir: &'a HirFunction,
+    body: &'a Region,
     function: CFunction,
     blocks: Vec<Block>,
     terminated: Vec<bool>,
@@ -221,31 +273,25 @@ struct Builder<'a> {
     /// Value-id remapping frames for cloned `finally` bodies. The top frame is
     /// the innermost clone; an empty stack preserves HIR value ids unchanged.
     renames: Vec<HashMap<ValueId, ValueId>>,
+    /// Linear temporaries produced by a default-parameter prologue, keyed to
+    /// hidden local slots that keep them alive until the first falling body
+    /// statement boundary (matching legacy pre-body temp clearing).
+    default_temp_slots: HashMap<ValueId, LocalId>,
 }
 
 impl<'a> Builder<'a> {
-    fn new(hir: &'a HirFunction) -> Result<Self, BuildError> {
-        let max_value = max_hir_value_id(hir);
+    fn from_parts(
+        body: &'a Region,
+        function: CFunction,
+        max_value: Option<ValueId>,
+    ) -> Result<Self, BuildError> {
         let next_value = match max_value {
             Some(value) => value.0.checked_add(1).ok_or(BuildError::ValueIdOverflow)?,
             None => 0,
         };
 
-        let mut function = CFunction::new(hir.name.clone());
-        function.is_function = hir.is_function;
-        function.is_async = hir.is_async;
-        function.locals = hir.local_decls.clone();
-        function.captures = hir.capture_sources.clone();
-        function.capture_names = hir.capture_names.clone();
-        function.param_decls = hir.params.clone();
-        function.constants = hir.constants.clone();
-        function.names = hir.names.clone();
-        function.patterns = hir.patterns.clone();
-        function.cleanups = hir.cleanups.clone();
-        function.value_classes = hir.value_classes.clone();
-
         let mut builder = Self {
-            hir,
+            body,
             function,
             blocks: Vec::new(),
             terminated: Vec::new(),
@@ -253,10 +299,12 @@ impl<'a> Builder<'a> {
             current: None,
             next_value,
             renames: Vec::new(),
+            default_temp_slots: HashMap::new(),
         };
 
-        let mut entry_params = Vec::with_capacity(hir.params.len());
-        for _ in &hir.params {
+        let params = std::mem::take(&mut builder.function.param_decls);
+        let mut entry_params = Vec::with_capacity(params.len());
+        for _ in &params {
             entry_params.push(builder.fresh_value(ValueClass::Owned)?);
         }
         let entry = builder.new_block(entry_params.clone())?;
@@ -264,7 +312,7 @@ impl<'a> Builder<'a> {
         builder.current = Some(entry);
 
         let root = FlowCtx::root();
-        for (param, value) in hir.params.iter().zip(entry_params) {
+        for (param, value) in params.iter().zip(entry_params) {
             builder.emit_inst(
                 InstKind::StoreSlot {
                     slot: SlotRef::Local(param.local),
@@ -275,13 +323,173 @@ impl<'a> Builder<'a> {
                 &root,
             );
         }
+        builder.function.param_decls = params;
         Ok(builder)
     }
 
     fn build(mut self) -> Result<CFunction, BuildError> {
-        let hir = self.hir;
+        let body = self.body;
         let root = FlowCtx::root();
-        self.lower_region(&hir.body, &root)?;
+        let stmts = &body.stmts;
+        // Normalized default-parameter prologues are [ParamBound, If] pairs.
+        // Linear temporaries produced by a default expression are kept alive
+        // through the first falling body statement and only dropped at that
+        // statement boundary (matching the legacy pre-body clear floor).
+        let mut prologue_end = 0usize;
+        while prologue_end + 1 < stmts.len()
+            && matches!(
+                &stmts[prologue_end],
+                HirStmt::Inst(inst) if matches!(inst.kind, HirInstKind::ParamBound(_))
+            )
+            && matches!(&stmts[prologue_end + 1], HirStmt::If { .. })
+        {
+            prologue_end += 2;
+        }
+        if prologue_end == 0 {
+            self.lower_region(body, &root)?;
+        } else {
+            for stmt in &stmts[..prologue_end] {
+                if self.current.is_none() {
+                    break;
+                }
+                self.lower_stmt(stmt, &root)?;
+            }
+            let mut consumed: std::collections::HashSet<ValueId> =
+                std::collections::HashSet::new();
+            let mut linear_defs: Vec<ValueId> = Vec::new();
+            let mut seen_defs: std::collections::HashSet<ValueId> =
+                std::collections::HashSet::new();
+            for block in &self.blocks {
+                for inst in &block.insts {
+                    super::verify::visit_inst_operands(&inst.kind, |operand, mode| {
+                        if let Operand::Value(value) = operand {
+                            if mode == super::verify::UseMode::Consume {
+                                consumed.insert(value);
+                            }
+                        }
+                    });
+                    super::verify::visit_inst_pattern_uses(
+                        &inst.kind,
+                        &self.function.patterns,
+                        &mut |operand, mode| {
+                            if let Operand::Value(value) = operand {
+                                if mode == super::verify::UseMode::Consume {
+                                    consumed.insert(value);
+                                }
+                            }
+                        },
+                    );
+                    for &result in &inst.results {
+                        if self
+                            .function
+                            .value_classes
+                            .get(&result)
+                            .is_some_and(|class| class.is_linear())
+                            && seen_defs.insert(result)
+                        {
+                            linear_defs.push(result);
+                        }
+                    }
+                }
+                super::verify::visit_terminator_operands(&block.term, |operand, mode| {
+                    if let Operand::Value(value) = operand {
+                        if mode == super::verify::UseMode::Consume {
+                            consumed.insert(value);
+                        }
+                    }
+                });
+            }
+            let deferred: Vec<ValueId> = linear_defs
+                .into_iter()
+                .filter(|value| !consumed.contains(value))
+                .collect();
+            let mut deferred_slots: Vec<(LocalId, ValueClass, ConstId)> = Vec::new();
+            if prologue_end < stmts.len() {
+                let none_const = if deferred.is_empty() {
+                    None
+                } else {
+                    let id = ConstId(self.function.constants.len() as u32);
+                    self.function
+                        .constants
+                        .push(levitas_core::value::Value::None);
+                    Some(id)
+                };
+                if let Some(none_const) = none_const {
+                    let entry_index = self.entry.index();
+                    for value in deferred {
+                        let class = self
+                            .function
+                            .value_classes
+                            .get(&value)
+                            .copied()
+                            .unwrap_or(ValueClass::Owned);
+                        let id = u16::try_from(self.function.locals.len())
+                            .map_err(|_| BuildError::LocalOverflow)?;
+                        let local = LocalId(id);
+                        self.function.locals.push(LocalDecl {
+                            name: format!("<default-temp#{id}>"),
+                        });
+                        self.default_temp_slots.insert(value, local);
+                        deferred_slots.push((local, class, none_const));
+                        self.blocks[entry_index].insts.push(Inst::new(
+                            InstKind::StoreSlot {
+                                slot: SlotRef::Local(local),
+                                value: Operand::Const(none_const),
+                            },
+                            Vec::new(),
+                            Line::INTERNAL,
+                        ));
+                    }
+                }
+                // Lower all normalized HIR statements belonging to the first
+                // source statement (split binds keep the same source line),
+                // then discharge deferred default temps at that boundary.
+                let first_line = hir_stmt_source_line(&stmts[prologue_end]);
+                let mut split = prologue_end + 1;
+                if let Some(first_line) = first_line {
+                    while split < stmts.len()
+                        && hir_stmt_source_line(&stmts[split]) == Some(first_line)
+                    {
+                        split += 1;
+                    }
+                }
+                for stmt in &stmts[prologue_end..split] {
+                    if self.current.is_none() {
+                        break;
+                    }
+                    self.lower_stmt(stmt, &root)?;
+                }
+                if self.current.is_some() {
+                    for (local, class, none_const) in deferred_slots {
+                        let loaded = self.fresh_value(class)?;
+                        self.emit_pure(
+                            InstKind::LoadSlot(SlotRef::Local(local)),
+                            vec![loaded],
+                            Line::INTERNAL,
+                        );
+                        self.emit_pure(
+                            InstKind::StoreSlot {
+                                slot: SlotRef::Local(local),
+                                value: Operand::Const(none_const),
+                            },
+                            Vec::new(),
+                            Line::INTERNAL,
+                        );
+                        self.emit_pure(
+                            InstKind::Drop(Operand::Value(loaded)),
+                            Vec::new(),
+                            Line::INTERNAL,
+                        );
+                    }
+                }
+                for stmt in &stmts[split..] {
+                    if self.current.is_none() {
+                        break;
+                    }
+                    self.lower_stmt(stmt, &root)?;
+                }
+            }
+        }
         if self.current.is_some() {
             self.set_term(Terminator::Return(None));
         }
@@ -295,46 +503,26 @@ impl<'a> Builder<'a> {
             return Err(BuildError::UnterminatedBlock(BlockId(index as u32)));
         }
 
-        let probe = self.snapshot_function();
-        if verify_function(&probe).is_err() {
-            self.repair_linear_ownership()?;
-        }
-
-        let function = self.into_function();
-        if let Err(errors) = verify_function(&function) {
-            return Err(BuildError::VerificationFailed(errors));
-        }
-        Ok(function)
-    }
-
-    fn snapshot_function(&self) -> CFunction {
-        let mut function = CFunction::new(self.hir.name.clone());
-        function.is_function = self.hir.is_function;
-        function.is_async = self.hir.is_async;
-        function.blocks = self.blocks.clone();
-        function.entry = self.entry;
-        function.locals = self.function.locals.clone();
-        function.captures = self.function.captures.clone();
-        function.capture_names = self.function.capture_names.clone();
-        function.param_decls = self.function.param_decls.clone();
-        function.constants = self.function.constants.clone();
-        function.names = self.function.names.clone();
-        function.patterns = self.function.patterns.clone();
-        function.cleanups = self.function.cleanups.clone();
-        function.value_classes = self.function.value_classes.clone();
-        function.params = if let Some(block) = self.blocks.get(self.entry.index()) {
-            block.params.clone()
-        } else {
-            Vec::new()
-        };
-        function
-    }
-
-    fn into_function(mut self) -> CFunction {
+        // Move the built blocks into the function tables and verify in place.
+        // only on failure do we move the blocks back out to run ownership
+        // repair, avoiding a full deep clone of the function on the common
+        // clean path.
         self.function.blocks = std::mem::take(&mut self.blocks);
         self.function.entry = self.entry;
         self.function.params = self.function.blocks[self.entry.index()].params.clone();
-        self.function
+        let probe_clean =
+            self.default_temp_slots.is_empty() && verify_function(&self.function).is_ok();
+        if !probe_clean {
+            self.blocks = std::mem::take(&mut self.function.blocks);
+            self.repair_linear_ownership()?;
+            self.function.blocks = std::mem::take(&mut self.blocks);
+            self.function.entry = self.entry;
+            self.function.params = self.function.blocks[self.entry.index()].params.clone();
+            if let Err(errors) = verify_function(&self.function) {
+                return Err(BuildError::VerificationFailed(errors));
+            }
+        }
+        Ok(self.function)
     }
 
     // ---- allocation / lookup helpers --------------------------------------
@@ -431,7 +619,7 @@ impl<'a> Builder<'a> {
     /// recording the mapping when lowering a cloned `finally` body.
     fn map_result(&mut self, hir_value: ValueId) -> Result<ValueId, BuildError> {
         let class = self
-            .hir
+            .function
             .value_classes
             .get(&hir_value)
             .copied()
@@ -469,6 +657,24 @@ impl<'a> Builder<'a> {
         self.blocks[block.index()]
             .insts
             .push(Inst::new(kind, results, line));
+    }
+
+    fn emit_safepoint(&mut self, line: Line, handler: Option<BlockId>) {
+        let Some(block) = self.current else {
+            return;
+        };
+        let mut inst = Inst::new(InstKind::Safepoint, Vec::new(), line);
+        inst.error_edge = handler;
+        self.blocks[block.index()].insts.push(inst);
+    }
+
+    fn emit_waived_safepoint(&mut self, line: Line) {
+        let Some(block) = self.current else {
+            return;
+        };
+        self.blocks[block.index()]
+            .insts
+            .push(Inst::new(InstKind::SafepointWaived, Vec::new(), line));
     }
 
     fn emit_pending_drops(&mut self, pending: &[Operand], from: usize, line: Line) {
@@ -535,6 +741,17 @@ impl<'a> Builder<'a> {
             HirStmt::Return { value, line } => {
                 let value = value.map(|operand| self.resolve_operand(operand));
                 self.emit_return(value, *line, ctx)
+            }
+            HirStmt::ReplResult { value, line } => {
+                let value = self.resolve_operand(*value);
+                if !ctx.pending.is_empty() {
+                    self.emit_pending_drops(&ctx.pending, 0, *line);
+                }
+                for slot in ctx.state_slots.iter().rev().copied() {
+                    self.emit_clear_slot(slot, *line);
+                }
+                self.set_term(Terminator::Return(Some(value)));
+                Ok(())
             }
             HirStmt::Break { line } => self.emit_break(*line, ctx),
             HirStmt::Continue { line } => self.emit_continue(*line, ctx),
@@ -751,7 +968,7 @@ impl<'a> Builder<'a> {
         self.current = Some(body_block);
         self.lower_region(body, &loop_ctx)?;
         if self.current.is_some() {
-            self.emit_pure(InstKind::Safepoint, Vec::new(), line);
+            self.emit_safepoint(line, ctx.error_target);
             self.set_term(Terminator::Jump(header, vec![Operand::Value(cond_param)]));
         }
 
@@ -844,7 +1061,7 @@ impl<'a> Builder<'a> {
         );
         self.lower_region(body, &loop_ctx)?;
         if self.current.is_some() {
-            self.emit_pure(InstKind::Safepoint, Vec::new(), line);
+            self.emit_safepoint(line, ctx.error_target);
             self.set_term(Terminator::Jump(header, Vec::new()));
         }
 
@@ -1037,6 +1254,8 @@ impl<'a> Builder<'a> {
                     args: Vec::new(),
                     drop_from,
                     safepoint: false,
+                    waive_safepoint: false,
+                    safepoint_error: None,
                 },
                 Line::INTERNAL,
             )
@@ -1059,25 +1278,42 @@ impl<'a> Builder<'a> {
         }
         let frames: Vec<FinallyFrame<'a>> = ctx.finallys.iter().rev().cloned().collect();
         let active = ctx.pending.clone();
-        self.run_finally_chain(
-            &frames,
-            active,
-            value,
+        let action = if self.function.is_function {
             FinalAction::Return {
                 drop_from: 0,
                 state_slots: ctx.state_slots.clone(),
-            },
-            line,
-        )
+            }
+        } else {
+            FinalAction::Flow {
+                kind: FlowKind::Return,
+                line,
+                drop_from: 0,
+                state_slots: ctx.state_slots.clone(),
+            }
+        };
+        self.run_finally_chain(&frames, active, value, action, line)
     }
 
     fn emit_break(&mut self, line: Line, ctx: &FlowCtx<'a>) -> Result<(), BuildError> {
-        let Some(target) = ctx.loops.last().cloned() else {
-            return Err(BuildError::BreakOutsideLoop);
-        };
         if self.current.is_none() {
             return Ok(());
         }
+        let Some(target) = ctx.loops.last().cloned() else {
+            let frames: Vec<FinallyFrame<'a>> = ctx.finallys.iter().rev().cloned().collect();
+            let active = ctx.pending.clone();
+            return self.run_finally_chain(
+                &frames,
+                active,
+                None,
+                FinalAction::Flow {
+                    kind: FlowKind::Break,
+                    line,
+                    drop_from: 0,
+                    state_slots: ctx.state_slots.clone(),
+                },
+                line,
+            );
+        };
         let depth = target.finally_depth.min(ctx.finallys.len());
         let frames: Vec<FinallyFrame<'a>> = ctx.finallys[depth..].iter().rev().cloned().collect();
         let active = ctx.pending.clone();
@@ -1091,22 +1327,48 @@ impl<'a> Builder<'a> {
                 args: Vec::new(),
                 drop_from,
                 safepoint: false,
+                waive_safepoint: false,
+                safepoint_error: None,
             },
             line,
         )
     }
 
     fn emit_continue(&mut self, line: Line, ctx: &FlowCtx<'a>) -> Result<(), BuildError> {
-        let Some(target) = ctx.loops.last().cloned() else {
-            return Err(BuildError::ContinueOutsideLoop);
-        };
         if self.current.is_none() {
             return Ok(());
         }
+        let Some(target) = ctx.loops.last().cloned() else {
+            let frames: Vec<FinallyFrame<'a>> = ctx.finallys.iter().rev().cloned().collect();
+            let active = ctx.pending.clone();
+            return self.run_finally_chain(
+                &frames,
+                active,
+                None,
+                FinalAction::Flow {
+                    kind: FlowKind::Continue,
+                    line,
+                    drop_from: 0,
+                    state_slots: ctx.state_slots.clone(),
+                },
+                line,
+            );
+        };
         let depth = target.finally_depth.min(ctx.finallys.len());
         let frames: Vec<FinallyFrame<'a>> = ctx.finallys[depth..].iter().rev().cloned().collect();
         let active = ctx.pending.clone();
         let drop_from = target.pending_depth.min(active.len());
+        let from_finally = ctx.finally_body_loop_depths.last().copied()
+            == Some(ctx.loops.len());
+        let safepoint = !from_finally;
+        let safepoint_error = if safepoint {
+            match frames.last() {
+                Some(frame) => frame.outer_ctx.error_target,
+                None => ctx.error_target,
+            }
+        } else {
+            None
+        };
         self.run_finally_chain(
             &frames,
             active,
@@ -1115,15 +1377,21 @@ impl<'a> Builder<'a> {
                 target: target.continue_target,
                 args: target.continue_args,
                 drop_from,
-                safepoint: true,
+                safepoint,
+                waive_safepoint: from_finally,
+                safepoint_error,
             },
             line,
         )
     }
 
     fn emit_throw(&mut self, value: Operand, line: Line, ctx: &FlowCtx<'a>) {
-        if let Some(handler) = ctx.error_target {
-            self.set_term(Terminator::Jump(handler, vec![value]));
+        if ctx.error_target.is_some() {
+            // Inside a try/finally region, throw conversion must happen at
+            // runtime so strings become error values and non-throwable values
+            // raise the catchable type error through the same error edge.
+            self.emit_inst(InstKind::Throw(value), Vec::new(), line, ctx);
+            self.set_term(Terminator::Unreachable);
             return;
         }
         for slot in ctx.state_slots.iter().rev().copied() {
@@ -1194,10 +1462,14 @@ impl<'a> Builder<'a> {
                     target,
                     args,
                     safepoint,
+                    waive_safepoint,
+                    safepoint_error,
                     ..
                 } => {
                     if safepoint {
-                        self.emit_pure(InstKind::Safepoint, Vec::new(), line);
+                        self.emit_safepoint(line, safepoint_error);
+                    } else if waive_safepoint {
+                        self.emit_waived_safepoint(line);
                     }
                     self.set_term(Terminator::Jump(target, args));
                 }
@@ -1206,6 +1478,25 @@ impl<'a> Builder<'a> {
                         self.emit_clear_slot(slot, line);
                     }
                     self.set_term(Terminator::Return(payload));
+                }
+                FinalAction::Flow {
+                    kind,
+                    line: flow_line,
+                    state_slots,
+                    ..
+                } => {
+                    if let Some(payload) = payload {
+                        if self.operand_class(payload).is_linear() {
+                            self.emit_pure(InstKind::Drop(payload), Vec::new(), flow_line);
+                        }
+                    }
+                    for slot in state_slots.iter().rev().copied() {
+                        self.emit_clear_slot(slot, flow_line);
+                    }
+                    self.set_term(Terminator::Flow {
+                        kind,
+                        line: flow_line,
+                    });
                 }
                 FinalAction::PropagateError { handler, line, .. } => {
                     let payload = payload.expect("error propagation carries payload");
@@ -1235,6 +1526,7 @@ impl<'a> Builder<'a> {
 
         let mut body_ctx = (*frame.outer_ctx).clone();
         body_ctx.pending = active_pending.clone();
+        body_ctx.finally_body_loop_depths.push(body_ctx.loops.len());
         let payload_is_linear = payload_param.is_some_and(|param| {
             self.function
                 .value_classes
@@ -1653,6 +1945,17 @@ impl<'a> Builder<'a> {
 
     // ---- ownership/linear-value repair ------------------------------------
 
+    fn cleanup_inst(&self, value: ValueId) -> InstKind {
+        if let Some(&local) = self.default_temp_slots.get(&value) {
+            InstKind::StoreSlot {
+                slot: SlotRef::Local(local),
+                value: Operand::Value(value),
+            }
+        } else {
+            InstKind::Drop(Operand::Value(value))
+        }
+    }
+
     fn repair_linear_ownership(&mut self) -> Result<(), BuildError> {
         // 1. Wrap linear Branch conditions with `Truthy` so the branch
         //    condition itself is a scalar operand and the original linear
@@ -2037,8 +2340,9 @@ impl<'a> Builder<'a> {
             let mut drop_index = 0usize;
             for pos in 0..=len {
                 while drop_index < drops.len() && drops[drop_index].0 == pos {
+                    let value = drops[drop_index].1;
                     new_insts.push(Inst::new(
-                        InstKind::Drop(Operand::Value(drops[drop_index].1)),
+                        self.cleanup_inst(value),
                         Vec::new(),
                         Line::INTERNAL,
                     ));
@@ -2096,7 +2400,22 @@ impl<'a> Builder<'a> {
                     if let Some(drops) =
                         block_edge_drops.get(&(EdgeKind::Jump, *target))
                     {
+                        // Move a pending loop safepoint marker onto the drop
+                        // bridge so drops run before the cancellation/collector
+                        // check and the new back-edge block carries the marker.
+                        let moved_safepoint = self.blocks[bi].insts.last().and_then(|inst| {
+                            matches!(inst.kind, InstKind::Safepoint | InstKind::SafepointWaived)
+                                .then_some(())
+                        });
+                        let marker = if moved_safepoint.is_some() {
+                            self.blocks[bi].insts.pop()
+                        } else {
+                            None
+                        };
                         let bridge = self.create_edge_block(*target, args.len(), drops)?;
+                        if let Some(marker) = marker {
+                            self.blocks[bridge.index()].insts.push(marker);
+                        }
                         *target = bridge;
                     }
                 }
@@ -2149,6 +2468,7 @@ impl<'a> Builder<'a> {
                     }
                 }
                 Terminator::Return(_)
+                | Terminator::Flow { .. }
                 | Terminator::Throw { .. }
                 | Terminator::Unreachable => {}
             }
@@ -2178,7 +2498,7 @@ impl<'a> Builder<'a> {
         let mut insts = Vec::with_capacity(drops.len());
         for &value in drops {
             insts.push(Inst::new(
-                InstKind::Drop(Operand::Value(value)),
+                self.cleanup_inst(value),
                 Vec::new(),
                 Line::INTERNAL,
             ));
@@ -2210,7 +2530,7 @@ impl<'a> Builder<'a> {
         let mut insts = Vec::with_capacity(drops.len());
         for &value in drops {
             insts.push(Inst::new(
-                InstKind::Drop(Operand::Value(value)),
+                self.cleanup_inst(value),
                 Vec::new(),
                 Line::INTERNAL,
             ));
@@ -2287,7 +2607,7 @@ impl<'a> Builder<'a> {
                         *target = remap(*target);
                     }
                 }
-                Terminator::Return(_) | Terminator::Throw { .. } | Terminator::Unreachable => {}
+                Terminator::Return(_) | Terminator::Flow { .. } | Terminator::Throw { .. } | Terminator::Unreachable => {}
             }
             for inst in &mut block.insts {
                 if let Some(target) = inst.error_edge {
@@ -2327,7 +2647,7 @@ fn collect_successors(block: &Block, out: &mut Vec<BlockId>) {
                 out.push(*target);
             }
         }
-        Terminator::Return(_) | Terminator::Throw { .. } | Terminator::Unreachable => {}
+        Terminator::Return(_) | Terminator::Flow { .. } | Terminator::Throw { .. } | Terminator::Unreachable => {}
     }
     for inst in &block.insts {
         if let Some(target) = inst.error_edge {
@@ -2389,7 +2709,7 @@ fn block_edges(block: &Block) -> Vec<(EdgeKind, BlockId)> {
                 out.push((EdgeKind::AwaitError, target));
             }
         }
-        Terminator::Return(_) | Terminator::Throw { .. } | Terminator::Unreachable => {}
+        Terminator::Return(_) | Terminator::Flow { .. } | Terminator::Throw { .. } | Terminator::Unreachable => {}
     }
     for inst in &block.insts {
         if let Some(target) = inst.error_edge {
@@ -2435,6 +2755,7 @@ fn map_inst_operands(
         | InstKind::LoadSlot(_)
         | InstKind::MakeClosure(_)
         | InstKind::Safepoint
+        | InstKind::SafepointWaived
         | InstKind::CleanupPoint(_)
         | InstKind::ClearRange { .. }
         | InstKind::IterNext { .. }
@@ -2554,6 +2875,7 @@ fn map_inst_operands(
         }
         InstKind::RangeNext { state } => *state = f(*state, LinearUse::Consume),
         InstKind::IterPrepare { iter, .. } => *iter = f(*iter, LinearUse::Consume),
+        InstKind::Throw(value) => *value = f(*value, LinearUse::Consume),
     }
 }
 
@@ -2599,7 +2921,7 @@ fn map_term_operands(
         Terminator::Return(Some(value)) => {
             *value = f(*value, LinearUse::Consume);
         }
-        Terminator::Return(None) | Terminator::Unreachable => {}
+        Terminator::Return(None) | Terminator::Flow { .. } | Terminator::Unreachable => {}
         Terminator::Throw { value, .. } => {
             *value = f(*value, LinearUse::Consume);
         }
@@ -2923,6 +3245,7 @@ fn scan_region(max: &mut Option<ValueId>, region: &Region) {
                 }
             }
             HirStmt::Return { value: Some(value), .. } => scan_operand(max, *value),
+            HirStmt::ReplResult { value, .. } => scan_operand(max, *value),
             HirStmt::Return { value: None, .. }
             | HirStmt::Break { .. }
             | HirStmt::Continue { .. } => {}
@@ -2930,6 +3253,26 @@ fn scan_region(max: &mut Option<ValueId>, region: &Region) {
             HirStmt::Cleanup(_) => {}
             HirStmt::InlineRegion { body, .. } => scan_region(max, body),
         }
+    }
+}
+
+fn hir_stmt_source_line(stmt: &HirStmt) -> Option<Line> {
+    match stmt {
+        HirStmt::Inst(inst) => Some(inst.line),
+        HirStmt::Bind { line, .. }
+        | HirStmt::If { line, .. }
+        | HirStmt::While { line, .. }
+        | HirStmt::For { line, .. }
+        | HirStmt::ForRange { line, .. }
+        | HirStmt::ForEnumerate { line, .. }
+        | HirStmt::Match { line, .. }
+        | HirStmt::Try { line, .. }
+        | HirStmt::Return { line, .. }
+        | HirStmt::ReplResult { line, .. }
+        | HirStmt::Break { line }
+        | HirStmt::Continue { line }
+        | HirStmt::Throw { line, .. } => Some(*line),
+        HirStmt::Cleanup(_) | HirStmt::InlineRegion { .. } => None,
     }
 }
 
@@ -3313,6 +3656,7 @@ mod tests {
     #[test]
     fn lowers_return_and_throw() {
         let mut hir = HirFunction::new("returns");
+        hir.is_function = true;
         hir.constants = vec![Value::Bool(true)];
         ann(&mut hir, &[(0, ValueClass::Scalar)]);
         hir.body = Region::new(vec![
@@ -3463,6 +3807,7 @@ mod tests {
     #[test]
     fn try_catch_without_binding_drops_error_and_routes_throw() {
         let mut hir = HirFunction::new("throw_to_catch");
+        hir.is_function = true;
         hir.constants = vec![Value::None];
         hir.body = Region::new(vec![HirStmt::Try { line: Line::INTERNAL,
             try_region: Region::new(vec![stmt(
@@ -3476,13 +3821,13 @@ mod tests {
         }]);
         let function = build_and_verify(&hir);
         let entry = &function.blocks[0];
-        let landing_id = match &entry.term {
-            Terminator::Jump(landing, args) => {
-                assert_eq!(*args, vec![Operand::Const(ConstId(0))]);
-                *landing
-            }
-            other => panic!("expected throw routed to catch landing, got {other:?}"),
-        };
+        assert_eq!(entry.term, Terminator::Unreachable);
+        let throw_inst = entry
+            .insts
+            .iter()
+            .find(|inst| matches!(inst.kind, InstKind::Throw(_)))
+            .expect("throw instruction");
+        let landing_id = throw_inst.error_edge.expect("throw error edge");
         let landing = &function.blocks[landing_id.index()];
         assert_eq!(landing.params.len(), 1);
         assert_eq!(
@@ -3543,6 +3888,7 @@ mod tests {
         }));
 
         let mut ret = HirFunction::new("finally_return");
+        ret.is_function = true;
         ret.constants = vec![Value::Bool(true)];
         ret.cleanups = vec![CleanupPoint {
             line: Line::new(6),
@@ -3596,6 +3942,7 @@ mod tests {
     #[test]
     fn finally_override_drops_pending_owned_value() {
         let mut hir = HirFunction::new("finally_override");
+        hir.is_function = true;
         hir.constants = vec![Value::Bool(true), Value::Bool(false)];
         ann(
             &mut hir,
@@ -3818,6 +4165,7 @@ mod tests {
     #[test]
     fn lowers_await_to_terminator_with_resume_param_and_error_edge() {
         let mut plain = HirFunction::new("await_plain");
+        plain.is_function = true;
         plain.is_async = true;
         plain.constants = vec![Value::Bool(true)];
         ann(
@@ -3858,6 +4206,7 @@ mod tests {
         );
 
         let mut guarded = HirFunction::new("await_try");
+        guarded.is_function = true;
         guarded.is_async = true;
         guarded.constants = vec![Value::Bool(true)];
         ann(
@@ -4212,11 +4561,25 @@ mod tests {
 
         let mut brk = base();
         brk.body = Region::new(vec![HirStmt::Break { line: Line::INTERNAL }]);
-        assert_eq!(build_err(&brk), Err(BuildError::BreakOutsideLoop));
+        let brk_fn = build_and_verify(&brk);
+        assert_eq!(
+            brk_fn.blocks[0].term,
+            Terminator::Flow {
+                kind: FlowKind::Break,
+                line: Line::INTERNAL,
+            }
+        );
 
         let mut cont = base();
         cont.body = Region::new(vec![HirStmt::Continue { line: Line::INTERNAL }]);
-        assert_eq!(build_err(&cont), Err(BuildError::ContinueOutsideLoop));
+        let cont_fn = build_and_verify(&cont);
+        assert_eq!(
+            cont_fn.blocks[0].term,
+            Terminator::Flow {
+                kind: FlowKind::Continue,
+                line: Line::INTERNAL,
+            }
+        );
 
         let mut missing_class = base();
         missing_class.body = Region::new(vec![stmt(const_kind(), &[ValueId(0)], 2)]);

@@ -21,7 +21,8 @@ use super::lir::{
     Watermark,
 };
 use super::ssa::{
-    Block as SsaBlock, CFunction, Inst as SsaInst, InstKind as SsaInstKind, SwitchCase, Terminator,
+    Block as SsaBlock, CFunction, FlowKind, Inst as SsaInst, InstKind as SsaInstKind, SwitchCase,
+    Terminator,
 };
 use super::*;
 use crate::interpreter::vm::bytecode::core_isa::{
@@ -1095,6 +1096,14 @@ impl<'a> HirCtx<'a> {
                     fmt_line(*line)
                 );
             }
+            HirStmt::ReplResult { value, line } => {
+                let _ = writeln!(
+                    out,
+                    "{pad}repl_result {} ; line={}",
+                    self.tables.operand(*value),
+                    fmt_line(*line)
+                );
+            }
             HirStmt::Break { line } => {
                 let _ = writeln!(out, "{pad}break ; line={}", fmt_line(*line));
             }
@@ -1408,8 +1417,10 @@ impl<'a> SsaCtx<'a> {
                 t.name_ref(*message)
             ),
             SsaInstKind::LoadUndefined(name) => format!("load_undefined {}", t.name_ref(*name)),
+            SsaInstKind::Throw(value) => format!("throw {}", t.operand(*value)),
             SsaInstKind::Guard(condition) => format!("guard {}", t.operand(*condition)),
             SsaInstKind::Safepoint => "safepoint".to_string(),
+            SsaInstKind::SafepointWaived => "safepoint_waived".to_string(),
             SsaInstKind::CleanupPoint(id) => {
                 format!("cleanup_point {}", self.fmt_cleanup_ref(*id))
             }
@@ -1456,6 +1467,15 @@ impl<'a> SsaCtx<'a> {
                 Some(value) => format!("return {}", t.operand(*value)),
                 None => "return none".to_string(),
             },
+            Terminator::Flow { kind, line } => format!(
+                "flow {} ; line={}",
+                match kind {
+                    FlowKind::Break => "break",
+                    FlowKind::Continue => "continue",
+                    FlowKind::Return => "return",
+                },
+                fmt_line(*line)
+            ),
             Terminator::Throw { value, line } => {
                 format!("throw {} ; line={}", t.operand(*value), fmt_line(*line))
             }
@@ -3556,7 +3576,7 @@ mod tests {
         assert!(dump.contains("    block b3 params=[v17:?]:"));
 
         assert!(dump.contains("      v0:scalar = const k0(1) ; line=1 effects=pure"));
-        assert!(dump.contains("      safepoint ; line=1 effects=safepoint"));
+        assert!(dump.contains("      safepoint ; line=1 effects=can_error|safepoint"));
         assert!(dump.contains("      clear_range 1..frame_end ; line=2 effects=pure"));
         assert!(dump.contains("      cleanup_point u0(line=5, range=1..3) ; line=2 effects=pure"));
         assert!(dump.contains(

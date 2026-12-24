@@ -4,6 +4,7 @@ use crate::interpreter::Interpreter;
 use levitas_core::host::{HostContext, HostType, NativeModule, NativeResult};
 use levitas_core::Arity;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 fn core_run(source: &str) -> Result<Option<String>, (String, String, usize)> {
     let mut interp = Interpreter::new();
@@ -19,7 +20,7 @@ fn legacy_run(source: &str) -> Result<Option<String>, (String, String, usize)> {
         Ok(stmts) => stmts,
         Err(e) => return Err(("parse".to_string(), e.message, e.line)),
     };
-    match interp.run_repl(&stmts) {
+    match interp.run_legacy_repl_for_test(&stmts) {
         Ok(value) => Ok(value.map(|v| v.repr())),
         Err(err) => Err((err.kind().to_string(), err.msg().to_string(), err.line())),
     }
@@ -221,6 +222,9 @@ fn core_async_tasks_match_legacy() {
 }
 
 static DROPBOX_DROPS: AtomicUsize = AtomicUsize::new(0);
+/// Drop-counting tests share the process-wide DROPBOX_DROPS counter, so they
+/// must not overlap when the test harness runs them in parallel.
+static DROP_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 struct DropBox;
 
@@ -264,6 +268,7 @@ fn drop_test_interp() -> Interpreter {
 
 #[test]
 fn core_drop_and_cleanup_match_legacy() {
+    let _guard = DROP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let scripts = [
         "from test.drops import make, drops\nfunction f() { v = make(); v = none\n return drops() - base }\nbase = drops()\nf()",
         "from test.drops import make, drops\nfunction f() { x = make()\n throw \"boom\" }\nbase = drops()\ntry { f() } catch e { }\ndrops() - base",
@@ -279,7 +284,7 @@ fn core_drop_and_cleanup_match_legacy() {
         let mut legacy = drop_test_interp();
         let stmts = levitas_syntax::parse_source(source).expect("parse");
         let legacy_out = legacy
-            .run_repl(&stmts)
+            .run_legacy_repl_for_test(&stmts)
             .map(|v| v.map(|v| v.repr()))
             .map_err(|e| (e.kind().to_string(), e.msg().to_string(), e.line()));
         assert_eq!(core_out, legacy_out, "drop mismatch for source:\n{source}");
@@ -303,7 +308,7 @@ fn assert_same_bundled(source: &str) {
     let mut legacy = bundled_interp();
     let stmts = levitas_syntax::parse_source(source).expect("parse");
     let legacy_out = legacy
-        .run_repl(&stmts)
+        .run_legacy_repl_for_test(&stmts)
         .map(|v| v.map(|v| v.repr()))
         .map_err(|e| (e.kind().to_string(), e.msg().to_string(), e.line()));
     assert_eq!(core_out, legacy_out, "core vs legacy mismatch for source:\n{source}");
@@ -356,12 +361,12 @@ fn core_imports_match_legacy() {
     legacy.set_project_root(dir.clone());
     let header_stmts = levitas_syntax::parse_source(header).expect("parse");
     legacy
-        .run_repl(&header_stmts)
+        .run_legacy_repl_for_test(&header_stmts)
         .map_err(|e| (e.kind().to_string(), e.msg().to_string(), e.line()))
         .expect("legacy header");
     let stmts = levitas_syntax::parse_source(source).expect("parse");
     let legacy_out = legacy
-        .run_repl(&stmts)
+        .run_legacy_repl_for_test(&stmts)
         .map(|v| v.map(|v| v.repr()))
         .map_err(|e| (e.kind().to_string(), e.msg().to_string(), e.line()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -437,7 +442,7 @@ fn core_repl_persistence_matches_legacy() {
             .map_err(|e| (e.kind().to_string(), e.msg().to_string(), e.line()));
         let stmts = levitas_syntax::parse_source(chunk).expect("parse");
         let legacy_out = legacy
-            .run_repl(&stmts)
+            .run_legacy_repl_for_test(&stmts)
             .map(|v| v.map(|v| v.repr()))
             .map_err(|e| (e.kind().to_string(), e.msg().to_string(), e.line()));
         assert_eq!(core_out, legacy_out, "chunk: {chunk}");
@@ -446,6 +451,7 @@ fn core_repl_persistence_matches_legacy() {
 
 #[test]
 fn core_drop_through_calls_methods_and_patterns_matches_legacy() {
+    let _guard = DROP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let scripts = [
         "from test.drops import make, drops\nfunction f(x) { return 1 }\nbase = drops()\nf(make())\ndrops() - base",
         "from test.drops import make, drops\nfunction f(x) { return 2 }\nbase = drops()\nv = f(make())\ndrops() - base",
@@ -466,7 +472,7 @@ fn core_drop_through_calls_methods_and_patterns_matches_legacy() {
         let mut legacy = drop_test_interp();
         let stmts = levitas_syntax::parse_source(source).expect("parse");
         let legacy_out = legacy
-            .run_repl(&stmts)
+            .run_legacy_repl_for_test(&stmts)
             .map(|v| v.map(|v| v.repr()))
             .map_err(|e| (e.kind().to_string(), e.msg().to_string(), e.line()));
         assert_eq!(core_out, legacy_out, "drop mismatch for source:\n{source}");
@@ -483,6 +489,23 @@ fn core_cancel_in_loop_and_finally_matches_legacy() {
     );
 }
 
+
+#[test]
+fn core_empty_ranges_and_top_level_flow_catchability_match_legacy() {
+    assert_same("i=9\nr=[]\nfor i in range(3,1) { r.append(i) }\n[r,i]");
+    assert_same("i=9\nr=[]\nfor i in [] { r.append(i) }\n[r,i]");
+    assert_same("i=9\nr=[]\nfor i in range(0,5,0) { r.append(i) }\n[r,i]");
+    assert_same("from std.task import yield_now\nasync function f() { await yield_now()\n }\nawait f()");
+    assert_same("try { return 5 } catch e { print(\"caught\") }");
+    assert_same("try { break } catch e { print(\"caught\") }");
+    assert_same("try { continue } catch e { print(\"caught\") }");
+    assert_same("function f(){ try { break } catch e { return \"caught\" } }\ntry { f() } catch e { e.message }");
+    assert_same("function f(){ try { break } finally { print(\"fin\") } }\ntry { f() } catch e { e.message }");
+    assert_same("try { return 1 } finally { print(\"fin\") }");
+    assert_same("try { throw \"boom\" } catch e { e.kind + \":\" + e.message }");
+    assert_same("try { throw 5 } catch e { e.kind + \":\" + e.message }");
+    assert_same("try { return 1/0 } catch e { e.kind }");
+}
 
 #[test]
 fn core_top_level_flow_errors_match_legacy() {
@@ -621,7 +644,7 @@ fn core_host_objects_iterators_match_legacy() {
         let mut legacy = host_interp();
         let stmts = levitas_syntax::parse_source(source).expect("parse");
         let legacy_out = legacy
-            .run_repl(&stmts)
+            .run_legacy_repl_for_test(&stmts)
             .map(|v| v.map(|v| v.repr()))
             .map_err(|e| (e.kind().to_string(), e.msg().to_string(), e.line()));
         assert_eq!(core_out, legacy_out, "host mismatch for source:\n{source}");
@@ -636,7 +659,7 @@ fn core_script_entry_and_global_stores_match_legacy() {
     let mut core = Interpreter::new();
     let core_err = core.run_core(&stmts).expect_err("core flow error");
     let mut legacy = Interpreter::new();
-    let legacy_err = legacy.run(&stmts).expect_err("legacy flow error");
+    let legacy_err = legacy.run_legacy_stmts_for_test(&stmts).expect_err("legacy flow error");
     assert_eq!(
         (core_err.kind(), core_err.msg(), core_err.line()),
         (legacy_err.kind(), legacy_err.msg(), legacy_err.line())
@@ -652,6 +675,7 @@ fn core_script_entry_and_global_stores_match_legacy() {
 
 #[test]
 fn core_scoped_cycle_collection_matches_legacy() {
+    let _guard = DROP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let scripts = [
         "from std.cell import cell\nfrom test.drops import make, drops\nbase = drops()\nfunction cyc() { c = cell(none)\n c.set([c, make()]) }\ncyc()\ndrops() - base",
         "from std.cell import cell\nfrom test.drops import make, drops\nbase = drops()\nc = cell(none)\nc.set([c, make()])\nc = none\ndrops() - base",
@@ -665,7 +689,7 @@ fn core_scoped_cycle_collection_matches_legacy() {
         let mut legacy = drop_test_interp();
         let stmts = levitas_syntax::parse_source(source).expect("parse");
         let legacy_out = legacy
-            .run_repl(&stmts)
+            .run_legacy_repl_for_test(&stmts)
             .map(|v| v.map(|v| v.repr()))
             .map_err(|e| (e.kind().to_string(), e.msg().to_string(), e.line()));
         assert_eq!(core_out, legacy_out, "cycle drop mismatch for source:\n{source}");

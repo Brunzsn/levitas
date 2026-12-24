@@ -47,6 +47,7 @@
 use resolver::DestResolver;
 use walk::*;
 use super::{Interpreter, ModuleEnv};
+use crate::interpreter::vm::core_proto_id_of;
 use levitas_core::host::{HostError, NativeExport, NativeFnVal};
 use levitas_core::transfer::{
     DefaultTransferResolver, NativeFunctionIdentity, TransferNode, TransferResolver,
@@ -114,7 +115,8 @@ pub struct PreparedModuleTransfer {
     arg_roots: Vec<usize>,
     /// Dotted names of native modules the graph references, sorted.
     native_modules: Vec<String>,
-    proto_count: usize,
+    legacy_proto_count: usize,
+    core_proto_count: usize,
     /// `(source module id, binding name, proto id)` triples whose
     /// function values are module-environment bindings (a global slot
     /// or frozen export holding a function of that name). The
@@ -230,10 +232,12 @@ impl PreparedModuleTransfer {
     pub fn native_modules(&self) -> &[String] {
         &self.native_modules
     }
-    /// Length of the source interpreter's compiled program table.
+    /// Total length of the source interpreter's compiled program tables
+    /// (legacy plus core protos).
     pub fn proto_count(&self) -> usize {
-        self.proto_count
+        self.legacy_proto_count + self.core_proto_count
     }
+
     /// The underlying isolate-neutral snapshot.
     pub fn snapshot(&self) -> &TransferSnapshot {
         &self.snapshot
@@ -396,7 +400,11 @@ impl Interpreter {
                     natives.insert(identity.module.clone());
                 }
                 TransferNode::VmFunction { identity, .. } => {
-                    if identity.proto_id >= self.vm_protos.len() {
+                    let missing = match core_proto_id_of(identity.proto_id) {
+                        Some(core_id) => core_id >= self.vm_core_protos.len(),
+                        None => identity.proto_id >= self.vm_protos.len(),
+                    };
+                    if missing {
                         return Err(HostError::host(format!(
                             "function '{}' refers to missing compiled program proto {}",
                             identity.name.clone().unwrap_or_default(),
@@ -440,7 +448,8 @@ impl Interpreter {
             callable_root,
             arg_roots,
             native_modules: natives.into_iter().collect(),
-            proto_count: self.vm_protos.len(),
+            legacy_proto_count: self.vm_protos.len(),
+            core_proto_count: self.vm_core_protos.len(),
             env_bound,
             channel_edges_registered: false,
         })
@@ -450,17 +459,24 @@ impl Interpreter {
     /// for an in-process destination. Idempotent when the same program is
     /// already installed.
     pub fn share_compiled_program_from(&mut self, source: &Interpreter) -> Result<(), HostError> {
-        if self.vm_protos.is_empty() {
+        if self.vm_protos.is_empty() && self.vm_core_protos.is_empty() {
             self.vm_protos = source.vm_protos.clone();
+            self.vm_core_protos = source.vm_core_protos.clone();
             return Ok(());
         }
-        let same = self.vm_protos.len() == source.vm_protos.len()
+        let same_legacy = self.vm_protos.len() == source.vm_protos.len()
             && self
                 .vm_protos
                 .iter()
                 .zip(source.vm_protos.iter())
                 .all(|(a, b)| Rc::ptr_eq(a, b));
-        if same {
+        let same_core = self.vm_core_protos.len() == source.vm_core_protos.len()
+            && self
+                .vm_core_protos
+                .iter()
+                .zip(source.vm_core_protos.iter())
+                .all(|(a, b)| Rc::ptr_eq(a, b));
+        if same_legacy && same_core {
             Ok(())
         } else {
             Err(HostError::host(

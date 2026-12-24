@@ -55,6 +55,7 @@ pub mod verify;
 mod tests;
 
 pub use lower::{LowerError, lower_function, lower_functions};
+pub(crate) use lower::lower_function_owned_verified;
 pub use verify::{LirVerifyError, verify_function as verify_lir_function};
 
 /// Symbolic label id in a lowered function (indexes `LFunction::labels`).

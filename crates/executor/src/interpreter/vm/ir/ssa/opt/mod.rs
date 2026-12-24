@@ -81,31 +81,46 @@ fn verify_or_err(function: &CFunction) -> Result<(), OptError> {
 /// violation.
 pub fn optimize_function(function: &mut CFunction) -> Result<OptStats, OptError> {
     verify_or_err(function)?;
+    optimize_function_verified(function)
+}
+
+/// Like optimize_function for callers whose input function was already
+/// verified (for example directly after build_function). Changed passes are
+/// still verified individually.
+pub fn optimize_function_verified(function: &mut CFunction) -> Result<OptStats, OptError> {
     let mut stats = OptStats::default();
     for iteration in 0..MAX_OPTIMIZATION_ITERATIONS {
         let mut changed = false;
 
         let simplify_stats = simplify_function(function);
-        changed |= simplify_stats.changed();
+        let simplify_changed = simplify_stats.changed();
+        changed |= simplify_changed;
         stats.simplify.add(simplify_stats);
-        verify_or_err(function)?;
+        if simplify_changed {
+            verify_or_err(function)?;
+        }
 
         let cse_stats = cse_function(function);
-        changed |= cse_stats.changed();
+        let cse_changed = cse_stats.changed();
+        changed |= cse_changed;
         stats.cse.add(cse_stats);
-        verify_or_err(function)?;
+        if cse_changed {
+            verify_or_err(function)?;
+        }
 
         let cfg_stats = cleanup_cfg(function);
-        changed |= cfg_stats.changed();
+        let cfg_changed = cfg_stats.changed();
+        changed |= cfg_changed;
         stats.cfg.add(cfg_stats);
-        verify_or_err(function)?;
+        if cfg_changed {
+            verify_or_err(function)?;
+        }
 
         stats.iterations = iteration + 1;
         if !changed {
             break;
         }
     }
-    verify_or_err(function)?;
     Ok(stats)
 }
 

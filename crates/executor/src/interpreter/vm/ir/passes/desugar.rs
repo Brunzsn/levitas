@@ -311,6 +311,7 @@ impl Ctx<'_> {
                 });
             }
             HirStmt::Return { .. }
+            | HirStmt::ReplResult { .. }
             | HirStmt::Break { .. }
             | HirStmt::Continue { .. }
             | HirStmt::Throw { .. }
@@ -1456,6 +1457,7 @@ fn collect_const_region(
                 }
             }
             HirStmt::Return { .. }
+            | HirStmt::ReplResult { .. }
             | HirStmt::Break { .. }
             | HirStmt::Continue { .. }
             | HirStmt::Throw { .. }
@@ -1732,6 +1734,7 @@ fn scan_region_values(region: &Region, max: &mut Option<u32>) {
                 }
             }
             HirStmt::Return { value, .. } => scan_operand_opt(value, max),
+            HirStmt::ReplResult { value, .. } => max_value_in_operand(value, max),
             HirStmt::Throw { value, .. } => max_value_in_operand(value, max),
             HirStmt::InlineRegion { body, .. } => scan_region_values(body, max),
             HirStmt::Break { .. } | HirStmt::Continue { .. } | HirStmt::Cleanup(_) => {}
@@ -1872,6 +1875,7 @@ fn scan_region_locals(
                 }
             }
             HirStmt::Return { .. }
+            | HirStmt::ReplResult { .. }
             | HirStmt::Break { .. }
             | HirStmt::Continue { .. }
             | HirStmt::Throw { .. }

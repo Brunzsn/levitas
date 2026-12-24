@@ -191,6 +191,11 @@ pub enum HirStmt {
         value: Option<Operand>,
         line: Line,
     },
+    /// Root REPL trailing-expression result returned from the root frame.
+    ReplResult {
+        value: Operand,
+        line: Line,
+    },
     Break {
         line: Line,
     },

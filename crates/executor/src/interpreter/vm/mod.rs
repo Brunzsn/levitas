@@ -11,6 +11,7 @@ pub mod ir;
 mod runtime;
 
 pub use bytecode::{Proto, SharedProto};
+pub use bytecode::core::{CoreProto, SharedCoreProto};
 
 pub use runtime::frames::{Completion, Frame, LoopIterKind, LoopState, TryState};
 pub(crate) use runtime::construct::ConstructIndexCache;
@@ -22,6 +23,7 @@ pub(crate) use runtime::host_bridge::{HostOpStart, PendingHostOp};
 pub(crate) use runtime::waits::{channel_task_waker, ChannelWakeQueue, HostWakeQueue};
 pub(crate) use runtime::channels::ChannelWait;
 pub(in crate::interpreter) use runtime::modules::{InitStep, ModuleInitProgress};
+pub(in crate::interpreter) use runtime::core_proto_id_of;
 
 /// Deterministic VM work counters (`vm-counters` feature).
 ///

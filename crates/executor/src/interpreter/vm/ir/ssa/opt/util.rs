@@ -19,6 +19,7 @@ pub(crate) fn visit_inst_operands(kind: &InstKind, mut visit: impl FnMut(Operand
         | InstKind::LoadSlot(_)
         | InstKind::MakeClosure(_)
         | InstKind::Safepoint
+        | InstKind::SafepointWaived
         | InstKind::CleanupPoint(_)
         | InstKind::ClearRange { .. }
         | InstKind::IterNext { .. }
@@ -122,6 +123,7 @@ pub(crate) fn visit_inst_operands(kind: &InstKind, mut visit: impl FnMut(Operand
         }
         InstKind::RangeNext { state } => visit(*state),
         InstKind::IterPrepare { iter, .. } => visit(*iter),
+        InstKind::Throw(value) => visit(*value),
     }
 }
 
@@ -226,7 +228,7 @@ pub(crate) fn visit_terminator_operands(term: &Terminator, mut visit: impl FnMut
             }
         }
         Terminator::Return(Some(value)) => visit(*value),
-        Terminator::Return(None) | Terminator::Unreachable => {}
+        Terminator::Return(None) | Terminator::Flow { .. } | Terminator::Unreachable => {}
         Terminator::Throw { value, .. } => visit(*value),
         Terminator::Await { task, .. } => visit(*task),
     }
@@ -271,6 +273,7 @@ pub(crate) fn map_inst_operands(
         | InstKind::LoadSlot(_)
         | InstKind::MakeClosure(_)
         | InstKind::Safepoint
+        | InstKind::SafepointWaived
         | InstKind::CleanupPoint(_)
         | InstKind::ClearRange { .. }
         | InstKind::IterNext { .. }
@@ -376,6 +379,7 @@ pub(crate) fn map_inst_operands(
         }
         InstKind::RangeNext { state } => *state = map(*state),
         InstKind::IterPrepare { iter, .. } => *iter = map(*iter),
+        InstKind::Throw(value) => *value = map(*value),
     }
 }
 
@@ -420,7 +424,7 @@ pub(crate) fn map_terminator_operands(
             }
         }
         Terminator::Return(Some(value)) => *value = map(*value),
-        Terminator::Return(None) | Terminator::Unreachable => {}
+        Terminator::Return(None) | Terminator::Flow { .. } | Terminator::Unreachable => {}
         Terminator::Throw { value, .. } => *value = map(*value),
         Terminator::Await { task, .. } => *task = map(*task),
     }
@@ -482,6 +486,38 @@ pub(crate) fn inst_operands_all_non_linear(function: &CFunction, kind: &InstKind
         }
     });
     all
+}
+
+/// Substitute one SSA value operand without allocating a replacement map.
+/// Pattern table metadata is intentionally left untouched.
+pub(crate) fn substitute_single_operand(
+    function: &mut CFunction,
+    from: ValueId,
+    to: Operand,
+) -> usize {
+    let from_operand = Operand::Value(from);
+    let mut rewritten = 0usize;
+    for block in &mut function.blocks {
+        for inst in &mut block.insts {
+            map_inst_operands(&mut inst.kind, |operand| {
+                if operand == from_operand {
+                    rewritten += 1;
+                    to
+                } else {
+                    operand
+                }
+            });
+        }
+        map_terminator_operands(&mut block.term, |operand| {
+            if operand == from_operand {
+                rewritten += 1;
+                to
+            } else {
+                operand
+            }
+        });
+    }
+    rewritten
 }
 
 /// Substitute value operands according to `replacements`, visiting every

@@ -14,7 +14,6 @@
 use super::super::{Block, CFunction, Terminator};
 use super::super::super::*;
 use super::util;
-use std::collections::HashMap;
 
 /// Summary of one CFG cleanup run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -72,16 +71,23 @@ struct EdgeSite {
     kind: EdgeKind,
 }
 
-fn edge_sites(function: &CFunction, target: BlockId) -> Vec<EdgeSite> {
-    let mut sites = Vec::new();
+/// Return the unique explicit incoming edge site for target, or None when
+/// there are zero or multiple incoming sites. Allocation-free counterpart of
+/// collecting every edge site into a Vec.
+fn single_edge_site(function: &CFunction, target: BlockId) -> Option<EdgeSite> {
+    let mut single: Option<EdgeSite> = None;
+    let mut push = |site: EdgeSite| -> bool {
+        if single.is_some() {
+            return false;
+        }
+        single = Some(site);
+        true
+    };
     for (from, block) in function.blocks.iter().enumerate() {
         match &block.term {
             Terminator::Jump(next, _) => {
-                if *next == target {
-                    sites.push(EdgeSite {
-                        from,
-                        kind: EdgeKind::Jump,
-                    });
+                if *next == target && !push(EdgeSite { from, kind: EdgeKind::Jump }) {
+                    return None;
                 }
             }
             Terminator::Branch {
@@ -89,42 +95,51 @@ fn edge_sites(function: &CFunction, target: BlockId) -> Vec<EdgeSite> {
                 else_target,
                 ..
             } => {
-                if then_target.0 == target {
-                    sites.push(EdgeSite {
+                if then_target.0 == target
+                    && !push(EdgeSite {
                         from,
                         kind: EdgeKind::BranchThen,
-                    });
+                    })
+                {
+                    return None;
                 }
-                if else_target.0 == target {
-                    sites.push(EdgeSite {
+                if else_target.0 == target
+                    && !push(EdgeSite {
                         from,
                         kind: EdgeKind::BranchElse,
-                    });
+                    })
+                {
+                    return None;
                 }
             }
             Terminator::Switch { cases, default, .. } => {
                 for (index, case) in cases.iter().enumerate() {
-                    if case.target == target {
-                        sites.push(EdgeSite {
+                    if case.target == target
+                        && !push(EdgeSite {
                             from,
                             kind: EdgeKind::SwitchCase(index),
-                        });
+                        })
+                    {
+                        return None;
                     }
                 }
-                if default.0 == target {
-                    sites.push(EdgeSite {
+                if default.0 == target
+                    && !push(EdgeSite {
                         from,
                         kind: EdgeKind::SwitchDefault,
-                    });
+                    })
+                {
+                    return None;
                 }
             }
             Terminator::Return(_)
+            | Terminator::Flow { .. }
             | Terminator::Throw { .. }
             | Terminator::Await { .. }
             | Terminator::Unreachable => {}
         }
     }
-    sites
+    single
 }
 
 fn edge_args<'a>(term: &'a Terminator, kind: EdgeKind) -> Option<&'a [Operand]> {
@@ -199,11 +214,11 @@ fn exceptional_incoming(function: &CFunction) -> (Vec<bool>, Vec<bool>) {
 /// incoming explicit terminator edge and no exceptional/await incoming edge.
 pub(crate) fn forward_scalar_block_params(function: &mut CFunction) -> usize {
     let mut forwarded = 0usize;
-    'restart: loop {
-        let pattern_values = util::pattern_referenced_values(function);
-        let n = function.blocks.len();
-        let (error_incoming, await_resume) = exceptional_incoming(function);
-
+    let pattern_values = util::pattern_referenced_values(function);
+    let n = function.blocks.len();
+    let (error_incoming, await_resume) = exceptional_incoming(function);
+    loop {
+        let mut changed = false;
         for bi in 0..n {
             if bi == function.entry.index() || error_incoming[bi] || await_resume[bi] {
                 continue;
@@ -212,11 +227,9 @@ pub(crate) fn forward_scalar_block_params(function: &mut CFunction) -> usize {
                 continue;
             }
             let target = BlockId(bi as u32);
-            let sites = edge_sites(function, target);
-            if sites.len() != 1 {
+            let Some(site) = single_edge_site(function, target) else {
                 continue;
-            }
-            let site = sites[0];
+            };
             let chosen = {
                 let Some(args) = edge_args(&function.blocks[site.from].term, site.kind) else {
                     continue;
@@ -248,13 +261,13 @@ pub(crate) fn forward_scalar_block_params(function: &mut CFunction) -> usize {
             };
             function.blocks[bi].params.remove(pi);
             remove_edge_arg(&mut function.blocks[site.from].term, site.kind, pi);
-            let mut replacements = HashMap::new();
-            replacements.insert(param, arg);
-            util::substitute_operands(function, &replacements);
+            util::substitute_single_operand(function, param, arg);
             forwarded += 1;
-            continue 'restart;
+            changed = true;
         }
-        break;
+        if !changed {
+            break;
+        }
     }
     forwarded
 }
@@ -280,11 +293,9 @@ fn merge_trivial_jump_blocks(function: &mut CFunction) -> usize {
                 continue;
             }
             let target = BlockId(bi as u32);
-            let sites = edge_sites(function, target);
-            if sites.len() != 1 {
+            let Some(site) = single_edge_site(function, target) else {
                 continue;
-            }
-            let site = sites[0];
+            };
             if site.from == bi {
                 continue;
             }
@@ -296,13 +307,25 @@ fn merge_trivial_jump_blocks(function: &mut CFunction) -> usize {
                 continue;
             }
             let source = site.from;
-            let target_block = function.blocks[bi].clone();
+            // Keep block boundaries before mid-block error exits: the linear
+            // ownership verifier models block-level transfer states on
+            // exceptional edges, so merging a successor that defines later
+            // linear values past an earlier erroring instruction would
+            // mis-attribute those values to the error edge.
+            if function.blocks[source]
+                .insts
+                .iter()
+                .any(|inst| inst.error_edge.is_some())
+            {
+                continue;
+            }
+            let target_block = function.blocks.remove(bi);
+            let source = if source > bi { source - 1 } else { source };
             {
                 let source_block = &mut function.blocks[source];
                 source_block.insts.extend(target_block.insts);
                 source_block.term = target_block.term;
             }
-            function.blocks.remove(bi);
             let old_n = n;
             let mut map = vec![None; old_n];
             for old in 0..old_n {
@@ -351,7 +374,7 @@ fn collect_block_targets(block: &Block, out: &mut Vec<BlockId>) {
                 out.push(target);
             }
         }
-        Terminator::Return(_) | Terminator::Throw { .. } | Terminator::Unreachable => {}
+        Terminator::Return(_) | Terminator::Flow { .. } | Terminator::Throw { .. } | Terminator::Unreachable => {}
     }
     for inst in &block.insts {
         if let Some(target) = inst.error_edge {
@@ -390,7 +413,7 @@ fn remap_block_targets(block: &mut Block, map: &[Option<BlockId>]) {
                 *target = remap(*target);
             }
         }
-        Terminator::Return(_) | Terminator::Throw { .. } | Terminator::Unreachable => {}
+        Terminator::Return(_) | Terminator::Flow { .. } | Terminator::Throw { .. } | Terminator::Unreachable => {}
     }
     for inst in &mut block.insts {
         if let Some(target) = &mut inst.error_edge {
@@ -413,12 +436,45 @@ pub(crate) fn prune_unreachable(function: &mut CFunction) -> usize {
             continue;
         }
         reachable[bi] = true;
-        let mut targets = Vec::new();
-        collect_block_targets(&function.blocks[bi], &mut targets);
-        for target in targets {
+        let block = &function.blocks[bi];
+        let mut visit = |target: BlockId| {
             let ti = target.index();
             if ti < n && !reachable[ti] {
                 stack.push(ti);
+            }
+        };
+        match &block.term {
+            Terminator::Jump(target, _) => visit(*target),
+            Terminator::Branch {
+                then_target,
+                else_target,
+                ..
+            } => {
+                visit(then_target.0);
+                visit(else_target.0);
+            }
+            Terminator::Switch { cases, default, .. } => {
+                for case in cases {
+                    visit(case.target);
+                }
+                visit(default.0);
+            }
+            Terminator::Await {
+                resume, error_edge, ..
+            } => {
+                visit(resume.0);
+                if let Some(target) = *error_edge {
+                    visit(target);
+                }
+            }
+            Terminator::Return(_)
+            | Terminator::Flow { .. }
+            | Terminator::Throw { .. }
+            | Terminator::Unreachable => {}
+        }
+        for inst in &block.insts {
+            if let Some(target) = inst.error_edge {
+                visit(target);
             }
         }
     }
