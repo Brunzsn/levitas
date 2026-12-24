@@ -5298,12 +5298,23 @@ Any implementation must satisfy these requirements:
   copy-on-write isolation, deterministic errors, explicit type rules, or
   function-wide lexical semantics. Any proposal that trades cold start,
   memory, or safety for throughput requires an explicit spec revision.
+- **Layered optimization with a stable execution core.** Specialization,
+  fusion, and other optimization are internal strategies, not language
+  operations. Optimization operates over a semantic representation that
+  preserves source lines, evaluation order and effects, deterministic cleanup
+  points, and suspension boundaries. The executable core remains a compact,
+  orthogonal set of general operations rather than an expanding set of
+  pattern-specific operations. Runtime adaptation state is per isolate, and
+  shared program code is not mutated across isolates.
 - **Deterministic cleanup and leak-freedom.** Exiting a call, catching or
   unwinding an error, cancelling a task, dropping the last reference, or
   completing an isolate must deterministically release the values and host
   resources no longer reachable, as specified in §§4.3, 6.7, 10.4, 10.5, and
   10.7. The collector and isolated-transfer guarantees of §§10.5 and 10.7
-  apply regardless of execution strategy.
+  apply regardless of execution strategy. Optimization must not delay or
+  reorder a release past its defined cleanup point, move a value across a
+  suspension or cancellation safepoint, or keep a shared handle reachable past
+  its original lifetime.
 - **Concurrency semantics.** Cooperative scheduling order, structured task
   scope closing (including scope-close cancellation of siblings and
   per-owner error observation), persistent cancellation and shielding,
@@ -5509,6 +5520,10 @@ not implementation gaps.
 
 The following gaps remain in 0.1.0; the specification is authoritative.
 
+- **Execution engine:** the reference implementation currently lowers the AST
+  directly to a specialized bytecode set. The layered optimization pipeline
+  and compact orthogonal execution core described in §13.4 remain to be
+  implemented.
 - **Standard library:** `std.test` and the remaining planned bundled modules
   (`std.random`, `std.regex`) are not yet implemented.
   (Specified in §10.5, §12.5.)
