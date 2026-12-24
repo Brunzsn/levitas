@@ -9,6 +9,9 @@ use super::*;
 pub(in crate::interpreter) enum InitStep {
     Bind { importer: usize, decl: crate::interpreter::ImportDeclInfo },
     Run { module_id: usize, dynamic: bool, flow_line_zero: bool, repl_result: bool },
+    /// Experimental core-bytecode run step (must remain separate from the
+    /// legacy `Run` path until parity is proven).
+    RunCore { module_id: usize, dynamic: bool, flow_line_zero: bool, repl_result: bool },
     Freeze { module_id: usize },
 }
 
@@ -41,6 +44,33 @@ impl Interpreter {
                     Ok(()) => progress.pos += 1,
                     Err(err) => return SliceResult::Failed(err),
                 },
+                InitStep::RunCore { module_id, dynamic, flow_line_zero, repl_result } => {
+                    if !progress.frame_started {
+                        let Some(&loaded_pos) = progress.loaded_by_id.get(&module_id) else {
+                            return SliceResult::Failed(err_kind(0, "value", "internal error: module not loaded"));
+                        };
+                        let loaded = &progress.loaded[loaded_pos];
+                        let proto_id = match self.vm_compile_unit_core(&loaded.stmts, module_id, repl_result, dynamic, flow_line_zero) {
+                            Ok(id) => id,
+                            Err(err) => return SliceResult::Failed(err),
+                        };
+                        let frame = match self.vm_root_core_frame(proto_id, module_id) {
+                            Ok(frame) => frame,
+                            Err(err) => return SliceResult::Failed(err),
+                        };
+                        self.vm_frames.push(frame);
+                        progress.frame_started = true;
+                    }
+                    match self.vm_run_segment(base) {
+                        SliceResult::Finished(value) => {
+                            progress.frame_started = false;
+                            progress.result = value;
+                            progress.pos += 1;
+                        }
+                        SliceResult::Suspended => return SliceResult::Suspended,
+                        SliceResult::Failed(err) => return SliceResult::Failed(err),
+                    }
+                }
                 InitStep::Freeze { module_id } => {
                     self.freeze_exports(module_id);
                     progress.pos += 1;

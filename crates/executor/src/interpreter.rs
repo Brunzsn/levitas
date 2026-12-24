@@ -253,6 +253,10 @@ pub struct Interpreter {
     next_channel_id: u64,
     channel_wakes: OnceLock<Arc<vm::ChannelWakeQueue>>,
     vm_protos: Vec<Rc<vm::Proto>>,
+    /// Immutable encoded core bytecode protos (73-op core ISA). Functions
+    /// executing these protos are tagged in `VmFunctionVal::proto_id` with
+    /// `CORE_PROTO_TAG`, keeping the legacy `vm_protos` table unchanged.
+    vm_core_protos: Vec<Rc<vm::bytecode::core::CoreProto>>,
     /// Cached per-type field-order indexes for record/enum construction,
     /// built once per type allocation and keyed by that allocation
     /// (weakly, so no type is kept alive by the cache).
@@ -353,6 +357,7 @@ impl Interpreter {
             next_channel_id: 1,
             channel_wakes: OnceLock::new(),
             vm_protos: Vec::new(),
+            vm_core_protos: Vec::new(),
             construct_index_cache: vm::ConstructIndexCache::new(),
             pattern_plan_cache: vm::PatternPlanCache::new(),
             construct_plan_cache: vm::ConstructPlanCache::new(),

@@ -1,0 +1,1097 @@
+//! Core-frame place resolution, assignment, and pattern matching/binding.
+//!
+//! These helpers mirror the legacy place/pattern semantics using
+//! `CoreProto` descriptor metadata instead of legacy `Proto` tables.
+
+use super::*;
+use crate::interpreter::vm::bytecode::core::CoreSlotRef;
+use crate::interpreter::vm::bytecode::IMPORT_SLOT_NONE;
+use levitas_core::value::EnumTypeVal;
+
+pub(in crate::interpreter) struct CoreRootInfo {
+    pub(in crate::interpreter) name: String,
+    pub(in crate::interpreter) kind: RootKind,
+    pub(in crate::interpreter) value: Option<Value>,
+    pub(in crate::interpreter) storage: RootStorage,
+}
+
+#[derive(Clone)]
+pub(in crate::interpreter) struct CoreRootMeta {
+    pub(in crate::interpreter) name: String,
+    pub(in crate::interpreter) kind: RootKind,
+    pub(in crate::interpreter) storage: RootStorage,
+}
+
+impl CoreRootInfo {
+    pub(in crate::interpreter) fn meta(&self) -> CoreRootMeta {
+        CoreRootMeta {
+            name: self.name.clone(),
+            kind: self.kind,
+            storage: self.storage,
+        }
+    }
+}
+
+impl Interpreter {
+    pub(in crate::interpreter) fn core_root_info(
+        &self,
+        fi: usize,
+        proto: &CoreProto,
+        root: &CoreSlotRef,
+    ) -> CoreRootInfo {
+        match root {
+            CoreSlotRef::Local(slot) => {
+                let idx = *slot as usize;
+                let name = proto
+                    .local_names
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or_else(|| "<local>".to_string());
+                match self.vm_frames[fi].registers.get(idx).and_then(|v| v.clone()) {
+                    Some(v) => CoreRootInfo {
+                        name,
+                        kind: RootKind::Local,
+                        value: Some(v),
+                        storage: RootStorage::Local(idx),
+                    },
+                    None => CoreRootInfo {
+                        name,
+                        kind: RootKind::LocalUninitialized,
+                        value: None,
+                        storage: RootStorage::Local(idx),
+                    },
+                }
+            }
+            CoreSlotRef::Capture(idx) => {
+                let i = *idx as usize;
+                let name = proto
+                    .capture_names
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| "<capture>".to_string());
+                match self.vm_frames[fi].captures.get(i).and_then(|v| v.clone()) {
+                    Some(v) => CoreRootInfo {
+                        name,
+                        kind: RootKind::Captured,
+                        value: Some(v),
+                        storage: RootStorage::None,
+                    },
+                    None => CoreRootInfo {
+                        name,
+                        kind: RootKind::CapturedUninitialized,
+                        value: None,
+                        storage: RootStorage::None,
+                    },
+                }
+            }
+            CoreSlotRef::Global(slot) => {
+                let module_id = self.vm_frames[fi].module_id;
+                let env = &self.loader.modules[module_id];
+                let idx = *slot as usize;
+                let name = env
+                    .global_names
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or_else(|| "<global>".to_string());
+                if env
+                    .global_slots
+                    .get(idx)
+                    .and_then(|v| v.as_ref())
+                    .is_some()
+                {
+                    let v = env
+                        .global_slots
+                        .get(idx)
+                        .and_then(|v| v.as_ref())
+                        .cloned()
+                        .expect("checked above");
+                    CoreRootInfo {
+                        name,
+                        kind: RootKind::Global,
+                        value: Some(v),
+                        storage: RootStorage::Global(idx),
+                    }
+                } else {
+                    self.core_root_info_named(fi, &name)
+                }
+            }
+            CoreSlotRef::Import { slot, name } => {
+                let name = proto
+                    .names
+                    .get(*name as usize)
+                    .cloned()
+                    .unwrap_or_else(|| "<import>".to_string());
+                if *slot != IMPORT_SLOT_NONE {
+                    let module_id = self.vm_frames[fi].module_id;
+                    if let Some(env) = self.loader.modules.get(module_id) {
+                        if let Some(v) = env.import_get_slot_named(*slot, &name) {
+                            return CoreRootInfo {
+                                name,
+                                kind: RootKind::Imported,
+                                value: Some(v.clone()),
+                                storage: RootStorage::None,
+                            };
+                        }
+                    }
+                }
+                self.core_root_info_named(fi, &name)
+            }
+            CoreSlotRef::Name(name_idx) => {
+                let name = proto
+                    .names
+                    .get(*name_idx as usize)
+                    .cloned()
+                    .unwrap_or_else(|| "<name>".to_string());
+                self.core_root_info_named(fi, &name)
+            }
+        }
+    }
+
+    fn core_root_info_named(&self, fi: usize, name: &str) -> CoreRootInfo {
+        let module_id = self.vm_frames[fi].module_id;
+        let env = &self.loader.modules[module_id];
+        let global_slot = env.global_index.get(name).copied().filter(|&slot| {
+            env.global_slots.get(slot).and_then(|v| v.as_ref()).is_some()
+        });
+        if let Some(slot) = global_slot {
+            let v = env
+                .global_slots
+                .get(slot)
+                .and_then(|v| v.as_ref())
+                .expect("assigned global slot")
+                .clone();
+            CoreRootInfo {
+                name: name.to_string(),
+                kind: RootKind::Global,
+                value: Some(v),
+                storage: RootStorage::Global(slot),
+            }
+        } else if let Some(v) = env.import_get(name) {
+            CoreRootInfo {
+                name: name.to_string(),
+                kind: RootKind::Imported,
+                value: Some(v.clone()),
+                storage: RootStorage::None,
+            }
+        } else if let Some((_, s)) = builtin_static(name) {
+            CoreRootInfo {
+                name: name.to_string(),
+                kind: RootKind::BuiltinOnly,
+                value: Some(Value::BuiltinRef(s)),
+                storage: RootStorage::None,
+            }
+        } else {
+            CoreRootInfo {
+                name: name.to_string(),
+                kind: RootKind::Undefined,
+                value: None,
+                storage: RootStorage::None,
+            }
+        }
+    }
+
+    pub(in crate::interpreter) fn core_read_place(
+        &mut self,
+        info: &CoreRootInfo,
+        segments: &SegViews<'_>,
+        line: usize,
+    ) -> IResult<Value> {
+        let root = match info.kind {
+            RootKind::Local
+            | RootKind::Captured
+            | RootKind::Global
+            | RootKind::Imported
+            | RootKind::BuiltinOnly => info.value.as_ref().ok_or_else(|| {
+                err_kind(
+                    line,
+                    "undefined",
+                    format!("undefined variable '{}'", info.name),
+                )
+            })?,
+            RootKind::LocalUninitialized | RootKind::CapturedUninitialized => {
+                return Err(uninitialized_error(line, &info.name));
+            }
+            RootKind::Undefined => {
+                return Err(err_kind(
+                    line,
+                    "undefined",
+                    format!("undefined variable '{}'", info.name),
+                ));
+            }
+        };
+        self.vm_walk_segments_ref(root, segments, line)
+    }
+
+    fn core_place_value_segment(
+        &mut self,
+        fi: usize,
+        proto: &CoreProto,
+        value: &CoreValue,
+        line: usize,
+    ) -> IResult<Value> {
+        match value {
+            CoreValue::Register(reg) => {
+                if (*reg as usize) >= proto.local_count as usize {
+                    let r = *reg;
+                    self.vm_frames[fi]
+                        .registers
+                        .get_mut(r as usize)
+                        .and_then(|slot| slot.take())
+                        .ok_or_else(|| {
+                            err_kind(0, "value", "internal error: read of unset VM register")
+                        })
+                } else {
+                    self.core_reg_get_line0(fi, *reg as u32)
+                }
+            }
+            CoreValue::Const(idx) => core_const(proto, *idx, line).cloned(),
+        }
+    }
+
+    fn core_place_seg_view<'a>(
+        &mut self,
+        fi: usize,
+        proto: &'a CoreProto,
+        seg: &CorePlaceSegment,
+        line: usize,
+    ) -> IResult<SegView<'a>> {
+        Ok(match seg {
+            CorePlaceSegment::Attr(name_idx) => {
+                let name = proto
+                    .names
+                    .get(*name_idx as usize)
+                    .map(|s| s.as_str())
+                    .unwrap_or("<attr>");
+                SegView::Key(name)
+            }
+            CorePlaceSegment::Index(value) => {
+                let v = self.core_place_value_segment(fi, proto, value, line)?;
+                SegView::Index(v)
+            }
+        })
+    }
+
+    pub(in crate::interpreter) fn core_place_seg_views<'a>(
+        &mut self,
+        fi: usize,
+        proto: &'a CoreProto,
+        desc: &CorePlace,
+        line: usize,
+    ) -> IResult<SegViews<'a>> {
+        match desc.segments.len() {
+            0 => Ok(SegViews::Empty),
+            1 => Ok(SegViews::One(
+                self.core_place_seg_view(fi, proto, &desc.segments[0], line)?,
+            )),
+            2 => {
+                let first = self.core_place_seg_view(fi, proto, &desc.segments[0], line)?;
+                let second = self.core_place_seg_view(fi, proto, &desc.segments[1], line)?;
+                Ok(SegViews::Two(first, second))
+            }
+            len if len <= 8 => {
+                let mut buf: [Option<SegView<'a>>; 8] = std::array::from_fn(|_| None);
+                for (i, seg) in desc.segments.iter().enumerate() {
+                    buf[i] = Some(self.core_place_seg_view(fi, proto, seg, line)?);
+                }
+                Ok(SegViews::Stack { buf, len })
+            }
+            _ => {
+                let mut segments = Vec::with_capacity(desc.segments.len());
+                for seg in &desc.segments {
+                    segments.push(self.core_place_seg_view(fi, proto, seg, line)?);
+                }
+                Ok(SegViews::Heap(segments))
+            }
+        }
+    }
+
+    pub(in crate::interpreter) fn core_take_mutable_root(
+        &mut self,
+        fi: usize,
+        proto: &CoreProto,
+        root: &CoreSlotRef,
+        meta: &CoreRootMeta,
+        line: usize,
+    ) -> IResult<MutableRoot> {
+        match root {
+            CoreSlotRef::Local(slot) => {
+                let slot = *slot as usize;
+                let value = self.vm_frames[fi]
+                    .registers
+                    .get_mut(slot)
+                    .and_then(|v| v.take())
+                    .ok_or_else(|| uninitialized_error(line, &meta.name))?;
+                Ok(MutableRoot {
+                    value,
+                    storage: RootStorage::Local(slot),
+                })
+            }
+            CoreSlotRef::Capture(idx) => {
+                let idx = *idx as usize;
+                let value = self.vm_frames[fi]
+                    .captures
+                    .get(idx)
+                    .and_then(|v| v.clone())
+                    .ok_or_else(|| uninitialized_error(line, &meta.name))?;
+                if matches!(value, Value::Module(_)) {
+                    Ok(MutableRoot {
+                        value,
+                        storage: RootStorage::None,
+                    })
+                } else {
+                    Err(captured_mutation_error(line, &meta.name))
+                }
+            }
+            CoreSlotRef::Global(slot) => {
+                if let RootStorage::Global(storage_slot) = meta.storage {
+                    let module_id = self.vm_frames[fi].module_id;
+                    let value = self.loader.modules[module_id]
+                        .global_slots
+                        .get_mut(storage_slot)
+                        .and_then(|v| v.take())
+                        .ok_or_else(|| {
+                            err_kind(
+                                line,
+                                "undefined",
+                                format!("undefined variable '{}'", meta.name),
+                            )
+                        })?;
+                    return Ok(MutableRoot {
+                        value,
+                        storage: RootStorage::Global(storage_slot),
+                    });
+                }
+                let module_id = self.vm_frames[fi].module_id;
+                let idx = *slot as usize;
+                let value = self.loader.modules[module_id]
+                    .global_slots
+                    .get_mut(idx)
+                    .and_then(|v| v.take())
+                    .ok_or_else(|| {
+                        err_kind(
+                            line,
+                            "undefined",
+                            format!("undefined variable '{}'", meta.name),
+                        )
+                    })?;
+                Ok(MutableRoot {
+                    value,
+                    storage: RootStorage::Global(idx),
+                })
+            }
+            CoreSlotRef::Import { slot, name } => {
+                let name_idx = *name as usize;
+                let name_str = proto
+                    .names
+                    .get(name_idx)
+                    .map(|s| s.as_str())
+                    .unwrap_or("<import>");
+                if let RootStorage::Global(slot) = meta.storage {
+                    let module_id = self.vm_frames[fi].module_id;
+                    let value = self.loader.modules[module_id]
+                        .global_slots
+                        .get_mut(slot)
+                        .and_then(|v| v.take())
+                        .ok_or_else(|| {
+                            err_kind(
+                                line,
+                                "undefined",
+                                format!("undefined variable '{}'", meta.name),
+                            )
+                        })?;
+                    return Ok(MutableRoot {
+                        value,
+                        storage: RootStorage::Global(slot),
+                    });
+                }
+                if meta.kind == RootKind::Imported {
+                    let module_id = self.vm_frames[fi].module_id;
+                    let value = if *slot != IMPORT_SLOT_NONE {
+                        self.loader.modules[module_id]
+                            .import_get_slot_named(*slot, name_str)
+                            .cloned()
+                    } else {
+                        None
+                    }
+                    .or_else(|| self.loader.modules[module_id].import_get(name_str).cloned());
+                    if let Some(value) = value {
+                        if matches!(value, Value::Module(_)) {
+                            return Ok(MutableRoot {
+                                value,
+                                storage: RootStorage::None,
+                            });
+                        }
+                        return Err(err_kind(
+                            line,
+                            "immutable",
+                            format!("cannot mutate imported binding '{}' (read-only)", meta.name),
+                        ));
+                    }
+                }
+                Err(err_kind(
+                    line,
+                    "undefined",
+                    format!("undefined variable '{}'", meta.name),
+                ))
+            }
+            CoreSlotRef::Name(name_idx) => {
+                let name_idx = *name_idx as usize;
+                let name_str = proto
+                    .names
+                    .get(name_idx)
+                    .map(|s| s.as_str())
+                    .unwrap_or("<name>");
+                if let RootStorage::Global(slot) = meta.storage {
+                    let module_id = self.vm_frames[fi].module_id;
+                    let value = self.loader.modules[module_id]
+                        .global_slots
+                        .get_mut(slot)
+                        .and_then(|v| v.take())
+                        .ok_or_else(|| {
+                            err_kind(
+                                line,
+                                "undefined",
+                                format!("undefined variable '{}'", meta.name),
+                            )
+                        })?;
+                    return Ok(MutableRoot {
+                        value,
+                        storage: RootStorage::Global(slot),
+                    });
+                }
+                if meta.kind == RootKind::Imported {
+                    let module_id = self.vm_frames[fi].module_id;
+                    if let Some(value) = self.loader.modules[module_id].import_get(name_str).cloned()
+                    {
+                        if matches!(value, Value::Module(_)) {
+                            return Ok(MutableRoot {
+                                value,
+                                storage: RootStorage::None,
+                            });
+                        }
+                        return Err(err_kind(
+                            line,
+                            "immutable",
+                            format!("cannot mutate imported binding '{}' (read-only)", meta.name),
+                        ));
+                    }
+                }
+                Err(err_kind(
+                    line,
+                    "undefined",
+                    format!("undefined variable '{}'", meta.name),
+                ))
+            }
+        }
+    }
+
+    pub(in crate::interpreter) fn core_mutate_root<R>(
+        &mut self,
+        fi: usize,
+        proto: &CoreProto,
+        root: &CoreSlotRef,
+        meta: CoreRootMeta,
+        line: usize,
+        op: impl FnOnce(&mut Interpreter, &mut Value) -> IResult<R>,
+    ) -> IResult<R> {
+        let mut mutable = self.core_take_mutable_root(fi, proto, root, &meta, line)?;
+        let result = op(self, &mut mutable.value);
+        let value = std::mem::replace(&mut mutable.value, Value::None);
+        self.vm_put_root(fi, &mutable.storage, value);
+        result
+    }
+
+    pub(in crate::interpreter) fn vm_core_assign_place(
+        &mut self,
+        fi: usize,
+        proto: &CoreProto,
+        meta: &CoreAssignDesc,
+        line: usize,
+    ) -> IResult<()> {
+        // RHS then index operands in source order (consume fallback temps).
+        let rhs = self.core_value_take_operand(fi, proto, &meta.value, line)?;
+        let segments = self.core_place_seg_views(fi, proto, &meta.place, line)?;
+        if segments.is_empty() {
+            // Desugared compound assignments lower to ReadPlace -> Binary ->
+            // plain AssignPlace with an empty place path; writing the root
+            // binding (or rejecting immutable roots) completes the update.
+            let value = if let Some(bop) = meta.op {
+                let info = self.core_root_info(fi, proto, &meta.place.root);
+                if info.kind == RootKind::BuiltinOnly {
+                    return Err(err_kind(
+                        line,
+                        "undefined",
+                        format!("undefined variable '{}'", info.name),
+                    ));
+                }
+                let old = self.core_read_place(&info, &segments, line)?;
+                apply_binary(bop, &old, &rhs, line)?
+            } else {
+                rhs
+            };
+            return self.core_write_root(fi, proto, &meta.place.root, value, line);
+        }
+        let info = self.core_root_info(fi, proto, &meta.place.root);
+        if let Some(bop) = meta.op {
+            if info.kind == RootKind::BuiltinOnly {
+                return Err(err_kind(
+                    line,
+                    "undefined",
+                    format!("undefined variable '{}'", info.name),
+                ));
+            }
+            let old = self.core_read_place(&info, &segments, line)?;
+            let computed = apply_binary(bop, &old, &rhs, line)?;
+            if segments.is_empty() {
+                // Core HIR lowers `x += rhs` to a compound ASSIGN_PLACE with
+                // an empty place path; assigning the computed value replaces
+                // the writable root binding (locals/globals) while captured
+                // and imported roots still raise the immutable errors.
+                let meta_root = info.meta();
+                drop(info);
+                let root = meta.place.root;
+                self.core_mutate_root(fi, proto, &root, meta_root, line, |_interp, root_value| {
+                    *root_value = computed;
+                    Ok(())
+                })?;
+                return Ok(());
+            }
+            let meta_root = info.meta();
+            drop(info);
+            let last = segments.len() - 1;
+            let root = meta.place.root;
+            self.core_mutate_root(fi, proto, &root, meta_root, line, |_interp, root_value| {
+                let mut parent: &mut Value = root_value;
+                for i in 0..last {
+                    parent = descend_mut(parent, segments.get(i).seg_ref(), line)?;
+                }
+                set_final(parent, segments.get(last).seg_ref(), computed, line)
+            })?;
+        } else {
+            if segments.is_empty() {
+                return Err(err_kind(line, "value", "invalid assignment target"));
+            }
+            let meta_root = info.meta();
+            drop(info);
+            let last = segments.len() - 1;
+            let root = meta.place.root;
+            self.core_mutate_root(fi, proto, &root, meta_root, line, |_interp, root_value| {
+                let mut parent: &mut Value = root_value;
+                for i in 0..last {
+                    parent = descend_mut(parent, segments.get(i).seg_ref(), line)?;
+                }
+                set_final(parent, segments.get(last).seg_ref(), rhs, line)
+            })?;
+        }
+        Ok(())
+    }
+
+    fn core_write_root(
+        &mut self,
+        fi: usize,
+        proto: &CoreProto,
+        root: &CoreSlotRef,
+        value: Value,
+        line: usize,
+    ) -> IResult<()> {
+        match root {
+            CoreSlotRef::Local(slot) => {
+                let slot = *slot as usize;
+                if slot >= self.vm_frames[fi].registers.len() {
+                    self.vm_frames[fi].registers.resize(slot + 1, None);
+                }
+                self.vm_frames[fi].registers[slot] = Some(value);
+                Ok(())
+            }
+            CoreSlotRef::Global(slot) => {
+                let module_id = self.vm_frames[fi].module_id;
+                let slot_idx = *slot as usize;
+                if slot_idx >= self.loader.modules[module_id].global_slots.len() {
+                    return Err(err_kind(
+                        line,
+                        "value",
+                        "internal error: global slot out of range",
+                    ));
+                }
+                self.loader.modules[module_id].global_slots[slot_idx] = Some(value);
+                Ok(())
+            }
+            CoreSlotRef::Capture(idx) => {
+                let name = proto
+                    .capture_names
+                    .get(*idx as usize)
+                    .cloned()
+                    .unwrap_or_else(|| "<capture>".to_string());
+                Err(captured_mutation_error(line, &name))
+            }
+            CoreSlotRef::Import { name, .. } => {
+                let name = proto
+                    .names
+                    .get(*name as usize)
+                    .cloned()
+                    .unwrap_or_else(|| "<import>".to_string());
+                Err(err_kind(
+                    line,
+                    "immutable",
+                    format!("cannot mutate imported binding '{}' (read-only)", name),
+                ))
+            }
+            CoreSlotRef::Name(_) => {
+                let info = self.core_root_info(fi, proto, root);
+                match (info.kind, info.storage) {
+                    (RootKind::Global, RootStorage::Global(slot)) => {
+                        let module_id = self.vm_frames[fi].module_id;
+                        if slot >= self.loader.modules[module_id].global_slots.len() {
+                            return Err(err_kind(
+                                line,
+                                "value",
+                                "internal error: global slot out of range",
+                            ));
+                        }
+                        self.loader.modules[module_id].global_slots[slot] = Some(value);
+                        Ok(())
+                    }
+                    (RootKind::Imported, _) => Err(err_kind(
+                        line,
+                        "immutable",
+                        format!("cannot mutate imported binding '{}' (read-only)", info.name),
+                    )),
+                    _ => Err(err_kind(
+                        line,
+                        "undefined",
+                        format!("undefined variable '{}'", info.name),
+                    )),
+                }
+            }
+        }
+    }
+
+    pub(in crate::interpreter) fn core_assign_binding_value(
+        &mut self,
+        fi: usize,
+        proto: &CoreProto,
+        target: &CoreBindingTarget,
+        value: Value,
+        line: usize,
+    ) -> IResult<()> {
+        match target {
+            CoreBindingTarget::Register(slot) => {
+                let slot = *slot as usize;
+                if slot >= self.vm_frames[fi].registers.len() {
+                    self.vm_frames[fi].registers.resize(slot + 1, None);
+                }
+                self.vm_frames[fi].registers[slot] = Some(value);
+                Ok(())
+            }
+            CoreBindingTarget::Global(slot) => {
+                let module_id = self.vm_frames[fi].module_id;
+                let slot = *slot as usize;
+                if slot >= self.loader.modules[module_id].global_slots.len() {
+                    return Err(err_kind(
+                        line,
+                        "value",
+                        "internal error: global slot out of range",
+                    ));
+                }
+                self.loader.modules[module_id].global_slots[slot] = Some(value);
+                Ok(())
+            }
+            CoreBindingTarget::Import { name, .. } => {
+                let name = proto
+                    .names
+                    .get(*name as usize)
+                    .map(|s| s.as_str())
+                    .unwrap_or("<import>");
+                Err(err_kind(
+                    line,
+                    "immutable",
+                    format!("cannot assign to imported binding '{}'", name),
+                ))
+            }
+        }
+    }
+
+    fn core_pattern_slot_value(
+        &self,
+        fi: usize,
+        proto: &CoreProto,
+        root: &CoreSlotRef,
+        line: usize,
+    ) -> IResult<Value> {
+        match root {
+            CoreSlotRef::Local(slot) => self.core_reg_get_named(fi, proto, *slot as u32, line),
+            CoreSlotRef::Capture(idx) => {
+                let i = *idx as usize;
+                self.vm_frames[fi]
+                    .captures
+                    .get(i)
+                    .and_then(|v| v.clone())
+                    .ok_or_else(|| {
+                        uninitialized_error(
+                            line,
+                            proto
+                                .capture_names
+                                .get(i)
+                                .map(|s| s.as_str())
+                                .unwrap_or("<capture>"),
+                        )
+                    })
+            }
+            CoreSlotRef::Global(slot) => {
+                let module_id = self.vm_frames[fi].module_id;
+                let env = &self.loader.modules[module_id];
+                let idx = *slot as usize;
+                env.global_slots
+                    .get(idx)
+                    .and_then(|v| v.clone())
+                    .ok_or_else(|| {
+                        let name = env
+                            .global_names
+                            .get(idx)
+                            .cloned()
+                            .unwrap_or_else(|| "<global>".to_string());
+                        err_kind(line, "undefined", format!("undefined variable '{}'", name))
+                    })
+            }
+            CoreSlotRef::Import { slot, name } => {
+                let module_id = self.vm_frames[fi].module_id;
+                let name_str = proto
+                    .names
+                    .get(*name as usize)
+                    .map(|s| s.as_str())
+                    .unwrap_or("<import>");
+                let slot_opt = if *slot == IMPORT_SLOT_NONE { None } else { Some(*slot) };
+                self.vm_import_value(module_id, slot_opt, name_str, line)
+            }
+            CoreSlotRef::Name(name_idx) => {
+                let name = proto
+                    .names
+                    .get(*name_idx as usize)
+                    .cloned()
+                    .unwrap_or_else(|| "<name>".to_string());
+                let module_id = self.vm_frames[fi].module_id;
+                let env = &self.loader.modules[module_id];
+                if let Some(v) = env.global_get(&name) {
+                    Ok(v.clone())
+                } else if let Some(v) = env.import_get(&name) {
+                    Ok(v.clone())
+                } else if let Some((_, s)) = builtin_static(&name) {
+                    Ok(Value::BuiltinRef(s))
+                } else {
+                    Err(err_kind(
+                        line,
+                        "undefined",
+                        format!("undefined variable '{}'", name),
+                    ))
+                }
+            }
+        }
+    }
+
+    fn core_pattern_head_decl(
+        &mut self,
+        fi: usize,
+        proto: &CoreProto,
+        root: &CorePatternHeadRoot,
+        head_segments: &[u32],
+        resolved_head: &Option<CoreValue>,
+        line: usize,
+    ) -> IResult<Rc<EnumTypeVal>> {
+        if let Some(head_value) = resolved_head {
+            let value = self.core_value_clone(fi, proto, head_value, line)?;
+            return match value {
+                Value::EnumType(decl) => Ok(decl),
+                _ => Err(err_kind(line, "type", "internal error: unresolved enum head")),
+            };
+        }
+        // Fallback for hand-built protos without a pre-resolved head operand:
+        // resolve the root and walk the remaining head path attributes.
+        let mut current = match root {
+            CorePatternHeadRoot::Slot(slot) => self.core_pattern_slot_value(fi, proto, slot, line)?,
+            CorePatternHeadRoot::Const(id) => core_const(proto, *id, line)?.clone(),
+            CorePatternHeadRoot::Undefined(name_idx) => {
+                let name = proto
+                    .names
+                    .get(*name_idx as usize)
+                    .map(|s| s.as_str())
+                    .unwrap_or("<name>");
+                return Err(err_kind(
+                    line,
+                    "undefined",
+                    format!("undefined variable '{}'", name),
+                ));
+            }
+        };
+        // `head` includes the root name segment first; skip it.
+        for &segment in head_segments.iter().skip(1) {
+            let name = proto
+                .names
+                .get(segment as usize)
+                .map(|s| s.as_str())
+                .unwrap_or("<attr>");
+            current = self.vm_attr_lookup(current, name, line)?;
+        }
+        match current {
+            Value::EnumType(decl) => Ok(decl),
+            _ => Err(err_kind(line, "type", "internal error: unresolved enum head")),
+        }
+    }
+
+    pub(in crate::interpreter) fn core_pattern_matches(
+        &mut self,
+        fi: usize,
+        proto: &CoreProto,
+        desc: &CorePattern,
+        value: &Value,
+        line: usize,
+    ) -> IResult<bool> {
+        match desc {
+            CorePattern::Wildcard => Ok(true),
+            CorePattern::Literal(id) => Ok(core_const(proto, *id, line)? == value),
+            CorePattern::Bind(_) => Ok(true),
+            CorePattern::List(_) => Ok(false),
+            CorePattern::Variant {
+                root,
+                head,
+                variant,
+                fields,
+                resolved_head,
+                ..
+            } => {
+                let Value::EnumValue(ev) = value else {
+                    return Ok(false);
+                };
+                let decl = self.core_pattern_head_decl(fi, proto, root, head, resolved_head, line)?;
+                if !Rc::ptr_eq(ev.enum_type(), &decl) {
+                    return Ok(false);
+                }
+                let variant_name = proto
+                    .names
+                    .get(*variant as usize)
+                    .map(|s| s.as_str())
+                    .unwrap_or("");
+                let Some(variant_index) = decl.variant_position(variant_name) else {
+                    return Ok(false);
+                };
+                if ev.variant_index() == Some(variant_index) {
+                    let Some(vdecl) = decl.variants().get(variant_index) else {
+                        return Ok(false);
+                    };
+                    let mut positions = Vec::with_capacity(fields.len());
+                    let mut all_positions = true;
+                    for (fname, _) in fields {
+                        let name = proto
+                            .names
+                            .get(*fname as usize)
+                            .map(|s| s.as_str())
+                            .unwrap_or("");
+                        match vdecl.field_position(name) {
+                            Some(pos) => positions.push(pos),
+                            None => {
+                                all_positions = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_positions {
+                        for ((_fname, sub), field_index) in fields.iter().zip(positions) {
+                            let Some(fv) = ev.declared_field_value(field_index) else {
+                                return Ok(false);
+                            };
+                            if !self.core_pattern_matches(fi, proto, sub, fv, line)? {
+                                return Ok(false);
+                            }
+                        }
+                        return Ok(true);
+                    }
+                }
+                if ev.variant() != variant_name {
+                    return Ok(false);
+                }
+                for (fname, sub) in fields {
+                    let name = proto
+                        .names
+                        .get(*fname as usize)
+                        .map(|s| s.as_str())
+                        .unwrap_or("");
+                    let Some(fv) = ev.field_value(name) else {
+                        return Ok(false);
+                    };
+                    if !self.core_pattern_matches(fi, proto, sub, fv, line)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    pub(in crate::interpreter) fn core_bind_pattern(
+        &mut self,
+        fi: usize,
+        proto: &CoreProto,
+        desc: &CorePattern,
+        value: &Value,
+        line: usize,
+    ) -> IResult<()> {
+        match desc {
+            CorePattern::Wildcard => Ok(()),
+            CorePattern::Bind(target) => {
+                self.core_assign_binding_value(fi, proto, target, value.clone(), line)
+            }
+            CorePattern::Literal(id) => {
+                if core_const(proto, *id, line)? == value {
+                    Ok(())
+                } else {
+                    Err(err_kind(line, "value", "invalid destructuring pattern"))
+                }
+            }
+            CorePattern::List(items) => {
+                let Value::List(list_items) = value else {
+                    return Err(err_kind(
+                        line,
+                        "type",
+                        format!(
+                            "cannot destructure {} (type {}) as a list",
+                            value.repr(),
+                            value.type_name()
+                        ),
+                    ));
+                };
+                if list_items.len() != items.len() {
+                    return Err(err_kind(
+                        line,
+                        "value",
+                        format!(
+                            "cannot destructure list of length {} into {} names",
+                            list_items.len(),
+                            items.len()
+                        ),
+                    ));
+                }
+                for (sub, item) in items.iter().zip(list_items.iter()) {
+                    self.core_bind_pattern(fi, proto, sub, item, line)?;
+                }
+                Ok(())
+            }
+            CorePattern::Variant {
+                root,
+                head,
+                variant,
+                fields,
+                resolved_head,
+                ..
+            } => {
+                let Value::EnumValue(ev) = value else {
+                    return Err(err_kind(
+                        line,
+                        "type",
+                        "internal error: pattern binding out of sync with match",
+                    ));
+                };
+                let decl = self.core_pattern_head_decl(fi, proto, root, head, resolved_head, line)?;
+                if !Rc::ptr_eq(ev.enum_type(), &decl) {
+                    return Err(err_kind(
+                        line,
+                        "type",
+                        "internal error: pattern binding out of sync with match",
+                    ));
+                }
+                let variant_name = proto
+                    .names
+                    .get(*variant as usize)
+                    .map(|s| s.as_str())
+                    .unwrap_or("");
+                let Some(variant_index) = decl.variant_position(variant_name) else {
+                    return Err(enum_has_no_variant(line, decl.name(), variant_name));
+                };
+                let Some(vdecl) = decl.variants().get(variant_index) else {
+                    return Err(enum_has_no_variant(line, decl.name(), variant_name));
+                };
+                if ev.variant_index() == Some(variant_index) {
+                    for (fname, sub) in fields {
+                        let name = proto
+                            .names
+                            .get(*fname as usize)
+                            .map(|s| s.as_str())
+                            .unwrap_or("");
+                        let Some(field_pos) = vdecl.field_position(name) else {
+                            return Err(variant_has_no_field(
+                                line,
+                                decl.name(),
+                                variant_name,
+                                name,
+                            ));
+                        };
+                        let Some(fv) = ev.declared_field_value(field_pos) else {
+                            return Err(err_kind(
+                                line,
+                                "type",
+                                "internal error: pattern binding out of sync with match",
+                            ));
+                        };
+                        self.core_bind_pattern(fi, proto, sub, fv, line)?;
+                    }
+                    return Ok(());
+                }
+                if ev.variant() != variant_name {
+                    return Err(err_kind(
+                        line,
+                        "type",
+                        "internal error: pattern binding out of sync with match",
+                    ));
+                }
+                for (fname, sub) in fields {
+                    let name = proto
+                        .names
+                        .get(*fname as usize)
+                        .map(|s| s.as_str())
+                        .unwrap_or("");
+                    let Some(fv) = ev.field_value(name) else {
+                        return Err(err_kind(
+                            line,
+                            "type",
+                            "internal error: pattern binding out of sync with match",
+                        ));
+                    };
+                    self.core_bind_pattern(fi, proto, sub, fv, line)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Test a pattern against register `reg` and, on a full match, perform
+    /// its bindings (two-pass shape-then-bind, failure atomicity).
+    pub(in crate::interpreter) fn core_test_pattern_reg(
+        &mut self,
+        fi: usize,
+        proto: &CoreProto,
+        desc: &CorePattern,
+        reg: u32,
+        line: usize,
+    ) -> IResult<bool> {
+        let value = self.core_reg_get_line0(fi, reg)?;
+        let matched = self.core_pattern_matches(fi, proto, desc, &value, line)?;
+        if !matched {
+            return Ok(false);
+        }
+        let raw = self.vm_frames[fi]
+            .registers
+            .get_mut(reg as usize)
+            .and_then(|slot| slot.take())
+            .ok_or_else(|| err_kind(0, "value", "internal error: read of unset VM register"))?;
+        let result = self.core_bind_pattern(fi, proto, desc, &raw, line);
+        let slot_unset = self.vm_frames[fi]
+            .registers
+            .get(reg as usize)
+            .map(|slot| slot.is_none())
+            .unwrap_or(true);
+        if slot_unset {
+            self.reg_set(fi, reg, raw);
+        }
+        result?;
+        Ok(true)
+    }
+}
+

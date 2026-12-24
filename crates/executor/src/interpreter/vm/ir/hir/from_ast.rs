@@ -755,6 +755,9 @@ struct FunctionLowerer<'a> {
     next_value: u32,
     const_index: HashMap<ConstKey, u32>,
     name_index: HashMap<String, u32>,
+    /// Lexical loop nesting depth in this function/root for lowering invalid
+    /// break/continue into runtime flow errors (SPEC 6.4/11).
+    loop_depth: u32,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -816,6 +819,7 @@ fn lower_function_impl(
         next_value: 0,
         const_index: HashMap::new(),
         name_index: HashMap::new(),
+        loop_depth: 0,
     };
 
     // Default-value expressions evaluate in the callee's own scope at call
@@ -1134,6 +1138,13 @@ impl<'a> FunctionLowerer<'a> {
         Ok(region)
     }
 
+    fn lower_loop_body(&mut self, body: &[Stmt]) -> LowerResult<Region> {
+        self.loop_depth += 1;
+        let region = self.lower_region(body);
+        self.loop_depth -= 1;
+        region
+    }
+
     fn lower_statements(&mut self, region: &mut Region, stmts: &[Stmt]) -> LowerResult<()> {
         for stmt in stmts {
             self.lower_stmt(region, stmt)?;
@@ -1178,7 +1189,7 @@ impl<'a> FunctionLowerer<'a> {
                 // runs the source body or breaks out of the wrapper loop.
                 let mut loop_body = Region::default();
                 let cond = self.lower_expr(&mut loop_body, cond)?;
-                let source_body = self.lower_region(body)?;
+                let source_body = self.lower_loop_body(body)?;
                 let break_else = Region::new(vec![HirStmt::Break {
                     line: stmt_line,
                 }]);
@@ -1251,21 +1262,53 @@ impl<'a> FunctionLowerer<'a> {
                 let target = self.resolve_value_target(name, stmt.line)?;
                 self.bind_target_value(region, target, value.operand, stmt.line);
             }
-            StmtKind::Return(expr) => match expr {
-                Some(expr) => {
-                    let value = self.lower_expr(region, expr)?;
-                    region.stmts.push(HirStmt::Return {
-                        value: Some(value.operand),
-                        line: stmt_line,
-                    });
+            StmtKind::Return(expr) => {
+                if !self.function.is_function {
+                    // A top-level return is not a function-frame exit: evaluate
+                    // the operand for effects/errors, then raise the runtime
+                    // flow diagnostic (preserving catch/finally paths).
+                    if let Some(expr) = expr {
+                        self.lower_expr(region, expr)?;
+                    }
+                    let flow_line = if self.function.flow_line_zero { 0 } else { stmt.line };
+                    self.emit_raise(
+                        region,
+                        "value",
+                        "'return' outside a function",
+                        flow_line,
+                    );
+                } else {
+                    match expr {
+                        Some(expr) => {
+                            let value = self.lower_expr(region, expr)?;
+                            region.stmts.push(HirStmt::Return {
+                                value: Some(value.operand),
+                                line: stmt_line,
+                            });
+                        }
+                        None => region.stmts.push(HirStmt::Return {
+                            value: None,
+                            line: stmt_line,
+                        }),
+                    }
                 }
-                None => region.stmts.push(HirStmt::Return {
-                    value: None,
-                    line: stmt_line,
-                }),
-            },
-            StmtKind::Break => region.stmts.push(HirStmt::Break { line: stmt_line }),
-            StmtKind::Continue => region.stmts.push(HirStmt::Continue { line: stmt_line }),
+            }
+            StmtKind::Break => {
+                if self.loop_depth == 0 {
+                    let flow_line = if self.function.flow_line_zero { 0 } else { stmt.line };
+                    self.emit_raise(region, "value", "'break' outside a loop", flow_line);
+                } else {
+                    region.stmts.push(HirStmt::Break { line: stmt_line });
+                }
+            }
+            StmtKind::Continue => {
+                if self.loop_depth == 0 {
+                    let flow_line = if self.function.flow_line_zero { 0 } else { stmt.line };
+                    self.emit_raise(region, "value", "'continue' outside a loop", flow_line);
+                } else {
+                    region.stmts.push(HirStmt::Continue { line: stmt_line });
+                }
+            }
             StmtKind::Try {
                 try_body,
                 catch_binding,
@@ -1372,7 +1415,7 @@ impl<'a> FunctionLowerer<'a> {
                             (start.operand, stop.operand, Some(step.operand))
                         }
                     };
-                    let body = self.lower_region(body)?;
+                    let body = self.lower_loop_body(body)?;
                     region.stmts.push(HirStmt::ForRange {
                         line: stmt_line,
                         iter_line,
@@ -1406,7 +1449,7 @@ impl<'a> FunctionLowerer<'a> {
                     } else {
                         EnumerateBind::Pair(self.build_bind_target(pattern)?)
                     };
-                    let body = self.lower_region(body)?;
+                    let body = self.lower_loop_body(body)?;
                     region.stmts.push(HirStmt::ForEnumerate {
                         line: stmt_line,
                         iter_line,
@@ -1421,7 +1464,7 @@ impl<'a> FunctionLowerer<'a> {
         let iter = self.lower_expr(region, iter)?;
         let pattern = self.build_bind_pattern(pattern)?;
         let pattern_id = self.push_pattern(pattern);
-        let body = self.lower_region(body)?;
+        let body = self.lower_loop_body(body)?;
         region.stmts.push(HirStmt::For {
             line: stmt_line,
             pattern: pattern_id,

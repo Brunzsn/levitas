@@ -38,6 +38,8 @@ use std::sync::Arc;
 
 mod fast_path;
 use fast_path::*;
+mod core_runtime;
+use core_runtime::core_proto_id_of;
 pub(super) mod frames;
 use frames::*;
 mod values;
@@ -130,6 +132,7 @@ mod tests {
             return_reg: None,
             call_line: 0,
             is_external_root: false,
+            is_core: false,
         }
     }
 

@@ -13,7 +13,7 @@ struct CalleeFrameMeta {
     required_until: u16,
 }
 
-fn unexpected_keyword_error(line: usize, display_name: &str, keyword: &str) -> RuntimeError {
+pub(in crate::interpreter) fn unexpected_keyword_error(line: usize, display_name: &str, keyword: &str) -> RuntimeError {
     err_kind(
         line,
         "arity",
@@ -21,7 +21,7 @@ fn unexpected_keyword_error(line: usize, display_name: &str, keyword: &str) -> R
     )
 }
 
-fn multiple_values_error(line: usize, display_name: &str, keyword: &str) -> RuntimeError {
+pub(in crate::interpreter) fn multiple_values_error(line: usize, display_name: &str, keyword: &str) -> RuntimeError {
     err_kind(
         line,
         "arity",
@@ -29,7 +29,7 @@ fn multiple_values_error(line: usize, display_name: &str, keyword: &str) -> Runt
     )
 }
 
-fn missing_required_error(line: usize, display_name: &str, missing: &[String]) -> RuntimeError {
+pub(in crate::interpreter) fn missing_required_error(line: usize, display_name: &str, missing: &[String]) -> RuntimeError {
     err_kind(
         line,
         "arity",
@@ -313,6 +313,7 @@ impl Interpreter {
         frame.return_reg = None;
         frame.is_external_root = false;
         frame.call_line = 0;
+        frame.is_core = false;
         frame.ip = 0;
         frame.last_ip = 0;
         // Retain the cleared frame for reuse only within the pooled
@@ -352,6 +353,7 @@ impl Interpreter {
                 return_reg: None,
                 call_line: 0,
                 is_external_root: false,
+            is_core: false,
             },
         }
     }
@@ -373,6 +375,7 @@ impl Interpreter {
         external: bool,
     ) {
         frame.proto_id = proto_id;
+        frame.is_core = false;
         frame.module_id = module_id;
         frame.ip = 0;
         frame.last_ip = 0;
@@ -475,7 +478,7 @@ impl Interpreter {
         if f.interpreter_id != 0 && f.interpreter_id != self.id {
             return Err(err_kind(line, "host", "cannot call function from a different interpreter"));
         }
-        let is_async = self.vm_protos.get(f.proto_id).map(|p| p.is_async).unwrap_or(false);
+        let is_async = self.core_is_async_function(&f);
         if is_async {
             // Lazy call (SPEC 6.7): binding checks 1-3 ran while building
             // the frame; defaults and body run only when the task starts.
@@ -515,6 +518,11 @@ impl Interpreter {
         return_reg: Option<u16>,
         external: bool,
     ) -> IResult<Frame> {
+        if core_proto_id_of(f.proto_id).is_some() {
+            return self.vm_build_core_callee_frame(
+                f, positional, keywords, line, return_reg, external,
+            );
+        }
         // Phase A: copy the small call scalars under a short
         // proto borrow so neither the arity precheck nor allocation
         // needs an `Rc<Proto>` clone; the fill re-borrows below.
@@ -1041,4 +1049,7 @@ pub struct Frame {
     pub return_reg: Option<u16>,
     pub call_line: usize,
     pub is_external_root: bool,
+    /// True when `proto_id` indexes `Interpreter::vm_core_protos` (73-op core
+    /// bytecode) rather than the legacy `vm_protos` table.
+    pub is_core: bool,
 }

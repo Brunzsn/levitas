@@ -1136,6 +1136,7 @@ mod tests {
             return_reg: None,
             call_line: 0,
             is_external_root: false,
+            is_core: false,
         });
         interp
     }
@@ -1155,6 +1156,7 @@ mod tests {
             return_reg: None,
             call_line: 0,
             is_external_root: false,
+            is_core: false,
         }
     }
 

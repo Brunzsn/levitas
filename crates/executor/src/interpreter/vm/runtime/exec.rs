@@ -5,6 +5,7 @@ use super::*;
 use levitas_core::Number;
 use super::construct::{cannot_construct_record, enum_type_requires_variant};
 use super::enum_plans::resolve_variant_head_plan;
+use super::core_runtime::CoreDispatch;
 
 pub(in crate::interpreter) enum Step {
     Continue,
@@ -186,7 +187,7 @@ impl Interpreter {
     /// Resolve top-level imports for a script/REPL batch into loaded modules
     /// and module-init steps. A dependency shared by two imports is planned
     /// once, at its first step position.
-    fn prepare_repl_entry(&mut self, stmts: &[Stmt]) -> IResult<(Vec<crate::interpreter::LoadedModule>, Vec<InitStep>)> {
+    pub(in crate::interpreter) fn prepare_repl_entry(&mut self, stmts: &[Stmt]) -> IResult<(Vec<crate::interpreter::LoadedModule>, Vec<InitStep>)> {
         let decls = crate::interpreter::extract_import_decls(stmts);
         let mut loaded: Vec<crate::interpreter::LoadedModule> = Vec::new();
         let mut steps: Vec<InitStep> = Vec::new();
@@ -262,7 +263,75 @@ impl Interpreter {
     /// handler lookup and task resumption observe identical state.
     pub(in crate::interpreter) fn vm_dispatch_loop(&mut self, base_depth: usize) -> DispatchEnd {
         let mut dispatch = VmDispatch::new(self);
+        let mut core_dispatch = CoreDispatch::new(self);
         loop {
+            let top_is_core = self
+                .vm_frames
+                .last()
+                .map(|frame| frame.is_core)
+                .unwrap_or(false);
+            if top_is_core {
+                if !core_dispatch
+                    .as_ref()
+                    .map(|d| d.matches(self))
+                    .unwrap_or(false)
+                {
+                    core_dispatch = CoreDispatch::new(self);
+                }
+                let (result, start_ip, next_ip, cd_depth) = {
+                    let Some(cd) = core_dispatch.as_mut() else {
+                        return DispatchEnd::Failed(err_kind(
+                            0,
+                            "value",
+                            "internal error: empty VM stack",
+                        ));
+                    };
+                    let proto = cd.proto.clone();
+                    let start_ip = cd.ip;
+                    let result = self.vm_core_step(&proto, &mut cd.ip);
+                    (result, start_ip, cd.ip, cd.depth)
+                };
+                match result {
+                    Ok(Step::Continue) => {
+                        if self.vm_frames.len() != cd_depth {
+                            core_dispatch = None;
+                            dispatch = None;
+                        }
+                    }
+                    Ok(Step::Finished(value)) => return DispatchEnd::Finished(value),
+                    Ok(Step::Suspended) => {
+                        if self.vm_frames.len() == cd_depth {
+                            if let Some(frame) = self.vm_frames.last_mut() {
+                                frame.last_ip = start_ip;
+                                frame.ip = next_ip;
+                            }
+                        }
+                        return DispatchEnd::Suspended;
+                    }
+                    Err(err) => {
+                        if self.vm_frames.len() == cd_depth {
+                            if let Some(frame) = self.vm_frames.last_mut() {
+                                frame.last_ip = start_ip;
+                                frame.ip = next_ip;
+                            }
+                        }
+                        if self.vm_frames.len() <= base_depth {
+                            return DispatchEnd::Failed(err);
+                        }
+                        match self.vm_handle_error(err, base_depth) {
+                            Ok(()) => {
+                                core_dispatch = None;
+                                dispatch = None;
+                            }
+                            Err(err) => return DispatchEnd::Failed(err),
+                        }
+                    }
+                }
+                continue;
+            }
+            if dispatch.is_none() {
+                dispatch = VmDispatch::new(self);
+            }
             let Some(d) = dispatch.as_mut() else {
                 return DispatchEnd::Failed(err_kind(0, "value", "internal error: empty VM stack"));
             };
@@ -322,7 +391,18 @@ impl Interpreter {
             match result {
                 Ok(Step::Continue) => {
                     if self.vm_frames.len() != d.depth {
-                        d.refresh(self);
+                        let top_legacy = self
+                            .vm_frames
+                            .last()
+                            .map(|frame| !frame.is_core)
+                            .unwrap_or(false);
+                        if top_legacy {
+                            d.refresh(self);
+                            core_dispatch = None;
+                        } else {
+                            dispatch = None;
+                            core_dispatch = None;
+                        }
                     }
                 }
                 Ok(Step::Finished(value)) => return DispatchEnd::Finished(value),
@@ -346,10 +426,10 @@ impl Interpreter {
                         return DispatchEnd::Failed(err);
                     }
                     match self.vm_handle_error(err, base_depth) {
-                        Ok(()) => match dispatch.as_mut() {
-                            Some(d) => d.refresh(self),
-                            None => dispatch = VmDispatch::new(self),
-                        },
+                        Ok(()) => {
+                            dispatch = None;
+                            core_dispatch = None;
+                        }
                         Err(err) => return DispatchEnd::Failed(err),
                     }
                 }
@@ -392,12 +472,23 @@ impl Interpreter {
         }
     }
 
-    pub(in crate::interpreter) fn vm_handle_error(&mut self, err: RuntimeError, base_depth: usize) -> IResult<()> {
+    pub(in crate::interpreter) fn vm_handle_error(&mut self, mut err: RuntimeError, base_depth: usize) -> IResult<()> {
         loop {
             if self.vm_frames.len() <= base_depth {
                 return Err(err);
             }
             let fi = self.vm_frames.len() - 1;
+            if self.vm_frames[fi].is_core {
+                match self.vm_core_try_handle_error(fi, err) {
+                    Ok(()) => return Ok(()),
+                    Err(returned) => {
+                        let frame = self.vm_frames.pop().expect("active frame");
+                        self.vm_recycle_frame(frame);
+                        err = returned;
+                        continue;
+                    }
+                }
+            }
             let proto_id = self.vm_frames[fi].proto_id;
             let proto = self.vm_protos[proto_id].clone();
             let ip = self.vm_frames[fi].last_ip as u32;
@@ -1128,7 +1219,7 @@ impl Interpreter {
                         // `Rc<VmFunctionVal>` again: `callee`
                         // is a detached local, so builders may take
                         // `&mut self` while `f` lives.
-                        let is_async = self.vm_protos.get(f.proto_id).map(|p| p.is_async).unwrap_or(false);
+                        let is_async = self.core_is_async_function(f);
                         if !is_async && self.safepoint_checks_active {
                             // Synchronous VM-function call boundary is a
                             // cancellation safepoint (SPEC 6.7): check
@@ -1138,7 +1229,36 @@ impl Interpreter {
                         if f.interpreter_id != 0 && f.interpreter_id != self.id {
                             return Err(err_kind(line, "host", "cannot call function from a different interpreter"));
                         }
-                        if is_async {
+                        if core_proto_id_of(f.proto_id).is_some() {
+                            // Core-bytecode callee: evaluate legacy call
+                            // operand sources into owned values and use the
+                            // shared callee-frame builder.
+                            let args = self.vm_build_args(fi, proto, meta, line)?;
+                            if is_async {
+                                let frame = self.vm_build_callee_frame(
+                                    f,
+                                    &args.positional,
+                                    &args.keywords,
+                                    line,
+                                    None,
+                                    false,
+                                )?;
+                                let task = self.vm_make_task(TaskKind::VmFrame(frame), false);
+                                self.reg_set(fi, dest as u32, task);
+                            } else {
+                                let frame = self.vm_build_callee_frame(
+                                    f,
+                                    &args.positional,
+                                    &args.keywords,
+                                    line,
+                                    Some(dest),
+                                    false,
+                                )?;
+                                self.vm_frames[fi].last_ip = start_ip;
+                                self.vm_frames[fi].ip = next_ip;
+                                self.vm_frames.push(frame);
+                            }
+                        } else if is_async {
                             // Lazy call (SPEC 6.7): build_callee validates
                             // binding steps 1-3 against the caller's
                             // registers now; the frame itself (defaults

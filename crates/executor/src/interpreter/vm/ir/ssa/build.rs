@@ -1709,13 +1709,9 @@ impl<'a> Builder<'a> {
         let mut borrow_count: BTreeMap<ValueId, usize> = BTreeMap::new();
         let mut consume_count: BTreeMap<ValueId, usize> = BTreeMap::new();
         let mut consume_site: BTreeMap<ValueId, (usize, usize)> = BTreeMap::new();
-        let mut has_explicit_drop: BTreeSet<ValueId> = BTreeSet::new();
 
         for (bi, block) in self.blocks.iter().enumerate() {
             for (ii, inst) in block.insts.iter().enumerate() {
-                if let InstKind::Drop(Operand::Value(value)) = &inst.kind {
-                    has_explicit_drop.insert(*value);
-                }
                 let mut tmp = inst.kind.clone();
                 map_inst_operands(&mut tmp, &mut |operand, mode| {
                     if let Operand::Value(value) = operand {
@@ -1772,9 +1768,6 @@ impl<'a> Builder<'a> {
         //    Clone + move).
         let mut drop_set: BTreeSet<ValueId> = BTreeSet::new();
         for (&value, &(def_bi, def_pos, _)) in &linear_defs {
-            if has_explicit_drop.contains(&value) {
-                continue;
-            }
             let consumes = consume_count.get(&value).copied().unwrap_or(0);
             let borrows = borrow_count.get(&value).copied().unwrap_or(0);
             if consumes == 1 && borrows == 0 {

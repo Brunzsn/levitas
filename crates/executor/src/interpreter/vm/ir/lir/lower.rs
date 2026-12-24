@@ -2320,6 +2320,30 @@ impl<'a> Lowerer<'a> {
                         None,
                         line,
                     ))?;
+                    // STORE_LOCAL copies its source register into the local
+                    // slot. The SSA StoreSlot consumes a linear value (and a
+                    // constant materialization is instruction-local scratch),
+                    // so release the consumed temp immediately; otherwise the
+                    // value would stay reachable in the dead temp slot until
+                    // frame exit, delaying deterministic RC drops.
+                    let consumed_linear_temp = src >= self.local_count
+                        && match value {
+                            Operand::Const(_) => true,
+                            Operand::Value(value_id) => self
+                                .function
+                                .value_class(*value_id)
+                                .is_some_and(|class| class.is_linear()),
+                        };
+                    if consumed_linear_temp {
+                        self.push_inst(LirInst::new(
+                            CoreOp::LoadNone,
+                            LirOperand::Register(src),
+                            LirOperand::None,
+                            LirOperand::None,
+                            None,
+                            line,
+                        ))?;
+                    }
                 }
                 SlotRef::Global(global) => {
                     let src = self.materialize_reg(*value, line)?;
