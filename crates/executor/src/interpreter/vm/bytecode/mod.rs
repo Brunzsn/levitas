@@ -5,6 +5,8 @@
 //! prefix followed by one raw 32-bit value word per widened operand. Jump
 //! instructions carry a signed offset in their single word.
 
+pub mod core_isa;
+
 mod meta;
 mod proto;
 
