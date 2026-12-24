@@ -9,6 +9,7 @@
 use std::ops::{BitOr, BitOrAssign};
 
 pub mod hir;
+pub mod passes;
 pub mod ssa;
 
 /// Runtime value materialized in an IR constant table.
