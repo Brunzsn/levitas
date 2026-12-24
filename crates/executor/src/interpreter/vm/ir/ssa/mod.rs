@@ -1,0 +1,366 @@
+//! SSA CFG data model with block parameters (IR.md).
+//!
+//! Joins use block parameters rather than phi instructions: a `Jump`/`Branch`
+//! passes one operand per target block parameter. The verifier lives in
+//! [`verify`].
+
+use super::*;
+use levitas_core::ops::{BinaryOp, UnaryOp};
+use std::collections::HashMap;
+
+pub mod verify;
+pub use verify::{VerifyError, verify_function};
+
+/// One SSA function.
+#[derive(Debug, Clone)]
+pub struct CFunction {
+    pub name: String,
+    pub is_function: bool,
+    pub is_async: bool,
+    pub blocks: Vec<Block>,
+    pub entry: BlockId,
+    /// Entry block parameters (mirrors `blocks[entry].params`).
+    pub params: Vec<ValueId>,
+    pub locals: Vec<LocalDecl>,
+    pub captures: Vec<CaptureSource>,
+    pub constants: Vec<Constant>,
+    pub names: Vec<String>,
+    pub patterns: Vec<Pattern>,
+    pub cleanups: Vec<CleanupPoint>,
+    /// Ownership class annotated for every defined value.
+    pub value_classes: HashMap<ValueId, ValueClass>,
+}
+
+impl CFunction {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            is_function: false,
+            is_async: false,
+            blocks: Vec::new(),
+            entry: BlockId(0),
+            params: Vec::new(),
+            locals: Vec::new(),
+            captures: Vec::new(),
+            constants: Vec::new(),
+            names: Vec::new(),
+            patterns: Vec::new(),
+            cleanups: Vec::new(),
+            value_classes: HashMap::new(),
+        }
+    }
+
+    pub fn value_class(&self, value: ValueId) -> Option<ValueClass> {
+        self.value_classes.get(&value).copied()
+    }
+
+    pub fn annotate_value(&mut self, value: ValueId, class: ValueClass) {
+        self.value_classes.insert(value, class);
+    }
+}
+
+/// Basic block: block parameters, straight-line instructions, terminator.
+#[derive(Debug, Clone)]
+pub struct Block {
+    /// Block parameters (defined at block entry; not phi instructions).
+    pub params: Vec<ValueId>,
+    pub insts: Vec<Inst>,
+    pub term: Terminator,
+}
+
+impl Block {
+    pub fn new(params: Vec<ValueId>, insts: Vec<Inst>, term: Terminator) -> Self {
+        Self {
+            params,
+            insts,
+            term,
+        }
+    }
+
+    pub fn empty(term: Terminator) -> Self {
+        Self {
+            params: Vec::new(),
+            insts: Vec::new(),
+            term,
+        }
+    }
+}
+
+/// SSA instruction.
+#[derive(Debug, Clone)]
+pub struct Inst {
+    pub kind: InstKind,
+    pub results: Vec<ValueId>,
+    pub line: Line,
+    /// Exceptional edge to the active try region's landing block; present
+    /// only for potentially throwing operations inside a try region.
+    pub error_edge: Option<BlockId>,
+}
+
+impl Inst {
+    pub fn new(kind: InstKind, results: Vec<ValueId>, line: Line) -> Self {
+        Self {
+            kind,
+            results,
+            line,
+            error_edge: None,
+        }
+    }
+
+    pub fn with_error_edge(mut self, edge: BlockId) -> Self {
+        self.error_edge = Some(edge);
+        self
+    }
+
+    pub fn effects(&self) -> Effects {
+        self.kind.effects()
+    }
+
+    pub fn result_count(&self) -> usize {
+        self.kind.result_count()
+    }
+}
+
+/// One case of a `Switch` terminator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwitchCase {
+    pub value: Operand,
+    pub target: BlockId,
+    pub args: Vec<Operand>,
+}
+
+/// Block terminator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Terminator {
+    Jump(BlockId, Vec<Operand>),
+    Branch {
+        cond: Operand,
+        then_target: (BlockId, Vec<Operand>),
+        else_target: (BlockId, Vec<Operand>),
+    },
+    Switch {
+        scrutinee: Operand,
+        cases: Vec<SwitchCase>,
+        default: (BlockId, Vec<Operand>),
+    },
+    Return(Option<Operand>),
+    Throw {
+        value: Operand,
+        line: Line,
+    },
+    Await {
+        task: Operand,
+        /// Resume block and the block parameter receiving the result.
+        resume: (BlockId, ValueId),
+        /// Exceptional edge for a rejected/cancelled awaited task.
+        error_edge: Option<BlockId>,
+        line: Line,
+    },
+    Unreachable,
+}
+
+/// Core SSA operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstKind {
+    // Values
+    Const(ConstId),
+    Clone(Operand),
+    Drop(Operand),
+
+    // Environment
+    LoadSlot(SlotRef),
+    StoreSlot {
+        slot: SlotRef,
+        value: Operand,
+    },
+
+    // Expressions
+    Unary {
+        op: UnaryOp,
+        value: Operand,
+    },
+    Binary {
+        op: BinaryOp,
+        lhs: Operand,
+        rhs: Operand,
+    },
+    Truthy(Operand),
+    Index {
+        base: Operand,
+        key: Operand,
+    },
+    GetAttr {
+        base: Operand,
+        attr: NameId,
+        export: Option<ExportSlot>,
+    },
+    Slice {
+        base: Operand,
+        bounds: SliceBounds,
+    },
+    Format(Vec<FormatPart>),
+    MakeList(Vec<Operand>),
+    MakeMap(Vec<(Operand, Operand)>),
+    Construct {
+        head: Operand,
+        fields: Vec<(NameId, Operand)>,
+    },
+    MakeClosure(FunctionId),
+
+    // Calls
+    Call {
+        callee: Operand,
+        args: Vec<Operand>,
+        kwargs: Vec<(NameId, Operand)>,
+    },
+    MethodCall {
+        receiver: Operand,
+        method: NameId,
+        args: Vec<Operand>,
+        kwargs: Vec<(NameId, Operand)>,
+    },
+
+    // Assignment / places
+    AssignPlace {
+        place: Place,
+        value: Operand,
+        op: Option<BinaryOp>,
+    },
+
+    // Patterns
+    TestPattern {
+        pattern: PatternId,
+        value: Operand,
+    },
+    BindPattern {
+        pattern: PatternId,
+        value: Operand,
+    },
+    ResolveVariantHead {
+        head: Operand,
+        variant: NameId,
+    },
+    NoMatch(Operand),
+
+    // Guards and cleanup/safepoint markers
+    Guard(Operand),
+    Safepoint,
+    CleanupPoint(CleanupId),
+    ClearRange {
+        base: u32,
+        end: u32,
+    },
+}
+
+impl InstKind {
+    /// Fixed effect set of this SSA operation variant.
+    pub const fn effects(&self) -> Effects {
+        match self {
+            Self::Const(_) | Self::Clone(_) | Self::Drop(_) | Self::Truthy(_) => Effects::PURE,
+
+            Self::LoadSlot(_) => Effects::ENV_READ,
+            Self::StoreSlot { .. } => Effects::WRITES_ENV,
+
+            Self::Unary { .. } | Self::Binary { .. } => Effects::CAN_ERROR,
+            Self::Index { .. } | Self::GetAttr { .. } => Effects::CAN_ERROR,
+            Self::Slice { .. } => Effects::CAN_ERROR.union(Effects::ALLOCATES),
+            Self::Format(_) => Effects::ALLOCATES,
+            Self::MakeList(_) | Self::MakeClosure(_) => Effects::ALLOCATES,
+            Self::MakeMap(_) => Effects::ALLOCATES.union(Effects::CAN_ERROR),
+            Self::Construct { .. } => Effects::CAN_ERROR.union(Effects::ALLOCATES),
+
+            Self::Call { .. } | Self::MethodCall { .. } => Effects::CALL,
+
+            Self::AssignPlace { .. } => Effects::PLACE_WRITE,
+
+            Self::TestPattern { .. } => Effects::PURE,
+            Self::BindPattern { .. } => Effects::WRITES_ENV.union(Effects::CAN_ERROR),
+            Self::ResolveVariantHead { .. } | Self::NoMatch(_) => Effects::CAN_ERROR,
+
+            Self::Guard(_) => Effects::PURE,
+            Self::Safepoint => Effects::SAFEPOINT,
+            Self::CleanupPoint(_) | Self::ClearRange { .. } => Effects::PURE,
+        }
+    }
+
+    /// Number of results defined by this operation variant.
+    pub const fn result_count(&self) -> usize {
+        match self {
+            Self::StoreSlot { .. }
+            | Self::Drop(_)
+            | Self::AssignPlace { .. }
+            | Self::BindPattern { .. }
+            | Self::NoMatch(_)
+            | Self::Guard(_)
+            | Self::Safepoint
+            | Self::CleanupPoint(_)
+            | Self::ClearRange { .. } => 0,
+            _ => 1,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssa_operation_categories_have_expected_effects_and_counts() {
+        let call = InstKind::Call {
+            callee: Operand::Const(ConstId(0)),
+            args: vec![Operand::Const(ConstId(1))],
+            kwargs: Vec::new(),
+        };
+        assert!(call.effects().contains(Effects::CALLS));
+        assert!(call.effects().contains(Effects::SAFEPOINT));
+        assert!(call.effects().can_error());
+        assert_eq!(call.result_count(), 1);
+
+        assert_eq!(
+            InstKind::Truthy(Operand::Value(ValueId(0))).effects(),
+            Effects::PURE
+        );
+        assert_eq!(
+            InstKind::Binary {
+                op: BinaryOp::Add,
+                lhs: Operand::Value(ValueId(0)),
+                rhs: Operand::Const(ConstId(0)),
+            }
+            .effects(),
+            Effects::CAN_ERROR
+        );
+        assert_eq!(InstKind::Safepoint.effects(), Effects::SAFEPOINT);
+        assert_eq!(InstKind::CleanupPoint(CleanupId(0)).result_count(), 0);
+        assert_eq!(
+            InstKind::ClearRange { base: 2, end: 6 }.effects(),
+            Effects::PURE
+        );
+        assert_eq!(
+            InstKind::MakeMap(vec![(
+                Operand::Const(ConstId(0)),
+                Operand::Const(ConstId(1))
+            )])
+            .effects(),
+            Effects::CAN_ERROR | Effects::ALLOCATES
+        );
+        assert_eq!(
+            InstKind::StoreSlot {
+                slot: SlotRef::Local(LocalId(0)),
+                value: Operand::Const(ConstId(0)),
+            }
+            .result_count(),
+            0
+        );
+        assert_eq!(
+            InstKind::Clone(Operand::Value(ValueId(0))).result_count(),
+            1
+        );
+        assert_eq!(InstKind::Drop(Operand::Value(ValueId(0))).result_count(), 0);
+
+        let inst = Inst::new(InstKind::Const(ConstId(0)), vec![ValueId(0)], Line::new(7))
+            .with_error_edge(BlockId(1));
+        assert_eq!(inst.error_edge, Some(BlockId(1)));
+        assert_eq!(inst.line.get(), 7);
+        assert_eq!(inst.result_count(), 1);
+    }
+}
