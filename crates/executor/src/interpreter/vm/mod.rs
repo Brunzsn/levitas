@@ -7,6 +7,7 @@
 pub mod bytecode;
 pub mod compiler;
 pub mod disasm;
+pub mod ir;
 mod runtime;
 
 pub use bytecode::{Proto, SharedProto};
