@@ -8,6 +8,7 @@
 
 use std::ops::{BitOr, BitOrAssign};
 
+pub mod dump;
 pub mod hir;
 pub mod lir;
 pub mod passes;
