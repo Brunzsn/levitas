@@ -368,7 +368,12 @@ fn core_ops_benches(c: &mut Criterion) {
     let mut group = c.benchmark_group("core_ops_compare_membership");
     binary!(group, "int_eq", BinaryOp::Eq, int_a, int_a);
     binary!(group, "int_lt", BinaryOp::Lt, int_a, int_b);
+    binary!(group, "float_lt", BinaryOp::Lt, float_a, float_b);
+    binary!(group, "float_le", BinaryOp::LtEq, float_a, float_b);
+    binary!(group, "float_gt", BinaryOp::Gt, float_a, float_b);
+    binary!(group, "float_ge", BinaryOp::GtEq, float_a, float_b);
     binary!(group, "mixed_eq", BinaryOp::Eq, int_a, Value::float(12345.0));
+    binary!(group, "mixed_lt", BinaryOp::Lt, int_a, float_a);
     binary!(group, "string_lt", BinaryOp::Lt, str_a, str_b);
     binary!(group, "bytes_lt", BinaryOp::Lt, bytes_a, bytes_b);
     binary!(group, "in_list", BinaryOp::In, Value::int(15), list_a);

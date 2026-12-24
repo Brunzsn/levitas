@@ -35,7 +35,12 @@ pub fn cases() -> Vec<ScriptCase> {
         script_case!("lang_cmp", "int_eq"),
         script_case!("lang_cmp", "int_lt"),
         script_case!("lang_cmp", "float_eq"),
+        script_case!("lang_cmp", "float_lt"),
+        script_case!("lang_cmp", "float_le"),
+        script_case!("lang_cmp", "float_gt"),
+        script_case!("lang_cmp", "float_ge"),
         script_case!("lang_cmp", "mixed_eq"),
+        script_case!("lang_cmp", "mixed_lt"),
         script_case!("lang_cmp", "string_eq"),
         script_case!("lang_cmp", "string_lt"),
         // ---- logic / truthiness -----------------------------------------

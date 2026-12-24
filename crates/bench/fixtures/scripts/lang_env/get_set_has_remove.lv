@@ -1,0 +1,18 @@
+import std.env as env
+
+function run() {
+  key = "LEVITAS_BENCH_ENV_ROUNDTRIP"
+  s = 0
+  for i in range(2000) {
+    env.set(key, "value")
+    if env.get(key, "fallback") == "value" { s += 1 }
+    if env.has(key) { s += 1 }
+    env.set(key, "")
+    if env.get(key, "fallback") == "" { s += 1 }
+    if env.remove(key) { s += 1 }
+    if not env.has(key) { s += 1 }
+    if env.get(key, 7) == 7 { s += 1 }
+  }
+  return s
+}
+run()

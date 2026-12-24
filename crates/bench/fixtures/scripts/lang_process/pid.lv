@@ -1,0 +1,10 @@
+import std.process as process
+
+function run() {
+  s = 0
+  for i in range(5000) {
+    s += process.pid()
+  }
+  return s
+}
+run()

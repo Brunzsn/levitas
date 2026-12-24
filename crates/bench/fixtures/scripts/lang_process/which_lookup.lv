@@ -1,0 +1,15 @@
+import std.process as process
+
+function run() {
+  target = "sh"
+  if process.which("cmd.exe") != none {
+    target = "cmd.exe"
+  }
+  s = 0
+  for i in range(100) {
+    if process.which(target) != none { s += 1 }
+    if process.which("levitas-no-such-executable-7f3a") == none { s += 1 }
+  }
+  return s
+}
+run()

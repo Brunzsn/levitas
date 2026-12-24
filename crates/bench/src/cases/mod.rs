@@ -20,7 +20,8 @@ macro_rules! script_case {
 
 /// Like `script_case!`, but marked timing-only: excluded from the exact
 /// allocation report because its allocation ordering/count is not stable
-/// across runs (for example async task suspension/collector traversal).
+/// across runs (for example async task suspension/collector traversal or
+/// host-environment-sized snapshots).
 macro_rules! timing_only_script_case {
     ($group:literal, $name:literal) => {
         $crate::cases::timing_case(

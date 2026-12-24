@@ -1,0 +1,19 @@
+import std.process as process
+
+function direct_command() {
+  if process.which("cmd.exe") != none {
+    return ["cmd.exe", ["/C", "echo bench"]]
+  }
+  return ["sh", ["-c", "echo bench"]]
+}
+
+function run() {
+  [program, argv] = direct_command()
+  s = 0
+  for i in range(3) {
+    r = process.run(program, argv)
+    if r.success { s += length(r.stdout) }
+  }
+  return s
+}
+run()

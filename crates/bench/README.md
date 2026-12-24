@@ -51,7 +51,8 @@ Suite layout:
   (net live-byte change across the measured region — nonzero signals
   state/leak retained past the measured work). Async/channel suspension
   scripts whose exact allocation counts vary with cycle-collector traversal
-  order are timing-only in `language` and excluded here.
+  order and the environment-sized `std.env.vars()` snapshot case are
+  timing-only in `language` and excluded here.
 - `steps`: deterministic VM work counters over the `lang_*` script cases
   (`cargo bench -p levitas-bench --bench steps --features vm-counters`).
   Counts logical instructions executed, VM/method calls, awaits, and a full

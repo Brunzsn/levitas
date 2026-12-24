@@ -1,0 +1,10 @@
+import std.env as env
+
+function run() {
+  s = 0
+  for i in range(100) {
+    s += length(env.vars())
+  }
+  return s
+}
+run()

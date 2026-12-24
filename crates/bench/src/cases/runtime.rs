@@ -132,5 +132,16 @@ pub fn cases() -> Vec<ScriptCase> {
         script_case!("lang_fs", "chunks_iter"),
         script_case!("lang_fs", "list_dir"),
         script_case!("lang_fs", "dir_ops"),
+        // ---- std.env ------------------------------------------------------
+        script_case!("lang_env", "get_set_has_remove"),
+        // Snapshot size follows the host environment, so exact allocation
+        // counts/bytes vary across machines and processes.
+        timing_only_script_case!("lang_env", "vars_snapshot"),
+        // ---- std.process --------------------------------------------------
+        script_case!("lang_process", "pid"),
+        script_case!("lang_process", "which_lookup"),
+        script_case!("lang_process", "shell_echo"),
+        script_case!("lang_process", "run_echo"),
+        script_case!("lang_process", "spawn_wait"),
     ]
 }

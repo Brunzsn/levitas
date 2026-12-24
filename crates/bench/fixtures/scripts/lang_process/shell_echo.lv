@@ -1,0 +1,11 @@
+import std.process as process
+
+function run() {
+  s = 0
+  for i in range(3) {
+    r = process.shell("echo bench")
+    if r.success { s += length(r.stdout) }
+  }
+  return s
+}
+run()
