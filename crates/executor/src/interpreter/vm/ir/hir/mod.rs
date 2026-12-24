@@ -8,6 +8,8 @@ use super::*;
 use levitas_core::ops::{BinaryOp, UnaryOp};
 use std::collections::HashMap;
 
+pub mod from_ast;
+
 /// One HIR function (or module/root snippet).
 #[derive(Debug, Clone)]
 pub struct HirFunction {
