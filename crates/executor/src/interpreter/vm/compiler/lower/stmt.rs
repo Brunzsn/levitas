@@ -354,7 +354,7 @@ impl<'a, 'i> FunctionBuilder<'a, 'i> {
                 self.emit(OP_MAKE_CLOSURE, dest as u32, global_child, 0, line);
                 self.emit_store_binding(shared, name, dest, line)?;
                 if let Some(inline) = self.inline {
-                    if inline.lookup(self.scope_id, name).is_some() {
+                    if !inline.is_empty() && inline.lookup(self.scope_id, name).is_some() {
                         if self.is_function {
                             if let Some(slot) = shared.scope.local_slot(name) {
                                 self.inline_ready_locals.insert(slot);

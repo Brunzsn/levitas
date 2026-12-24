@@ -44,10 +44,7 @@ impl<'a, 'i> FunctionBuilder<'a, 'i> {
         builtin_static(name).map(|(id, _)| StaticCallee::Builtin(id))
     }
 
-    pub(crate) fn arg_pure_read(&self, shared: &SharedCtx<'_>, expr: &Expr) -> bool {
-        if try_const_eval(expr).is_some() {
-            return true;
-        }
+    fn arg_is_pure_read(&self, shared: &SharedCtx<'_>, expr: &Expr) -> bool {
         let mut e = expr;
         while let ExprKind::Paren(inner) = &e.kind {
             e = inner;
@@ -60,6 +57,21 @@ impl<'a, 'i> FunctionBuilder<'a, 'i> {
         }
     }
 
+    fn prepare_call_arg_consts(&self, args: &[CallArg]) -> Vec<Option<Value>> {
+        args.iter().map(|arg| try_const_eval(&arg.expr)).collect()
+    }
+
+    fn call_args_all_pure(
+        &self,
+        shared: &SharedCtx<'_>,
+        args: &[CallArg],
+        consts: &[Option<Value>],
+    ) -> bool {
+        args.iter()
+            .enumerate()
+            .all(|(i, arg)| consts[i].is_some() || self.arg_is_pure_read(shared, &arg.expr))
+    }
+
     /// Compile call arguments to compact value sources. Constant expressions
     /// and a trailing plain local/capture read emit no instruction at all;
     /// all other expressions evaluate into temporaries left-to-right.
@@ -69,6 +81,19 @@ impl<'a, 'i> FunctionBuilder<'a, 'i> {
         args: &[CallArg],
         allow_defer_locals: bool,
     ) -> IResult<(Vec<ArgSource>, Vec<(u16, String)>)> {
+        let mut consts = self.prepare_call_arg_consts(args);
+        let all_pure = allow_defer_locals && self.call_args_all_pure(shared, args, &consts);
+        self.compile_call_args_prepared(shared, args, allow_defer_locals, all_pure, &mut consts)
+    }
+
+    fn compile_call_args_prepared(
+        &mut self,
+        shared: &SharedCtx<'_>,
+        args: &[CallArg],
+        allow_defer_locals: bool,
+        all_pure: bool,
+        consts: &mut [Option<Value>],
+    ) -> IResult<(Vec<ArgSource>, Vec<(u16, String)>)> {
         let mut sources = Vec::with_capacity(args.len());
         let mut keywords = Vec::new();
         let last = args.len().saturating_sub(1);
@@ -76,13 +101,11 @@ impl<'a, 'i> FunctionBuilder<'a, 'i> {
         // no argument emits instructions, so deferring all reads to the call
         // preserves evaluation order (including container mutations between
         // arguments) and avoids argument temp copies.
-        let all_pure = allow_defer_locals
-            && args.iter().all(|arg| self.arg_pure_read(shared, &arg.expr));
         for (i, arg) in args.iter().enumerate() {
             if let Some(k) = &arg.keyword {
                 keywords.push((i as u16, k.clone()));
             }
-            if let Some(value) = try_const_eval(&arg.expr) {
+            if let Some(value) = consts[i].take() {
                 sources.push(ArgSource::Const(self.add_const(value)));
                 continue;
             }
@@ -114,7 +137,8 @@ impl<'a, 'i> FunctionBuilder<'a, 'i> {
             return self.compile_inline_call(shared, candidate, args, line, dest);
         }
         let mark = self.next_reg;
-        let all_pure_args = args.iter().all(|arg| self.arg_pure_read(shared, &arg.expr));
+        let mut arg_consts = self.prepare_call_arg_consts(args);
+        let all_pure_args = self.call_args_all_pure(shared, args, &arg_consts);
         let callee_src = self.static_callee(shared, callee, all_pure_args);
         let callee_reg = if callee_src.is_some() {
             0
@@ -123,7 +147,13 @@ impl<'a, 'i> FunctionBuilder<'a, 'i> {
             self.compile_expr(shared, callee, r)?;
             r
         };
-        let (arg_sources, keywords) = self.compile_call_args(shared, args, true)?;
+        let (arg_sources, keywords) = self.compile_call_args_prepared(
+            shared,
+            args,
+            true,
+            all_pure_args,
+            &mut arg_consts,
+        )?;
         let meta_idx = self.calls.len() as u32;
         let positional_count = (arg_sources.len() - keywords.len()) as u16;
         let is_static = callee_src.is_some();

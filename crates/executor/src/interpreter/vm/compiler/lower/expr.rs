@@ -58,7 +58,17 @@ impl<'a, 'i> FunctionBuilder<'a, 'i> {
         shared: &SharedCtx<'_>,
         expr: &Expr,
     ) -> Option<OperandSource> {
-        if let Some(value) = try_const_eval(expr) {
+        let const_value = try_const_eval(expr);
+        self.simple_operand_source_with_const(shared, expr, const_value)
+    }
+
+    fn simple_operand_source_with_const(
+        &mut self,
+        shared: &SharedCtx<'_>,
+        expr: &Expr,
+        const_value: Option<Value>,
+    ) -> Option<OperandSource> {
+        if let Some(value) = const_value {
             return Some(OperandSource::Const(self.add_const(value)));
         }
         let e = strip_parens(expr);
@@ -710,11 +720,13 @@ impl<'a, 'i> FunctionBuilder<'a, 'i> {
         let mut val_complex: Vec<bool> = Vec::with_capacity(n);
         let mut complex_last: Option<usize> = None;
         for (i, (k, v)) in pairs.iter().enumerate() {
-            let ks = self.simple_operand_source(shared, k);
-            let vs = self.simple_operand_source(shared, v);
-            let valid_const = try_const_eval(k)
-                .map(|key| validate_map_key(&key, k.line).is_ok())
+            let k_const = try_const_eval(k);
+            let valid_const = k_const
+                .as_ref()
+                .map(|key| validate_map_key(key, k.line).is_ok())
                 .unwrap_or(false);
+            let ks = self.simple_operand_source_with_const(shared, k, k_const);
+            let vs = self.simple_operand_source(shared, v);
             let kc = match ks {
                 None => true,
                 Some(OperandSource::Const(_)) => !valid_const,

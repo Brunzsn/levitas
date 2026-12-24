@@ -69,8 +69,9 @@ pub fn compile_program(
     base_proto_id: usize,
 ) -> IResult<Vec<Rc<Proto>>> {
     let mut graph = ScopeGraph::new();
-    graph.analyze_block(0, stmts);
-    let inline = InlineAnalysis::analyze(&graph, stmts, module);
+    let mut decls = ScopeDecls::default();
+    graph.analyze_root(stmts, &mut decls);
+    let inline = InlineAnalysis::analyze(&graph, &decls, module);
     let mut protos: Vec<Option<Proto>> = Vec::new();
     let root_local = compile_proto(
         &graph,

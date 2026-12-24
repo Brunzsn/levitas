@@ -38,7 +38,7 @@ impl<'a, 'i> FunctionBuilder<'a, 'i> {
         args: &[CallArg],
     ) -> Option<InlineCallSite<'i>> {
         let inline = self.inline?;
-        if shared.module.dynamic {
+        if inline.is_empty() || shared.module.dynamic {
             return None;
         }
         if args.iter().any(|arg| arg.keyword.is_some()) {
