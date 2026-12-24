@@ -206,6 +206,43 @@ resolved module-export descriptor; `Index` carries an operand descriptor,
 not a separate computed/index-path operation. Pattern operations are
 structural; `Match` normalizes them into tests, binds, and control flow.
 
+### Faithful lowering extensions
+
+The implementation extends the minimal HIR shape above where exact legacy
+semantics require it:
+
+- Structured statements carry source lines; `Bind`, `If`, `While`, `For`,
+  `ForRange`, `ForEnumerate`, `Match`, `Try`, `Return`, `Break`,
+  `Continue`, and `Throw` preserve the originating statement line for
+  synthetic/cleanup operations and diagnostics.
+- `ParamDecl` carries an optional default evaluation `Region` + result
+  operand. HIR normalization lowers defaults in parameter order to explicit
+  `ParamBound(index)` tests and `StoreLocal` prologue branches, so default
+  slots colliding with `self` work correctly.
+- `MethodCall` carries a `MethodReceiver` (`Value` or mutable `Place`),
+  interned `MethodId`/flags, and optional module-export slot. `Construct`
+  uses `ConstructHead::Value` or `ConstructHead::Dotted` with
+  `CheckConstructHead`/`PrepareConstructHead` operations that preserve
+  head-before-fields validation order for dotted/variant heads.
+- `HirMatchGuard` owns a guard evaluation `Region` + resulting operand;
+  `HirStmt::Match` carries an optional result continuation target used by
+  expression arms. Pattern variant heads carry a scope-resolved root
+  (`PatternHeadRoot`) and the head operand resolved before arm tests.
+- `ForRange`/`ForEnumerate` carry statement and iterator-call lines.
+  `ForEnumerate` binds either a materialized pair or direct index/value
+  targets. Symbolic or statically invalid ranges use `RangePrepare`/
+  `RangeNext` (exact validation errors at the `range(...)` line) instead of
+  being skipped; `ValidateEnumerate` preserves enumerate's type diagnostic;
+  `ValidateMapKey` preserves per-pair dynamic map-key validation timing.
+- `HirFunction`/`CFunction` carry `capture_names` parallel to captures.
+  `ValueClass::Unknown` denotes statically unknown values and conservatively
+  follows linear ownership/drop discipline.
+- `Raise`/`LoadUndefined` lower to SSA instructions, and primitive `For`
+  lowers to `IterPrepare`/`IterNext` CFG loops with an internal loop-state
+  slot cleared on loop exit. All extended operations retain the committed
+  effect/result/ownership verifier invariants; the SSA builder inserts
+  explicit `Clone`/`Drop` repair only where linear ownership requires it.
+
 ### HIR normalization passes
 
 These run after AST lowering and before CFG construction:

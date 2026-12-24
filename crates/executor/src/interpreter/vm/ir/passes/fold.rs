@@ -48,9 +48,15 @@ pub fn fold_function(function: &mut HirFunction) -> FoldStats {
 fn fold_function_inner(function: &mut HirFunction, stats: &mut FoldStats) {
     stats.functions += 1;
     {
+        let constants = &mut function.constants;
+        for param_index in 0..function.params.len() {
+            if let Some(default) = function.params[param_index].default.as_mut() {
+                let mut known = HashMap::new();
+                fold_region(&mut default.region, constants, &mut known, stats);
+            }
+        }
         let mut known = HashMap::new();
         let body = &mut function.body;
-        let constants = &mut function.constants;
         fold_region(body, constants, &mut known, stats);
     }
     for child in &mut function.children {
@@ -100,6 +106,10 @@ fn fold_region(
             }
             HirStmt::Match { arms, .. } => {
                 for arm in arms {
+                    if let Some(guard) = &mut arm.guard {
+                        let mut guard_known = known.clone();
+                        fold_region(&mut guard.region, constants, &mut guard_known, stats);
+                    }
                     let mut arm_known = known.clone();
                     fold_region(&mut arm.body, constants, &mut arm_known, stats);
                 }
@@ -127,10 +137,10 @@ fn fold_region(
                 let mut body_known = known.clone();
                 fold_region(body, constants, &mut body_known, stats);
             }
-            HirStmt::Return(_)
-            | HirStmt::Break
-            | HirStmt::Continue
-            | HirStmt::Throw(_)
+            HirStmt::Return { .. }
+            | HirStmt::Break { .. }
+            | HirStmt::Continue { .. }
+            | HirStmt::Throw { .. }
             | HirStmt::Cleanup(_) => {}
         }
     }
@@ -760,7 +770,7 @@ mod tests {
     fn folds_nested_children_and_branch_local_constants_without_leaking() {
         let mut function = function_with(
             vec![Value::int(1)],
-            vec![HirStmt::If {
+            vec![HirStmt::If { line: Line::INTERNAL,
                 cond: Operand::Const(ConstId(0)),
                 then_region: Region::new(vec![
                     inst(HirInstKind::Const(ConstId(0)), 0, 4),
@@ -814,7 +824,7 @@ mod tests {
         let mut function = function_with(
             vec![Value::Bool(false), Value::Bool(true), Value::int(2)],
             vec![
-                HirStmt::Bind {
+                HirStmt::Bind { line: Line::INTERNAL,
                     target: BindTarget::Slot(ValueTarget::Local(LocalId(0))),
                     value_insts: vec![HirInst::new(
                         HirInstKind::Unary {

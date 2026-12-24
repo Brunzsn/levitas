@@ -1,77 +1,31 @@
 //! HIR desugaring/normalization pass (IR.md §HIR normalization).
 //!
-//! Normalizes the high-level structured HIR forms that the committed HIR
-//! operation set can express faithfully:
+//! Normalizes every high-level structured HIR form before SSA construction:
 //!
-//! - **Compound assignment** (`AssignPlace { op: Some(op) }`): expanded to
-//!   `ReadPlace` → `Binary` → `AssignPlace { op: None }` in source order,
-//!   with every operation keeping the original instruction line.
-//! - **Bindings** (`HirStmt::Bind`): evaluates the value instructions in order
-//!   and lowers the binding to primitive `StoreLocal`/`StoreGlobal`/
-//!   `BindPattern` operations using the value expression's source line.
-//!   Destructuring patterns are bound with `BindPattern` (not flattened), so
-//!   pattern errors/order stay in one runtime operation. A `Bind` whose value
-//!   sequence does not end in a single-result operation (or contains a compound
-//!   assignment) is left intact and reported as skipped rather than guessing
-//!   how to bind it.
-//! - **Match** (`HirStmt::Match`): lowered to structural `TestPattern` /
-//!   `BindPattern` tests, guard branches, arm bodies, and a preserved
-//!   `NoMatch(scrutinee)` when the arms are not exhaustive. Binding/storing
-//!   order and cleanup markers inside arms are kept in place.
-//! - **ForRange**: when `start`/`stop`/`step` resolve to compile-time
-//!   constant integers satisfying the exact language `range()` rules (with the
-//!   exact integer conversion and 10,000,000 count cap), lowered to a counted
-//!   `While` loop using primitive `LoadLocal`/`StoreLocal`/`Binary`/`If`
-//!   operations and hidden scalar locals. The loop advances before the body so
-//!   `continue` behaves exactly like a range back-edge, and the remaining-count
-//!   guard prevents overflow on the final increment.
-//! - **ForEnumerate**: lowered to a primitive `For` iteration with a hidden
-//!   scalar index counter, binding `index_target` then `target` in the source
-//!   order of an enumerate pair before the original body executes. The hidden
-//!   item local is cleared immediately after binding so it does not extend an
-//!   owned/shared value's reachability.
-//!
-//! # Committed HIR model gaps (documented instead of hacking semantics)
-//!
-//! - **No statement lines**: `HirStmt` variants carry no source line (only
-//!   `HirInst` and `CleanupPoint` do). Synthetic operations therefore use
-//!   `Line::INTERNAL`, never a fabricated user line. Original body/inner
-//!   instruction lines and cleanup markers are preserved verbatim.
-//! - **Limited `While` condition**: `While { cond, body }` has only an
-//!   `Operand` condition, with no place for per-iteration condition
-//!   instructions. Dynamic conditions are therefore expressed as
-//!   `While { cond: true, body: [compute; If { cond, then: body, else: Break }] }`.
-//! - **No range validation primitive**: the HIR has no range-prepare/validation
-//!   operation and no statement line, so symbolic `ForRange` operands are left
-//!   unchanged rather than approximating `range()` type/limit/zero-step errors.
-//!   Only constant operands with an exactly valid `range()` sequence are
-//!   lowered; invalid/unknown ranges stay as the high-level statement for a
-//!   future primitive to lower with exact diagnostics.
-//! - **No enumerate type-check primitive**: successful `ForEnumerate` iteration
-//!   semantics (index/value order, snapshot iteration, break/continue) are
-//!   lowered, but an invalid iterable would otherwise raise the builtin
-//!   `enumerate() expects a list, string, map or bytes, got TYPE` diagnostic,
-//!   which cannot be constructed from committed HIR ops without a statement
-//!   line or enumerate-check op. That diagnostic remains a lowering-time gap.
-//! - **No default-parameter expression/prologue representation**:
-//!   `ParamDecl` carries only `has_default: bool` — there is no default
-//!   expression, instruction list, parameter-bound check, or prologue slot in
-//!   `HirFunction`. Default-parameter prologues cannot be synthesized from the
-//!   committed HIR; parameters and their metadata are preserved unchanged.
-//! - **No match-expression result continuation**: `HirMatchArm::result` is an
-//!   `Option<Operand>` with no destination/join representation on
-//!   `HirStmt::Match`. Statement match decision flow and arm bodies are
-//!   normalized; expression-arm result values have no HIR sink to write to.
-//!   Guards are `Operand`s only (no per-arm guard instruction region), so a
-//!   guard that must read a pattern binding cannot be computed inside the arm
-//!   by this model.
+//! - Compound assignment expands to ordered ReadPlace -> Binary -> AssignPlace
+//!   preserving line and evaluation order.
+//! - Bind statements lower to primitive stores / pattern binds.
+//! - Match lowers to pre-resolved pattern-head operations, TestPattern,
+//!   BindPattern, guarded arm regions, arm bodies, result continuation
+//!   stores, and NoMatch at the match line.
+//! - ForRange constants satisfying the exact range rules lower to counted
+//!   While loops; symbolic or statically invalid ranges lower to
+//!   RangePrepare/RangeNext validation loops preserving the range call line.
+//! - ForEnumerate lowers to ValidateEnumerate (exact enumerate type
+//!   diagnostic) plus primitive For with counter and direct/pair binding.
+//! - Default parameter metadata lowers to ParamBound test prologues in
+//!   parameter order, allowing slots that collide with self/earlier params.
+//! - Guard regions, default regions and nested child functions are
+//!   normalized recursively; cleanup markers and ownership annotations are
+//!   preserved verbatim.
 
 use super::super::hir::{
-    BindTarget, HirFunction, HirInst, HirInstKind, HirMatchArm, HirStmt, Region,
+    BindTarget, EnumerateBind, HirFunction, HirInst, HirInstKind, HirMatchArm, HirStmt, Region,
 };
 use super::super::{
-    ConstId, Constant, FormatPart, Line, LocalDecl, LocalId, Operand, Pattern, PatternId, Place,
-    PlaceSegment, SliceBounds, SlotRef, ValueClass, ValueId, ValueTarget,
+    ConstId, Constant, ConstructHead, FormatPart, Line, LocalDecl, LocalId, MethodReceiver,
+    NameId, Operand, ParamDecl, Pattern, PatternHeadRoot, PatternId, Place, PlaceSegment,
+    SliceBounds, SlotRef, ValueClass, ValueId, ValueTarget,
 };
 use levitas_core::ops::{to_i64, BinaryOp, UnaryOp};
 use levitas_core::value::Value;
@@ -90,6 +44,8 @@ pub struct DesugarStats {
     pub for_ranges: usize,
     /// `ForEnumerate` statements lowered to indexed `For` iteration.
     pub for_enumerates: usize,
+    /// Default-parameter prologue branches synthesized.
+    pub default_prologues: usize,
     /// `ForRange` statements left unchanged (symbolic/invalid or allocation
     /// exhaustion).
     pub skipped_for_ranges: usize,
@@ -127,18 +83,21 @@ fn desugar_function_inner(function: &mut HirFunction, stats: &mut DesugarStats) 
         let patterns = &mut function.patterns;
         let local_decls = &mut function.local_decls;
         let value_classes = &mut function.value_classes;
+        let params = &mut function.params;
         let body = &mut function.body;
         let mut ctx = Ctx {
             constants,
             patterns,
             local_decls,
             value_classes,
+            params,
             next_value,
             next_local,
             const_values,
             stats: *stats,
         };
         ctx.desugar_region(body);
+        ctx.lower_defaults_prologue(body);
         *stats = ctx.stats;
     }
     for child in &mut function.children {
@@ -151,6 +110,7 @@ struct Ctx<'a> {
     patterns: &'a mut Vec<Pattern>,
     local_decls: &'a mut Vec<LocalDecl>,
     value_classes: &'a mut HashMap<ValueId, ValueClass>,
+    params: &'a mut Vec<ParamDecl>,
     next_value: Option<u32>,
     next_local: u32,
     const_values: HashMap<ValueId, Value>,
@@ -190,19 +150,22 @@ impl Ctx<'_> {
                 }
             }
             HirStmt::Bind {
+                line,
                 target,
                 value_insts,
-            } => match self.lower_bind(&target, &value_insts) {
+            } => match self.lower_bind(&target, &value_insts, line) {
                 Some(stmts) => out.extend(stmts),
                 None => {
                     self.stats.skipped_binds += 1;
                     out.push(HirStmt::Bind {
+                        line,
                         target,
                         value_insts,
                     });
                 }
             },
             HirStmt::If {
+                line,
                 cond,
                 mut then_region,
                 mut else_region,
@@ -210,28 +173,37 @@ impl Ctx<'_> {
                 self.desugar_region(&mut then_region);
                 self.desugar_region(&mut else_region);
                 out.push(HirStmt::If {
+                    line,
                     cond,
                     then_region,
                     else_region,
                 });
             }
-            HirStmt::While { cond, mut body } => {
+            HirStmt::While {
+                line,
+                cond,
+                mut body,
+            } => {
                 self.desugar_region(&mut body);
-                out.push(HirStmt::While { cond, body });
+                out.push(HirStmt::While { line, cond, body });
             }
             HirStmt::For {
+                line,
                 pattern,
                 iter,
                 mut body,
             } => {
                 self.desugar_region(&mut body);
                 out.push(HirStmt::For {
+                    line,
                     pattern,
                     iter,
                     body,
                 });
             }
             HirStmt::ForRange {
+                line,
+                iter_line,
                 target,
                 start,
                 stop,
@@ -239,11 +211,15 @@ impl Ctx<'_> {
                 mut body,
             } => {
                 self.desugar_region(&mut body);
-                match self.lower_for_range(&target, &start, &stop, &step, body) {
+                match self.lower_for_range(
+                    line, iter_line, &target, &start, &stop, &step, body,
+                ) {
                     Ok(stmts) => out.extend(stmts),
                     Err(body) => {
                         self.stats.skipped_for_ranges += 1;
                         out.push(HirStmt::ForRange {
+                            line,
+                            iter_line,
                             target,
                             start,
                             stop,
@@ -254,38 +230,54 @@ impl Ctx<'_> {
                 }
             }
             HirStmt::ForEnumerate {
-                target,
+                line,
+                iter_line,
+                bind,
                 iter,
-                index_target,
                 mut body,
             } => {
                 self.desugar_region(&mut body);
-                match self.lower_for_enumerate(&target, iter, &index_target, body) {
+                match self.lower_for_enumerate(line, iter_line, &bind, &iter, body) {
                     Ok(stmts) => out.extend(stmts),
-                    Err((iter, body)) => {
+                    Err(body) => {
                         self.stats.skipped_for_enumerates += 1;
                         out.push(HirStmt::ForEnumerate {
-                            target,
+                            line,
+                            iter_line,
+                            bind,
                             iter,
-                            index_target,
                             body,
                         });
                     }
                 }
             }
-            HirStmt::Match { scrutinee, mut arms } => {
+            HirStmt::Match {
+                line,
+                scrutinee,
+                mut arms,
+                result,
+            } => {
                 for arm in &mut arms {
+                    if let Some(guard) = &mut arm.guard {
+                        self.desugar_region(&mut guard.region);
+                    }
                     self.desugar_region(&mut arm.body);
                 }
-                match self.lower_match(&scrutinee, arms) {
-                    Ok(stmts) => out.extend(stmts),
-                    Err((scrutinee, arms)) => {
+                match self.lower_match(line, &scrutinee, &arms, &result) {
+                    Some(stmts) => out.extend(stmts),
+                    None => {
                         self.stats.skipped_matches += 1;
-                        out.push(HirStmt::Match { scrutinee, arms });
+                        out.push(HirStmt::Match {
+                            line,
+                            scrutinee,
+                            arms,
+                            result,
+                        });
                     }
                 }
             }
             HirStmt::Try {
+                line,
                 mut try_region,
                 catch_binding,
                 mut catch_region,
@@ -299,6 +291,7 @@ impl Ctx<'_> {
                     self.desugar_region(finally_region);
                 }
                 out.push(HirStmt::Try {
+                    line,
                     try_region,
                     catch_binding,
                     catch_region,
@@ -317,10 +310,10 @@ impl Ctx<'_> {
                     cleanup,
                 });
             }
-            HirStmt::Return(_)
-            | HirStmt::Break
-            | HirStmt::Continue
-            | HirStmt::Throw(_)
+            HirStmt::Return { .. }
+            | HirStmt::Break { .. }
+            | HirStmt::Continue { .. }
+            | HirStmt::Throw { .. }
             | HirStmt::Cleanup(_) => out.push(stmt),
         }
     }
@@ -337,9 +330,9 @@ impl Ctx<'_> {
         if !inst.results.is_empty() {
             return None;
         }
-        let old = self.alloc_value(ValueClass::Owned)?;
+        let old = self.alloc_value(ValueClass::Unknown)?;
         let rhs_class = self.operand_class(value);
-        let result_class = binary_result_class(*op, Some(ValueClass::Owned), rhs_class);
+        let result_class = binary_result_class(*op, Some(ValueClass::Unknown), rhs_class);
         let result = self.alloc_value(result_class)?;
         let line = inst.line;
         self.stats.compound_assigns += 1;
@@ -374,6 +367,7 @@ impl Ctx<'_> {
         &mut self,
         target: &BindTarget,
         value_insts: &[HirInst],
+        _line: Line,
     ) -> Option<Vec<HirStmt>> {
         let last = value_insts.last()?;
         if last.kind.result_count() != 1 || last.results.len() != 1 {
@@ -400,6 +394,54 @@ impl Ctx<'_> {
         out.extend(self.bind_operand(target, Operand::Value(result), bind_line));
         self.stats.binds += 1;
         Some(out)
+    }
+
+    /// Synthesize the default-parameter prologue in parameter order:
+    /// `if not param_bound(i) { <default region>; param_slot = value }`.
+    fn lower_defaults_prologue(&mut self, body: &mut Region) {
+        let mut prologue = Vec::new();
+        for index in 0..self.params.len() {
+            let Some(mut default) = self.params[index].default.take() else {
+                continue;
+            };
+            self.desugar_region(&mut default.region);
+            let Some(bound) = self.alloc_value(ValueClass::Scalar) else {
+                self.params[index].default = Some(default);
+                continue;
+            };
+            let local = self.params[index].local;
+            let line = default.line;
+            let Some(bound_index) = u16::try_from(index).ok() else {
+                self.params[index].default = Some(default);
+                continue;
+            };
+            let mut else_region = default.region;
+            else_region.stmts.push(HirStmt::Inst(HirInst::new(
+                HirInstKind::StoreLocal {
+                    local,
+                    value: default.value,
+                },
+                Vec::new(),
+                line,
+            )));
+            prologue.push(HirStmt::Inst(HirInst::new(
+                HirInstKind::ParamBound(bound_index),
+                vec![bound],
+                line,
+            )));
+            prologue.push(HirStmt::If {
+                line,
+                cond: Operand::Value(bound),
+                then_region: Region::default(),
+                else_region,
+            });
+            self.stats.default_prologues += 1;
+        }
+        if !prologue.is_empty() {
+            let mut stmts = prologue;
+            stmts.append(&mut body.stmts);
+            body.stmts = stmts;
+        }
     }
 
     /// Emit the primitive binding operations for `target <- value` at
@@ -470,6 +512,8 @@ impl Ctx<'_> {
 
     fn lower_for_range(
         &mut self,
+        line: Line,
+        iter_line: Line,
         target: &BindTarget,
         start: &Operand,
         stop: &Operand,
@@ -477,12 +521,95 @@ impl Ctx<'_> {
         body: Region,
     ) -> Result<Vec<HirStmt>, Region> {
         let Some(spec) = self.range_spec(start, stop, step) else {
-            return Err(body);
+            // Symbolic or statically invalid ranges lower through the exact
+            // runtime validation primitive; the diagnostic line is the
+            // original range(...) call line.
+            let Some(state_local) = self.alloc_local("range state") else {
+                return Err(body);
+            };
+            let Some(state_init) = self.alloc_value(ValueClass::Scalar) else {
+                return Err(body);
+            };
+            let Some(state_load) = self.alloc_value(ValueClass::Scalar) else {
+                return Err(body);
+            };
+            let Some(item) = self.alloc_value(ValueClass::Scalar) else {
+                return Err(body);
+            };
+            let Some(has_next) = self.alloc_value(ValueClass::Scalar) else {
+                return Err(body);
+            };
+            let Some(next_state) = self.alloc_value(ValueClass::Scalar) else {
+                return Err(body);
+            };
+            let c_true = self.add_const(Value::Bool(true));
+            let prepare = HirStmt::Inst(HirInst::new(
+                HirInstKind::RangePrepare {
+                    start: start.clone(),
+                    stop: stop.clone(),
+                    step: step.clone(),
+                },
+                vec![state_init],
+                iter_line,
+            ));
+            let store_init = HirStmt::Inst(HirInst::new(
+                HirInstKind::StoreLocal {
+                    local: state_local,
+                    value: Operand::Value(state_init),
+                },
+                Vec::new(),
+                line,
+            ));
+            let mut then_region = Region::new(vec![
+                HirStmt::Inst(HirInst::new(
+                    HirInstKind::StoreLocal {
+                        local: state_local,
+                        value: Operand::Value(next_state),
+                    },
+                    Vec::new(),
+                    line,
+                )),
+            ]);
+            then_region
+                .stmts
+                .extend(self.bind_operand(target, Operand::Value(item), line));
+            then_region.stmts.extend(body.stmts);
+            let loop_body = Region::new(vec![
+                HirStmt::Inst(HirInst::new(
+                    HirInstKind::LoadLocal(state_local),
+                    vec![state_load],
+                    line,
+                )),
+                HirStmt::Inst(HirInst::new(
+                    HirInstKind::RangeNext {
+                        state: Operand::Value(state_load),
+                    },
+                    vec![item, has_next, next_state],
+                    line,
+                )),
+                HirStmt::If {
+                    line,
+                    cond: Operand::Value(has_next),
+                    then_region,
+                    else_region: Region::new(vec![HirStmt::Break { line }]),
+                },
+            ]);
+            self.stats.for_ranges += 1;
+            return Ok(vec![
+                prepare,
+                store_init,
+                HirStmt::While {
+                    line,
+                    cond: Operand::Const(c_true),
+                    body: loop_body,
+                },
+            ]);
         };
         if spec.count == 0 {
             let false_const = self.add_const(Value::Bool(false));
             self.stats.for_ranges += 1;
             return Ok(vec![HirStmt::While {
+                line,
                 cond: Operand::Const(false_const),
                 body,
             }]);
@@ -516,18 +643,18 @@ impl Ctx<'_> {
         let c_one = self.add_const(Value::int(1));
         let c_true = self.add_const(Value::Bool(true));
 
-        let bind_target = self.bind_operand(target, Operand::Value(v_cur), Line::INTERNAL);
+        let bind_target = self.bind_operand(target, Operand::Value(v_cur), line);
         let mut then_body = Vec::new();
         then_body.push(HirStmt::Inst(HirInst::new(
             HirInstKind::LoadLocal(cur),
             vec![v_cur],
-            Line::INTERNAL,
+            line,
         )));
         then_body.extend(bind_target);
         then_body.push(HirStmt::Inst(HirInst::new(
             HirInstKind::LoadLocal(remaining),
             vec![v_rem2],
-            Line::INTERNAL,
+            line,
         )));
         then_body.push(HirStmt::Inst(HirInst::new(
             HirInstKind::Binary {
@@ -536,7 +663,7 @@ impl Ctx<'_> {
                 rhs: Operand::Const(c_one),
             },
             vec![v_rem_next],
-            Line::INTERNAL,
+            line,
         )));
         then_body.push(HirStmt::Inst(HirInst::new(
             HirInstKind::StoreLocal {
@@ -544,7 +671,7 @@ impl Ctx<'_> {
                 value: Operand::Value(v_rem_next),
             },
             Vec::new(),
-            Line::INTERNAL,
+            line,
         )));
         then_body.push(HirStmt::Inst(HirInst::new(
             HirInstKind::Binary {
@@ -553,13 +680,13 @@ impl Ctx<'_> {
                 rhs: Operand::Const(c_zero),
             },
             vec![v_more],
-            Line::INTERNAL,
+            line,
         )));
         let advance_body = Region::new(vec![
             HirStmt::Inst(HirInst::new(
                 HirInstKind::LoadLocal(cur),
                 vec![v_cur2],
-                Line::INTERNAL,
+                line,
             )),
             HirStmt::Inst(HirInst::new(
                 HirInstKind::Binary {
@@ -568,7 +695,7 @@ impl Ctx<'_> {
                     rhs: Operand::Const(c_step),
                 },
                 vec![v_next],
-                Line::INTERNAL,
+                line,
             )),
             HirStmt::Inst(HirInst::new(
                 HirInstKind::StoreLocal {
@@ -576,10 +703,11 @@ impl Ctx<'_> {
                     value: Operand::Value(v_next),
                 },
                 Vec::new(),
-                Line::INTERNAL,
+                line,
             )),
         ]);
         then_body.push(HirStmt::If {
+            line,
             cond: Operand::Value(v_more),
             then_region: advance_body,
             else_region: Region::default(),
@@ -590,7 +718,7 @@ impl Ctx<'_> {
             HirStmt::Inst(HirInst::new(
                 HirInstKind::LoadLocal(remaining),
                 vec![v_rem],
-                Line::INTERNAL,
+                line,
             )),
             HirStmt::Inst(HirInst::new(
                 HirInstKind::Binary {
@@ -599,12 +727,13 @@ impl Ctx<'_> {
                     rhs: Operand::Const(c_zero),
                 },
                 vec![v_has],
-                Line::INTERNAL,
+                line,
             )),
             HirStmt::If {
+                line,
                 cond: Operand::Value(v_has),
                 then_region: Region::new(then_body),
-                else_region: Region::new(vec![HirStmt::Break]),
+                else_region: Region::new(vec![HirStmt::Break { line }]),
             },
         ]);
         self.stats.for_ranges += 1;
@@ -615,7 +744,7 @@ impl Ctx<'_> {
                     value: Operand::Const(c_start),
                 },
                 Vec::new(),
-                Line::INTERNAL,
+                line,
             )),
             HirStmt::Inst(HirInst::new(
                 HirInstKind::StoreLocal {
@@ -623,9 +752,10 @@ impl Ctx<'_> {
                     value: Operand::Const(c_count),
                 },
                 Vec::new(),
-                Line::INTERNAL,
+                line,
             )),
             HirStmt::While {
+                line,
                 cond: Operand::Const(c_true),
                 body: loop_body,
             },
@@ -672,28 +802,40 @@ impl Ctx<'_> {
 
     fn lower_for_enumerate(
         &mut self,
-        target: &BindTarget,
-        iter: Operand,
-        index_target: &BindTarget,
+        line: Line,
+        iter_line: Line,
+        bind: &EnumerateBind,
+        iter: &Operand,
         body: Region,
-    ) -> Result<Vec<HirStmt>, (Operand, Region)> {
+    ) -> Result<Vec<HirStmt>, Region> {
         let Some(counter) = self.alloc_local("enumerate index") else {
-            return Err((iter, body));
+            return Err(body);
         };
         let Some(item) = self.alloc_local("enumerate item") else {
-            return Err((iter, body));
+            return Err(body);
         };
         let Some(idx_val) = self.alloc_value(ValueClass::Scalar) else {
-            return Err((iter, body));
+            return Err(body);
         };
         // The item's ownership class is dynamic (iterables may hold scalars,
-        // owned values, or handles); annotate conservatively as Owned and let
-        // the later ownership-annotation pass refine it.
-        let Some(item_val) = self.alloc_value(ValueClass::Owned) else {
-            return Err((iter, body));
+        // owned values, or handles); annotate conservatively as Unknown and
+        // let ownership repair/drops handle it.
+        let Some(item_val) = self.alloc_value(ValueClass::Unknown) else {
+            return Err(body);
+        };
+        let pair_val = if matches!(bind, EnumerateBind::Pair(_)) {
+            let Some(value) = self.alloc_value(ValueClass::Owned) else {
+                return Err(body);
+            };
+            Some(value)
+        } else {
+            None
+        };
+        let Some(idx2_val) = self.alloc_value(ValueClass::Scalar) else {
+            return Err(body);
         };
         let Some(next_val) = self.alloc_value(ValueClass::Scalar) else {
-            return Err((iter, body));
+            return Err(body);
         };
         let item_pattern = self.intern_pattern(Pattern::Bind(ValueTarget::Local(item)));
         let c_zero = self.add_const(Value::int(0));
@@ -701,22 +843,41 @@ impl Ctx<'_> {
         let c_none = self.add_const(Value::None);
 
         let mut loop_body = Vec::new();
-        loop_body.push(HirStmt::Inst(HirInst::new(
-            HirInstKind::LoadLocal(counter),
-            vec![idx_val],
-            Line::INTERNAL,
-        )));
-        loop_body.extend(self.bind_operand(
-            index_target,
-            Operand::Value(idx_val),
-            Line::INTERNAL,
-        ));
-        loop_body.push(HirStmt::Inst(HirInst::new(
-            HirInstKind::LoadLocal(item),
-            vec![item_val],
-            Line::INTERNAL,
-        )));
-        loop_body.extend(self.bind_operand(target, Operand::Value(item_val), Line::INTERNAL));
+        match bind {
+            EnumerateBind::Direct { index, value } => {
+                loop_body.push(HirStmt::Inst(HirInst::new(
+                    HirInstKind::LoadLocal(counter),
+                    vec![idx_val],
+                    line,
+                )));
+                loop_body.extend(self.bind_operand(index, Operand::Value(idx_val), line));
+                loop_body.push(HirStmt::Inst(HirInst::new(
+                    HirInstKind::LoadLocal(item),
+                    vec![item_val],
+                    line,
+                )));
+                loop_body.extend(self.bind_operand(value, Operand::Value(item_val), line));
+            }
+            EnumerateBind::Pair(target) => {
+                let pair_value = pair_val.expect("allocated for pair binding");
+                loop_body.push(HirStmt::Inst(HirInst::new(
+                    HirInstKind::LoadLocal(counter),
+                    vec![idx_val],
+                    line,
+                )));
+                loop_body.push(HirStmt::Inst(HirInst::new(
+                    HirInstKind::LoadLocal(item),
+                    vec![item_val],
+                    line,
+                )));
+                loop_body.push(HirStmt::Inst(HirInst::new(
+                    HirInstKind::List(vec![Operand::Value(idx_val), Operand::Value(item_val)]),
+                    vec![pair_value],
+                    line,
+                )));
+                loop_body.extend(self.bind_operand(target, Operand::Value(pair_value), line));
+            }
+        }
         // Drop the extra hidden item reference now; the loop snapshot and the
         // user target keep their normal reachability.
         loop_body.push(HirStmt::Inst(HirInst::new(
@@ -725,16 +886,21 @@ impl Ctx<'_> {
                 value: Operand::Const(c_none),
             },
             Vec::new(),
-            Line::INTERNAL,
+            line,
+        )));
+        loop_body.push(HirStmt::Inst(HirInst::new(
+            HirInstKind::LoadLocal(counter),
+            vec![idx2_val],
+            line,
         )));
         loop_body.push(HirStmt::Inst(HirInst::new(
             HirInstKind::Binary {
                 op: BinaryOp::Add,
-                lhs: Operand::Value(idx_val),
+                lhs: Operand::Value(idx2_val),
                 rhs: Operand::Const(c_one),
             },
             vec![next_val],
-            Line::INTERNAL,
+            line,
         )));
         loop_body.push(HirStmt::Inst(HirInst::new(
             HirInstKind::StoreLocal {
@@ -742,50 +908,192 @@ impl Ctx<'_> {
                 value: Operand::Value(next_val),
             },
             Vec::new(),
-            Line::INTERNAL,
+            line,
         )));
         loop_body.extend(body.stmts);
 
         self.stats.for_enumerates += 1;
         Ok(vec![
             HirStmt::Inst(HirInst::new(
+                HirInstKind::ValidateEnumerate(iter.clone()),
+                Vec::new(),
+                iter_line,
+            )),
+            HirStmt::Inst(HirInst::new(
                 HirInstKind::StoreLocal {
                     local: counter,
                     value: Operand::Const(c_zero),
                 },
                 Vec::new(),
-                Line::INTERNAL,
+                line,
             )),
             HirStmt::For {
+                line,
                 pattern: item_pattern,
-                iter,
+                iter: iter.clone(),
                 body: Region::new(loop_body),
             },
         ])
     }
 
+    fn emit_pattern_head_root(
+        &mut self,
+        root: PatternHeadRoot,
+        line: Line,
+        out: &mut Vec<HirStmt>,
+    ) -> Option<Operand> {
+        let (kind, class) = match root {
+            PatternHeadRoot::Slot(ref slot) => {
+                let kind = match slot {
+                    SlotRef::Local(local) => HirInstKind::LoadLocal(*local),
+                    SlotRef::Capture(idx) => HirInstKind::LoadCapture(*idx),
+                    SlotRef::Global(slot) => HirInstKind::LoadGlobal(*slot),
+                    SlotRef::Import { slot, name } => HirInstKind::LoadImport {
+                        slot: *slot,
+                        name: *name,
+                    },
+                    SlotRef::Name(name) => HirInstKind::LoadName(*name),
+                };
+                (kind, ValueClass::Unknown)
+            }
+            PatternHeadRoot::Const(id) => return Some(Operand::Const(id)),
+            PatternHeadRoot::Undefined(name) => {
+                (HirInstKind::LoadUndefined(name), ValueClass::Scalar)
+            }
+        };
+        let value = self.alloc_value(class)?;
+        out.push(HirStmt::Inst(HirInst::new(
+            kind,
+            vec![value],
+            line,
+        )));
+        Some(Operand::Value(value))
+    }
+
+    fn resolve_pattern_tree(
+        &mut self,
+        pattern: Pattern,
+        line: Line,
+        out: &mut Vec<HirStmt>,
+    ) -> Option<Pattern> {
+        match pattern {
+            Pattern::List(items) => {
+                let mut resolved = Vec::with_capacity(items.len());
+                for item in items {
+                    resolved.push(self.resolve_pattern_tree(item, line, out)?);
+                }
+                Some(Pattern::List(resolved))
+            }
+            Pattern::Variant {
+                root,
+                head,
+                variant,
+                fields,
+                resolved_head,
+            } => {
+                let resolved_head = match resolved_head {
+                    Some(operand) => Some(operand),
+                    None => {
+                        let mut current = self.emit_pattern_head_root(root, line, out)?;
+                        for segment in head.iter().skip(1) {
+                            let attr = *segment;
+                            let value = self.alloc_value(ValueClass::Unknown)?;
+                            out.push(HirStmt::Inst(HirInst::new(
+                                HirInstKind::GetAttr {
+                                    base: current,
+                                    attr,
+                                    export: None,
+                                },
+                                vec![value],
+                                line,
+                            )));
+                            current = Operand::Value(value);
+                        }
+                        let field_names: Vec<NameId> =
+                            fields.iter().map(|(name, _)| *name).collect();
+                        out.push(HirStmt::Inst(HirInst::new(
+                            HirInstKind::ResolveVariantHead {
+                                head: current.clone(),
+                                variant,
+                                fields: field_names,
+                            },
+                            Vec::new(),
+                            line,
+                        )));
+                        Some(current)
+                    }
+                };
+                let mut resolved_fields = Vec::with_capacity(fields.len());
+                for (name, subpattern) in fields {
+                    resolved_fields.push((
+                        name,
+                        self.resolve_pattern_tree(subpattern, line, out)?,
+                    ));
+                }
+                Some(Pattern::Variant {
+                    root,
+                    head,
+                    variant,
+                    fields: resolved_fields,
+                    resolved_head,
+                })
+            }
+            other => Some(other),
+        }
+    }
+
+    fn resolve_pattern_heads(
+        &mut self,
+        pattern_id: PatternId,
+        line: Line,
+        out: &mut Vec<HirStmt>,
+    ) -> Option<()> {
+        let pattern = self.patterns.get(pattern_id.index())?.clone();
+        let resolved = self.resolve_pattern_tree(pattern, line, out)?;
+        *self.patterns.get_mut(pattern_id.index())? = resolved;
+        Some(())
+    }
+
+    fn append_bind_operand(
+        &mut self,
+        stmts: &mut Vec<HirStmt>,
+        target: &BindTarget,
+        value: Operand,
+        line: Line,
+    ) {
+        let ops = self.bind_operand(target, value, line);
+        stmts.extend(ops);
+    }
+
     fn lower_match(
         &mut self,
+        line: Line,
         scrutinee: &Operand,
-        arms: Vec<HirMatchArm>,
-    ) -> Result<Vec<HirStmt>, (Operand, Vec<HirMatchArm>)> {
+        arms: &[HirMatchArm],
+        result: &Option<BindTarget>,
+    ) -> Option<Vec<HirStmt>> {
+        let mut out = Vec::new();
+        for arm in arms {
+            self.resolve_pattern_heads(arm.pattern, line, &mut out)?;
+        }
         if arms.is_empty() {
-            self.stats.matches += 1;
-            return Ok(vec![HirStmt::Inst(HirInst::new(
+            out.push(HirStmt::Inst(HirInst::new(
                 HirInstKind::NoMatch(scrutinee.clone()),
                 Vec::new(),
-                Line::INTERNAL,
-            ))]);
+                line,
+            )));
+            self.stats.matches += 1;
+            return Some(out);
         }
         let exhaustive_idx = arms
             .iter()
             .position(|arm| self.pattern_always_matches(arm.pattern) && arm.guard.is_none());
         let emit_count = exhaustive_idx.map_or(arms.len(), |idx| idx + 1);
         let exhaustive = exhaustive_idx.is_some();
+        let none_const = self.add_const(Value::None);
 
         if emit_count == 1 && exhaustive {
-            let arm = arms.into_iter().next().expect("arm present");
-            let mut out = Vec::new();
+            let arm = &arms[0];
             if !matches!(
                 self.patterns.get(arm.pattern.index()),
                 Some(Pattern::Wildcard)
@@ -796,12 +1104,19 @@ impl Ctx<'_> {
                         value: scrutinee.clone(),
                     },
                     Vec::new(),
-                    Line::INTERNAL,
+                    line,
                 )));
             }
-            out.extend(arm.body.stmts);
+            out.extend(arm.body.stmts.clone());
+            if let Some(target) = result {
+                let value = arm
+                    .result
+                    .clone()
+                    .unwrap_or(Operand::Const(none_const));
+                self.append_bind_operand(&mut out, target, value, arm.result_line);
+            }
             self.stats.matches += 1;
-            return Ok(out);
+            return Some(out);
         }
 
         let mut needed = 0usize;
@@ -816,30 +1131,24 @@ impl Ctx<'_> {
         }
         let mut pool = Vec::with_capacity(needed);
         for _ in 0..needed {
-            let Some(value) = self.alloc_value(ValueClass::Scalar) else {
-                return Err((scrutinee.clone(), arms));
-            };
-            pool.push(value);
+            pool.push(self.alloc_value(ValueClass::Scalar)?);
         }
-        let Some(matched_local) = self.alloc_local("match matched") else {
-            return Err((scrutinee.clone(), arms));
-        };
+        let matched_local = self.alloc_local("match matched")?;
         let c_false = self.add_const(Value::Bool(false));
         let c_true = self.add_const(Value::Bool(true));
 
         let mut pool = pool.into_iter();
         let mut take_value = || pool.next().expect("preallocated match value");
-        let mut out = Vec::new();
         out.push(HirStmt::Inst(HirInst::new(
             HirInstKind::StoreLocal {
                 local: matched_local,
                 value: Operand::Const(c_false),
             },
             Vec::new(),
-            Line::INTERNAL,
+            line,
         )));
 
-        for arm in arms.into_iter().take(emit_count) {
+        for arm in arms.iter().take(emit_count) {
             let pattern = self.patterns.get(arm.pattern.index()).cloned();
             let wildcard = matches!(pattern, Some(Pattern::Wildcard));
             let always = matches!(
@@ -857,7 +1166,7 @@ impl Ctx<'_> {
                         value: scrutinee.clone(),
                     },
                     Vec::new(),
-                    Line::INTERNAL,
+                    line,
                 )));
             }
             let mut matched_body = Vec::new();
@@ -867,12 +1176,21 @@ impl Ctx<'_> {
                     value: Operand::Const(c_true),
                 },
                 Vec::new(),
-                Line::INTERNAL,
+                line,
             )));
-            matched_body.extend(arm.body.stmts);
-            if let Some(guard) = arm.guard {
+            matched_body.extend(arm.body.stmts.clone());
+            if let Some(target) = result {
+                let value = arm
+                    .result
+                    .clone()
+                    .unwrap_or(Operand::Const(none_const));
+                self.append_bind_operand(&mut matched_body, target, value, arm.result_line);
+            }
+            if let Some(guard) = &arm.guard {
+                action.extend(guard.region.stmts.clone());
                 action.push(HirStmt::If {
-                    cond: guard,
+                    line: guard.line,
+                    cond: guard.value.clone(),
                     then_region: Region::new(matched_body),
                     else_region: Region::default(),
                 });
@@ -891,9 +1209,10 @@ impl Ctx<'_> {
                         value: scrutinee.clone(),
                     },
                     vec![test_value],
-                    Line::INTERNAL,
+                    line,
                 )));
                 arm_region.push(HirStmt::If {
+                    line,
                     cond: Operand::Value(test_value),
                     then_region: Region::new(action),
                     else_region: Region::default(),
@@ -903,7 +1222,7 @@ impl Ctx<'_> {
             out.push(HirStmt::Inst(HirInst::new(
                 HirInstKind::LoadLocal(matched_local),
                 vec![load_value],
-                Line::INTERNAL,
+                line,
             )));
             out.push(HirStmt::Inst(HirInst::new(
                 HirInstKind::Unary {
@@ -911,9 +1230,10 @@ impl Ctx<'_> {
                     value: Operand::Value(load_value),
                 },
                 vec![not_value],
-                Line::INTERNAL,
+                line,
             )));
             out.push(HirStmt::If {
+                line,
                 cond: Operand::Value(not_value),
                 then_region: Region::new(arm_region),
                 else_region: Region::default(),
@@ -926,7 +1246,7 @@ impl Ctx<'_> {
             out.push(HirStmt::Inst(HirInst::new(
                 HirInstKind::LoadLocal(matched_local),
                 vec![load_value],
-                Line::INTERNAL,
+                line,
             )));
             out.push(HirStmt::Inst(HirInst::new(
                 HirInstKind::Unary {
@@ -934,21 +1254,22 @@ impl Ctx<'_> {
                     value: Operand::Value(load_value),
                 },
                 vec![not_value],
-                Line::INTERNAL,
+                line,
             )));
             out.push(HirStmt::If {
+                line,
                 cond: Operand::Value(not_value),
                 then_region: Region::new(vec![HirStmt::Inst(HirInst::new(
                     HirInstKind::NoMatch(scrutinee.clone()),
                     Vec::new(),
-                    Line::INTERNAL,
+                    line,
                 ))]),
                 else_region: Region::default(),
             });
         }
         debug_assert_eq!(pool.len(), 0);
         self.stats.matches += 1;
-        Ok(out)
+        Some(out)
     }
 
     fn pattern_always_matches(&self, pattern: PatternId) -> bool {
@@ -1025,6 +1346,18 @@ fn class_of_value(value: &Value) -> ValueClass {
     }
 }
 
+fn class_join(left: ValueClass, right: ValueClass) -> ValueClass {
+    if left == ValueClass::SharedHandle || right == ValueClass::SharedHandle {
+        ValueClass::SharedHandle
+    } else if left == ValueClass::Unknown || right == ValueClass::Unknown {
+        ValueClass::Unknown
+    } else if left == ValueClass::Owned || right == ValueClass::Owned {
+        ValueClass::Owned
+    } else {
+        ValueClass::Scalar
+    }
+}
+
 fn binary_result_class(
     op: BinaryOp,
     lhs: Option<ValueClass>,
@@ -1053,7 +1386,7 @@ fn binary_result_class(
             if lhs == Some(ValueClass::Scalar) && rhs == Some(ValueClass::Scalar) {
                 ValueClass::Scalar
             } else {
-                ValueClass::Owned
+                ValueClass::Unknown
             }
         }
     }
@@ -1063,6 +1396,11 @@ fn binary_result_class(
 
 fn collect_const_values(function: &HirFunction) -> HashMap<ValueId, Value> {
     let mut map = HashMap::new();
+    for param in &function.params {
+        if let Some(default) = &param.default {
+            collect_const_region(&default.region, &function.constants, &mut map);
+        }
+    }
     collect_const_region(&function.body, &function.constants, &mut map);
     map
 }
@@ -1097,6 +1435,9 @@ fn collect_const_region(
             }
             HirStmt::Match { arms, .. } => {
                 for arm in arms {
+                    if let Some(guard) = &arm.guard {
+                        collect_const_region(&guard.region, constants, out);
+                    }
                     collect_const_region(&arm.body, constants, out);
                 }
             }
@@ -1114,10 +1455,10 @@ fn collect_const_region(
                     collect_const_region(region, constants, out);
                 }
             }
-            HirStmt::Return(_)
-            | HirStmt::Break
-            | HirStmt::Continue
-            | HirStmt::Throw(_)
+            HirStmt::Return { .. }
+            | HirStmt::Break { .. }
+            | HirStmt::Continue { .. }
+            | HirStmt::Throw { .. }
             | HirStmt::Cleanup(_) => {}
         }
     }
@@ -1176,6 +1517,7 @@ fn scan_inst_values(inst: &HirInst, max: &mut Option<u32>) {
         | HirInstKind::LoadImport { .. }
         | HirInstKind::LoadName(_)
         | HirInstKind::LoadUndefined(_)
+        | HirInstKind::ParamBound(_)
         | HirInstKind::Raise { .. } => {}
         HirInstKind::List(items) => {
             for item in items {
@@ -1213,8 +1555,20 @@ fn scan_inst_values(inst: &HirInst, max: &mut Option<u32>) {
                 }
             }
         }
+        HirInstKind::CheckConstructHead(operand) => max_value_in_operand(operand, max),
+        HirInstKind::PrepareConstructHead { head, .. } => max_value_in_operand(head, max),
         HirInstKind::Construct { head, fields } => {
-            max_value_in_operand(head, max);
+            match head {
+                ConstructHead::Value(operand) => max_value_in_operand(operand, max),
+                ConstructHead::Dotted {
+                    head,
+                    variant_selected,
+                    ..
+                } => {
+                    max_value_in_operand(head, max);
+                    max_value_in_operand(variant_selected, max);
+                }
+            }
             for (_, value) in fields {
                 max_value_in_operand(value, max);
             }
@@ -1238,7 +1592,10 @@ fn scan_inst_values(inst: &HirInst, max: &mut Option<u32>) {
             kwargs,
             ..
         } => {
-            max_value_in_operand(receiver, max);
+            match receiver {
+                MethodReceiver::Value(operand) => max_value_in_operand(operand, max),
+                MethodReceiver::Place(place) => scan_place(place, max),
+            }
             for arg in args {
                 max_value_in_operand(arg, max);
             }
@@ -1251,7 +1608,15 @@ fn scan_inst_values(inst: &HirInst, max: &mut Option<u32>) {
         | HirInstKind::BindPattern { value: operand, .. }
         | HirInstKind::ResolveVariantHead { head: operand, .. }
         | HirInstKind::NoMatch(operand)
+        | HirInstKind::ValidateMapKey(operand)
+        | HirInstKind::ValidateEnumerate(operand)
+        | HirInstKind::RangeNext { state: operand }
         | HirInstKind::Throw(operand) => max_value_in_operand(operand, max),
+        HirInstKind::RangePrepare { start, stop, step } => {
+            max_value_in_operand(start, max);
+            max_value_in_operand(stop, max);
+            scan_operand_opt(step, max);
+        }
         HirInstKind::AssignPlace { place, value, .. } => {
             scan_place(place, max);
             max_value_in_operand(value, max);
@@ -1260,8 +1625,40 @@ fn scan_inst_values(inst: &HirInst, max: &mut Option<u32>) {
     }
 }
 
+fn scan_pattern_values(pattern: &Pattern, max: &mut Option<u32>) {
+    match pattern {
+        Pattern::List(items) => {
+            for item in items {
+                scan_pattern_values(item, max);
+            }
+        }
+        Pattern::Variant {
+            fields,
+            resolved_head,
+            ..
+        } => {
+            if let Some(operand) = resolved_head {
+                max_value_in_operand(operand, max);
+            }
+            for (_, field) in fields {
+                scan_pattern_values(field, max);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn scan_max_value(function: &HirFunction) -> Option<u32> {
     let mut max = function.value_classes.keys().map(|value| value.0).max();
+    for param in &function.params {
+        if let Some(default) = &param.default {
+            max_value_in_operand(&default.value, &mut max);
+            scan_region_values(&default.region, &mut max);
+        }
+    }
+    for pattern in &function.patterns {
+        scan_pattern_values(pattern, &mut max);
+    }
     scan_region_values(&function.body, &mut max);
     max
 }
@@ -1279,12 +1676,13 @@ fn scan_region_values(region: &Region, max: &mut Option<u32>) {
                 cond,
                 then_region,
                 else_region,
+                ..
             } => {
                 max_value_in_operand(cond, max);
                 scan_region_values(then_region, max);
                 scan_region_values(else_region, max);
             }
-            HirStmt::While { cond, body } => {
+            HirStmt::While { cond, body, .. } => {
                 max_value_in_operand(cond, max);
                 scan_region_values(body, max);
             }
@@ -1308,10 +1706,13 @@ fn scan_region_values(region: &Region, max: &mut Option<u32>) {
                 max_value_in_operand(iter, max);
                 scan_region_values(body, max);
             }
-            HirStmt::Match { scrutinee, arms } => {
+            HirStmt::Match { scrutinee, arms, .. } => {
                 max_value_in_operand(scrutinee, max);
                 for arm in arms {
-                    scan_operand_opt(&arm.guard, max);
+                    if let Some(guard) = &arm.guard {
+                        scan_region_values(&guard.region, max);
+                        max_value_in_operand(&guard.value, max);
+                    }
                     scan_operand_opt(&arm.result, max);
                     scan_region_values(&arm.body, max);
                 }
@@ -1330,10 +1731,10 @@ fn scan_region_values(region: &Region, max: &mut Option<u32>) {
                     scan_region_values(region, max);
                 }
             }
-            HirStmt::Return(operand) => scan_operand_opt(operand, max),
-            HirStmt::Throw(operand) => max_value_in_operand(operand, max),
+            HirStmt::Return { value, .. } => scan_operand_opt(value, max),
+            HirStmt::Throw { value, .. } => max_value_in_operand(value, max),
             HirStmt::InlineRegion { body, .. } => scan_region_values(body, max),
-            HirStmt::Break | HirStmt::Continue | HirStmt::Cleanup(_) => {}
+            HirStmt::Break { .. } | HirStmt::Continue { .. } | HirStmt::Cleanup(_) => {}
         }
     }
 }
@@ -1348,7 +1749,10 @@ fn scan_pattern_locals(pattern: &Pattern, max: &mut Option<u16>) {
                 scan_pattern_locals(item, max);
             }
         }
-        Pattern::Variant { fields, .. } => {
+        Pattern::Variant { root, fields, .. } => {
+            if let PatternHeadRoot::Slot(SlotRef::Local(local)) = root {
+                update_local_max(max, *local);
+            }
             for (_, field) in fields {
                 scan_pattern_locals(field, max);
             }
@@ -1387,9 +1791,12 @@ fn scan_inst_locals(inst: &HirInst, patterns: &[Pattern], max: &mut Option<u16>)
         HirInstKind::LoadLocal(local) | HirInstKind::StoreLocal { local, .. } => {
             update_local_max(max, *local)
         }
-        HirInstKind::AssignPlace { place, .. } | HirInstKind::ReadPlace(place) => {
-            scan_place_locals(place, max)
-        }
+        HirInstKind::AssignPlace { place, .. }
+        | HirInstKind::ReadPlace(place)
+        | HirInstKind::MethodCall {
+            receiver: MethodReceiver::Place(place),
+            ..
+        } => scan_place_locals(place, max),
         HirInstKind::TestPattern { pattern, .. } | HirInstKind::BindPattern { pattern, .. } => {
             if let Some(pattern) = patterns.get(pattern.index()) {
                 scan_pattern_locals(pattern, max);
@@ -1407,7 +1814,7 @@ fn scan_region_locals(
     for stmt in &region.stmts {
         match stmt {
             HirStmt::Inst(inst) => scan_inst_locals(inst, patterns, max),
-            HirStmt::Bind { target, value_insts } => {
+            HirStmt::Bind { target, value_insts, .. } => {
                 scan_bind_target(target, patterns, max);
                 for inst in value_insts {
                     scan_inst_locals(inst, patterns, max);
@@ -1428,18 +1835,21 @@ fn scan_region_locals(
                 scan_bind_target(target, patterns, max);
                 scan_region_locals(body, patterns, max);
             }
-            HirStmt::ForEnumerate {
-                target,
-                index_target,
-                body,
-                ..
-            } => {
-                scan_bind_target(target, patterns, max);
-                scan_bind_target(index_target, patterns, max);
+            HirStmt::ForEnumerate { bind, body, .. } => {
+                match bind {
+                    EnumerateBind::Pair(target) => scan_bind_target(target, patterns, max),
+                    EnumerateBind::Direct { index, value } => {
+                        scan_bind_target(index, patterns, max);
+                        scan_bind_target(value, patterns, max);
+                    }
+                }
                 scan_region_locals(body, patterns, max);
             }
             HirStmt::Match { arms, .. } => {
                 for arm in arms {
+                    if let Some(guard) = &arm.guard {
+                        scan_region_locals(&guard.region, patterns, max);
+                    }
                     scan_region_locals(&arm.body, patterns, max);
                 }
             }
@@ -1448,6 +1858,7 @@ fn scan_region_locals(
                 catch_binding,
                 catch_region,
                 finally_region,
+                ..
             } => {
                 if let Some(catch_binding) = catch_binding {
                     scan_bind_target(catch_binding, patterns, max);
@@ -1460,10 +1871,10 @@ fn scan_region_locals(
                     scan_region_locals(region, patterns, max);
                 }
             }
-            HirStmt::Return(_)
-            | HirStmt::Break
-            | HirStmt::Continue
-            | HirStmt::Throw(_)
+            HirStmt::Return { .. }
+            | HirStmt::Break { .. }
+            | HirStmt::Continue { .. }
+            | HirStmt::Throw { .. }
             | HirStmt::Cleanup(_) => {}
         }
     }
@@ -1484,6 +1895,11 @@ fn scan_max_local(function: &HirFunction) -> Option<u16> {
     for pattern in &function.patterns {
         scan_pattern_locals(pattern, &mut max);
     }
+    for param in &function.params {
+        if let Some(default) = &param.default {
+            scan_region_locals(&default.region, &function.patterns, &mut max);
+        }
+    }
     scan_region_locals(&function.body, &function.patterns, &mut max);
     max
 }
@@ -1492,6 +1908,7 @@ fn scan_max_local(function: &HirFunction) -> Option<u16> {
 mod tests {
     use super::super::super::{
         CleanupId, CleanupPoint, Effects, GlobalSlot, ImportSlot, NameId, ParamDecl,
+        ParamDefault,
     };
     use super::*;
     use levitas_core::ops::BinaryOp;
@@ -1694,8 +2111,8 @@ mod tests {
         // coherent classes (unknown place read is linear; Add result Owned).
         assert_eq!(function.value_class(ValueId(0)), Some(ValueClass::Scalar));
         assert_eq!(classes_before.get(&ValueId(0)), function.value_classes.get(&ValueId(0)));
-        assert_eq!(function.value_class(ValueId(1)), Some(ValueClass::Owned));
-        assert_eq!(function.value_class(ValueId(2)), Some(ValueClass::Owned));
+        assert_eq!(function.value_class(ValueId(1)), Some(ValueClass::Unknown));
+        assert_eq!(function.value_class(ValueId(2)), Some(ValueClass::Unknown));
         assert_eq!(cleanup_order(&function.body), vec![CleanupId(0), CleanupId(1)]);
         assert_eq!(function.cleanups.len(), 2);
     }
@@ -1705,7 +2122,7 @@ mod tests {
         let mut function = function(
             vec![Value::int(7), Value::list(vec![Value::int(1), Value::int(2)])],
             vec![
-                HirStmt::Bind {
+                HirStmt::Bind { line: Line::INTERNAL,
                     target: local(0),
                     value_insts: vec![HirInst::new(
                         HirInstKind::Const(ConstId(0)),
@@ -1714,7 +2131,7 @@ mod tests {
                     )],
                 },
                 HirStmt::Cleanup(CleanupId(0)),
-                HirStmt::Bind {
+                HirStmt::Bind { line: Line::INTERNAL,
                     target: BindTarget::Pattern(PatternId(0)),
                     value_insts: vec![HirInst::new(
                         HirInstKind::Const(ConstId(1)),
@@ -1722,7 +2139,7 @@ mod tests {
                         Line::new(8),
                     )],
                 },
-                HirStmt::Bind {
+                HirStmt::Bind { line: Line::INTERNAL,
                     target: BindTarget::Slot(ValueTarget::Import {
                         slot: ImportSlot(0),
                         name: NameId(0),
@@ -1733,7 +2150,7 @@ mod tests {
                         Line::new(9),
                     )],
                 },
-                HirStmt::Bind {
+                HirStmt::Bind { line: Line::INTERNAL,
                     target: BindTarget::Slot(ValueTarget::Global(GlobalSlot(2))),
                     value_insts: vec![HirInst::new(
                         HirInstKind::Const(ConstId(0)),
@@ -1742,7 +2159,7 @@ mod tests {
                     )],
                 },
                 // Unsupported empty value_insts stays untouched and counted.
-                HirStmt::Bind {
+                HirStmt::Bind { line: Line::INTERNAL,
                     target: local(0),
                     value_insts: Vec::new(),
                 },
@@ -1811,7 +2228,7 @@ mod tests {
         );
         assert!(matches!(
             &function.body.stmts[9],
-            HirStmt::Bind { target, value_insts }
+            HirStmt::Bind { target, value_insts, ..}
                 if *target == local(0) && value_insts.is_empty()
         ));
         // StoreGlobal is at position 8 after the import bind.
@@ -1838,10 +2255,10 @@ mod tests {
             vec![
                 value_inst(HirInstKind::Const(ConstId(0)), 0, 5),
                 HirStmt::Cleanup(CleanupId(0)),
-                HirStmt::Match {
+                HirStmt::Match { line: Line::INTERNAL, result: None,
                     scrutinee: Operand::Value(ValueId(0)),
                     arms: vec![
-                        HirMatchArm {
+                        HirMatchArm { result_line: Line::INTERNAL,
                             pattern: PatternId(0),
                             guard: None,
                             body: Region::new(vec![
@@ -1854,9 +2271,9 @@ mod tests {
                             ]),
                             result: None,
                         },
-                        HirMatchArm {
+                        HirMatchArm { result_line: Line::INTERNAL,
                             pattern: PatternId(1),
-                            guard: Some(Operand::Const(ConstId(2))),
+                            guard: Some(crate::interpreter::vm::ir::hir::HirMatchGuard { region: Region::default(), value: Operand::Const(ConstId(2)), line: Line::new(20) }),
                             body: Region::new(vec![HirStmt::Cleanup(CleanupId(2))]),
                             result: Some(Operand::Const(ConstId(0))),
                         },
@@ -1954,22 +2371,22 @@ mod tests {
         // wildcard are unreachable and no NoMatch is emitted.
         let mut first = function(
             vec![Value::int(1)],
-            vec![HirStmt::Match {
+            vec![HirStmt::Match { line: Line::INTERNAL, result: None,
                 scrutinee: Operand::Const(ConstId(0)),
                 arms: vec![
-                    HirMatchArm {
+                    HirMatchArm { result_line: Line::INTERNAL,
                         pattern: PatternId(0),
                         guard: None,
                         body: Region::new(vec![HirStmt::Cleanup(CleanupId(0))]),
                         result: None,
                     },
-                    HirMatchArm {
+                    HirMatchArm { result_line: Line::INTERNAL,
                         pattern: PatternId(1),
                         guard: None,
                         body: Region::new(vec![HirStmt::Cleanup(CleanupId(1))]),
                         result: None,
                     },
-                    HirMatchArm {
+                    HirMatchArm { result_line: Line::INTERNAL,
                         pattern: PatternId(0),
                         guard: None,
                         body: Region::new(vec![HirStmt::Cleanup(CleanupId(2))]),
@@ -2000,16 +2417,16 @@ mod tests {
         // hidden matched local and no test/NoMatch instructions.
         let mut direct = function(
             vec![Value::int(1)],
-            vec![HirStmt::Match {
+            vec![HirStmt::Match { line: Line::INTERNAL, result: None,
                 scrutinee: Operand::Const(ConstId(0)),
                 arms: vec![
-                    HirMatchArm {
+                    HirMatchArm { result_line: Line::INTERNAL,
                         pattern: PatternId(0),
                         guard: None,
                         body: Region::new(vec![HirStmt::Cleanup(CleanupId(0))]),
                         result: None,
                     },
-                    HirMatchArm {
+                    HirMatchArm { result_line: Line::INTERNAL,
                         pattern: PatternId(1),
                         guard: None,
                         body: Region::new(vec![HirStmt::Cleanup(CleanupId(1))]),
@@ -2051,7 +2468,7 @@ mod tests {
             vec![Value::int(0), Value::int(5), Value::int(2)],
             vec![
                 HirStmt::Cleanup(CleanupId(0)),
-                HirStmt::ForRange {
+                HirStmt::ForRange { line: Line::INTERNAL, iter_line: Line::INTERNAL,
                     target: local(0),
                     start: Operand::Const(ConstId(0)),
                     stop: Operand::Const(ConstId(1)),
@@ -2107,7 +2524,7 @@ mod tests {
         assert!(matches!(function.body.stmts[4], HirStmt::Cleanup(CleanupId(2))));
         assert!(matches!(function.body.stmts[1], HirStmt::Inst(HirInst { kind: HirInstKind::StoreLocal { .. }, .. })));
         assert!(matches!(function.body.stmts[2], HirStmt::Inst(HirInst { kind: HirInstKind::StoreLocal { .. }, .. })));
-        let HirStmt::While { cond, body } = &function.body.stmts[3] else {
+        let HirStmt::While { cond, body, ..} = &function.body.stmts[3] else {
             panic!("expected While");
         };
         assert!(matches!(cond, Operand::Const(_)));
@@ -2124,7 +2541,7 @@ mod tests {
         assert!(region_has(body, |stmt| matches!(
             stmt,
             HirStmt::If { else_region, .. }
-                if matches!(else_region.stmts.as_slice(), [HirStmt::Break])
+                if matches!(else_region.stmts.as_slice(), [HirStmt::Break { .. }])
         )));
         // Counted arithmetic uses count=3, step=2, start=0.
         let constants = &function.constants;
@@ -2148,7 +2565,7 @@ mod tests {
         // Negative step: 5, 3, 1 -> count 3.
         let mut negative = function(
             vec![Value::int(5), Value::int(0), Value::int(-2)],
-            vec![HirStmt::ForRange {
+            vec![HirStmt::ForRange { line: Line::INTERNAL, iter_line: Line::INTERNAL,
                 target: local(0),
                 start: Operand::Const(ConstId(0)),
                 stop: Operand::Const(ConstId(1)),
@@ -2165,7 +2582,7 @@ mod tests {
         // Empty range: preserved as a never-entered loop with body/cleanup kept.
         let mut empty = function(
             vec![Value::int(5), Value::int(5)],
-            vec![HirStmt::ForRange {
+            vec![HirStmt::ForRange { line: Line::INTERNAL, iter_line: Line::INTERNAL,
                 target: local(0),
                 start: Operand::Const(ConstId(0)),
                 stop: Operand::Const(ConstId(1)),
@@ -2177,7 +2594,7 @@ mod tests {
         let stats = desugar_function(&mut empty);
         assert_eq!(stats.for_ranges, 1);
         assert_eq!(empty.local_decls.len(), 1);
-        let HirStmt::While { cond, body } = &empty.body.stmts[0] else {
+        let HirStmt::While { cond, body, ..} = &empty.body.stmts[0] else {
             panic!("expected While");
         };
         assert!(matches!(
@@ -2190,7 +2607,7 @@ mod tests {
         // with the future primitive lowering, counted as skipped.
         let mut invalid = function(
             vec![Value::int(0), Value::int(5), Value::int(0)],
-            vec![HirStmt::ForRange {
+            vec![HirStmt::ForRange { line: Line::INTERNAL, iter_line: Line::INTERNAL,
                 target: local(0),
                 start: Operand::Const(ConstId(0)),
                 stop: Operand::Const(ConstId(1)),
@@ -2200,19 +2617,20 @@ mod tests {
         );
         invalid.local_decls = vec![LocalDecl { name: "i".into() }];
         let stats = desugar_function(&mut invalid);
-        assert_eq!(stats.for_ranges, 0);
-        assert_eq!(stats.skipped_for_ranges, 1);
-        assert!(matches!(
-            invalid.body.stmts[0],
-            HirStmt::ForRange { .. }
-        ));
+        assert_eq!(stats.for_ranges, 1);
+        assert_eq!(stats.skipped_for_ranges, 0);
+        assert!(!region_has(&invalid.body, |stmt| matches!(stmt, HirStmt::ForRange { .. })));
+        assert!(region_has(&invalid.body, |stmt| matches!(
+            stmt,
+            HirStmt::Inst(HirInst { kind: HirInstKind::RangePrepare { .. }, .. })
+        )));
 
         // Symbolic operands are also left intact.
         let mut symbolic = function(
             vec![Value::int(5)],
             vec![
                 value_inst(HirInstKind::LoadLocal(LocalId(0)), 0, 1),
-                HirStmt::ForRange {
+                HirStmt::ForRange { line: Line::INTERNAL, iter_line: Line::INTERNAL,
                     target: local(0),
                     start: Operand::Value(ValueId(0)),
                     stop: Operand::Const(ConstId(0)),
@@ -2223,8 +2641,12 @@ mod tests {
         );
         symbolic.local_decls = vec![LocalDecl { name: "i".into() }];
         let stats = desugar_function(&mut symbolic);
-        assert_eq!(stats.skipped_for_ranges, 1);
-        assert!(matches!(symbolic.body.stmts[1], HirStmt::ForRange { .. }));
+        assert_eq!(stats.skipped_for_ranges, 0);
+        assert!(!region_has(&symbolic.body, |stmt| matches!(stmt, HirStmt::ForRange { .. })));
+        assert!(matches!(
+            symbolic.body.stmts[1],
+            HirStmt::Inst(HirInst { kind: HirInstKind::RangePrepare { .. }, .. })
+        ));
     }
 
     #[test]
@@ -2235,9 +2657,10 @@ mod tests {
                 value_inst(HirInstKind::Const(ConstId(0)), 0, 12),
                 HirStmt::Cleanup(CleanupId(0)),
                 HirStmt::ForEnumerate {
-                    target: local(1),
+                    line: Line::new(12),
+                    iter_line: Line::new(12),
+                    bind: EnumerateBind::Direct { index: local(0), value: local(1) },
                     iter: Operand::Value(ValueId(0)),
-                    index_target: local(0),
                     body: Region::new(vec![
                         HirStmt::Cleanup(CleanupId(1)),
                         inst(
@@ -2281,10 +2704,11 @@ mod tests {
         assert!(function.constants.contains(&Value::None));
         // Top-level preserves iterable evaluation, surrounding cleanups, and
         // keeps the original iter operand value.
-        assert_eq!(function.body.stmts.len(), 5);
+        assert_eq!(function.body.stmts.len(), 6);
         assert!(matches!(function.body.stmts[1], HirStmt::Cleanup(CleanupId(0))));
-        assert!(matches!(function.body.stmts[4], HirStmt::Cleanup(CleanupId(2))));
-        let HirStmt::For { pattern, iter, body } = &function.body.stmts[3] else {
+        assert!(matches!(function.body.stmts[2], HirStmt::Inst(HirInst { kind: HirInstKind::ValidateEnumerate(_), .. })));
+        assert!(matches!(function.body.stmts[5], HirStmt::Cleanup(CleanupId(2))));
+        let HirStmt::For { pattern, iter, body, ..} = &function.body.stmts[4] else {
             panic!("expected For");
         };
         assert_eq!(*iter, Operand::Value(ValueId(0)));
@@ -2327,7 +2751,14 @@ mod tests {
                 value: Operand::Const(_),
             }
         ));
-        let HirStmt::Inst(increment) = &body.stmts[5] else {
+        let HirStmt::Inst(counter_reload) = &body.stmts[5] else {
+            panic!("expected counter reload");
+        };
+        assert!(matches!(
+            counter_reload.kind,
+            HirInstKind::LoadLocal(LocalId(2))
+        ));
+        let HirStmt::Inst(increment) = &body.stmts[6] else {
             panic!("expected increment");
         };
         assert!(matches!(
@@ -2337,16 +2768,16 @@ mod tests {
                 ..
             }
         ));
-        let HirStmt::Inst(counter_store) = &body.stmts[6] else {
+        let HirStmt::Inst(counter_store) = &body.stmts[7] else {
             panic!("expected counter store");
         };
         assert!(matches!(
             counter_store.kind,
             HirInstKind::StoreLocal { local: LocalId(2), .. }
         ));
-        assert!(matches!(body.stmts[7], HirStmt::Cleanup(CleanupId(1))));
+        assert!(matches!(body.stmts[8], HirStmt::Cleanup(CleanupId(1))));
         assert!(matches!(
-            &body.stmts[8],
+            &body.stmts[9],
             HirStmt::Inst(HirInst { line, .. }) if *line == Line::new(50)
         ));
         assert_eq!(
@@ -2360,30 +2791,65 @@ mod tests {
     }
 
     #[test]
-    fn default_parameters_are_preserved_because_hir_has_no_prologue_fields() {
+    fn default_parameters_lower_to_bound_parameter_prologue() {
         let mut function = function(
             vec![Value::int(1)],
-            vec![value_inst(HirInstKind::Const(ConstId(0)), 0, 30)],
+            vec![HirStmt::Return { value: None, line: Line::new(2) }],
         );
+        function.is_function = true;
         function.params = vec![ParamDecl {
             name: "x".into(),
             local: LocalId(0),
             has_default: true,
+            default: Some(ParamDefault {
+                region: Region::new(vec![value_inst(HirInstKind::Const(ConstId(0)), 0, 30)]),
+                value: Operand::Value(ValueId(0)),
+                line: Line::new(30),
+            }),
         }];
         function.local_decls = vec![LocalDecl { name: "x".into() }];
         function.annotate_value(ValueId(0), ValueClass::Scalar);
         let params_before = function.params.clone();
         let locals_before = function.local_decls.clone();
-        let body_before = format!("{:?}", function.body);
-        let classes_before = function.value_classes.clone();
 
         let stats = desugar_function(&mut function);
-        assert_eq!(stats.functions, 1);
+        assert_eq!(stats.default_prologues, 1);
         assert_eq!(stats.binds, 0);
-        assert_eq!(function.params, params_before);
+        assert_eq!(function.params[0].default, None);
+        assert_eq!(function.params[0].has_default, true);
         assert_eq!(function.local_decls, locals_before);
-        assert_eq!(format!("{:?}", function.body), body_before);
-        assert_eq!(function.value_classes, classes_before);
+        assert_eq!(function.body.stmts.len(), 3);
+        let HirStmt::Inst(bound) = &function.body.stmts[0] else {
+            panic!("expected ParamBound inst");
+        };
+        assert!(matches!(bound.kind, HirInstKind::ParamBound(0)));
+        assert_eq!(bound.line, Line::new(30));
+        assert_eq!(bound.results.len(), 1);
+        let HirStmt::If {
+            line, cond, then_region, else_region,
+        } = &function.body.stmts[1]
+        else {
+            panic!("expected bound-parameter branch");
+        };
+        assert_eq!(*line, Line::new(30));
+        assert_eq!(*cond, Operand::Value(bound.results[0]));
+        assert!(then_region.stmts.is_empty());
+        assert_eq!(else_region.stmts.len(), 2);
+        assert!(matches!(
+            else_region.stmts[0],
+            HirStmt::Inst(HirInst { kind: HirInstKind::Const(ConstId(0)), line, .. })
+                if line == Line::new(30)
+        ));
+        assert!(matches!(
+            else_region.stmts[1],
+            HirStmt::Inst(HirInst {
+                kind: HirInstKind::StoreLocal { local: LocalId(0), value: Operand::Value(ValueId(0)) },
+                line,
+                ..
+            }) if line == Line::new(30)
+        ));
+        assert!(matches!(function.body.stmts[2], HirStmt::Return { value: None, .. }));
+        assert_eq!(function.params[0].name, params_before[0].name);
     }
 
     #[test]
@@ -2401,7 +2867,7 @@ mod tests {
                     6,
                 ),
                 HirStmt::Cleanup(CleanupId(0)),
-                HirStmt::ForRange {
+                HirStmt::ForRange { line: Line::INTERNAL, iter_line: Line::INTERNAL,
                     target: local(0),
                     start: Operand::Value(ValueId(0)),
                     stop: Operand::Const(ConstId(2)),

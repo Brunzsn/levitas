@@ -5,7 +5,7 @@
 //! [`verify`].
 
 use super::*;
-use levitas_core::ops::{BinaryOp, UnaryOp};
+use levitas_core::ops::{BinaryOp, MethodFlags, MethodId, UnaryOp};
 use std::collections::HashMap;
 
 pub mod build;
@@ -25,6 +25,10 @@ pub struct CFunction {
     pub params: Vec<ValueId>,
     pub locals: Vec<LocalDecl>,
     pub captures: Vec<CaptureSource>,
+    /// Capture names parallel to `captures`.
+    pub capture_names: Vec<String>,
+    /// Parameter declarations (HIR metadata mirrored for bound checks).
+    pub param_decls: Vec<ParamDecl>,
     pub constants: Vec<Constant>,
     pub names: Vec<String>,
     pub patterns: Vec<Pattern>,
@@ -44,6 +48,8 @@ impl CFunction {
             params: Vec::new(),
             locals: Vec::new(),
             captures: Vec::new(),
+            capture_names: Vec::new(),
+            param_decls: Vec::new(),
             constants: Vec::new(),
             names: Vec::new(),
             patterns: Vec::new(),
@@ -164,10 +170,11 @@ pub enum Terminator {
 /// Core SSA operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstKind {
-    // Values
+    // Values / entry checks
     Const(ConstId),
     Clone(Operand),
     Drop(Operand),
+    ParamBound(u16),
 
     // Environment
     LoadSlot(SlotRef),
@@ -203,8 +210,13 @@ pub enum InstKind {
     Format(Vec<FormatPart>),
     MakeList(Vec<Operand>),
     MakeMap(Vec<(Operand, Operand)>),
-    Construct {
+    CheckConstructHead(Operand),
+    PrepareConstructHead {
         head: Operand,
+        name: NameId,
+    },
+    Construct {
+        head: ConstructHead,
         fields: Vec<(NameId, Operand)>,
     },
     MakeClosure(FunctionId),
@@ -216,10 +228,13 @@ pub enum InstKind {
         kwargs: Vec<(NameId, Operand)>,
     },
     MethodCall {
-        receiver: Operand,
+        receiver: MethodReceiver,
         method: NameId,
+        method_id: MethodId,
+        method_flags: MethodFlags,
         args: Vec<Operand>,
         kwargs: Vec<(NameId, Operand)>,
+        export: Option<ExportSlot>,
     },
 
     // Assignment / places
@@ -241,8 +256,35 @@ pub enum InstKind {
     ResolveVariantHead {
         head: Operand,
         variant: NameId,
+        fields: Vec<NameId>,
     },
     NoMatch(Operand),
+
+    // Iteration / validation
+    ValidateMapKey(Operand),
+    ValidateEnumerate(Operand),
+    RangePrepare {
+        start: Operand,
+        stop: Operand,
+        step: Option<Operand>,
+    },
+    RangeNext {
+        state: Operand,
+    },
+    IterPrepare {
+        iter: Operand,
+        slot: LocalId,
+    },
+    IterNext {
+        slot: LocalId,
+    },
+
+    // Errors / flow instructions
+    Raise {
+        kind: NameId,
+        message: NameId,
+    },
+    LoadUndefined(NameId),
 
     // Guards and cleanup/safepoint markers
     Guard(Operand),
@@ -258,7 +300,12 @@ impl InstKind {
     /// Fixed effect set of this SSA operation variant.
     pub const fn effects(&self) -> Effects {
         match self {
-            Self::Const(_) | Self::Clone(_) | Self::Drop(_) | Self::Truthy(_) => Effects::PURE,
+            Self::Const(_)
+            | Self::Clone(_)
+            | Self::Drop(_)
+            | Self::ParamBound(_)
+            | Self::Truthy(_)
+            | Self::RangeNext { .. } => Effects::PURE,
 
             Self::LoadSlot(_) => Effects::ENV_READ,
             Self::StoreSlot { .. } => Effects::WRITES_ENV,
@@ -269,6 +316,10 @@ impl InstKind {
             Self::Format(_) => Effects::ALLOCATES,
             Self::MakeList(_) | Self::MakeClosure(_) => Effects::ALLOCATES,
             Self::MakeMap(_) => Effects::ALLOCATES.union(Effects::CAN_ERROR),
+            Self::CheckConstructHead(_) => Effects::CAN_ERROR,
+            Self::PrepareConstructHead { .. } => {
+                Effects::CAN_ERROR.union(Effects::ALLOCATES).union(Effects::READS_ENV)
+            }
             Self::Construct { .. } => Effects::CAN_ERROR.union(Effects::ALLOCATES),
 
             Self::Call { .. } | Self::MethodCall { .. } => Effects::CALL,
@@ -278,6 +329,12 @@ impl InstKind {
             Self::TestPattern { .. } => Effects::PURE,
             Self::BindPattern { .. } => Effects::WRITES_ENV.union(Effects::CAN_ERROR),
             Self::ResolveVariantHead { .. } | Self::NoMatch(_) => Effects::CAN_ERROR,
+
+            Self::ValidateMapKey(_) | Self::ValidateEnumerate(_) => Effects::CAN_ERROR,
+            Self::RangePrepare { .. } => Effects::CAN_ERROR,
+            Self::IterPrepare { .. } => Effects::CAN_ERROR.union(Effects::ALLOCATES),
+            Self::IterNext { .. } => Effects::CALL,
+            Self::Raise { .. } | Self::LoadUndefined(_) => Effects::CAN_ERROR,
 
             Self::Guard(_) => Effects::PURE,
             Self::Safepoint => Effects::SAFEPOINT,
@@ -292,11 +349,19 @@ impl InstKind {
             | Self::Drop(_)
             | Self::AssignPlace { .. }
             | Self::BindPattern { .. }
+            | Self::ResolveVariantHead { .. }
             | Self::NoMatch(_)
+            | Self::ValidateMapKey(_)
+            | Self::ValidateEnumerate(_)
+            | Self::CheckConstructHead(_)
+            | Self::IterPrepare { .. }
+            | Self::Raise { .. }
             | Self::Guard(_)
             | Self::Safepoint
             | Self::CleanupPoint(_)
             | Self::ClearRange { .. } => 0,
+            Self::PrepareConstructHead { .. } | Self::IterNext { .. } => 2,
+            Self::RangeNext { .. } => 3,
             _ => 1,
         }
     }
@@ -364,5 +429,60 @@ mod tests {
         assert_eq!(inst.error_edge, Some(BlockId(1)));
         assert_eq!(inst.line.get(), 7);
         assert_eq!(inst.result_count(), 1);
+
+        assert_eq!(InstKind::ParamBound(0).result_count(), 1);
+        assert_eq!(InstKind::ParamBound(0).effects(), Effects::PURE);
+        assert_eq!(
+            InstKind::ValidateMapKey(Operand::Const(ConstId(0))).result_count(),
+            0
+        );
+        assert_eq!(
+            InstKind::PrepareConstructHead {
+                head: Operand::Const(ConstId(0)),
+                name: NameId(0),
+            }
+            .result_count(),
+            2
+        );
+        assert_eq!(
+            InstKind::RangeNext {
+                state: Operand::Const(ConstId(0)),
+            }
+            .result_count(),
+            3
+        );
+        assert_eq!(
+            InstKind::IterNext { slot: LocalId(0) }.result_count(),
+            2
+        );
+        assert_eq!(
+            InstKind::Raise {
+                kind: NameId(0),
+                message: NameId(1),
+            }
+            .result_count(),
+            0
+        );
+        assert_eq!(
+            InstKind::LoadUndefined(NameId(0)).result_count(),
+            1
+        );
+        assert_eq!(
+            InstKind::MethodCall {
+                receiver: MethodReceiver::Place(Place {
+                    root: SlotRef::Local(LocalId(0)),
+                    segments: Vec::new(),
+                }),
+                method: NameId(0),
+                method_id: levitas_core::ops::MethodId::Append,
+                method_flags: levitas_core::ops::MethodFlags::MUTATING_NAME,
+                args: vec![Operand::Const(ConstId(0))],
+                kwargs: Vec::new(),
+                export: None,
+            }
+            .effects(),
+            Effects::CALL
+        );
+        assert!(ValueClass::Unknown.is_linear());
     }
 }

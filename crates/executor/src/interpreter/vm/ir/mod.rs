@@ -12,6 +12,9 @@ pub mod hir;
 pub mod passes;
 pub mod ssa;
 
+#[cfg(test)]
+mod pipeline_tests;
+
 /// Runtime value materialized in an IR constant table.
 pub type Constant = levitas_core::value::Value;
 
@@ -232,12 +235,17 @@ pub enum ValueClass {
     Scalar,
     /// Strings, bytes, containers, closures, errors with owned payloads.
     Owned,
+    /// Statically unknown value shape (for example a dynamic load or call
+    /// result). Conservatively follows the same linear single-owner/drop
+    /// discipline as `Owned`, without claiming a more precise class.
+    Unknown,
     /// Cells, tasks, channels, and host shared handles.
     SharedHandle,
 }
 
 impl ValueClass {
-    /// Owned and SharedHandle values follow linear single-owner discipline.
+    /// Owned, Unknown, and SharedHandle values follow linear single-owner
+    /// discipline.
     pub const fn is_linear(self) -> bool {
         !matches!(self, Self::Scalar)
     }
@@ -335,6 +343,18 @@ pub struct CleanupPoint {
     pub end: u32,
 }
 
+/// Root resolution for a variant pattern head (scope-resolved once at
+/// AST->HIR lowering, in the same order as ordinary name lookup).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PatternHeadRoot {
+    /// Local/capture/import/global/dynamic-name slot.
+    Slot(SlotRef),
+    /// Static builtin descriptor constant.
+    Const(ConstId),
+    /// Definitely-undefined name in a non-dynamic module.
+    Undefined(NameId),
+}
+
 /// Structural pattern descriptor, shared by HIR and SSA tables.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pattern {
@@ -343,10 +363,16 @@ pub enum Pattern {
     Literal(ConstId),
     List(Vec<Pattern>),
     Variant {
-        /// Resolved enum type path (empty for an unqualified head).
+        /// Scope-resolved root of the enum type path.
+        root: PatternHeadRoot,
+        /// Resolved enum type path names (first segment is the root name).
         head: Vec<NameId>,
         variant: NameId,
         fields: Vec<(NameId, Pattern)>,
+        /// Head-path value resolved by HIR normalization before arm tests.
+        /// The pattern tester and binder compare against this resolved head
+        /// value, matching the legacy per-match head register.
+        resolved_head: Option<Operand>,
     },
 }
 
@@ -355,6 +381,28 @@ pub enum Pattern {
 pub struct Place {
     pub root: SlotRef,
     pub segments: Vec<PlaceSegment>,
+}
+
+/// Receiver of a method call: either an already-evaluated temporary value
+/// or a mutable place that mutating COW methods may update in place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MethodReceiver {
+    Value(Operand),
+    Place(Place),
+}
+
+/// Construction head descriptor. `Value` is an ordinary evaluated head
+/// checked before field evaluation; `Dotted` refers to the results of
+/// `PrepareConstructHead` (the prefix/attribute value and whether the final
+/// segment selected an enum variant on an `EnumType` prefix).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConstructHead {
+    Value(Operand),
+    Dotted {
+        head: Operand,
+        variant_selected: Operand,
+        variant: NameId,
+    },
 }
 
 /// One segment of a place expression.
@@ -379,12 +427,26 @@ pub enum FormatPart {
     Value(Operand),
 }
 
-/// Parameter metadata in HIR.
+/// Default-value evaluation region for one parameter. `region` evaluates
+/// in the callee's own scope (defaults may read earlier params/captures) and
+/// produces `value`; HIR normalization wraps it in an explicit
+/// `ParamBound` prologue branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParamDefault {
+    pub region: crate::interpreter::vm::ir::hir::Region,
+    pub value: Operand,
+    pub line: Line,
+}
+
+/// Parameter metadata in HIR/SSA.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParamDecl {
     pub name: String,
     pub local: LocalId,
     pub has_default: bool,
+    /// Evaluated default expression metadata, lowered by HIR normalization
+    /// into the bound-parameter prologue (cleared once lowered).
+    pub default: Option<ParamDefault>,
 }
 
 #[cfg(test)]
@@ -416,6 +478,7 @@ mod tests {
         assert_eq!(Operand::from(ValueId(1)).as_value(), Some(ValueId(1)));
         assert_eq!(Operand::from(ConstId(3)).as_const(), Some(ConstId(3)));
         assert!(ValueClass::Owned.is_linear());
+        assert!(ValueClass::Unknown.is_linear());
         assert!(ValueClass::SharedHandle.is_linear());
         assert!(!ValueClass::Scalar.is_linear());
         assert!(SlotRef::Local(LocalId(0)).is_writable());

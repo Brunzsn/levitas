@@ -5,7 +5,7 @@
 //! promotion, and control flow keeps its source shape.
 
 use super::*;
-use levitas_core::ops::{BinaryOp, UnaryOp};
+use levitas_core::ops::{BinaryOp, MethodFlags, MethodId, UnaryOp};
 use std::collections::HashMap;
 
 pub mod from_ast;
@@ -22,6 +22,8 @@ pub struct HirFunction {
     pub self_slot: Option<LocalId>,
     pub local_decls: Vec<LocalDecl>,
     pub capture_sources: Vec<CaptureSource>,
+    /// Capture names in capture-index order (for diagnostics/legacy mirror).
+    pub capture_names: Vec<String>,
     pub body: Region,
     pub children: Vec<HirFunction>,
     pub constants: Vec<Constant>,
@@ -44,6 +46,7 @@ impl HirFunction {
             self_slot: None,
             local_decls: Vec::new(),
             capture_sources: Vec::new(),
+            capture_names: Vec::new(),
             body: Region::default(),
             children: Vec::new(),
             constants: Vec::new(),
@@ -64,7 +67,7 @@ impl HirFunction {
 }
 
 /// Structured statement sequence.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Region {
     pub stmts: Vec<HirStmt>,
 }
@@ -86,43 +89,74 @@ pub enum BindTarget {
     Pattern(PatternId),
 }
 
-/// One `match` arm (pattern + optional guard + body region).
-#[derive(Debug, Clone)]
+/// Guard expression evaluation region for one match arm (evaluated after
+/// the pattern matched/bound, before the arm body).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HirMatchGuard {
+    pub region: Region,
+    pub value: Operand,
+    pub line: Line,
+}
+
+/// One `match` arm (pattern + optional guard region + body region).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HirMatchArm {
     pub pattern: PatternId,
-    pub guard: Option<Operand>,
+    pub guard: Option<HirMatchGuard>,
     pub body: Region,
     /// Expression-arm result, if this arm produces a value.
     pub result: Option<Operand>,
+    /// Source line of the arm's result continuation (expression result or
+    /// block fallthrough `none`).
+    pub result_line: Line,
+}
+
+/// How `ForEnumerate` binds its per-iteration index/item pair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnumerateBind {
+    /// Bind the materialized `[index, item]` pair list to the whole pattern.
+    Pair(BindTarget),
+    /// Bind index and item separately (direct two-element destructuring).
+    Direct {
+        index: BindTarget,
+        value: BindTarget,
+    },
 }
 
 /// Structured HIR statement.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HirStmt {
     /// A single semantic operation that may define values and/or have effects.
     Inst(HirInst),
     /// Local/global/import/pattern binding from zero or more value insts.
     Bind {
+        line: Line,
         target: BindTarget,
         value_insts: Vec<HirInst>,
     },
     If {
+        line: Line,
         cond: Operand,
         then_region: Region,
         else_region: Region,
     },
     While {
+        line: Line,
         cond: Operand,
         body: Region,
     },
     /// Primitive iteration form (iterable evaluated once, body per item).
     For {
+        line: Line,
         pattern: PatternId,
         iter: Operand,
         body: Region,
     },
     /// High-level counted loop, normalized away before SSA construction.
     ForRange {
+        line: Line,
+        /// Source line of the `range(...)` call (validation diagnostics).
+        iter_line: Line,
         target: BindTarget,
         start: Operand,
         stop: Operand,
@@ -131,26 +165,42 @@ pub enum HirStmt {
     },
     /// High-level enumerate loop, normalized away before SSA construction.
     ForEnumerate {
-        target: BindTarget,
+        line: Line,
+        /// Source line of the `enumerate(...)` call (validation diagnostics).
+        iter_line: Line,
+        bind: EnumerateBind,
         iter: Operand,
-        index_target: BindTarget,
         body: Region,
     },
     /// High-level match, normalized into decision flow / binds.
     Match {
+        line: Line,
         scrutinee: Operand,
         arms: Vec<HirMatchArm>,
+        /// Destination for expression match results; `None` for a statement.
+        result: Option<BindTarget>,
     },
     Try {
+        line: Line,
         try_region: Region,
         catch_binding: Option<BindTarget>,
         catch_region: Option<Region>,
         finally_region: Option<Region>,
     },
-    Return(Option<Operand>),
-    Break,
-    Continue,
-    Throw(Operand),
+    Return {
+        value: Option<Operand>,
+        line: Line,
+    },
+    Break {
+        line: Line,
+    },
+    Continue {
+        line: Line,
+    },
+    Throw {
+        value: Operand,
+        line: Line,
+    },
     /// Source-derived cleanup/drop boundary marker.
     Cleanup(CleanupId),
     /// Inlined body bookkeeping with its cleanup range id.
@@ -214,6 +264,7 @@ pub enum HirInstKind {
     },
     LoadName(NameId),
     LoadUndefined(NameId),
+    ParamBound(u16),
 
     // Expressions
     Unary {
@@ -241,8 +292,13 @@ pub enum HirInstKind {
         bounds: SliceBounds,
     },
     Format(Vec<FormatPart>),
-    Construct {
+    CheckConstructHead(Operand),
+    PrepareConstructHead {
         head: Operand,
+        name: NameId,
+    },
+    Construct {
+        head: ConstructHead,
         fields: Vec<(NameId, Operand)>,
     },
 
@@ -253,10 +309,13 @@ pub enum HirInstKind {
         kwargs: Vec<(NameId, Operand)>,
     },
     MethodCall {
-        receiver: Operand,
+        receiver: MethodReceiver,
         method: NameId,
+        method_id: MethodId,
+        method_flags: MethodFlags,
         args: Vec<Operand>,
         kwargs: Vec<(NameId, Operand)>,
+        export: Option<ExportSlot>,
     },
     Await(Operand),
 
@@ -280,8 +339,21 @@ pub enum HirInstKind {
     ResolveVariantHead {
         head: Operand,
         variant: NameId,
+        fields: Vec<NameId>,
     },
     NoMatch(Operand),
+
+    // Iteration / validation
+    ValidateMapKey(Operand),
+    ValidateEnumerate(Operand),
+    RangePrepare {
+        start: Operand,
+        stop: Operand,
+        step: Option<Operand>,
+    },
+    RangeNext {
+        state: Operand,
+    },
 
     // Errors / flow
     Raise {
@@ -295,9 +367,10 @@ impl HirInstKind {
     /// Fixed effect set of this HIR operation variant.
     pub const fn effects(&self) -> Effects {
         match self {
-            Self::Const(_) => Effects::PURE,
+            Self::Const(_) | Self::ParamBound(_) => Effects::PURE,
             Self::List(_) | Self::MakeClosure(_) => Effects::ALLOCATES,
-            // Dynamic map keys are validated during construction.
+            // Dynamic map keys are validated separately before their value;
+            // construction itself can still reject a NaN-containing key.
             Self::Map(_) => Effects::ALLOCATES.union(Effects::CAN_ERROR),
 
             Self::LoadLocal(_) | Self::LoadCapture(_) | Self::LoadGlobal(_) => Effects::ENV_READ,
@@ -311,6 +384,10 @@ impl HirInstKind {
             Self::Index { .. } | Self::GetAttr { .. } => Effects::CAN_ERROR,
             Self::Slice { .. } => Effects::CAN_ERROR.union(Effects::ALLOCATES),
             Self::Format(_) => Effects::ALLOCATES,
+            Self::CheckConstructHead(_) => Effects::CAN_ERROR,
+            Self::PrepareConstructHead { .. } => {
+                Effects::CAN_ERROR.union(Effects::ALLOCATES).union(Effects::READS_ENV)
+            }
             Self::Construct { .. } => Effects::CAN_ERROR.union(Effects::ALLOCATES),
 
             Self::Call { .. } | Self::MethodCall { .. } => Effects::CALL,
@@ -323,6 +400,10 @@ impl HirInstKind {
             Self::BindPattern { .. } => Effects::WRITES_ENV.union(Effects::CAN_ERROR),
             Self::ResolveVariantHead { .. } | Self::NoMatch(_) => Effects::CAN_ERROR,
 
+            Self::ValidateMapKey(_) | Self::ValidateEnumerate(_) => Effects::CAN_ERROR,
+            Self::RangePrepare { .. } => Effects::CAN_ERROR,
+            Self::RangeNext { .. } => Effects::PURE,
+
             Self::Raise { .. } | Self::Throw(_) => Effects::CAN_ERROR,
         }
     }
@@ -334,9 +415,15 @@ impl HirInstKind {
             | Self::StoreGlobal { .. }
             | Self::AssignPlace { .. }
             | Self::BindPattern { .. }
+            | Self::ResolveVariantHead { .. }
             | Self::NoMatch(_)
+            | Self::ValidateMapKey(_)
+            | Self::ValidateEnumerate(_)
+            | Self::CheckConstructHead(_)
             | Self::Raise { .. }
             | Self::Throw(_) => 0,
+            Self::PrepareConstructHead { .. } => 2,
+            Self::RangeNext { .. } => 3,
             _ => 1,
         }
     }
@@ -353,7 +440,7 @@ mod tests {
         func.is_function = true;
         func.is_async = true;
         func.local_decls = vec![LocalDecl { name: "x".into() }];
-        func.params = vec![ParamDecl {
+        func.params = vec![ParamDecl { default: None,
             name: "x".into(),
             local: LocalId(0),
             has_default: false,
@@ -412,20 +499,20 @@ mod tests {
 
         let then_region = Region::new(vec![
             HirStmt::Inst(binary.clone()),
-            HirStmt::Return(Some(Operand::Value(ValueId(1)))),
+            HirStmt::Return { value: Some(Operand::Value(ValueId(1))), line: Line::INTERNAL },
         ]);
         let body = Region::new(vec![
             HirStmt::Inst(load.clone()),
-            HirStmt::If {
+            HirStmt::If { line: Line::INTERNAL,
                 cond: Operand::Value(ValueId(0)),
                 then_region,
                 else_region: Region::default(),
             },
-            HirStmt::While {
+            HirStmt::While { line: Line::INTERNAL,
                 cond: Operand::Value(ValueId(0)),
                 body: Region::new(vec![HirStmt::Inst(call.clone()), cleanup]),
             },
-            HirStmt::Try {
+            HirStmt::Try { line: Line::INTERNAL,
                 try_region: Region::new(vec![HirStmt::Inst(await_inst.clone())]),
                 catch_binding: Some(BindTarget::Slot(ValueTarget::Local(LocalId(0)))),
                 catch_region: Some(Region::default()),

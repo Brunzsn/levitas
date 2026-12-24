@@ -1,60 +1,19 @@
 //! HIR-to-SSA CFG construction with block parameters (IR.md).
 //!
-//! Lowers the structured HIR in `crate::interpreter::vm::ir::hir` into a
-//! `CFunction` whose joins carry values through **block parameters** rather
-//! than phi instructions:
-//!
-//! * `If` lowers to a `Branch` with two branch blocks and a join block.
-//! * `While` lowers to a header block parameterised by the loop condition,
-//!   a body block, and an exit block. Backedges carry a `Safepoint` marker and
-//!   pass the header parameter again; `Break`/`Continue` jump to the exit and
-//!   header targets respectively (running any enclosing `finally` clones).
-//! * `Try`/`Catch`/`Finally` lower to explicit landing blocks with a single
-//!   error block parameter. Every potentially throwing instruction inside a
-//!   protected region gets an `error_edge` to the active landing block.
-//!   `finally` regions are expanded per distinct exit continuation (normal
-//!   fallthrough, `Return`, `Break`, `Continue`, and error propagation) so no
-//!   completion-dispatch operation appears in the CFG. Pending return/error
-//!   values flow through block parameters of the expanded finally entry, and
-//!   owned pending values are dropped when a nested `finally`/handler
-//!   overrides the pending completion.
-//! * `Await` (both `HirInstKind::Await` and `Unary { op: Await, .. }`) splits
-//!   the block with an `Await` terminator whose resume block has one block
-//!   parameter for the awaited result and whose error edge follows the active
-//!   try region.
-//! * HIR value ids are preserved as SSA value ids. Cloned `finally` bodies get
-//!   fresh value ids for values defined inside the clone (and rewrite uses of
-//!   those definitions accordingly). HIR constants, names, patterns, cleanups,
-//!   locals, capture sources and value classes are carried into the function.
-//! * Lines follow IR.md: real operations keep their HIR line, synthetic
-//!   cleanup markers use the source-derived cleanup line, and other synthetic
-//!   plumbing uses `Line::INTERNAL`.
-//!
-//! Unreachable blocks created by terminated regions (for example a join after
-//! two returning branches, or a catch landing block never targeted by an error
-//! edge) are removed and remaining block ids are compacted before returning.
-//!
-//! # Staged subset / explicit failures
-//!
-//! The committed SSA operation set has no primitive iteration operation, so
-//! `HirStmt::For` is rejected with `BuildError::UnsupportedHirStmt` rather
-//! than emitting unfaithful code. High-level HIR forms that IR.md requires
-//! normalization to remove first (`HirStmt::ForRange`,
-//! `HirStmt::ForEnumerate`, `HirStmt::Match`) are rejected with
-//! `BuildError::UnnormalizedHirStmt`. Likewise `HirInstKind::Raise` and
-//! `HirInstKind::LoadUndefined` have no faithful SSA operation in the
-//! committed data model and fail with `BuildError::UnsupportedOperation`.
-//! `ReadPlace` is lowered to a `LoadSlot` followed by `GetAttr`/`Index`
-//! segments; binding an import target is lowered through a synthetic
-//! `BindPattern` because SSA `StoreSlot` is only writable for locals and
-//! module globals.
+//! Lowers normalized structured HIR into a CFunction with block-parameter
+//! joins, explicit exceptional edges/landing blocks, finally expansion,
+//! await resume blocks, primitive For iteration (IterPrepare/IterNext with a
+//! cleared internal loop-state slot), ParamBound, construct-head
+//! preparation/checking, range validation/iteration, ValidateMapKey/
+//! ValidateEnumerate, Raise/LoadUndefined, and explicit Clone/Drop ownership
+//! repair so linear values satisfy the verifier.
 
 use super::*;
 use crate::interpreter::vm::ir::hir::{
     BindTarget, HirFunction, HirInst, HirInstKind, HirStmt, Region,
 };
 use levitas_core::ops::UnaryOp;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::rc::Rc;
 
@@ -92,10 +51,13 @@ pub enum BuildError {
     BreakOutsideLoop,
     ContinueOutsideLoop,
     ValueIdOverflow,
+    LocalOverflow,
     BlockOverflow,
     PatternOverflow,
     /// A reachable block was never terminated (internal consistency guard).
     UnterminatedBlock(BlockId),
+    /// The constructed CFG still failed structural verification.
+    VerificationFailed(Vec<VerifyError>),
 }
 
 impl fmt::Display for BuildError {
@@ -143,10 +105,14 @@ impl fmt::Display for BuildError {
             Self::BreakOutsideLoop => write!(f, "break is not enclosed by a loop"),
             Self::ContinueOutsideLoop => write!(f, "continue is not enclosed by a loop"),
             Self::ValueIdOverflow => write!(f, "exhausted SSA value ids"),
+            Self::LocalOverflow => write!(f, "exhausted function local slots"),
             Self::BlockOverflow => write!(f, "exhausted SSA block ids"),
             Self::PatternOverflow => write!(f, "exhausted SSA pattern ids"),
             Self::UnterminatedBlock(block) => {
                 write!(f, "reachable block {} was not terminated", block.0)
+            }
+            Self::VerificationFailed(errors) => {
+                write!(f, "SSA verification failed with {} error(s)", errors.len())
             }
         }
     }
@@ -190,6 +156,9 @@ struct FlowCtx<'a> {
     /// Linear synthetic pending values (return/error completion payloads)
     /// currently live in this scope. They must be dropped or forwarded once.
     pending: Vec<Operand>,
+    /// Hidden iteration-state slots of currently active primitive `For`
+    /// loops; abrupt exits clear them so loop snapshots are released.
+    state_slots: Vec<LocalId>,
     /// Innermost active error landing block (always has one block parameter).
     error_target: Option<BlockId>,
     /// Prefix length of `pending` whose scopes contain `error_target`; pending
@@ -203,6 +172,7 @@ impl<'a> FlowCtx<'a> {
             loops: Vec::new(),
             finallys: Vec::new(),
             pending: Vec::new(),
+            state_slots: Vec::new(),
             error_target: None,
             error_pending_depth: 0,
         }
@@ -221,6 +191,7 @@ enum FinalAction {
     },
     Return {
         drop_from: usize,
+        state_slots: Vec<LocalId>,
     },
     PropagateError {
         drop_from: usize,
@@ -233,7 +204,7 @@ impl FinalAction {
     fn drop_from(&self) -> usize {
         match self {
             Self::Jump { drop_from, .. }
-            | Self::Return { drop_from }
+            | Self::Return { drop_from, .. }
             | Self::PropagateError { drop_from, .. } => *drop_from,
         }
     }
@@ -265,6 +236,8 @@ impl<'a> Builder<'a> {
         function.is_async = hir.is_async;
         function.locals = hir.local_decls.clone();
         function.captures = hir.capture_sources.clone();
+        function.capture_names = hir.capture_names.clone();
+        function.param_decls = hir.params.clone();
         function.constants = hir.constants.clone();
         function.names = hir.names.clone();
         function.patterns = hir.patterns.clone();
@@ -322,10 +295,46 @@ impl<'a> Builder<'a> {
             return Err(BuildError::UnterminatedBlock(BlockId(index as u32)));
         }
 
+        let probe = self.snapshot_function();
+        if verify_function(&probe).is_err() {
+            self.repair_linear_ownership()?;
+        }
+
+        let function = self.into_function();
+        if let Err(errors) = verify_function(&function) {
+            return Err(BuildError::VerificationFailed(errors));
+        }
+        Ok(function)
+    }
+
+    fn snapshot_function(&self) -> CFunction {
+        let mut function = CFunction::new(self.hir.name.clone());
+        function.is_function = self.hir.is_function;
+        function.is_async = self.hir.is_async;
+        function.blocks = self.blocks.clone();
+        function.entry = self.entry;
+        function.locals = self.function.locals.clone();
+        function.captures = self.function.captures.clone();
+        function.capture_names = self.function.capture_names.clone();
+        function.param_decls = self.function.param_decls.clone();
+        function.constants = self.function.constants.clone();
+        function.names = self.function.names.clone();
+        function.patterns = self.function.patterns.clone();
+        function.cleanups = self.function.cleanups.clone();
+        function.value_classes = self.function.value_classes.clone();
+        function.params = if let Some(block) = self.blocks.get(self.entry.index()) {
+            block.params.clone()
+        } else {
+            Vec::new()
+        };
+        function
+    }
+
+    fn into_function(mut self) -> CFunction {
         self.function.blocks = std::mem::take(&mut self.blocks);
         self.function.entry = self.entry;
         self.function.params = self.function.blocks[self.entry.index()].params.clone();
-        Ok(self.function)
+        self.function
     }
 
     // ---- allocation / lookup helpers --------------------------------------
@@ -379,6 +388,31 @@ impl<'a> Builder<'a> {
             .iter()
             .map(|operand| self.resolve_operand(*operand))
             .collect()
+    }
+
+    fn resolve_place(&self, place: &Place) -> Place {
+        Place {
+            root: place.root,
+            segments: place
+                .segments
+                .iter()
+                .map(|segment| match segment {
+                    PlaceSegment::Index(operand) => {
+                        PlaceSegment::Index(self.resolve_operand(*operand))
+                    }
+                    PlaceSegment::Attr(name) => PlaceSegment::Attr(*name),
+                })
+                .collect(),
+        }
+    }
+
+    fn resolve_method_receiver(&self, receiver: &MethodReceiver) -> MethodReceiver {
+        match receiver {
+            MethodReceiver::Value(operand) => {
+                MethodReceiver::Value(self.resolve_operand(*operand))
+            }
+            MethodReceiver::Place(place) => MethodReceiver::Place(self.resolve_place(place)),
+        }
     }
 
     fn operand_class(&self, operand: Operand) -> ValueClass {
@@ -460,42 +494,53 @@ impl<'a> Builder<'a> {
         match stmt {
             HirStmt::Inst(inst) => self.lower_inst(inst, ctx),
             HirStmt::Bind {
+                line,
                 target,
                 value_insts,
-            } => self.lower_bind(target, value_insts, ctx),
+            } => self.lower_bind(*line, target, value_insts, ctx),
             HirStmt::If {
                 cond,
                 then_region,
                 else_region,
+                ..
             } => self.lower_if(*cond, then_region, else_region, ctx),
-            HirStmt::While { cond, body } => self.lower_while(*cond, body, ctx),
-            HirStmt::For { .. } => Err(BuildError::UnsupportedHirStmt { kind: "For" }),
+            HirStmt::While {
+                line, cond, body, ..
+            } => self.lower_while(*line, *cond, body, ctx),
+            HirStmt::For {
+                line,
+                pattern,
+                iter,
+                body,
+            } => self.lower_for(*line, *pattern, *iter, body, ctx),
             HirStmt::ForRange { .. } => Err(BuildError::UnnormalizedHirStmt { kind: "ForRange" }),
             HirStmt::ForEnumerate { .. } => Err(BuildError::UnnormalizedHirStmt {
                 kind: "ForEnumerate",
             }),
             HirStmt::Match { .. } => Err(BuildError::UnnormalizedHirStmt { kind: "Match" }),
             HirStmt::Try {
+                line,
                 try_region,
                 catch_binding,
                 catch_region,
                 finally_region,
             } => self.lower_try(
+                *line,
                 try_region,
                 catch_binding.as_ref(),
                 catch_region.as_ref(),
                 finally_region.as_ref(),
                 ctx,
             ),
-            HirStmt::Return(value) => {
+            HirStmt::Return { value, line } => {
                 let value = value.map(|operand| self.resolve_operand(operand));
-                self.emit_return(value, ctx)
+                self.emit_return(value, *line, ctx)
             }
-            HirStmt::Break => self.emit_break(ctx),
-            HirStmt::Continue => self.emit_continue(ctx),
-            HirStmt::Throw(value) => {
+            HirStmt::Break { line } => self.emit_break(*line, ctx),
+            HirStmt::Continue { line } => self.emit_continue(*line, ctx),
+            HirStmt::Throw { value, line } => {
                 let value = self.resolve_operand(*value);
-                self.emit_throw(value, Line::INTERNAL, ctx);
+                self.emit_throw(value, *line, ctx);
                 Ok(())
             }
             HirStmt::Cleanup(id) => {
@@ -536,6 +581,7 @@ impl<'a> Builder<'a> {
 
     fn lower_bind(
         &mut self,
+        line: Line,
         target: &BindTarget,
         value_insts: &[HirInst],
         ctx: &FlowCtx<'a>,
@@ -560,7 +606,8 @@ impl<'a> Builder<'a> {
             return Err(BuildError::BindMissingValue { line: last.line });
         }
         let value = Operand::Value(self.resolve_value(last.results[0]));
-        self.apply_bind_target(target, value, last.line, ctx)
+        let bind_line = if last.line.is_internal() { line } else { last.line };
+        self.apply_bind_target(target, value, bind_line, ctx)
     }
 
     fn apply_bind_target(
@@ -613,11 +660,9 @@ impl<'a> Builder<'a> {
                 Ok(())
             }
             BindTarget::Pattern(pattern) => {
+                let pattern = self.resolve_pattern_id(*pattern)?;
                 self.emit_inst(
-                    InstKind::BindPattern {
-                        pattern: *pattern,
-                        value,
-                    },
+                    InstKind::BindPattern { pattern, value },
                     Vec::new(),
                     line,
                     ctx,
@@ -672,6 +717,7 @@ impl<'a> Builder<'a> {
 
     fn lower_while(
         &mut self,
+        line: Line,
         cond: Operand,
         body: &'a Region,
         ctx: &FlowCtx<'a>,
@@ -705,7 +751,7 @@ impl<'a> Builder<'a> {
         self.current = Some(body_block);
         self.lower_region(body, &loop_ctx)?;
         if self.current.is_some() {
-            self.emit_pure(InstKind::Safepoint, Vec::new(), Line::INTERNAL);
+            self.emit_pure(InstKind::Safepoint, Vec::new(), line);
             self.set_term(Terminator::Jump(header, vec![Operand::Value(cond_param)]));
         }
 
@@ -713,8 +759,154 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    fn lower_for(
+        &mut self,
+        line: Line,
+        pattern: PatternId,
+        iter: Operand,
+        body: &'a Region,
+        ctx: &FlowCtx<'a>,
+    ) -> Result<(), BuildError> {
+        if self.current.is_none() {
+            return Ok(());
+        }
+        let iter = self.resolve_operand(iter);
+        let slot = self.fresh_local("iter-state")?;
+        self.emit_inst(InstKind::IterPrepare { iter, slot }, Vec::new(), line, ctx);
+
+        // Errors raised inside the loop unwind the snapshot slot before
+        // reaching an outer handler.
+        let loop_error = if let Some(handler) = ctx.error_target {
+            let err_param = self.fresh_value(ValueClass::Owned)?;
+            let none = self.none_const_operand();
+            let trampoline = self.new_block(vec![err_param])?;
+            self.blocks[trampoline.index()].insts.push(Inst::new(
+                InstKind::StoreSlot {
+                    slot: SlotRef::Local(slot),
+                    value: none,
+                },
+                Vec::new(),
+                line,
+            ));
+            self.blocks[trampoline.index()].term =
+                Terminator::Jump(handler, vec![Operand::Value(err_param)]);
+            self.terminated[trampoline.index()] = true;
+            Some(trampoline)
+        } else {
+            None
+        };
+
+        let header = self.new_block(Vec::new())?;
+        let body_block = self.new_block(Vec::new())?;
+        let exhaust = self.new_block(Vec::new())?;
+        let exit_block = self.new_block(Vec::new())?;
+
+        self.set_term(Terminator::Jump(header, Vec::new()));
+        self.current = Some(header);
+        let item = self.fresh_value(ValueClass::Unknown)?;
+        let has_next = self.fresh_value(ValueClass::Scalar)?;
+        let mut iter_ctx = ctx.clone();
+        if let Some(trampoline) = loop_error {
+            iter_ctx.error_target = Some(trampoline);
+        }
+        self.emit_inst(
+            InstKind::IterNext { slot },
+            vec![item, has_next],
+            line,
+            &iter_ctx,
+        );
+        self.set_term(Terminator::Branch {
+            cond: Operand::Value(has_next),
+            then_target: (body_block, Vec::new()),
+            else_target: (exhaust, Vec::new()),
+        });
+
+        let mut loop_ctx = iter_ctx;
+        loop_ctx.state_slots.push(slot);
+        loop_ctx.loops.push(LoopTarget {
+            break_target: exit_block,
+            continue_target: header,
+            continue_args: Vec::new(),
+            finally_depth: ctx.finallys.len(),
+            pending_depth: ctx.pending.len(),
+        });
+
+        self.current = Some(body_block);
+        let pattern = self.resolve_pattern_id(pattern)?;
+        self.emit_inst(
+            InstKind::BindPattern {
+                pattern,
+                value: Operand::Value(item),
+            },
+            Vec::new(),
+            line,
+            &loop_ctx,
+        );
+        self.lower_region(body, &loop_ctx)?;
+        if self.current.is_some() {
+            self.emit_pure(InstKind::Safepoint, Vec::new(), line);
+            self.set_term(Terminator::Jump(header, Vec::new()));
+        }
+
+        self.current = Some(exhaust);
+        self.emit_pure(InstKind::Drop(Operand::Value(item)), Vec::new(), line);
+        self.set_term(Terminator::Jump(exit_block, Vec::new()));
+
+        self.current = Some(exit_block);
+        self.emit_clear_slot(slot, line);
+        Ok(())
+    }
+
+    fn resolve_pattern_id(&mut self, pattern: PatternId) -> Result<PatternId, BuildError> {
+        if self.renames.is_empty() {
+            return Ok(pattern);
+        }
+        let Some(source) = self.function.patterns.get(pattern.index()).cloned() else {
+            return Ok(pattern);
+        };
+        let resolved = self.map_pattern(source)?;
+        let id = PatternId(
+            u32::try_from(self.function.patterns.len()).map_err(|_| BuildError::PatternOverflow)?,
+        );
+        self.function.patterns.push(resolved);
+        Ok(id)
+    }
+
+    fn map_pattern(&mut self, pattern: Pattern) -> Result<Pattern, BuildError> {
+        Ok(match pattern {
+            Pattern::List(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(self.map_pattern(item)?);
+                }
+                Pattern::List(out)
+            }
+            Pattern::Variant {
+                root,
+                head,
+                variant,
+                fields,
+                resolved_head,
+            } => {
+                let mut out = Vec::with_capacity(fields.len());
+                for (name, sub) in fields {
+                    out.push((name, self.map_pattern(sub)?));
+                }
+                Pattern::Variant {
+                    root,
+                    head,
+                    variant,
+                    fields: out,
+                    resolved_head: resolved_head.map(|op| self.resolve_operand(op)),
+                }
+            }
+            other => other,
+        })
+    }
+
     fn lower_try(
         &mut self,
+        line: Line,
         try_region: &'a Region,
         catch_binding: Option<&'a BindTarget>,
         catch_region: Option<&'a Region>,
@@ -784,16 +976,13 @@ impl<'a> Builder<'a> {
             }
 
             match catch_binding {
-                Some(target) => self.apply_bind_target(
-                    target,
-                    Operand::Value(err_param),
-                    Line::INTERNAL,
-                    &catch_ctx,
-                )?,
+                Some(target) => {
+                    self.apply_bind_target(target, Operand::Value(err_param), line, &catch_ctx)?
+                }
                 None => self.emit_pure(
                     InstKind::Drop(Operand::Value(err_param)),
                     Vec::new(),
-                    Line::INTERNAL,
+                    line,
                 ),
             }
             if let Some(region) = catch_region {
@@ -859,7 +1048,12 @@ impl<'a> Builder<'a> {
 
     // ---- abrupt transfers --------------------------------------------------
 
-    fn emit_return(&mut self, value: Option<Operand>, ctx: &FlowCtx<'a>) -> Result<(), BuildError> {
+    fn emit_return(
+        &mut self,
+        value: Option<Operand>,
+        line: Line,
+        ctx: &FlowCtx<'a>,
+    ) -> Result<(), BuildError> {
         if self.current.is_none() {
             return Ok(());
         }
@@ -869,12 +1063,15 @@ impl<'a> Builder<'a> {
             &frames,
             active,
             value,
-            FinalAction::Return { drop_from: 0 },
-            Line::INTERNAL,
+            FinalAction::Return {
+                drop_from: 0,
+                state_slots: ctx.state_slots.clone(),
+            },
+            line,
         )
     }
 
-    fn emit_break(&mut self, ctx: &FlowCtx<'a>) -> Result<(), BuildError> {
+    fn emit_break(&mut self, line: Line, ctx: &FlowCtx<'a>) -> Result<(), BuildError> {
         let Some(target) = ctx.loops.last().cloned() else {
             return Err(BuildError::BreakOutsideLoop);
         };
@@ -895,11 +1092,11 @@ impl<'a> Builder<'a> {
                 drop_from,
                 safepoint: false,
             },
-            Line::INTERNAL,
+            line,
         )
     }
 
-    fn emit_continue(&mut self, ctx: &FlowCtx<'a>) -> Result<(), BuildError> {
+    fn emit_continue(&mut self, line: Line, ctx: &FlowCtx<'a>) -> Result<(), BuildError> {
         let Some(target) = ctx.loops.last().cloned() else {
             return Err(BuildError::ContinueOutsideLoop);
         };
@@ -920,7 +1117,7 @@ impl<'a> Builder<'a> {
                 drop_from,
                 safepoint: true,
             },
-            Line::INTERNAL,
+            line,
         )
     }
 
@@ -929,10 +1126,53 @@ impl<'a> Builder<'a> {
             self.set_term(Terminator::Jump(handler, vec![value]));
             return;
         }
+        for slot in ctx.state_slots.iter().rev().copied() {
+            self.emit_clear_slot(slot, line);
+        }
         if !ctx.pending.is_empty() {
-            self.emit_pending_drops(&ctx.pending, 0, Line::INTERNAL);
+            self.emit_pending_drops(&ctx.pending, 0, line);
         }
         self.set_term(Terminator::Throw { value, line });
+    }
+
+    fn none_const_operand(&mut self) -> Operand {
+        let index = self
+            .function
+            .constants
+            .iter()
+            .position(|value| matches!(value, levitas_core::value::Value::None));
+        let id = match index {
+            Some(index) => ConstId(index as u32),
+            None => {
+                let id = ConstId(self.function.constants.len() as u32);
+                self.function
+                    .constants
+                    .push(levitas_core::value::Value::None);
+                id
+            }
+        };
+        Operand::Const(id)
+    }
+
+    fn emit_clear_slot(&mut self, slot: LocalId, line: Line) {
+        let none = self.none_const_operand();
+        self.emit_pure(
+            InstKind::StoreSlot {
+                slot: SlotRef::Local(slot),
+                value: none,
+            },
+            Vec::new(),
+            line,
+        );
+    }
+
+    fn fresh_local(&mut self, hint: &str) -> Result<LocalId, BuildError> {
+        let index = self.function.locals.len();
+        let id = u16::try_from(index).map_err(|_| BuildError::LocalOverflow)?;
+        self.function.locals.push(LocalDecl {
+            name: format!("<{hint}:{index}>"),
+        });
+        Ok(LocalId(id))
     }
 
     /// Run a chain of cloned `finally` regions (innermost first) and then the
@@ -961,7 +1201,10 @@ impl<'a> Builder<'a> {
                     }
                     self.set_term(Terminator::Jump(target, args));
                 }
-                FinalAction::Return { .. } => {
+                FinalAction::Return { state_slots, .. } => {
+                    for slot in state_slots.iter().rev().copied() {
+                        self.emit_clear_slot(slot, line);
+                    }
                     self.set_term(Terminator::Return(payload));
                 }
                 FinalAction::PropagateError { handler, line, .. } => {
@@ -1020,7 +1263,30 @@ impl<'a> Builder<'a> {
         result?;
 
         if self.current.is_some() {
-            let next_payload = payload_param.map(Operand::Value);
+            let landing_used = self.blocks.iter().any(|block| {
+                block
+                    .insts
+                    .iter()
+                    .any(|inst| inst.error_edge == Some(landing))
+            });
+            let next_payload = if payload_is_linear && landing_used {
+                let param = payload_param.expect("linear payload has a block parameter");
+                let class = self
+                    .function
+                    .value_classes
+                    .get(&param)
+                    .copied()
+                    .unwrap_or(ValueClass::Owned);
+                let clone = self.fresh_value(class)?;
+                self.emit_pure(
+                    InstKind::Clone(Operand::Value(param)),
+                    vec![clone],
+                    line,
+                );
+                Some(Operand::Value(clone))
+            } else {
+                payload_param.map(Operand::Value)
+            };
             self.run_finally_chain(rest, active_pending, next_payload, action, line)?;
         }
 
@@ -1073,14 +1339,35 @@ impl<'a> Builder<'a> {
                 self.emit_throw(value, inst.line, ctx);
                 Ok(())
             }
-            HirInstKind::Raise { .. } => Err(BuildError::UnsupportedOperation {
-                op: "Raise",
-                line: inst.line,
-            }),
-            HirInstKind::LoadUndefined(_) => Err(BuildError::UnsupportedOperation {
-                op: "LoadUndefined",
-                line: inst.line,
-            }),
+            HirInstKind::Raise { kind, message } => {
+                if ctx.error_target.is_none() {
+                    for slot in ctx.state_slots.iter().rev().copied() {
+                        self.emit_clear_slot(slot, inst.line);
+                    }
+                }
+                self.emit_inst(
+                    InstKind::Raise {
+                        kind: *kind,
+                        message: *message,
+                    },
+                    Vec::new(),
+                    inst.line,
+                    ctx,
+                );
+                self.set_term(Terminator::Unreachable);
+                Ok(())
+            }
+            HirInstKind::LoadUndefined(name) => {
+                let result = self.map_result(inst.results[0])?;
+                if ctx.error_target.is_none() {
+                    for slot in ctx.state_slots.iter().rev().copied() {
+                        self.emit_clear_slot(slot, inst.line);
+                    }
+                }
+                self.emit_inst(InstKind::LoadUndefined(*name), vec![result], inst.line, ctx);
+                self.set_term(Terminator::Unreachable);
+                Ok(())
+            }
             HirInstKind::Await(task) => {
                 let task = self.resolve_operand(*task);
                 self.lower_await(task, &inst.results, inst.line, ctx)
@@ -1094,6 +1381,23 @@ impl<'a> Builder<'a> {
             }
             HirInstKind::ReadPlace(place) => {
                 self.lower_read_place(place, &inst.results, inst.line, ctx)
+            }
+            HirInstKind::TestPattern { pattern, value } => {
+                let pattern = self.resolve_pattern_id(*pattern)?;
+                let value = self.resolve_operand(*value);
+                let results = inst
+                    .results
+                    .iter()
+                    .map(|&value| self.map_result(value))
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.emit_inst(InstKind::TestPattern { pattern, value }, results, inst.line, ctx);
+                Ok(())
+            }
+            HirInstKind::BindPattern { pattern, value } => {
+                let pattern = self.resolve_pattern_id(*pattern)?;
+                let value = self.resolve_operand(*value);
+                self.emit_inst(InstKind::BindPattern { pattern, value }, Vec::new(), inst.line, ctx);
+                Ok(())
             }
             other => {
                 let kind = self
@@ -1240,8 +1544,31 @@ impl<'a> Builder<'a> {
                     })
                     .collect(),
             ),
+            HirInstKind::ParamBound(index) => InstKind::ParamBound(*index),
+            HirInstKind::CheckConstructHead(head) => {
+                InstKind::CheckConstructHead(self.resolve_operand(*head))
+            }
+            HirInstKind::PrepareConstructHead { head, name } => {
+                InstKind::PrepareConstructHead {
+                    head: self.resolve_operand(*head),
+                    name: *name,
+                }
+            }
             HirInstKind::Construct { head, fields } => InstKind::Construct {
-                head: self.resolve_operand(*head),
+                head: match head {
+                    ConstructHead::Value(value) => {
+                        ConstructHead::Value(self.resolve_operand(*value))
+                    }
+                    ConstructHead::Dotted {
+                        head,
+                        variant_selected,
+                        variant,
+                    } => ConstructHead::Dotted {
+                        head: self.resolve_operand(*head),
+                        variant_selected: self.resolve_operand(*variant_selected),
+                        variant: *variant,
+                    },
+                },
                 fields: fields
                     .iter()
                     .map(|(name, value)| (*name, self.resolve_operand(*value)))
@@ -1262,31 +1589,26 @@ impl<'a> Builder<'a> {
             HirInstKind::MethodCall {
                 receiver,
                 method,
+                method_id,
+                method_flags,
                 args,
                 kwargs,
+                export,
             } => InstKind::MethodCall {
-                receiver: self.resolve_operand(*receiver),
+                receiver: self.resolve_method_receiver(receiver),
                 method: *method,
+                method_id: *method_id,
+                method_flags: *method_flags,
                 args: self.resolve_operands(args),
                 kwargs: kwargs
                     .iter()
                     .map(|(name, value)| (*name, self.resolve_operand(*value)))
                     .collect(),
+                export: *export,
             },
+            HirInstKind::Await(_) => return None,
             HirInstKind::AssignPlace { place, value, op } => InstKind::AssignPlace {
-                place: Place {
-                    root: place.root,
-                    segments: place
-                        .segments
-                        .iter()
-                        .map(|segment| match segment {
-                            PlaceSegment::Index(operand) => {
-                                PlaceSegment::Index(self.resolve_operand(*operand))
-                            }
-                            PlaceSegment::Attr(name) => PlaceSegment::Attr(*name),
-                        })
-                        .collect(),
-                },
+                place: self.resolve_place(place),
                 value: self.resolve_operand(*value),
                 op: *op,
             },
@@ -1298,17 +1620,618 @@ impl<'a> Builder<'a> {
                 pattern: *pattern,
                 value: self.resolve_operand(*value),
             },
-            HirInstKind::ResolveVariantHead { head, variant } => InstKind::ResolveVariantHead {
+            HirInstKind::ResolveVariantHead {
+                head,
+                variant,
+                fields,
+            } => InstKind::ResolveVariantHead {
                 head: self.resolve_operand(*head),
                 variant: *variant,
+                fields: fields.clone(),
             },
             HirInstKind::NoMatch(value) => InstKind::NoMatch(self.resolve_operand(*value)),
-            HirInstKind::Await(_)
-            | HirInstKind::ReadPlace(_)
+            HirInstKind::ValidateMapKey(value) => {
+                InstKind::ValidateMapKey(self.resolve_operand(*value))
+            }
+            HirInstKind::ValidateEnumerate(value) => {
+                InstKind::ValidateEnumerate(self.resolve_operand(*value))
+            }
+            HirInstKind::RangePrepare { start, stop, step } => InstKind::RangePrepare {
+                start: self.resolve_operand(*start),
+                stop: self.resolve_operand(*stop),
+                step: step.map(|operand| self.resolve_operand(operand)),
+            },
+            HirInstKind::RangeNext { state } => {
+                InstKind::RangeNext { state: self.resolve_operand(*state) }
+            }
+            HirInstKind::ReadPlace(_)
             | HirInstKind::Raise { .. }
             | HirInstKind::Throw(_)
             | HirInstKind::LoadUndefined(_) => return None,
         })
+    }
+
+    // ---- ownership/linear-value repair ------------------------------------
+
+    fn repair_linear_ownership(&mut self) -> Result<(), BuildError> {
+        // 1. Wrap linear Branch conditions with `Truthy` so the branch
+        //    condition itself is a scalar operand and the original linear
+        //    value can die before the branch terminator.
+        for bi in 0..self.blocks.len() {
+            let linear_cond = match &self.blocks[bi].term {
+                Terminator::Branch {
+                    cond: old @ Operand::Value(value),
+                    ..
+                } if self
+                    .function
+                    .value_classes
+                    .get(value)
+                    .is_some_and(|class| class.is_linear()) =>
+                {
+                    Some(*old)
+                }
+                _ => None,
+            };
+            if let Some(old) = linear_cond {
+                let truthy = self.fresh_value(ValueClass::Scalar)?;
+                if let Terminator::Branch { cond, .. } = &mut self.blocks[bi].term {
+                    *cond = Operand::Value(truthy);
+                }
+                self.blocks[bi].insts.push(Inst::new(
+                    InstKind::Truthy(old),
+                    vec![truthy],
+                    Line::INTERNAL,
+                ));
+            }
+        }
+
+        // 2. Collect definitions and use information for linear values.
+        let mut linear_defs: BTreeMap<ValueId, (usize, usize, ValueClass)> = BTreeMap::new();
+        for (bi, block) in self.blocks.iter().enumerate() {
+            for &param in &block.params {
+                if let Some(&class) = self.function.value_classes.get(&param) {
+                    if class.is_linear() {
+                        linear_defs.insert(param, (bi, 0, class));
+                    }
+                }
+            }
+            for (ii, inst) in block.insts.iter().enumerate() {
+                for &result in &inst.results {
+                    if let Some(&class) = self.function.value_classes.get(&result) {
+                        if class.is_linear() {
+                            linear_defs.insert(result, (bi, ii + 1, class));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut borrow_count: BTreeMap<ValueId, usize> = BTreeMap::new();
+        let mut consume_count: BTreeMap<ValueId, usize> = BTreeMap::new();
+        let mut consume_site: BTreeMap<ValueId, (usize, usize)> = BTreeMap::new();
+        let mut has_explicit_drop: BTreeSet<ValueId> = BTreeSet::new();
+
+        for (bi, block) in self.blocks.iter().enumerate() {
+            for (ii, inst) in block.insts.iter().enumerate() {
+                if let InstKind::Drop(Operand::Value(value)) = &inst.kind {
+                    has_explicit_drop.insert(*value);
+                }
+                let mut tmp = inst.kind.clone();
+                map_inst_operands(&mut tmp, &mut |operand, mode| {
+                    if let Operand::Value(value) = operand {
+                        if linear_defs.contains_key(&value) {
+                            match mode {
+                                LinearUse::Borrow => {
+                                    *borrow_count.entry(value).or_insert(0) += 1;
+                                }
+                                LinearUse::Consume => {
+                                    *consume_count.entry(value).or_insert(0) += 1;
+                                    consume_site.entry(value).or_insert((bi, ii + 1));
+                                }
+                            }
+                        }
+                    }
+                    operand
+                });
+                if let InstKind::TestPattern { pattern, .. }
+                | InstKind::BindPattern { pattern, .. } = &inst.kind
+                {
+                    if let Some(pattern) = self.function.patterns.get(pattern.index()) {
+                        visit_pattern_operand_refs(pattern, &mut |operand| {
+                            if let Operand::Value(value) = operand {
+                                if linear_defs.contains_key(&value) {
+                                    *borrow_count.entry(value).or_insert(0) += 1;
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            let mut tmp = block.term.clone();
+            let term_pos = block.insts.len() + 1;
+            map_term_operands(&mut tmp, &mut |operand, mode| {
+                if let Operand::Value(value) = operand {
+                    if linear_defs.contains_key(&value) {
+                        match mode {
+                            LinearUse::Borrow => {
+                                *borrow_count.entry(value).or_insert(0) += 1;
+                            }
+                            LinearUse::Consume => {
+                                *consume_count.entry(value).or_insert(0) += 1;
+                                consume_site.entry(value).or_insert((bi, term_pos));
+                            }
+                        }
+                    }
+                }
+                operand
+            });
+        }
+
+        // 3. Decide which values can keep a direct single consuming use and
+        //    which need explicit drop handling (all remaining consumes become
+        //    Clone + move).
+        let mut drop_set: BTreeSet<ValueId> = BTreeSet::new();
+        for (&value, &(def_bi, def_pos, _)) in &linear_defs {
+            if has_explicit_drop.contains(&value) {
+                continue;
+            }
+            let consumes = consume_count.get(&value).copied().unwrap_or(0);
+            let borrows = borrow_count.get(&value).copied().unwrap_or(0);
+            if consumes == 1 && borrows == 0 {
+                if let Some(&(use_bi, use_pos)) = consume_site.get(&value) {
+                    if use_bi == def_bi && def_pos < use_pos {
+                        continue;
+                    }
+                }
+            }
+            drop_set.insert(value);
+        }
+        if drop_set.is_empty() {
+            return Ok(());
+        }
+
+        // 4. Rewrite every Consume use of a drop-needed value to consume an
+        //    explicit Clone while keeping the original for its cleanup Drop.
+        for bi in 0..self.blocks.len() {
+            let insts = std::mem::take(&mut self.blocks[bi].insts);
+            let mut new_insts = Vec::with_capacity(insts.len() + 4);
+            for mut inst in insts {
+                let mut pending = Vec::new();
+                let mut failed = false;
+                {
+                    let drop_set = &drop_set;
+                    let mut map = |operand: Operand, mode: LinearUse| -> Operand {
+                        if mode == LinearUse::Consume {
+                            if let Operand::Value(value) = operand {
+                                if drop_set.contains(&value) {
+                                    let class = self
+                                        .function
+                                        .value_classes
+                                        .get(&value)
+                                        .copied()
+                                        .unwrap_or(ValueClass::Scalar);
+                                    match self.fresh_value(class) {
+                                        Ok(clone_value) => {
+                                            pending.push(Inst::new(
+                                                InstKind::Clone(Operand::Value(value)),
+                                                vec![clone_value],
+                                                inst.line,
+                                            ));
+                                            return Operand::Value(clone_value);
+                                        }
+                                        Err(_) => failed = true,
+                                    }
+                                }
+                            }
+                        }
+                        operand
+                    };
+                    map_inst_operands(&mut inst.kind, &mut map);
+                }
+                if failed {
+                    return Err(BuildError::ValueIdOverflow);
+                }
+                new_insts.extend(pending);
+                new_insts.push(inst);
+            }
+            let clone_line = match &self.blocks[bi].term {
+                Terminator::Await { line, .. } => *line,
+                _ => Line::INTERNAL,
+            };
+            let mut term = std::mem::replace(
+                &mut self.blocks[bi].term,
+                Terminator::Unreachable,
+            );
+            let mut pending = Vec::new();
+            let mut failed = false;
+            {
+                let drop_set = &drop_set;
+                let mut map = |operand: Operand, mode: LinearUse| -> Operand {
+                    if mode == LinearUse::Consume {
+                        if let Operand::Value(value) = operand {
+                            if drop_set.contains(&value) {
+                                let class = self
+                                    .function
+                                    .value_classes
+                                    .get(&value)
+                                    .copied()
+                                    .unwrap_or(ValueClass::Scalar);
+                                match self.fresh_value(class) {
+                                    Ok(clone_value) => {
+                                        pending.push(Inst::new(
+                                            InstKind::Clone(Operand::Value(value)),
+                                            vec![clone_value],
+                                            clone_line,
+                                        ));
+                                        return Operand::Value(clone_value);
+                                    }
+                                    Err(_) => failed = true,
+                                }
+                            }
+                        }
+                    }
+                    operand
+                };
+                map_term_operands(&mut term, &mut map);
+            }
+            if failed {
+                return Err(BuildError::ValueIdOverflow);
+            }
+            new_insts.extend(pending);
+            self.blocks[bi].insts = new_insts;
+            self.blocks[bi].term = term;
+        }
+
+        // 5. Compute block-level liveness for the drop-needed values.
+        let n = self.blocks.len();
+        let mut infos: Vec<LinearBlockInfo> = Vec::with_capacity(n);
+        for bi in 0..n {
+            let block = &self.blocks[bi];
+            let mut info = LinearBlockInfo::default();
+            for &param in &block.params {
+                if drop_set.contains(&param) {
+                    info.defs.insert(param);
+                    info.def_pos.insert(param, 0);
+                }
+            }
+            for (ii, inst) in block.insts.iter().enumerate() {
+                for &result in &inst.results {
+                    if drop_set.contains(&result) {
+                        info.defs.insert(result);
+                        info.def_pos.insert(result, ii + 1);
+                    }
+                }
+                let mut tmp = inst.kind.clone();
+                map_inst_operands(&mut tmp, &mut |operand, _| {
+                    if let Operand::Value(value) = operand {
+                        if drop_set.contains(&value) {
+                            info.uses.insert(value);
+                            info.last_use.insert(value, ii + 1);
+                        }
+                    }
+                    operand
+                });
+                if let InstKind::TestPattern { pattern, .. }
+                | InstKind::BindPattern { pattern, .. } = &inst.kind
+                {
+                    if let Some(pattern) = self.function.patterns.get(pattern.index()) {
+                        visit_pattern_operand_refs(pattern, &mut |operand| {
+                            if let Operand::Value(value) = operand {
+                                if drop_set.contains(&value) {
+                                    info.uses.insert(value);
+                                    info.last_use.insert(value, ii + 1);
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            let term_pos = block.insts.len() + 1;
+            let mut tmp = block.term.clone();
+            map_term_operands(&mut tmp, &mut |operand, _| {
+                if let Operand::Value(value) = operand {
+                    if drop_set.contains(&value) {
+                        info.uses.insert(value);
+                        info.last_use.insert(value, term_pos);
+                    }
+                }
+                operand
+            });
+            infos.push(info);
+        }
+
+        let edges: Vec<Vec<(EdgeKind, BlockId)>> =
+            self.blocks.iter().map(block_edges).collect();
+        let mut live_in: Vec<BTreeSet<ValueId>> = vec![BTreeSet::new(); n];
+        let mut live_out: Vec<BTreeSet<ValueId>> = vec![BTreeSet::new(); n];
+        loop {
+            let mut changed = false;
+            for bi in 0..n {
+                let mut out = BTreeSet::new();
+                for &(_, target) in &edges[bi] {
+                    if let Some(incoming) = live_in.get(target.index()) {
+                        out.extend(incoming.iter().copied());
+                    }
+                }
+                let mut incoming = BTreeSet::new();
+                for &value in &infos[bi].uses {
+                    if !infos[bi].defs.contains(&value) {
+                        incoming.insert(value);
+                    }
+                }
+                for &value in &out {
+                    if !infos[bi].defs.contains(&value) {
+                        incoming.insert(value);
+                    }
+                }
+                if out != live_out[bi] {
+                    live_out[bi] = out;
+                    changed = true;
+                }
+                if incoming != live_in[bi] {
+                    live_in[bi] = incoming;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // 6. Plan block-local and edge-local cleanup Drops.
+        let mut block_drops: Vec<Vec<(usize, ValueId)>> = vec![Vec::new(); n];
+        let mut edge_drops: BTreeMap<(usize, EdgeKind, BlockId), Vec<ValueId>> =
+            BTreeMap::new();
+        for bi in 0..n {
+            let mut active: BTreeSet<ValueId> = infos[bi].defs.clone();
+            active.extend(live_in[bi].iter().copied());
+            let term_pos = self.blocks[bi].insts.len() + 1;
+            for value in active {
+                if !drop_set.contains(&value) {
+                    continue;
+                }
+                let is_live_out = live_out[bi].contains(&value);
+                if is_live_out {
+                    for &(kind, target) in &edges[bi] {
+                        let needed = live_in
+                            .get(target.index())
+                            .is_some_and(|set| set.contains(&value));
+                        if !needed {
+                            if kind == EdgeKind::AwaitResume {
+                                block_drops[target.index()].push((0, value));
+                            } else {
+                                edge_drops
+                                    .entry((bi, kind, target))
+                                    .or_default()
+                                    .push(value);
+                            }
+                        }
+                    }
+                } else {
+                    let pos = infos[bi]
+                        .last_use
+                        .get(&value)
+                        .copied()
+                        .or_else(|| infos[bi].def_pos.get(&value).copied());
+                    if let Some(pos) = pos {
+                        if pos == term_pos {
+                            for &(kind, target) in &edges[bi] {
+                                if kind == EdgeKind::AwaitResume {
+                                    block_drops[target.index()].push((0, value));
+                                } else {
+                                    edge_drops
+                                        .entry((bi, kind, target))
+                                        .or_default()
+                                        .push(value);
+                                }
+                            }
+                        } else {
+                            block_drops[bi].push((pos, value));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 7. Apply block-local drops (stable position order, reverse value
+        //    creation order at each cleanup point).
+        for bi in 0..n {
+            let mut drops = std::mem::take(&mut block_drops[bi]);
+            drops.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1 .0.cmp(&a.1 .0)));
+            let insts = std::mem::take(&mut self.blocks[bi].insts);
+            let len = insts.len();
+            let mut new_insts = Vec::with_capacity(len + drops.len());
+            let mut drop_index = 0usize;
+            for pos in 0..=len {
+                while drop_index < drops.len() && drops[drop_index].0 == pos {
+                    new_insts.push(Inst::new(
+                        InstKind::Drop(Operand::Value(drops[drop_index].1)),
+                        Vec::new(),
+                        Line::INTERNAL,
+                    ));
+                    drop_index += 1;
+                }
+                if pos < len {
+                    new_insts.push(insts[pos].clone());
+                }
+            }
+            self.blocks[bi].insts = new_insts;
+        }
+
+        // 8. Apply edge-local drops with edge blocks, and retarget error,
+        //    switch, branch, and jump edges deterministically.
+        for bi in 0..n {
+            let mut block_edge_drops: BTreeMap<(EdgeKind, BlockId), Vec<ValueId>> =
+                BTreeMap::new();
+            for key in edge_drops.keys() {
+                if key.0 == bi {
+                    block_edge_drops
+                        .entry((key.1, key.2))
+                        .or_default()
+                        .extend(edge_drops[key].iter().copied());
+                }
+            }
+            for drops in block_edge_drops.values_mut() {
+                drops.sort_by(|a, b| b.0.cmp(&a.0));
+                drops.dedup();
+            }
+            let inst_error_drops: BTreeMap<BlockId, Vec<ValueId>> = block_edge_drops
+                .iter()
+                .filter_map(|((kind, target), drops)| {
+                    (*kind == EdgeKind::InstError).then(|| (*target, drops.clone()))
+                })
+                .collect();
+            if !inst_error_drops.is_empty() {
+                let mut bridges: BTreeMap<BlockId, BlockId> = BTreeMap::new();
+                for (&target, drops) in &inst_error_drops {
+                    let bridge = self.create_error_bridge(target, drops)?;
+                    bridges.insert(target, bridge);
+                }
+                for inst in &mut self.blocks[bi].insts {
+                    if let Some(target) = inst.error_edge {
+                        if let Some(&bridge) = bridges.get(&target) {
+                            inst.error_edge = Some(bridge);
+                        }
+                    }
+                }
+            }
+            // Terminator edges.
+            let term = self.blocks[bi].term.clone();
+            let mut new_term = term;
+            match &mut new_term {
+                Terminator::Jump(target, args) => {
+                    if let Some(drops) =
+                        block_edge_drops.get(&(EdgeKind::Jump, *target))
+                    {
+                        let bridge = self.create_edge_block(*target, args.len(), drops)?;
+                        *target = bridge;
+                    }
+                }
+                Terminator::Branch {
+                    then_target,
+                    else_target,
+                    ..
+                } => {
+                    if let Some(drops) =
+                        block_edge_drops.get(&(EdgeKind::BranchThen, then_target.0))
+                    {
+                        let bridge =
+                            self.create_edge_block(then_target.0, then_target.1.len(), drops)?;
+                        then_target.0 = bridge;
+                    }
+                    if let Some(drops) =
+                        block_edge_drops.get(&(EdgeKind::BranchElse, else_target.0))
+                    {
+                        let bridge =
+                            self.create_edge_block(else_target.0, else_target.1.len(), drops)?;
+                        else_target.0 = bridge;
+                    }
+                }
+                Terminator::Switch { cases, default, .. } => {
+                    for (case_index, case) in cases.iter_mut().enumerate() {
+                        if let Some(drops) = block_edge_drops
+                            .get(&(EdgeKind::SwitchCase(case_index), case.target))
+                        {
+                            let bridge =
+                                self.create_edge_block(case.target, case.args.len(), drops)?;
+                            case.target = bridge;
+                        }
+                    }
+                    if let Some(drops) =
+                        block_edge_drops.get(&(EdgeKind::SwitchDefault, default.0))
+                    {
+                        let bridge =
+                            self.create_edge_block(default.0, default.1.len(), drops)?;
+                        default.0 = bridge;
+                    }
+                }
+                Terminator::Await { error_edge, .. } => {
+                    if let Some(target) = *error_edge {
+                        if let Some(drops) =
+                            block_edge_drops.get(&(EdgeKind::AwaitError, target))
+                        {
+                            let bridge = self.create_error_bridge(target, drops)?;
+                            *error_edge = Some(bridge);
+                        }
+                    }
+                }
+                Terminator::Return(_)
+                | Terminator::Throw { .. }
+                | Terminator::Unreachable => {}
+            }
+            self.blocks[bi].term = new_term;
+        }
+        Ok(())
+    }
+
+    fn create_edge_block(
+        &mut self,
+        target: BlockId,
+        arg_count: usize,
+        drops: &[ValueId],
+    ) -> Result<BlockId, BuildError> {
+        let mut params = Vec::with_capacity(arg_count);
+        for index in 0..arg_count {
+            let target_param = self
+                .blocks
+                .get(target.index())
+                .and_then(|block| block.params.get(index))
+                .copied();
+            let class = target_param
+                .and_then(|param| self.function.value_classes.get(&param).copied())
+                .unwrap_or(ValueClass::Scalar);
+            params.push(self.fresh_value(class)?);
+        }
+        let mut insts = Vec::with_capacity(drops.len());
+        for &value in drops {
+            insts.push(Inst::new(
+                InstKind::Drop(Operand::Value(value)),
+                Vec::new(),
+                Line::INTERNAL,
+            ));
+        }
+        let args = params.iter().map(|&param| Operand::Value(param)).collect();
+        let id = BlockId(
+            u32::try_from(self.blocks.len()).map_err(|_| BuildError::BlockOverflow)?,
+        );
+        self.blocks
+            .push(Block::new(params, insts, Terminator::Jump(target, args)));
+        self.terminated.push(true);
+        Ok(id)
+    }
+
+    fn create_error_bridge(
+        &mut self,
+        target: BlockId,
+        drops: &[ValueId],
+    ) -> Result<BlockId, BuildError> {
+        let target_param = self
+            .blocks
+            .get(target.index())
+            .and_then(|block| block.params.first())
+            .copied();
+        let class = target_param
+            .and_then(|param| self.function.value_classes.get(&param).copied())
+            .unwrap_or(ValueClass::Owned);
+        let param = self.fresh_value(class)?;
+        let mut insts = Vec::with_capacity(drops.len());
+        for &value in drops {
+            insts.push(Inst::new(
+                InstKind::Drop(Operand::Value(value)),
+                Vec::new(),
+                Line::INTERNAL,
+            ));
+        }
+        let id = BlockId(
+            u32::try_from(self.blocks.len()).map_err(|_| BuildError::BlockOverflow)?,
+        );
+        self.blocks.push(Block::new(
+            vec![param],
+            insts,
+            Terminator::Jump(target, vec![Operand::Value(param)]),
+        ));
+        self.terminated.push(true);
+        Ok(id)
     }
 
     // ---- unreachable-block compaction -------------------------------------
@@ -1420,6 +2343,302 @@ fn collect_successors(block: &Block, out: &mut Vec<BlockId>) {
     }
 }
 
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinearUse {
+    Borrow,
+    Consume,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum EdgeKind {
+    Jump,
+    BranchThen,
+    BranchElse,
+    SwitchCase(usize),
+    SwitchDefault,
+    AwaitResume,
+    AwaitError,
+    InstError,
+}
+
+#[derive(Default)]
+struct LinearBlockInfo {
+    defs: BTreeSet<ValueId>,
+    def_pos: BTreeMap<ValueId, usize>,
+    uses: BTreeSet<ValueId>,
+    last_use: BTreeMap<ValueId, usize>,
+}
+
+fn block_edges(block: &Block) -> Vec<(EdgeKind, BlockId)> {
+    let mut out = Vec::new();
+    match &block.term {
+        Terminator::Jump(target, _) => out.push((EdgeKind::Jump, *target)),
+        Terminator::Branch {
+            then_target,
+            else_target,
+            ..
+        } => {
+            out.push((EdgeKind::BranchThen, then_target.0));
+            out.push((EdgeKind::BranchElse, else_target.0));
+        }
+        Terminator::Switch { cases, default, .. } => {
+            for (index, case) in cases.iter().enumerate() {
+                out.push((EdgeKind::SwitchCase(index), case.target));
+            }
+            out.push((EdgeKind::SwitchDefault, default.0));
+        }
+        Terminator::Await {
+            resume, error_edge, ..
+        } => {
+            out.push((EdgeKind::AwaitResume, resume.0));
+            if let Some(target) = *error_edge {
+                out.push((EdgeKind::AwaitError, target));
+            }
+        }
+        Terminator::Return(_) | Terminator::Throw { .. } | Terminator::Unreachable => {}
+    }
+    for inst in &block.insts {
+        if let Some(target) = inst.error_edge {
+            out.push((EdgeKind::InstError, target));
+        }
+    }
+    out
+}
+
+fn map_place_operands(
+    place: &mut Place,
+    f: &mut impl FnMut(Operand, LinearUse) -> Operand,
+) {
+    for segment in &mut place.segments {
+        if let PlaceSegment::Index(operand) = segment {
+            *operand = f(*operand, LinearUse::Borrow);
+        }
+    }
+}
+
+fn map_slice_operands(
+    bounds: &mut SliceBounds,
+    f: &mut impl FnMut(Operand, LinearUse) -> Operand,
+) {
+    if let Some(operand) = bounds.start.as_mut() {
+        *operand = f(*operand, LinearUse::Borrow);
+    }
+    if let Some(operand) = bounds.stop.as_mut() {
+        *operand = f(*operand, LinearUse::Borrow);
+    }
+    if let Some(operand) = bounds.step.as_mut() {
+        *operand = f(*operand, LinearUse::Borrow);
+    }
+}
+
+fn map_inst_operands(
+    kind: &mut InstKind,
+    f: &mut impl FnMut(Operand, LinearUse) -> Operand,
+) {
+    match kind {
+        InstKind::Const(_)
+        | InstKind::ParamBound(_)
+        | InstKind::LoadSlot(_)
+        | InstKind::MakeClosure(_)
+        | InstKind::Safepoint
+        | InstKind::CleanupPoint(_)
+        | InstKind::ClearRange { .. }
+        | InstKind::IterNext { .. }
+        | InstKind::Raise { .. }
+        | InstKind::LoadUndefined(_) => {}
+        InstKind::Clone(operand)
+        | InstKind::Truthy(operand)
+        | InstKind::Guard(operand)
+        | InstKind::CheckConstructHead(operand)
+        | InstKind::ValidateMapKey(operand)
+        | InstKind::ValidateEnumerate(operand) => {
+            *operand = f(*operand, LinearUse::Borrow);
+        }
+        InstKind::Drop(operand) => *operand = f(*operand, LinearUse::Consume),
+        InstKind::StoreSlot { value, .. } => {
+            *value = f(*value, LinearUse::Consume);
+        }
+        InstKind::Unary { value, .. } => *value = f(*value, LinearUse::Borrow),
+        InstKind::Binary { lhs, rhs, .. } => {
+            *lhs = f(*lhs, LinearUse::Borrow);
+            *rhs = f(*rhs, LinearUse::Borrow);
+        }
+        InstKind::Index { base, key } => {
+            *base = f(*base, LinearUse::Borrow);
+            *key = f(*key, LinearUse::Borrow);
+        }
+        InstKind::GetAttr { base, .. } => *base = f(*base, LinearUse::Borrow),
+        InstKind::Slice { base, bounds } => {
+            *base = f(*base, LinearUse::Borrow);
+            map_slice_operands(bounds, f);
+        }
+        InstKind::Format(parts) => {
+            for part in parts {
+                if let FormatPart::Value(operand) = part {
+                    *operand = f(*operand, LinearUse::Borrow);
+                }
+            }
+        }
+        InstKind::MakeList(elems) => {
+            for elem in elems {
+                *elem = f(*elem, LinearUse::Consume);
+            }
+        }
+        InstKind::MakeMap(pairs) => {
+            for (key, value) in pairs {
+                *key = f(*key, LinearUse::Consume);
+                *value = f(*value, LinearUse::Consume);
+            }
+        }
+        InstKind::PrepareConstructHead { head, .. } => {
+            *head = f(*head, LinearUse::Consume);
+        }
+        InstKind::Construct { head, fields } => {
+            match head {
+                ConstructHead::Value(operand) => {
+                    *operand = f(*operand, LinearUse::Consume);
+                }
+                ConstructHead::Dotted {
+                    head,
+                    variant_selected,
+                    ..
+                } => {
+                    *head = f(*head, LinearUse::Consume);
+                    *variant_selected = f(*variant_selected, LinearUse::Consume);
+                }
+            }
+            for (_, value) in fields {
+                *value = f(*value, LinearUse::Consume);
+            }
+        }
+        InstKind::Call {
+            callee,
+            args,
+            kwargs,
+        } => {
+            *callee = f(*callee, LinearUse::Consume);
+            for arg in args {
+                *arg = f(*arg, LinearUse::Consume);
+            }
+            for (_, value) in kwargs {
+                *value = f(*value, LinearUse::Consume);
+            }
+        }
+        InstKind::MethodCall {
+            receiver,
+            args,
+            kwargs,
+            ..
+        } => {
+            match receiver {
+                MethodReceiver::Value(operand) => {
+                    *operand = f(*operand, LinearUse::Consume);
+                }
+                MethodReceiver::Place(place) => map_place_operands(place, f),
+            }
+            for arg in args {
+                *arg = f(*arg, LinearUse::Consume);
+            }
+            for (_, value) in kwargs {
+                *value = f(*value, LinearUse::Consume);
+            }
+        }
+        InstKind::AssignPlace { place, value, .. } => {
+            map_place_operands(place, f);
+            *value = f(*value, LinearUse::Consume);
+        }
+        InstKind::TestPattern { value, .. } => *value = f(*value, LinearUse::Borrow),
+        InstKind::BindPattern { value, .. } => *value = f(*value, LinearUse::Consume),
+        InstKind::ResolveVariantHead { head, .. } => *head = f(*head, LinearUse::Borrow),
+        InstKind::NoMatch(value) => *value = f(*value, LinearUse::Borrow),
+        InstKind::RangePrepare { start, stop, step } => {
+            *start = f(*start, LinearUse::Consume);
+            *stop = f(*stop, LinearUse::Consume);
+            if let Some(operand) = step {
+                *operand = f(*operand, LinearUse::Consume);
+            }
+        }
+        InstKind::RangeNext { state } => *state = f(*state, LinearUse::Consume),
+        InstKind::IterPrepare { iter, .. } => *iter = f(*iter, LinearUse::Consume),
+    }
+}
+
+fn map_term_operands(
+    term: &mut Terminator,
+    f: &mut impl FnMut(Operand, LinearUse) -> Operand,
+) {
+    match term {
+        Terminator::Jump(_, args) => {
+            for arg in args {
+                *arg = f(*arg, LinearUse::Consume);
+            }
+        }
+        Terminator::Branch {
+            cond,
+            then_target,
+            else_target,
+        } => {
+            *cond = f(*cond, LinearUse::Borrow);
+            for arg in &mut then_target.1 {
+                *arg = f(*arg, LinearUse::Consume);
+            }
+            for arg in &mut else_target.1 {
+                *arg = f(*arg, LinearUse::Consume);
+            }
+        }
+        Terminator::Switch {
+            scrutinee,
+            cases,
+            default,
+        } => {
+            *scrutinee = f(*scrutinee, LinearUse::Borrow);
+            for case in cases {
+                case.value = f(case.value, LinearUse::Borrow);
+                for arg in &mut case.args {
+                    *arg = f(*arg, LinearUse::Consume);
+                }
+            }
+            for arg in &mut default.1 {
+                *arg = f(*arg, LinearUse::Consume);
+            }
+        }
+        Terminator::Return(Some(value)) => {
+            *value = f(*value, LinearUse::Consume);
+        }
+        Terminator::Return(None) | Terminator::Unreachable => {}
+        Terminator::Throw { value, .. } => {
+            *value = f(*value, LinearUse::Consume);
+        }
+        Terminator::Await { task, .. } => {
+            *task = f(*task, LinearUse::Borrow);
+        }
+    }
+}
+
+fn visit_pattern_operand_refs(pattern: &Pattern, visit: &mut impl FnMut(Operand)) {
+    match pattern {
+        Pattern::List(items) => {
+            for item in items {
+                visit_pattern_operand_refs(item, visit);
+            }
+        }
+        Pattern::Variant {
+            fields,
+            resolved_head,
+            ..
+        } => {
+            if let Some(operand) = resolved_head {
+                visit(*operand);
+            }
+            for (_, field) in fields {
+                visit_pattern_operand_refs(field, visit);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn hir_inst_name(kind: &HirInstKind) -> &'static str {
     match kind {
         HirInstKind::Const(_) => "Const",
@@ -1434,6 +2653,7 @@ fn hir_inst_name(kind: &HirInstKind) -> &'static str {
         HirInstKind::LoadImport { .. } => "LoadImport",
         HirInstKind::LoadName(_) => "LoadName",
         HirInstKind::LoadUndefined(_) => "LoadUndefined",
+        HirInstKind::ParamBound(_) => "ParamBound",
         HirInstKind::Unary { .. } => "Unary",
         HirInstKind::Binary { .. } => "Binary",
         HirInstKind::Truthy(_) => "Truthy",
@@ -1441,6 +2661,8 @@ fn hir_inst_name(kind: &HirInstKind) -> &'static str {
         HirInstKind::GetAttr { .. } => "GetAttr",
         HirInstKind::Slice { .. } => "Slice",
         HirInstKind::Format(_) => "Format",
+        HirInstKind::CheckConstructHead(_) => "CheckConstructHead",
+        HirInstKind::PrepareConstructHead { .. } => "PrepareConstructHead",
         HirInstKind::Construct { .. } => "Construct",
         HirInstKind::Call { .. } => "Call",
         HirInstKind::MethodCall { .. } => "MethodCall",
@@ -1451,6 +2673,10 @@ fn hir_inst_name(kind: &HirInstKind) -> &'static str {
         HirInstKind::BindPattern { .. } => "BindPattern",
         HirInstKind::ResolveVariantHead { .. } => "ResolveVariantHead",
         HirInstKind::NoMatch(_) => "NoMatch",
+        HirInstKind::ValidateMapKey(_) => "ValidateMapKey",
+        HirInstKind::ValidateEnumerate(_) => "ValidateEnumerate",
+        HirInstKind::RangePrepare { .. } => "RangePrepare",
+        HirInstKind::RangeNext { .. } => "RangeNext",
         HirInstKind::Raise { .. } => "Raise",
         HirInstKind::Throw(_) => "Throw",
     }
@@ -1491,6 +2717,7 @@ fn scan_inst(max: &mut Option<ValueId>, inst: &HirInst) {
         | HirInstKind::LoadImport { .. }
         | HirInstKind::LoadName(_)
         | HirInstKind::LoadUndefined(_)
+        | HirInstKind::ParamBound(_)
         | HirInstKind::Raise { .. } => {}
         HirInstKind::List(operands) => {
             for &operand in operands {
@@ -1511,6 +2738,11 @@ fn scan_inst(max: &mut Option<ValueId>, inst: &HirInst) {
         | HirInstKind::Await(value)
         | HirInstKind::Throw(value)
         | HirInstKind::NoMatch(value)
+        | HirInstKind::ValidateMapKey(value)
+        | HirInstKind::ValidateEnumerate(value)
+        | HirInstKind::RangeNext { state: value }
+        | HirInstKind::CheckConstructHead(value)
+        | HirInstKind::PrepareConstructHead { head: value, .. }
         | HirInstKind::ResolveVariantHead { head: value, .. } => scan_operand(max, *value),
         HirInstKind::Binary { lhs, rhs, .. } => {
             scan_operand(max, *lhs);
@@ -1538,7 +2770,17 @@ fn scan_inst(max: &mut Option<ValueId>, inst: &HirInst) {
             }
         }
         HirInstKind::Construct { head, fields } => {
-            scan_operand(max, *head);
+            match head {
+                ConstructHead::Value(operand) => scan_operand(max, *operand),
+                ConstructHead::Dotted {
+                    head,
+                    variant_selected,
+                    ..
+                } => {
+                    scan_operand(max, *head);
+                    scan_operand(max, *variant_selected);
+                }
+            }
             for &(_, value) in fields {
                 scan_operand(max, value);
             }
@@ -1562,12 +2804,22 @@ fn scan_inst(max: &mut Option<ValueId>, inst: &HirInst) {
             kwargs,
             ..
         } => {
-            scan_operand(max, *receiver);
+            match receiver {
+                MethodReceiver::Value(operand) => scan_operand(max, *operand),
+                MethodReceiver::Place(place) => scan_place(max, place),
+            }
             for &arg in args {
                 scan_operand(max, arg);
             }
             for &(_, value) in kwargs {
                 scan_operand(max, value);
+            }
+        }
+        HirInstKind::RangePrepare { start, stop, step } => {
+            scan_operand(max, *start);
+            scan_operand(max, *stop);
+            if let Some(step) = step {
+                scan_operand(max, *step);
             }
         }
         HirInstKind::AssignPlace { place, value, .. } => {
@@ -1588,6 +2840,7 @@ fn scan_region(max: &mut Option<ValueId>, region: &Region) {
             HirStmt::Bind {
                 target,
                 value_insts,
+                ..
             } => {
                 let _ = target;
                 for inst in value_insts {
@@ -1598,12 +2851,13 @@ fn scan_region(max: &mut Option<ValueId>, region: &Region) {
                 cond,
                 then_region,
                 else_region,
+                ..
             } => {
                 scan_operand(max, *cond);
                 scan_region(max, then_region);
                 scan_region(max, else_region);
             }
-            HirStmt::While { cond, body } => {
+            HirStmt::While { cond, body, .. } => {
                 scan_operand(max, *cond);
                 scan_region(max, body);
             }
@@ -1611,6 +2865,7 @@ fn scan_region(max: &mut Option<ValueId>, region: &Region) {
                 pattern: _,
                 iter,
                 body,
+                ..
             } => {
                 scan_operand(max, *iter);
                 scan_region(max, body);
@@ -1621,6 +2876,7 @@ fn scan_region(max: &mut Option<ValueId>, region: &Region) {
                 stop,
                 step,
                 body,
+                ..
             } => {
                 let _ = target;
                 scan_operand(max, *start);
@@ -1631,20 +2887,25 @@ fn scan_region(max: &mut Option<ValueId>, region: &Region) {
                 scan_region(max, body);
             }
             HirStmt::ForEnumerate {
-                target,
+                bind,
                 iter,
-                index_target,
                 body,
+                ..
             } => {
-                let _ = (target, index_target);
+                let _ = bind;
                 scan_operand(max, *iter);
                 scan_region(max, body);
             }
-            HirStmt::Match { scrutinee, arms } => {
+            HirStmt::Match {
+                scrutinee,
+                arms,
+                ..
+            } => {
                 scan_operand(max, *scrutinee);
                 for arm in arms {
-                    if let Some(guard) = arm.guard {
-                        scan_operand(max, guard);
+                    if let Some(guard) = &arm.guard {
+                        scan_operand(max, guard.value);
+                        scan_region(max, &guard.region);
                     }
                     if let Some(result) = arm.result {
                         scan_operand(max, result);
@@ -1657,6 +2918,7 @@ fn scan_region(max: &mut Option<ValueId>, region: &Region) {
                 catch_binding,
                 catch_region,
                 finally_region,
+                ..
             } => {
                 let _ = catch_binding;
                 scan_region(max, try_region);
@@ -1667,9 +2929,11 @@ fn scan_region(max: &mut Option<ValueId>, region: &Region) {
                     scan_region(max, region);
                 }
             }
-            HirStmt::Return(Some(value)) => scan_operand(max, *value),
-            HirStmt::Return(None) | HirStmt::Break | HirStmt::Continue => {}
-            HirStmt::Throw(value) => scan_operand(max, *value),
+            HirStmt::Return { value: Some(value), .. } => scan_operand(max, *value),
+            HirStmt::Return { value: None, .. }
+            | HirStmt::Break { .. }
+            | HirStmt::Continue { .. } => {}
+            HirStmt::Throw { value, .. } => scan_operand(max, *value),
             HirStmt::Cleanup(_) => {}
             HirStmt::InlineRegion { body, .. } => scan_region(max, body),
         }
@@ -1746,7 +3010,7 @@ mod tests {
         hir.is_function = true;
         hir.is_async = false;
         hir.local_decls = local_decls(2);
-        hir.params = vec![ParamDecl {
+        hir.params = vec![ParamDecl { default: None,
             name: "l0".into(),
             local: LocalId(0),
             has_default: false,
@@ -1767,11 +3031,11 @@ mod tests {
 
         hir.body = Region::new(vec![
             stmt(const_kind(), &[ValueId(0)], 2),
-            HirStmt::Bind {
+            HirStmt::Bind { line: Line::INTERNAL,
                 target: BindTarget::Slot(ValueTarget::Local(LocalId(1))),
                 value_insts: vec![inst(const_kind(), &[ValueId(1)], 3)],
             },
-            HirStmt::Return(Some(Operand::Value(ValueId(0)))),
+            HirStmt::Return{ value: Some(Operand::Value(ValueId(0))), line: Line::INTERNAL },
         ]);
 
         let function = build_and_verify(&hir);
@@ -1841,7 +3105,7 @@ mod tests {
         );
         hir.body = Region::new(vec![
             stmt(const_kind(), &[ValueId(0)], 1),
-            HirStmt::If {
+            HirStmt::If { line: Line::INTERNAL,
                 cond: Operand::Value(ValueId(0)),
                 then_region: Region::new(vec![stmt(
                     HirInstKind::Binary {
@@ -1919,7 +3183,7 @@ mod tests {
         );
         hir.body = Region::new(vec![
             stmt(const_kind(), &[ValueId(0)], 1),
-            HirStmt::While {
+            HirStmt::While { line: Line::INTERNAL,
                 cond: Operand::Value(ValueId(0)),
                 body: Region::new(vec![stmt(const_kind(), &[ValueId(1)], 4)]),
             },
@@ -1978,15 +3242,15 @@ mod tests {
         );
         hir.body = Region::new(vec![
             stmt(const_kind(), &[ValueId(0)], 1),
-            HirStmt::While {
+            HirStmt::While { line: Line::INTERNAL,
                 cond: Operand::Value(ValueId(0)),
                 body: Region::new(vec![
-                    HirStmt::If {
+                    HirStmt::If { line: Line::INTERNAL,
                         cond: Operand::Value(ValueId(0)),
-                        then_region: Region::new(vec![HirStmt::Break]),
+                        then_region: Region::new(vec![HirStmt::Break { line: Line::INTERNAL }]),
                         else_region: Region::default(),
                     },
-                    HirStmt::Continue,
+                    HirStmt::Continue { line: Line::INTERNAL },
                     // Dead statement after Continue must not be lowered.
                     stmt(const_kind(), &[ValueId(9)], 9),
                 ]),
@@ -2060,7 +3324,7 @@ mod tests {
         ann(&mut hir, &[(0, ValueClass::Scalar)]);
         hir.body = Region::new(vec![
             stmt(const_kind(), &[ValueId(0)], 4),
-            HirStmt::Return(Some(Operand::Value(ValueId(0)))),
+            HirStmt::Return{ value: Some(Operand::Value(ValueId(0))), line: Line::INTERNAL },
         ]);
         let function = build_and_verify(&hir);
         assert_eq!(
@@ -2089,7 +3353,7 @@ mod tests {
         ann(&mut throw_stmt, &[(0, ValueClass::Scalar)]);
         throw_stmt.body = Region::new(vec![
             stmt(const_kind(), &[ValueId(0)], 1),
-            HirStmt::Throw(Operand::Value(ValueId(0))),
+            HirStmt::Throw{ value: Operand::Value(ValueId(0)), line: Line::INTERNAL },
         ]);
         let throw_stmt_fn = build_and_verify(&throw_stmt);
         assert_eq!(
@@ -2136,7 +3400,7 @@ mod tests {
             ),
         ]);
         hir.body = Region::new(vec![
-            HirStmt::Try {
+            HirStmt::Try { line: Line::INTERNAL,
                 try_region,
                 catch_binding: Some(BindTarget::Slot(ValueTarget::Local(LocalId(0)))),
                 catch_region: Some(Region::new(vec![stmt(const_kind(), &[ValueId(2)], 6)])),
@@ -2207,7 +3471,7 @@ mod tests {
     fn try_catch_without_binding_drops_error_and_routes_throw() {
         let mut hir = HirFunction::new("throw_to_catch");
         hir.constants = vec![Value::None];
-        hir.body = Region::new(vec![HirStmt::Try {
+        hir.body = Region::new(vec![HirStmt::Try { line: Line::INTERNAL,
             try_region: Region::new(vec![stmt(
                 HirInstKind::Throw(Operand::Const(ConstId(0))),
                 &[],
@@ -2255,7 +3519,7 @@ mod tests {
         );
         normal.body = Region::new(vec![
             stmt(const_kind(), &[ValueId(0)], 1),
-            HirStmt::Try {
+            HirStmt::Try { line: Line::INTERNAL,
                 try_region: Region::new(vec![stmt(
                     HirInstKind::StoreLocal {
                         local: LocalId(0),
@@ -2295,8 +3559,8 @@ mod tests {
         ann(&mut ret, &[(0, ValueClass::Owned), (1, ValueClass::Scalar)]);
         ret.body = Region::new(vec![
             stmt(const_kind(), &[ValueId(0)], 2),
-            HirStmt::Try {
-                try_region: Region::new(vec![HirStmt::Return(Some(Operand::Value(ValueId(0))))]),
+            HirStmt::Try { line: Line::INTERNAL,
+                try_region: Region::new(vec![HirStmt::Return{ value: Some(Operand::Value(ValueId(0))), line: Line::INTERNAL }]),
                 catch_binding: None,
                 catch_region: None,
                 finally_region: Some(Region::new(vec![
@@ -2352,15 +3616,15 @@ mod tests {
             stmt(HirInstKind::Const(ConstId(0)), &[ValueId(0)], 1),
             stmt(HirInstKind::Const(ConstId(1)), &[ValueId(1)], 2),
             stmt(HirInstKind::Const(ConstId(0)), &[ValueId(2)], 3),
-            HirStmt::Try {
-                try_region: Region::new(vec![HirStmt::Return(Some(Operand::Value(ValueId(0))))]),
+            HirStmt::Try { line: Line::INTERNAL,
+                try_region: Region::new(vec![HirStmt::Return{ value: Some(Operand::Value(ValueId(0))), line: Line::INTERNAL }]),
                 catch_binding: None,
                 catch_region: None,
-                finally_region: Some(Region::new(vec![HirStmt::If {
+                finally_region: Some(Region::new(vec![HirStmt::If { line: Line::INTERNAL,
                     cond: Operand::Value(ValueId(2)),
-                    then_region: Region::new(vec![HirStmt::Return(Some(Operand::Value(ValueId(
+                    then_region: Region::new(vec![HirStmt::Return{ value: Some(Operand::Value(ValueId(
                         1,
-                    ))))]),
+                    ))), line: Line::INTERNAL }]),
                     else_region: Region::default(),
                 }])),
             },
@@ -2419,7 +3683,7 @@ mod tests {
             ],
         );
         hir.body = Region::new(vec![
-            HirStmt::Try {
+            HirStmt::Try { line: Line::INTERNAL,
                 try_region: Region::new(vec![
                     stmt(HirInstKind::LoadLocal(LocalId(0)), &[ValueId(0)], 2),
                     stmt(const_kind(), &[ValueId(1)], 3),
@@ -2472,13 +3736,13 @@ mod tests {
         );
         hir.body = Region::new(vec![
             stmt(const_kind(), &[ValueId(0)], 1),
-            HirStmt::While {
+            HirStmt::While { line: Line::INTERNAL,
                 cond: Operand::Value(ValueId(0)),
-                body: Region::new(vec![HirStmt::Try {
-                    try_region: Region::new(vec![HirStmt::If {
+                body: Region::new(vec![HirStmt::Try { line: Line::INTERNAL,
+                    try_region: Region::new(vec![HirStmt::If { line: Line::INTERNAL,
                         cond: Operand::Value(ValueId(0)),
-                        then_region: Region::new(vec![HirStmt::Break]),
-                        else_region: Region::new(vec![HirStmt::Continue]),
+                        then_region: Region::new(vec![HirStmt::Break { line: Line::INTERNAL }]),
+                        else_region: Region::new(vec![HirStmt::Continue { line: Line::INTERNAL }]),
                     }]),
                     catch_binding: None,
                     catch_region: None,
@@ -2574,7 +3838,7 @@ mod tests {
                 &[ValueId(1)],
                 2,
             ),
-            HirStmt::Return(Some(Operand::Value(ValueId(1)))),
+            HirStmt::Return{ value: Some(Operand::Value(ValueId(1))), line: Line::INTERNAL },
         ]);
         let function = build_and_verify(&plain);
         let entry = &function.blocks[0];
@@ -2609,14 +3873,14 @@ mod tests {
         );
         guarded.body = Region::new(vec![
             stmt(const_kind(), &[ValueId(0)], 1),
-            HirStmt::Try {
+            HirStmt::Try { line: Line::INTERNAL,
                 try_region: Region::new(vec![
                     stmt(
                         HirInstKind::Await(Operand::Value(ValueId(0))),
                         &[ValueId(1)],
                         4,
                     ),
-                    HirStmt::Return(Some(Operand::Value(ValueId(1)))),
+                    HirStmt::Return{ value: Some(Operand::Value(ValueId(1))), line: Line::INTERNAL },
                 ]),
                 catch_binding: None,
                 catch_region: Some(Region::default()),
@@ -2669,7 +3933,7 @@ mod tests {
             ],
         );
         hir.body = Region::new(vec![
-            HirStmt::Bind {
+            HirStmt::Bind { line: Line::INTERNAL,
                 target: BindTarget::Slot(ValueTarget::Local(LocalId(0))),
                 value_insts: vec![inst(const_kind(), &[ValueId(0)], 2)],
             },
@@ -2684,18 +3948,18 @@ mod tests {
                 &[ValueId(1)],
                 4,
             ),
-            HirStmt::Bind {
+            HirStmt::Bind { line: Line::INTERNAL,
                 target: BindTarget::Pattern(PatternId(0)),
                 value_insts: vec![inst(const_kind(), &[ValueId(4)], 6)],
             },
-            HirStmt::Bind {
+            HirStmt::Bind { line: Line::INTERNAL,
                 target: BindTarget::Slot(ValueTarget::Import {
                     slot: ImportSlot(0),
                     name: NameId(0),
                 }),
                 value_insts: vec![inst(const_kind(), &[ValueId(5)], 7)],
             },
-            HirStmt::Bind {
+            HirStmt::Bind { line: Line::INTERNAL,
                 target: BindTarget::Slot(ValueTarget::Global(GlobalSlot(0))),
                 value_insts: vec![inst(const_kind(), &[ValueId(6)], 8)],
             },
@@ -2789,7 +4053,7 @@ mod tests {
         import_only.constants = vec![Value::None];
         import_only.names = vec!["imp".into()];
         ann(&mut import_only, &[(0, ValueClass::Owned)]);
-        import_only.body = Region::new(vec![HirStmt::Bind {
+        import_only.body = Region::new(vec![HirStmt::Bind { line: Line::INTERNAL,
             target: BindTarget::Slot(ValueTarget::Import {
                 slot: ImportSlot(1),
                 name: NameId(0),
@@ -2850,26 +4114,15 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unsupported_and_unnormalized_forms_explicitly() {
+    fn checks_new_ops_and_rejects_unnormalized_and_error_shapes() {
         let base = || {
             let mut hir = HirFunction::new("bad");
             hir.constants = vec![Value::None];
             hir
         };
 
-        let mut for_fn = base();
-        for_fn.body = Region::new(vec![HirStmt::For {
-            pattern: PatternId(0),
-            iter: Operand::Const(ConstId(0)),
-            body: Region::default(),
-        }]);
-        assert_eq!(
-            build_err(&for_fn),
-            Err(BuildError::UnsupportedHirStmt { kind: "For" })
-        );
-
         let mut range_fn = base();
-        range_fn.body = Region::new(vec![HirStmt::ForRange {
+        range_fn.body = Region::new(vec![HirStmt::ForRange { line: Line::INTERNAL, iter_line: Line::INTERNAL,
             target: BindTarget::Slot(ValueTarget::Local(LocalId(0))),
             start: Operand::Const(ConstId(0)),
             stop: Operand::Const(ConstId(0)),
@@ -2883,9 +4136,13 @@ mod tests {
 
         let mut enum_fn = base();
         enum_fn.body = Region::new(vec![HirStmt::ForEnumerate {
-            target: BindTarget::Slot(ValueTarget::Local(LocalId(0))),
+            line: Line::INTERNAL,
+            iter_line: Line::INTERNAL,
+            bind: crate::interpreter::vm::ir::hir::EnumerateBind::Direct {
+                index: BindTarget::Slot(ValueTarget::Local(LocalId(0))),
+                value: BindTarget::Slot(ValueTarget::Local(LocalId(1))),
+            },
             iter: Operand::Const(ConstId(0)),
-            index_target: BindTarget::Slot(ValueTarget::Local(LocalId(1))),
             body: Region::default(),
         }]);
         assert_eq!(
@@ -2896,9 +4153,9 @@ mod tests {
         );
 
         let mut match_fn = base();
-        match_fn.body = Region::new(vec![HirStmt::Match {
+        match_fn.body = Region::new(vec![HirStmt::Match { line: Line::INTERNAL, result: None,
             scrutinee: Operand::Const(ConstId(0)),
-            arms: vec![HirMatchArm {
+            arms: vec![HirMatchArm { result_line: Line::INTERNAL,
                 pattern: PatternId(0),
                 guard: None,
                 body: Region::default(),
@@ -2910,44 +4167,62 @@ mod tests {
             Err(BuildError::UnnormalizedHirStmt { kind: "Match" })
         );
 
+        let mut for_fn = base();
+        for_fn.patterns = vec![Pattern::Wildcard];
+        for_fn.body = Region::new(vec![HirStmt::For {
+            line: Line::new(3),
+            pattern: PatternId(0),
+            iter: Operand::Const(ConstId(0)),
+            body: Region::default(),
+        }]);
+        let function = build_and_verify(&for_fn);
+        let entry = &function.blocks[0];
+        assert!(entry.insts.iter().any(|inst| matches!(
+            inst.kind,
+            InstKind::IterPrepare { .. }
+        ) && inst.line == Line::new(3)));
+
         let mut raise_fn = base();
+        raise_fn.names = vec!["value".into(), "boom".into()];
         raise_fn.body = Region::new(vec![stmt(
             HirInstKind::Raise {
                 kind: NameId(0),
-                message: NameId(0),
+                message: NameId(1),
             },
             &[],
             4,
         )]);
-        assert_eq!(
-            build_err(&raise_fn),
-            Err(BuildError::UnsupportedOperation {
-                op: "Raise",
-                line: Line::new(4),
-            })
-        );
+        let function = build_and_verify(&raise_fn);
+        assert_eq!(function.blocks[0].term, Terminator::Unreachable);
+        assert!(function.blocks[0].insts.iter().any(|inst| matches!(
+            inst.kind,
+            InstKind::Raise {
+                kind: NameId(0),
+                message: NameId(1)
+            }
+        ) && inst.line == Line::new(4)));
 
         let mut undef = base();
+        undef.names = vec!["missing".into()];
         ann(&mut undef, &[(0, ValueClass::Scalar)]);
         undef.body = Region::new(vec![stmt(
             HirInstKind::LoadUndefined(NameId(0)),
             &[ValueId(0)],
             7,
         )]);
-        assert_eq!(
-            build_err(&undef),
-            Err(BuildError::UnsupportedOperation {
-                op: "LoadUndefined",
-                line: Line::new(7),
-            })
-        );
+        let function = build_and_verify(&undef);
+        assert_eq!(function.blocks[0].term, Terminator::Unreachable);
+        assert!(function.blocks[0].insts.iter().any(|inst| matches!(
+            inst.kind,
+            InstKind::LoadUndefined(NameId(0))
+        ) && inst.line == Line::new(7)));
 
         let mut brk = base();
-        brk.body = Region::new(vec![HirStmt::Break]);
+        brk.body = Region::new(vec![HirStmt::Break { line: Line::INTERNAL }]);
         assert_eq!(build_err(&brk), Err(BuildError::BreakOutsideLoop));
 
         let mut cont = base();
-        cont.body = Region::new(vec![HirStmt::Continue]);
+        cont.body = Region::new(vec![HirStmt::Continue { line: Line::INTERNAL }]);
         assert_eq!(build_err(&cont), Err(BuildError::ContinueOutsideLoop));
 
         let mut missing_class = base();
@@ -2971,7 +4246,7 @@ mod tests {
 
         let mut bind = base();
         bind.local_decls = local_decls(1);
-        bind.body = Region::new(vec![HirStmt::Bind {
+        bind.body = Region::new(vec![HirStmt::Bind { line: Line::INTERNAL,
             target: BindTarget::Slot(ValueTarget::Local(LocalId(0))),
             value_insts: vec![inst(
                 HirInstKind::StoreLocal {

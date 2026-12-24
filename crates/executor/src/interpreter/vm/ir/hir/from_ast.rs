@@ -22,87 +22,43 @@
 //!   left-to-right list/map/format operands, and short-circuit `and`/`or`.
 //! - Structured control flow: `if`, `while`, `for`, `try/catch/finally`,
 //!   `match`, `return`, `break`, `continue`, `throw`, functions and closures.
-//! - Ownership classes are annotated on every defined `ValueId` where the
-//!   result class is statically knowable; dynamic environment loads and calls
-//!   are conservatively marked `Owned` (see limitations below).
-//!
-//! # Representation choices and known HIR gaps
-//!
-//! The committed HIR model is smaller than the legacy compiler's metadata.
-//! Where an exact encoding exists we use it; where the model cannot carry a
-//! distinction we fail with a structured [`LowerError`] instead of silently
-//! dropping behavior. The notable gaps are:
-//!
-//! - `HirInstKind::MethodCall` has only a value `receiver: Operand`, with no
-//!   receiver-place descriptor or method id/flags. Read-only/unknown method
-//!   calls on a place are lowered by reading the place into an operand (same
-//!   evaluation order: arguments first, then receiver). Mutating method names
-//!   on a place receiver (`append`, `push`, `pop`, `set`, `sort`, ...) are
-//!   rejected because they must mutate the root binding/path, which the HIR
-//!   op cannot express.
-//! - `HirInstKind::Construct` has a single `head: Operand` and no variant /
-//!   dotted-head fallback descriptor. Simple-head record/enum construction is
-//!   supported; dotted construct heads (`shapes.Point { ... }`,
-//!   `Shape.Circle { ... }`) are rejected explicitly.
-//! - `HirMatchArm` has a `guard: Option<Operand>` but no guard-evaluation
-//!   region. Constant-foldable guards are folded into an operand; any other
-//!   guard is rejected explicitly. `HirStmt::Match` and `HirStmt::For` also
-//!   have no line field, so their no-match / iteration errors cannot carry a
-//!   statement line (pattern binding for complex `for` patterns is relocated
-//!   into a line-bearing `BindPattern` in the body as a workaround).
-//! - `ParamDecl` records `has_default`, but HIR has no bound-parameter check
-//!   op. Default parameter expressions are lowered into an explicit prologue
-//!   using a synthetic `Try` around a `LoadLocal` probe (missing optional
-//!   parameters must remain uninitialized until this prologue, as in the legacy
-//!   frame setup). This cannot distinguish missing from bound when the
-//!   parameter collides with the initialized self slot or an earlier parameter
-//!   slot; that edge case is rejected.
-//! - Expression-position control flow (`if` expressions, `match` expressions,
-//!   short-circuit `and`/`or`) needs a merge value. Since HIR has no
-//!   expression-result field on structured statements, lowering appends an
-//!   internal temp local (named `<temp:N>`) after the user locals and uses
-//!   `StoreLocal`/`LoadLocal`. These internal locals must be promoted/cleaned
-//!   by later HIR normalization / SSA promotion; they are not source bindings.
-//! - `HirFunction` has `capture_sources` but no capture-name table; capture
-//!   indices/sources match legacy order, but an uninitialized-capture
-//!   diagnostic name is not recoverable from HIR alone. Likewise
-//!   `Pattern::Variant.head` stores only the interned name-path segments, not
-//!   which local/capture/import/global/builtin binding the root resolved to.
-//! - `While` conditions are placed at the start of the wrapper loop body with a
-//!   constant-true loop and an explicit `Break` in the `else` branch, because
-//!   `HirStmt::While` has no condition region and the condition must be
-//!   re-evaluated on every iteration (and on `continue`).
-//! - `ForRange` / `ForEnumerate` are left for HIR normalization to derive from
-//!   `For` plus recognized `range`/`enumerate` calls; the committed variants
-//!   have no line/arity-fallback metadata for preserving the legacy call-site
-//!   diagnostics directly during AST lowering.
-//! - `ValueClass` has no `Unknown` variant and the IR has no type inference;
-//!   arbitrary loads/calls/attribute/index/await results may hold shared
-//!   handles (cells/tasks/channels/host values) but are annotated `Owned`.
-//!   Known scalar/owned literals and scalar-producing operations are precise.
-//! - Map literal keys are evaluated left-to-right into operands and validated
-//!   by `HirInstKind::Map` at construction (the model's documented behavior).
-//!   The legacy compiler validates dynamic keys immediately between key and
-//!   value; that early-error ordering is not expressible with the HIR Map op.
-//!   Invalid constant keys are still emitted as an explicit `Raise` before
-//!   later pairs.
+//! - Ownership classes are annotated on every defined `ValueId`: known
+//!   scalar/owned literal results are precise and statically unknown dynamic
+//!   loads/calls/attribute/index/await results use `ValueClass::Unknown`,
+//!   which follows conservative linear ownership/drop discipline.
+//! - HIR carries statement lines, `capture_names`, scope-resolved pattern
+//!   head roots, `MethodCall` receiver-place/method metadata, dotted
+//!   `ConstructHead` preparation, `HirMatchGuard` evaluation regions and
+//!   expression-match result targets, `For`/`ForRange`/`ForEnumerate`
+//!   lines, and default-parameter evaluation regions.
+//! - Dynamic map keys emit an explicit `ValidateMapKey` immediately after the
+//!   key expression and before its value expression; invalid constant keys
+//!   emit `Raise` at the key line.
+//! - `range(...)` and unshadowed `enumerate(...)` calls in `for` iterators are
+//!   recognized with the legacy fallback rules and lowered to high-level
+//!   `ForRange`/`ForEnumerate` forms with both statement and call lines.
+//! - Expression-position merge temps (`<temp:N>`) are cleared immediately
+//!   after being loaded for the surrounding expression so they do not extend
+//!   owned/shared value reachability.
 //! - `HirStmt::Bind` and `HirStmt::InlineRegion` are not produced by AST
 //!   lowering: line-bearing environment/place instructions are used instead
 //!   of `Bind`, and `InlineRegion` is bookkeeping for the later inline pass.
 //!   `Import` / `FromImport` statements are compile-time module metadata only
 //!   (already reflected in `ModuleContext`), exactly as in the legacy compiler.
-//! - Structured statements `Return`/`Break`/`Continue` carry no line, so
-//!   top-level REPL flow errors in non-zero-line mode cannot recover the
-//!   statement line (the `flow_line_zero` flag is preserved); loop back-edge
-//!   safepoint lines are likewise absent from `While`/`For`, and
-//!   `Try.catch_binding` has no line for an imported catch-binding error.
+//! - `While` conditions are evaluated inside the wrapper loop body with a
+//!   constant-true wrapper loop and an explicit `Break` in the else branch,
+//!   so dynamic conditions are re-evaluated on every iteration and `continue`.
 
 use super::super::{
-    CaptureIdx, CaptureSource, ConstId, ExportSlot, FormatPart, FunctionId, GlobalSlot, ImportSlot,
-    Line, LocalDecl, LocalId, NameId, Operand, ParamDecl, Pattern, PatternId, Place, PlaceSegment,
+    CaptureIdx, CaptureSource, ConstId, ConstructHead, ExportSlot, FormatPart, FunctionId,
+    GlobalSlot, ImportSlot, Line, LocalDecl, LocalId, MethodReceiver, NameId, Operand,
+    ParamDecl, ParamDefault, Pattern, PatternHeadRoot, PatternId, Place, PlaceSegment,
     SliceBounds, SlotRef, ValueClass, ValueId, ValueTarget,
 };
-use super::{BindTarget, HirFunction, HirInst, HirInstKind, HirMatchArm, HirStmt, Region};
+use super::{
+    BindTarget, EnumerateBind, HirFunction, HirInst, HirInstKind, HirMatchArm, HirMatchGuard,
+    HirStmt, Region,
+};
 use crate::interpreter::vm::compiler::{ModuleContext, RootOptions};
 use levitas_analysis::bindings::collect_function_locals_ref_sorted;
 use levitas_core::Number;
@@ -113,6 +69,7 @@ use levitas_syntax::ast::{
     AssignOp, CallArg, Expr, ExprKind, FormattedPart, MatchArm, MatchBody, Param,
     Pattern as AstPattern, Stmt, StmtKind,
 };
+use levitas_stdlib::BuiltinId;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
@@ -237,6 +194,7 @@ struct ScopeInfo {
     self_slot: Option<u16>,
     capture_map: HashMap<String, u16>,
     capture_sources: Vec<CaptureSource>,
+    capture_names: Vec<String>,
 }
 
 impl ScopeInfo {
@@ -249,6 +207,7 @@ impl ScopeInfo {
             self_slot: None,
             capture_map: HashMap::new(),
             capture_sources: Vec::new(),
+            capture_names: Vec::new(),
         }
     }
 
@@ -328,6 +287,7 @@ impl ScopeAnalysis {
             self_slot,
             capture_map: HashMap::new(),
             capture_sources: Vec::new(),
+            capture_names: Vec::new(),
         });
         id
     }
@@ -353,6 +313,7 @@ impl ScopeAnalysis {
             .capture_map
             .insert(name.to_string(), idx);
         self.scopes[scope_id].capture_sources.push(source);
+        self.scopes[scope_id].capture_names.push(name.to_string());
         Some(RefTarget::Capture(idx))
     }
 
@@ -677,6 +638,8 @@ fn constant_class(value: &Value) -> ValueClass {
 fn join_class(left: ValueClass, right: ValueClass) -> ValueClass {
     if left == ValueClass::SharedHandle || right == ValueClass::SharedHandle {
         ValueClass::SharedHandle
+    } else if left == ValueClass::Unknown || right == ValueClass::Unknown {
+        ValueClass::Unknown
     } else if left == ValueClass::Owned || right == ValueClass::Owned {
         ValueClass::Owned
     } else {
@@ -694,6 +657,24 @@ fn strip_parens(mut expr: &Expr) -> &Expr {
 enum RawSeg<'a> {
     Index(&'a Expr),
     Key(&'a str),
+}
+
+fn collect_dotted_path<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) -> bool {
+    match &expr.kind {
+        ExprKind::Paren(inner) => collect_dotted_path(inner, out),
+        ExprKind::Var(name) => {
+            out.push(name.as_str());
+            true
+        }
+        ExprKind::Get(object, name) => {
+            if !collect_dotted_path(object, out) {
+                return false;
+            }
+            out.push(name.as_str());
+            true
+        }
+        _ => false,
+    }
 }
 
 fn decompose_place_target(expr: &Expr) -> Option<(String, Vec<RawSeg<'_>>)> {
@@ -803,6 +784,7 @@ fn lower_function_impl(
     function.self_slot = scope.self_slot.map(LocalId);
     function.local_decls = local_decls;
     function.capture_sources = scope.capture_sources.clone();
+    function.capture_names = scope.capture_names.clone();
     function.params = params
         .iter()
         .map(|param| {
@@ -821,6 +803,7 @@ fn lower_function_impl(
                 name: param.name.clone(),
                 local: LocalId(slot),
                 has_default: param.default.is_some(),
+                default: None,
             })
         })
         .collect::<LowerResult<Vec<_>>>()?;
@@ -835,10 +818,23 @@ fn lower_function_impl(
         name_index: HashMap::new(),
     };
 
-    let mut body_region = Region::default();
-    if is_function {
-        lowerer.lower_defaults_prologue(&mut body_region, params)?;
+    // Default-value expressions evaluate in the callee's own scope at call
+    // time; store their regions on the parameter metadata so HIR
+    // normalization can synthesize the bound-parameter prologue.
+    for (index, param) in params.iter().enumerate() {
+        if let Some(default) = &param.default {
+            let mut region = Region::default();
+            let value = lowerer.lower_expr(&mut region, default)?;
+            let line = Line::new(default.line as u32);
+            lowerer.function.params[index].default = Some(ParamDefault {
+                region,
+                value: value.operand,
+                line,
+            });
+        }
     }
+
+    let mut body_region = Region::default();
     lowerer.lower_statements(&mut body_region, body)?;
     lowerer.function.body = body_region;
     Ok(lowerer.function)
@@ -885,6 +881,43 @@ impl<'a> FunctionLowerer<'a> {
         )));
     }
 
+    fn emit_multi(
+        &mut self,
+        region: &mut Region,
+        kind: HirInstKind,
+        classes: &[ValueClass],
+        line: usize,
+    ) -> Vec<ValueId> {
+        debug_assert_eq!(kind.result_count(), classes.len());
+        let results: Vec<ValueId> = classes.iter().map(|&class| self.fresh_value(class)).collect();
+        region.stmts.push(HirStmt::Inst(HirInst::new(
+            kind,
+            results.clone(),
+            Line::new(line as u32),
+        )));
+        results
+    }
+
+    fn load_temp_and_clear(
+        &mut self,
+        region: &mut Region,
+        temp: LocalId,
+        line: usize,
+        class: ValueClass,
+    ) -> LoweredExpr {
+        let loaded = self.emit_value(region, HirInstKind::LoadLocal(temp), line, class);
+        let cleared = self.const_operand(Value::None).operand;
+        self.emit_unit(
+            region,
+            HirInstKind::StoreLocal {
+                local: temp,
+                value: cleared,
+            },
+            line,
+        );
+        loaded
+    }
+
     fn intern_const(&mut self, value: Value) -> ConstId {
         let key = const_key(&value);
         if let Some(&idx) = self.const_index.get(&key) {
@@ -924,7 +957,7 @@ impl<'a> FunctionLowerer<'a> {
             Operand::Value(value) => self
                 .function
                 .value_class(value)
-                .unwrap_or(ValueClass::Owned),
+                .unwrap_or(ValueClass::Unknown),
         }
     }
 
@@ -1007,7 +1040,7 @@ impl<'a> FunctionLowerer<'a> {
                 region,
                 HirInstKind::LoadLocal(LocalId(slot)),
                 line,
-                ValueClass::Owned,
+                ValueClass::Unknown,
             ));
         }
         if let Some(&idx) = self.scope().capture_map.get(name) {
@@ -1015,7 +1048,7 @@ impl<'a> FunctionLowerer<'a> {
                 region,
                 HirInstKind::LoadCapture(CaptureIdx(idx)),
                 line,
-                ValueClass::Owned,
+                ValueClass::Unknown,
             ));
         }
         if self.module.imports.contains(name) {
@@ -1025,7 +1058,7 @@ impl<'a> FunctionLowerer<'a> {
                 region,
                 HirInstKind::LoadImport { slot, name },
                 line,
-                ValueClass::Owned,
+                ValueClass::Unknown,
             ));
         }
         if let Some(&slot) = self.module.globals.get(name) {
@@ -1033,7 +1066,7 @@ impl<'a> FunctionLowerer<'a> {
                 region,
                 HirInstKind::LoadGlobal(GlobalSlot(slot)),
                 line,
-                ValueClass::Owned,
+                ValueClass::Unknown,
             ));
         }
         if let Some((_, builtin)) = builtin_static(name) {
@@ -1041,13 +1074,14 @@ impl<'a> FunctionLowerer<'a> {
         }
         let name = self.intern_name(name);
         if self.module.dynamic {
-            Ok(self.emit_value(region, HirInstKind::LoadName(name), line, ValueClass::Owned))
+            Ok(self.emit_value(region, HirInstKind::LoadName(name), line, ValueClass::Unknown))
         } else {
+            // LoadUndefined always raises; never produces a usable value.
             Ok(self.emit_value(
                 region,
                 HirInstKind::LoadUndefined(name),
                 line,
-                ValueClass::Owned,
+                ValueClass::Scalar,
             ))
         }
     }
@@ -1090,65 +1124,6 @@ impl<'a> FunctionLowerer<'a> {
         self.emit_unit(region, HirInstKind::Raise { kind, message }, line);
     }
 
-    fn lower_defaults_prologue(
-        &mut self,
-        region: &mut Region,
-        params: &[Param],
-    ) -> LowerResult<()> {
-        let mut seen_slots: Vec<u16> = Vec::with_capacity(params.len());
-        for param in params {
-            let slot = self.scope().local_slot(&param.name).ok_or_else(|| {
-                LowerError::new(
-                    param
-                        .default
-                        .as_ref()
-                        .map(|default| default.line)
-                        .unwrap_or(0),
-                    "parameter",
-                    format!("no local slot for parameter '{}'", param.name),
-                )
-            })?;
-            if let Some(default) = &param.default {
-                if self.scope().self_slot == Some(slot) || seen_slots.contains(&slot) {
-                    return Err(LowerError::new(
-                        default.line,
-                        "default parameter",
-                        format!(
-                            "default for parameter '{}' collides with an already-initialized local slot; HIR has no bound-parameter check op",
-                            param.name
-                        ),
-                    ));
-                }
-                let local = LocalId(slot);
-                let mut try_region = Region::default();
-                self.emit_value(
-                    &mut try_region,
-                    HirInstKind::LoadLocal(local),
-                    default.line,
-                    ValueClass::Owned,
-                );
-                let mut catch_region = Region::default();
-                let default_value = self.lower_expr(&mut catch_region, default)?;
-                self.emit_unit(
-                    &mut catch_region,
-                    HirInstKind::StoreLocal {
-                        local,
-                        value: default_value.operand,
-                    },
-                    default.line,
-                );
-                region.stmts.push(HirStmt::Try {
-                    try_region,
-                    catch_binding: None,
-                    catch_region: Some(catch_region),
-                    finally_region: None,
-                });
-            }
-            seen_slots.push(slot);
-        }
-        Ok(())
-    }
-
     // -----------------------------------------------------------------------
     // Statements
     // -----------------------------------------------------------------------
@@ -1167,6 +1142,7 @@ impl<'a> FunctionLowerer<'a> {
     }
 
     fn lower_stmt(&mut self, region: &mut Region, stmt: &Stmt) -> LowerResult<()> {
+        let stmt_line = Line::new(stmt.line as u32);
         match &stmt.kind {
             StmtKind::Expr(expr) => {
                 let normalized = strip_parens(expr);
@@ -1188,6 +1164,7 @@ impl<'a> FunctionLowerer<'a> {
                 let then_region = self.lower_region(then_body)?;
                 let else_region = self.lower_region(else_body)?;
                 region.stmts.push(HirStmt::If {
+                    line: stmt_line,
                     cond: cond.operand,
                     then_region,
                     else_region,
@@ -1202,14 +1179,18 @@ impl<'a> FunctionLowerer<'a> {
                 let mut loop_body = Region::default();
                 let cond = self.lower_expr(&mut loop_body, cond)?;
                 let source_body = self.lower_region(body)?;
-                let break_else = Region::new(vec![HirStmt::Break]);
+                let break_else = Region::new(vec![HirStmt::Break {
+                    line: stmt_line,
+                }]);
                 loop_body.stmts.push(HirStmt::If {
+                    line: stmt_line,
                     cond: cond.operand,
                     then_region: source_body,
                     else_region: break_else,
                 });
                 let always_true = self.const_operand(Value::Bool(true)).operand;
                 region.stmts.push(HirStmt::While {
+                    line: stmt_line,
                     cond: always_true,
                     body: loop_body,
                 });
@@ -1219,46 +1200,7 @@ impl<'a> FunctionLowerer<'a> {
                 iter,
                 body,
             } => {
-                let iter = self.lower_expr(region, iter)?;
-                let pattern_desc = self.build_bind_pattern(pattern)?;
-                let direct_binding = matches!(
-                    pattern_desc,
-                    Pattern::Bind(ValueTarget::Local(_)) | Pattern::Bind(ValueTarget::Global(_))
-                );
-                let (for_pattern, body_region) = if direct_binding {
-                    let pattern_id = self.push_pattern(pattern_desc);
-                    (pattern_id, self.lower_region(body)?)
-                } else {
-                    // HirStmt::For carries no line for its implicit pattern
-                    // binding. Bind the item into an internal local, then bind
-                    // the real pattern with an explicit line-bearing
-                    // BindPattern at the top of the body.
-                    let temp = self.alloc_temp_local("for-item")?;
-                    let simple = self.push_pattern(Pattern::Bind(ValueTarget::Local(temp)));
-                    let original = self.push_pattern(pattern_desc);
-                    let mut body_region = Region::default();
-                    let item = self.emit_value(
-                        &mut body_region,
-                        HirInstKind::LoadLocal(temp),
-                        stmt.line,
-                        ValueClass::Owned,
-                    );
-                    self.emit_unit(
-                        &mut body_region,
-                        HirInstKind::BindPattern {
-                            pattern: original,
-                            value: item.operand,
-                        },
-                        stmt.line,
-                    );
-                    self.lower_statements(&mut body_region, body)?;
-                    (simple, body_region)
-                };
-                region.stmts.push(HirStmt::For {
-                    pattern: for_pattern,
-                    iter: iter.operand,
-                    body: body_region,
-                });
+                self.lower_for_stmt(region, pattern, iter, body, stmt.line)?;
             }
             StmtKind::FnDef {
                 name,
@@ -1312,12 +1254,18 @@ impl<'a> FunctionLowerer<'a> {
             StmtKind::Return(expr) => match expr {
                 Some(expr) => {
                     let value = self.lower_expr(region, expr)?;
-                    region.stmts.push(HirStmt::Return(Some(value.operand)));
+                    region.stmts.push(HirStmt::Return {
+                        value: Some(value.operand),
+                        line: stmt_line,
+                    });
                 }
-                None => region.stmts.push(HirStmt::Return(None)),
+                None => region.stmts.push(HirStmt::Return {
+                    value: None,
+                    line: stmt_line,
+                }),
             },
-            StmtKind::Break => region.stmts.push(HirStmt::Break),
-            StmtKind::Continue => region.stmts.push(HirStmt::Continue),
+            StmtKind::Break => region.stmts.push(HirStmt::Break { line: stmt_line }),
+            StmtKind::Continue => region.stmts.push(HirStmt::Continue { line: stmt_line }),
             StmtKind::Try {
                 try_body,
                 catch_binding,
@@ -1340,6 +1288,7 @@ impl<'a> FunctionLowerer<'a> {
                     None => None,
                 };
                 region.stmts.push(HirStmt::Try {
+                    line: stmt_line,
                     try_region,
                     catch_binding,
                     catch_region,
@@ -1354,6 +1303,131 @@ impl<'a> FunctionLowerer<'a> {
                 // Compile-time metadata already represented by ModuleContext.
             }
         }
+        Ok(())
+    }
+
+    fn builtin_unshadowed(&self, name: &str, builtin: BuiltinId) -> bool {
+        !self.module.dynamic
+            && builtin_static(name).map(|(id, _)| id) == Some(builtin)
+            && self.scope().local_slot(name).is_none()
+            && !self.scope().capture_map.contains_key(name)
+            && !self.module.imports.contains(name)
+            && !self.module.globals.contains_key(name)
+    }
+
+    fn build_bind_target(&mut self, expr: &Expr) -> LowerResult<BindTarget> {
+        let pattern = self.build_bind_pattern(expr)?;
+        Ok(match pattern {
+            Pattern::Bind(target) => BindTarget::Slot(target),
+            other => BindTarget::Pattern(self.push_pattern(other)),
+        })
+    }
+
+    fn direct_loop_target(&mut self, expr: &Expr, line: usize) -> LowerResult<Option<BindTarget>> {
+        let ExprKind::Var(name) = &strip_parens(expr).kind else {
+            return Ok(None);
+        };
+        Ok(match self.resolve_value_target(name, line)? {
+            ValueTarget::Local(local) => Some(BindTarget::Slot(ValueTarget::Local(local))),
+            ValueTarget::Global(global) => Some(BindTarget::Slot(ValueTarget::Global(global))),
+            ValueTarget::Import { .. } => None,
+        })
+    }
+
+    fn lower_for_stmt(
+        &mut self,
+        region: &mut Region,
+        pattern: &Expr,
+        iter: &Expr,
+        body: &[Stmt],
+        line: usize,
+    ) -> LowerResult<()> {
+        let stmt_line = Line::new(line as u32);
+        let stripped = strip_parens(iter);
+        if let ExprKind::Call(callee, args) = &stripped.kind {
+            let callee = strip_parens(callee);
+            if let ExprKind::Var(name) = &callee.kind {
+                if self.builtin_unshadowed(name, BuiltinId::Range)
+                    && !args.is_empty()
+                    && args.len() <= 3
+                    && args.iter().all(|arg| arg.keyword.is_none())
+                {
+                    let iter_line = Line::new(stripped.line as u32);
+                    let target = self.build_bind_target(pattern)?;
+                    let (start, stop, step) = match args.len() {
+                        1 => {
+                            let stop = self.lower_expr(region, &args[0].expr)?;
+                            let start = self.const_operand(Value::int(0)).operand;
+                            (start, stop.operand, None)
+                        }
+                        2 => {
+                            let start = self.lower_expr(region, &args[0].expr)?;
+                            let stop = self.lower_expr(region, &args[1].expr)?;
+                            (start.operand, stop.operand, None)
+                        }
+                        _ => {
+                            let start = self.lower_expr(region, &args[0].expr)?;
+                            let stop = self.lower_expr(region, &args[1].expr)?;
+                            let step = self.lower_expr(region, &args[2].expr)?;
+                            (start.operand, stop.operand, Some(step.operand))
+                        }
+                    };
+                    let body = self.lower_region(body)?;
+                    region.stmts.push(HirStmt::ForRange {
+                        line: stmt_line,
+                        iter_line,
+                        target,
+                        start,
+                        stop,
+                        step,
+                        body,
+                    });
+                    return Ok(());
+                }
+                if self.builtin_unshadowed(name, BuiltinId::Enumerate)
+                    && args.len() == 1
+                    && args[0].keyword.is_none()
+                {
+                    let iter_line = Line::new(stripped.line as u32);
+                    let iter = self.lower_expr(region, &args[0].expr)?;
+                    let bind = if matches!(strip_parens(pattern).kind, ExprKind::Var(_)) {
+                        EnumerateBind::Pair(self.build_bind_target(pattern)?)
+                    } else if let ExprKind::List(items) = &strip_parens(pattern).kind {
+                        if items.len() == 2 {
+                            if let Some(index) = self.direct_loop_target(&items[0], line)? {
+                                let value = self.build_bind_target(&items[1])?;
+                                EnumerateBind::Direct { index, value }
+                            } else {
+                                EnumerateBind::Pair(self.build_bind_target(pattern)?)
+                            }
+                        } else {
+                            EnumerateBind::Pair(self.build_bind_target(pattern)?)
+                        }
+                    } else {
+                        EnumerateBind::Pair(self.build_bind_target(pattern)?)
+                    };
+                    let body = self.lower_region(body)?;
+                    region.stmts.push(HirStmt::ForEnumerate {
+                        line: stmt_line,
+                        iter_line,
+                        bind,
+                        iter: iter.operand,
+                        body,
+                    });
+                    return Ok(());
+                }
+            }
+        }
+        let iter = self.lower_expr(region, iter)?;
+        let pattern = self.build_bind_pattern(pattern)?;
+        let pattern_id = self.push_pattern(pattern);
+        let body = self.lower_region(body)?;
+        region.stmts.push(HirStmt::For {
+            line: stmt_line,
+            pattern: pattern_id,
+            iter: iter.operand,
+            body,
+        });
         Ok(())
     }
 
@@ -1549,7 +1623,7 @@ impl<'a> FunctionLowerer<'a> {
                         region,
                         HirInstKind::Await(value.operand),
                         line,
-                        ValueClass::Owned,
+                        ValueClass::Unknown,
                     ))
                 }
                 _ => {
@@ -1577,7 +1651,7 @@ impl<'a> FunctionLowerer<'a> {
                             {
                                 ValueClass::Scalar
                             } else {
-                                ValueClass::Owned
+                                ValueClass::Unknown
                             }
                         }
                         _ => ValueClass::Scalar,
@@ -1609,7 +1683,7 @@ impl<'a> FunctionLowerer<'a> {
                         key: index.operand,
                     },
                     line,
-                    ValueClass::Owned,
+                    ValueClass::Unknown,
                 ))
             }
             ExprKind::Slice {
@@ -1653,7 +1727,7 @@ impl<'a> FunctionLowerer<'a> {
                         export,
                     },
                     line,
-                    ValueClass::Owned,
+                    ValueClass::Unknown,
                 ))
             }
             ExprKind::Function {
@@ -1719,13 +1793,23 @@ impl<'a> FunctionLowerer<'a> {
         let mut lowered = Vec::with_capacity(pairs.len());
         for (key_expr, value_expr) in pairs {
             let key = self.lower_expr(region, key_expr)?;
-            // Preserve the legacy diagnostic precedence for statically invalid
-            // constant keys: validate immediately after the key, before the
-            // value expression runs.
-            if let Operand::Const(const_id) = key.operand {
-                let key_value = self.function.constants[const_id.index()].clone();
-                if let Err(error) = validate_map_key(&key_value, key_expr.line) {
-                    self.emit_raise(region, error.kind(), error.msg(), key_expr.line);
+            // Dynamic keys are validated immediately after key evaluation and
+            // before the paired value expression, matching the legacy
+            // VALIDATE_MAP_KEY / MAKE_MAP_SRC timing. Statically valid
+            // constants need no check; invalid constants raise immediately.
+            match key.operand {
+                Operand::Const(const_id) => {
+                    let key_value = self.function.constants[const_id.index()].clone();
+                    if let Err(error) = validate_map_key(&key_value, key_expr.line) {
+                        self.emit_raise(region, error.kind(), error.msg(), key_expr.line);
+                    }
+                }
+                Operand::Value(_) => {
+                    self.emit_unit(
+                        region,
+                        HirInstKind::ValidateMapKey(key.operand),
+                        key_expr.line,
+                    );
                 }
             }
             let value = self.lower_expr(region, value_expr)?;
@@ -1766,11 +1850,12 @@ impl<'a> FunctionLowerer<'a> {
         );
         let result_class = join_class(then_value.class, else_value.class);
         region.stmts.push(HirStmt::If {
+            line: Line::new(line as u32),
             cond: cond.operand,
             then_region,
             else_region,
         });
-        Ok(self.emit_value(region, HirInstKind::LoadLocal(temp), line, result_class))
+        Ok(self.load_temp_and_clear(region, temp, line, result_class))
     }
 
     fn lower_logical(
@@ -1844,16 +1929,12 @@ impl<'a> FunctionLowerer<'a> {
             _ => unreachable!("lower_logical only handles and/or"),
         }
         region.stmts.push(HirStmt::If {
+            line: Line::new(line as u32),
             cond: left.operand,
             then_region,
             else_region,
         });
-        Ok(self.emit_value(
-            region,
-            HirInstKind::LoadLocal(temp),
-            line,
-            ValueClass::Scalar,
-        ))
+        Ok(self.load_temp_and_clear(region, temp, line, ValueClass::Scalar))
     }
 
     fn lower_call_args(
@@ -1892,7 +1973,7 @@ impl<'a> FunctionLowerer<'a> {
                 kwargs,
             },
             line,
-            ValueClass::Owned,
+            ValueClass::Unknown,
         ))
     }
 
@@ -1905,63 +1986,50 @@ impl<'a> FunctionLowerer<'a> {
         line: usize,
     ) -> LowerResult<LoweredExpr> {
         let receiver_place = decompose_place_target(receiver);
-        if receiver_place.is_some() && method_is_place_mutating(method) {
-            return Err(LowerError::new(
-                line,
-                "method call",
-                format!(
-                    "mutating method '{method}' on a place receiver requires a receiver-place descriptor not present in HIR MethodCall"
-                ),
-            ));
-        }
-        // Method evaluation order: all arguments first, then the receiver.
+        let export = match &receiver_place {
+            Some((root, raw)) if raw.is_empty() && self.module.imports.contains(root) => self
+                .module
+                .namespace_export_slot(root, method)
+                .map(ExportSlot),
+            _ => None,
+        };
+        // Method evaluation order: all arguments first, then the receiver
+        // (place index sub-expressions left-to-right, or value expression).
         let (arg_operands, kwargs) = self.lower_call_args(region, args)?;
-        let receiver_value = if let Some((root, raw_segments)) = receiver_place {
-            let mut current = self.emit_load_var(region, &root, line)?;
+        let receiver = if let Some((root, raw_segments)) = receiver_place {
+            let mut segments = Vec::with_capacity(raw_segments.len());
             for segment in raw_segments {
                 match segment {
                     RawSeg::Key(name) => {
-                        let attr = self.intern_name(name);
-                        current = self.emit_value(
-                            region,
-                            HirInstKind::GetAttr {
-                                base: current.operand,
-                                attr,
-                                export: None,
-                            },
-                            line,
-                            ValueClass::Owned,
-                        );
+                        segments.push(PlaceSegment::Attr(self.intern_name(name)));
                     }
                     RawSeg::Index(key_expr) => {
                         let key = self.lower_expr(region, key_expr)?;
-                        current = self.emit_value(
-                            region,
-                            HirInstKind::Index {
-                                base: current.operand,
-                                key: key.operand,
-                            },
-                            line,
-                            ValueClass::Owned,
-                        );
+                        segments.push(PlaceSegment::Index(key.operand));
                     }
                 }
             }
-            current
+            let root = self.resolve_slot_ref(&root, line);
+            MethodReceiver::Place(Place { root, segments })
         } else {
-            self.lower_expr(region, receiver)?
+            MethodReceiver::Value(self.lower_expr(region, receiver)?.operand)
         };
+        let method_id = MethodId::from_name(method);
+        let method_flags = method_id.flags();
         let method = self.intern_name(method);
         Ok(self.emit_value(
             region,
             HirInstKind::MethodCall {
-                receiver: receiver_value.operand,
+                receiver,
                 method,
+                method_id,
+                method_flags,
                 args: arg_operands,
                 kwargs,
+                export,
             },
             line,
-            ValueClass::Owned,
+            ValueClass::Unknown,
         ))
     }
 
@@ -1972,14 +2040,56 @@ impl<'a> FunctionLowerer<'a> {
         fields: &[(String, Expr)],
         line: usize,
     ) -> LowerResult<LoweredExpr> {
-        if matches!(head.kind, ExprKind::Get(_, _)) {
-            return Err(LowerError::new(
+        let mut segs = Vec::new();
+        let is_dotted = !matches!(head.kind, ExprKind::Var(_))
+            && collect_dotted_path(head, &mut segs)
+            && segs.len() >= 2;
+        let head = if is_dotted {
+            let root = segs[0].to_string();
+            let prefix_len = segs.len() - 1;
+            let mut current = self.emit_load_var(region, &root, line)?;
+            for (offset, seg) in segs[1..prefix_len].iter().enumerate() {
+                let attr = self.intern_name(seg);
+                let export = if offset == 0 {
+                    self.module.namespace_export_slot(&root, seg).map(ExportSlot)
+                } else {
+                    None
+                };
+                current = self.emit_value(
+                    region,
+                    HirInstKind::GetAttr {
+                        base: current.operand,
+                        attr,
+                        export,
+                    },
+                    line,
+                    ValueClass::Unknown,
+                );
+            }
+            let last = self.intern_name(segs[prefix_len]);
+            let prepared = self.emit_multi(
+                region,
+                HirInstKind::PrepareConstructHead {
+                    head: current.operand,
+                    name: last,
+                },
+                &[ValueClass::Unknown, ValueClass::Scalar],
                 line,
-                "construct",
-                "dotted construct head requires a variant/fallback descriptor not present in HIR Construct",
-            ));
-        }
-        let head_value = self.lower_expr(region, head)?;
+            );
+            ConstructHead::Dotted {
+                head: Operand::Value(prepared[0]),
+                variant_selected: Operand::Value(prepared[1]),
+                variant: last,
+            }
+        } else {
+            let head_value = self.lower_expr(region, head)?;
+            self.emit_unit(
+                region,
+                HirInstKind::CheckConstructHead(head_value.operand),
+                line,
+            );
+            ConstructHead::Value(head_value.operand)
+        };
         let mut lowered_fields = Vec::with_capacity(fields.len());
         for (name, expr) in fields {
             let value = self.lower_expr(region, expr)?;
@@ -1989,12 +2099,39 @@ impl<'a> FunctionLowerer<'a> {
         Ok(self.emit_value(
             region,
             HirInstKind::Construct {
-                head: head_value.operand,
+                head,
                 fields: lowered_fields,
             },
             line,
             ValueClass::Owned,
         ))
+    }
+
+    fn resolve_pattern_head_root(&mut self, name: &str) -> PatternHeadRoot {
+        if let Some(slot) = self.scope().local_slot(name) {
+            return PatternHeadRoot::Slot(SlotRef::Local(LocalId(slot)));
+        }
+        if let Some(&idx) = self.scope().capture_map.get(name) {
+            return PatternHeadRoot::Slot(SlotRef::Capture(CaptureIdx(idx)));
+        }
+        if self.module.imports.contains(name) {
+            let slot = ImportSlot(self.module.import_slot(name).unwrap_or(IMPORT_SLOT_NONE));
+            let name = self.intern_name(name);
+            return PatternHeadRoot::Slot(SlotRef::Import { slot, name });
+        }
+        if let Some(&slot) = self.module.globals.get(name) {
+            return PatternHeadRoot::Slot(SlotRef::Global(GlobalSlot(slot)));
+        }
+        if let Some((_, builtin)) = builtin_static(name) {
+            let id = self.intern_const(Value::BuiltinRef(builtin));
+            return PatternHeadRoot::Const(id);
+        }
+        let name = self.intern_name(name);
+        if self.module.dynamic {
+            PatternHeadRoot::Slot(SlotRef::Name(name))
+        } else {
+            PatternHeadRoot::Undefined(name)
+        }
     }
 
     fn lower_match_impl(
@@ -2019,49 +2156,31 @@ impl<'a> FunctionLowerer<'a> {
             let pattern = self.push_pattern(pattern);
             let guard = match &arm.guard {
                 Some(guard_expr) => {
-                    let value = const_eval_scalar(guard_expr).ok_or_else(|| {
-                        LowerError::new(
-                            guard_expr.line,
-                            "match guard",
-                            "non-constant match guard requires a guard-evaluation region not present in HirMatchArm",
-                        )
-                    })?;
-                    Some(self.const_operand(value).operand)
+                    let mut guard_region = Region::default();
+                    let value = self.lower_expr(&mut guard_region, guard_expr)?;
+                    Some(HirMatchGuard {
+                        region: guard_region,
+                        value: value.operand,
+                        line: Line::new(guard_expr.line as u32),
+                    })
                 }
                 None => None,
             };
 
             let mut body = Region::default();
-            let (result, arm_class) = match &arm.body {
+            let (result, result_line, arm_class) = match &arm.body {
                 MatchBody::Expr(expr) => {
                     let value = self.lower_expr(&mut body, expr)?;
-                    if let Some(temp) = temp {
-                        self.emit_unit(
-                            &mut body,
-                            HirInstKind::StoreLocal {
-                                local: temp,
-                                value: value.operand,
-                            },
-                            expr.line,
-                        );
-                    }
-                    (Some(value.operand), value.class)
+                    (
+                        Some(value.operand),
+                        Line::new(expr.line as u32),
+                        value.class,
+                    )
                 }
                 MatchBody::Block(stmts) => {
                     self.lower_statements(&mut body, stmts)?;
-                    let none = self.const_operand(Value::None).operand;
                     let none_line = stmts.last().map(|stmt| stmt.line).unwrap_or(line);
-                    if let Some(temp) = temp {
-                        self.emit_unit(
-                            &mut body,
-                            HirInstKind::StoreLocal {
-                                local: temp,
-                                value: none,
-                            },
-                            none_line,
-                        );
-                    }
-                    (None, ValueClass::Scalar)
+                    (None, Line::new(none_line as u32), ValueClass::Scalar)
                 }
             };
             result_class = Some(match result_class {
@@ -2073,17 +2192,20 @@ impl<'a> FunctionLowerer<'a> {
                 guard,
                 body,
                 result,
+                result_line,
             });
         }
 
         region.stmts.push(HirStmt::Match {
+            line: Line::new(line as u32),
             scrutinee: scrutinee.operand,
             arms: lowered_arms,
+            result: temp.map(|temp| BindTarget::Slot(ValueTarget::Local(temp))),
         });
         match temp {
-            Some(temp) => Ok(Some(self.emit_value(
+            Some(temp) => Ok(Some(self.load_temp_and_clear(
                 region,
-                HirInstKind::LoadLocal(temp),
+                temp,
                 line,
                 result_class.unwrap_or(ValueClass::Scalar),
             ))),
@@ -2120,6 +2242,10 @@ impl<'a> FunctionLowerer<'a> {
                 variant,
                 fields,
             } => {
+                let root_name = head.first().ok_or_else(|| {
+                    LowerError::new(line, "pattern", "variant pattern requires a head path")
+                })?;
+                let root = self.resolve_pattern_head_root(root_name);
                 let mut lowered_head = Vec::with_capacity(head.len());
                 for segment in head {
                     lowered_head.push(self.intern_name(segment));
@@ -2132,9 +2258,11 @@ impl<'a> FunctionLowerer<'a> {
                     lowered_fields.push((field_name, subpattern));
                 }
                 Ok(Pattern::Variant {
+                    root,
                     head: lowered_head,
                     variant: variant_id,
                     fields: lowered_fields,
+                    resolved_head: None,
                 })
             }
         }
@@ -2213,10 +2341,10 @@ mod tests {
                             walk(region, out);
                         }
                     }
-                    HirStmt::Return(_)
-                    | HirStmt::Break
-                    | HirStmt::Continue
-                    | HirStmt::Throw(_)
+                    HirStmt::Return { .. }
+                    | HirStmt::Break { .. }
+                    | HirStmt::Continue { .. }
+                    | HirStmt::Throw { .. }
                     | HirStmt::Cleanup(_) => {}
                 }
             }
@@ -2247,7 +2375,7 @@ mod tests {
         );
         assert_eq!(
             function.params,
-            vec![ParamDecl {
+            vec![ParamDecl { default: None,
                 name: "a".to_string(),
                 local: LocalId(1),
                 has_default: false,
@@ -2256,7 +2384,7 @@ mod tests {
         assert_eq!(function.body.stmts.len(), 2);
         assert!(matches!(
             function.body.stmts[1],
-            HirStmt::Return(Some(Operand::Value(_)))
+            HirStmt::Return { value: Some(Operand::Value(_)), .. }
         ));
 
         let root = lower_program(
@@ -2325,7 +2453,7 @@ mod tests {
         for load in &loads {
             assert_eq!(
                 function.value_class(load.results[0]),
-                Some(ValueClass::Owned)
+                Some(ValueClass::Unknown)
             );
         }
 
@@ -2372,7 +2500,7 @@ mod tests {
         );
         assert_eq!(
             outer.params,
-            vec![ParamDecl {
+            vec![ParamDecl { default: None,
                 name: "a".to_string(),
                 local: LocalId(1),
                 has_default: false,
@@ -2497,7 +2625,7 @@ mod tests {
         assert!(matches!(cond, Operand::Value(_)));
         assert!(matches!(
             then_region.stmts.as_slice(),
-            [HirStmt::Return(Some(Operand::Const(_)))]
+            [HirStmt::Return { value: Some(Operand::Const(_)), .. }]
         ));
         assert!(matches!(
             f.body.stmts[3],
@@ -2516,7 +2644,7 @@ mod tests {
             }) if line == Line::new(6)
         ));
 
-        let HirStmt::While { cond, body } = &f.body.stmts[5] else {
+        let HirStmt::While { cond, body, ..} = &f.body.stmts[5] else {
             panic!("expected While, got {:?}", f.body.stmts[5]);
         };
         let true_id = cond
@@ -2555,7 +2683,7 @@ mod tests {
         else {
             panic!("expected inner If");
         };
-        assert!(matches!(else_region.stmts.as_slice(), [HirStmt::Break]));
+        assert!(matches!(else_region.stmts.as_slice(), [HirStmt::Break { .. }]));
         let then_insts = insts_in(then_region);
         assert!(then_insts.iter().any(|inst| matches!(
             &inst.kind,
@@ -2571,8 +2699,8 @@ mod tests {
 
     fn contains_flow(region: &Region, want_continue: bool) -> bool {
         region.stmts.iter().any(|stmt| match stmt {
-            HirStmt::Continue => want_continue,
-            HirStmt::Break => !want_continue,
+            HirStmt::Continue { .. } => want_continue,
+            HirStmt::Break { .. } => !want_continue,
             HirStmt::If {
                 then_region,
                 else_region,
@@ -2597,12 +2725,13 @@ mod tests {
                 .iter()
                 .map(|decl| decl.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["loops", "xs", "a", "b", "x", "<temp:5:for-item>"]
+            vec!["loops", "xs", "a", "b", "x"]
         );
         let HirStmt::For {
             pattern,
             iter,
             body,
+            ..
         } = &loops.body.stmts[1]
         else {
             panic!("expected first For, got {:?}", loops.body.stmts[1]);
@@ -2633,32 +2762,6 @@ mod tests {
         };
         assert_eq!(
             loops.patterns[pattern.index()],
-            Pattern::Bind(ValueTarget::Local(LocalId(5)))
-        );
-        assert!(matches!(
-            body.stmts[0],
-            HirStmt::Inst(HirInst {
-                kind: HirInstKind::LoadLocal(LocalId(5)),
-                line,
-                ..
-            }) if line == Line::new(10)
-        ));
-        let HirStmt::Inst(HirInst {
-            kind:
-                HirInstKind::BindPattern {
-                    pattern: pat_id,
-                    value,
-                },
-            line,
-            ..
-        }) = &body.stmts[1]
-        else {
-            panic!("expected explicit BindPattern, got {:?}", body.stmts[1]);
-        };
-        assert_eq!(*line, Line::new(10));
-        assert!(matches!(value, Operand::Value(_)));
-        assert_eq!(
-            loops.patterns[pat_id.index()],
             Pattern::List(vec![
                 Pattern::Bind(ValueTarget::Local(LocalId(2))),
                 Pattern::Bind(ValueTarget::Local(LocalId(3))),
@@ -2852,15 +2955,10 @@ mod tests {
     }
 
     #[test]
-    fn lowers_readonly_method_call_and_rejects_mutating_place_receiver() {
+    fn lowers_method_calls_with_place_receivers_and_method_metadata() {
         let function = lower_source("function f(xs) {\n  return xs.length()\n}\n");
         let f = &function.children[0];
         let insts = insts_in(&f.body);
-        let load = insts
-            .iter()
-            .find(|inst| matches!(inst.kind, HirInstKind::LoadLocal(LocalId(1))))
-            .expect("receiver load");
-        assert_eq!(load.line, Line::new(2));
         let call = insts
             .iter()
             .find(|inst| matches!(inst.kind, HirInstKind::MethodCall { .. }))
@@ -2870,34 +2968,79 @@ mod tests {
             HirInstKind::MethodCall {
                 receiver,
                 method,
+                method_id,
+                method_flags,
                 args,
                 kwargs,
+                export,
             } => {
-                assert_eq!(receiver, &Operand::Value(load.results[0]));
+                assert_eq!(
+                    receiver,
+                    &MethodReceiver::Place(Place {
+                        root: SlotRef::Local(LocalId(1)),
+                        segments: Vec::new(),
+                    })
+                );
                 assert_eq!(f.names[method.index()], "length");
+                assert_eq!(*method_id, MethodId::Length);
+                assert!(method_flags.contains(levitas_core::ops::MethodFlags::READ_ONLY));
                 assert!(args.is_empty());
                 assert!(kwargs.is_empty());
+                assert_eq!(*export, None);
             }
             _ => unreachable!(),
         }
 
-        let error = try_lower_source("function f(xs) {\n  xs.append(1)\n}\n")
-            .expect_err("mutating place method must be rejected");
-        assert_eq!(error.construct, "method call");
-        assert_eq!(error.line, 2);
-        assert!(error.message.contains("receiver-place"));
+        let mutating = lower_source("function f(xs) {\n  xs.append(1)\n}\n");
+        let f = &mutating.children[0];
+        let call_insts = insts_in(&f.body);
+        let call = call_insts
+            .iter()
+            .find(|inst| matches!(inst.kind, HirInstKind::MethodCall { .. }))
+            .expect("mutating place method call");
+        assert_eq!(call.line, Line::new(2));
+        match &call.kind {
+            HirInstKind::MethodCall {
+                receiver,
+                method,
+                method_id,
+                method_flags,
+                args,
+                ..
+            } => {
+                assert_eq!(
+                    receiver,
+                    &MethodReceiver::Place(Place {
+                        root: SlotRef::Local(LocalId(1)),
+                        segments: Vec::new(),
+                    })
+                );
+                assert_eq!(f.names[method.index()], "append");
+                assert_eq!(*method_id, MethodId::Append);
+                assert!(method_flags.contains(levitas_core::ops::MethodFlags::MUTATING_NAME));
+                assert_eq!(args.len(), 1);
+            }
+            _ => unreachable!(),
+        }
 
         let temp = lower_source("function f(xs) {\n  return (xs).append(1)\n}\n");
         let f = &temp.children[0];
-        assert!(
-            insts_in(&f.body)
-                .iter()
-                .any(|inst| matches!(inst.kind, HirInstKind::MethodCall { .. }))
-        );
+        let call_insts = insts_in(&f.body);
+        let call = call_insts
+            .iter()
+            .find(|inst| matches!(inst.kind, HirInstKind::MethodCall { .. }))
+            .expect("parenthesized temporary method call");
+        match &call.kind {
+            HirInstKind::MethodCall { receiver, .. } => {
+                assert!(matches!(receiver, MethodReceiver::Value(_)));
+            }
+            _ => unreachable!(),
+        }
     }
 
+
     #[test]
-    fn lowers_record_enum_declarations_constructs_and_rejects_dotted_heads() {
+    fn lowers_record_enum_declarations_constructs_and_dotted_heads() {
         let function = lower_source(
             "record Point { x, y }\nenum Color { Red, Blue { x } }\np = Point { x: 1, y: 2 }\nc = Color.Red\n",
         );
@@ -2931,9 +3074,13 @@ mod tests {
             function.value_class(construct.results[0]),
             Some(ValueClass::Owned)
         );
+        assert!(insts.iter().any(|inst| matches!(
+            inst.kind,
+            HirInstKind::CheckConstructHead(_)
+        )));
         match &construct.kind {
             HirInstKind::Construct { head, fields } => {
-                assert!(matches!(head, Operand::Value(_)));
+                assert!(matches!(head, ConstructHead::Value(Operand::Value(_))));
                 assert_eq!(fields.len(), 2);
                 assert_eq!(function.names[fields[0].0.index()], "x");
                 assert_eq!(function.names[fields[1].0.index()], "y");
@@ -2953,15 +3100,38 @@ mod tests {
             _ => unreachable!(),
         }
 
-        let error = try_lower_source("record Point { x, y }\nq = shapes.Point { x: 1 }\n")
-            .expect_err("dotted construct head must be rejected");
-        assert_eq!(error.construct, "construct");
-        assert_eq!(error.line, 2);
-        assert!(error.message.contains("dotted construct head"));
+        let dotted = lower_source("record Point { x, y }\nns = Point\nq = ns.Point { x: 1 }\n");
+        let dotted_insts = insts_in(&dotted.body);
+        let prepare = dotted_insts
+            .iter()
+            .find(|inst| matches!(inst.kind, HirInstKind::PrepareConstructHead { .. }))
+            .expect("dotted head prepare");
+        assert_eq!(prepare.line, Line::new(3));
+        assert_eq!(prepare.results.len(), 2);
+        let construct = dotted_insts
+            .iter()
+            .find(|inst| matches!(inst.kind, HirInstKind::Construct { .. }))
+            .expect("dotted construct");
+        match &construct.kind {
+            HirInstKind::Construct {
+                head:
+                    ConstructHead::Dotted {
+                        variant_selected,
+                        ..
+                    },
+                ..
+            } => {
+                assert_eq!(
+                    *variant_selected,
+                    Operand::Value(prepare.results[1])
+                );
+            }
+            other => panic!("expected dotted construct, got {other:?}"),
+        }
     }
 
     #[test]
-    fn lowers_match_patterns_guards_and_rejects_dynamic_guard() {
+    fn lowers_match_patterns_and_dynamic_guards() {
         let function = lower_source(
             "function describe(v) {\n  return match v {\n    0 => \"zero\"\n    n if true => f\"n={n}\"\n    _ => \"other\"\n  }\n}\n",
         );
@@ -2986,14 +3156,14 @@ mod tests {
         );
         assert_eq!(describe.patterns[2], Pattern::Wildcard);
 
-        let HirStmt::Match { scrutinee, arms } = &describe.body.stmts[1] else {
+        let HirStmt::Match { scrutinee, arms, ..} = &describe.body.stmts[1] else {
             panic!("expected Match, got {:?}", describe.body.stmts[1]);
         };
         assert!(matches!(scrutinee, Operand::Value(_)));
         assert_eq!(arms.len(), 3);
         assert!(arms[0].guard.is_none());
         let guard = arms[1].guard.as_ref().expect("constant guard preserved");
-        let Some(guard_id) = guard.as_const() else {
+        let Some(guard_id) = guard.value.as_const() else {
             panic!("constant guard should be an operand constant");
         };
         assert_eq!(describe.constants[guard_id.index()], Value::Bool(true));
@@ -3009,16 +3179,30 @@ mod tests {
         ));
         assert!(matches!(
             describe.body.stmts[3],
-            HirStmt::Return(Some(Operand::Value(_)))
+            HirStmt::Inst(HirInst { kind: HirInstKind::StoreLocal { local: LocalId(3), .. }, .. })
+        ));
+        assert!(matches!(
+            describe.body.stmts[4],
+            HirStmt::Return { value: Some(Operand::Value(_)), .. }
         ));
 
-        let error = try_lower_source(
+        let dynamic = lower_source(
             "function f(v) {\n  return match v {\n    n if n > 0 => n\n    _ => 0\n  }\n}\n",
-        )
-        .expect_err("dynamic guard requires a guard region");
-        assert_eq!(error.construct, "match guard");
-        assert_eq!(error.line, 3);
-        assert!(error.message.contains("guard-evaluation region"));
+        );
+        let f = &dynamic.children[0];
+        let HirStmt::Match { arms, .. } = &f.body.stmts[1] else {
+            panic!("expected match");
+        };
+        let guard = arms[0].guard.as_ref().expect("dynamic guard preserved");
+        assert_eq!(guard.line, Line::new(3));
+        let guard_insts = insts_in(&guard.region);
+        assert!(guard_insts.iter().any(|inst| matches!(
+            inst.kind,
+            HirInstKind::Binary {
+                op: BinaryOp::Gt,
+                ..
+            }
+        ) && inst.line == Line::new(3)));
     }
 
     #[test]
@@ -3135,7 +3319,7 @@ mod tests {
             .body
             .stmts
             .iter()
-            .filter(|stmt| matches!(stmt, HirStmt::Return(Some(_))))
+            .filter(|stmt| matches!(stmt, HirStmt::Return { value: Some(_), .. }))
             .count();
         assert_eq!(returns, 1);
         assert!(
@@ -3170,8 +3354,7 @@ mod tests {
             try_region,
             catch_binding,
             catch_region,
-            finally_region,
-        } = &h.body.stmts[0]
+            finally_region, ..} = &h.body.stmts[0]
         else {
             panic!("expected Try, got {:?}", h.body.stmts[0]);
         };
@@ -3187,7 +3370,7 @@ mod tests {
         assert_eq!(await_inst.line, Line::new(3));
         assert_eq!(
             h.value_class(await_inst.results[0]),
-            Some(ValueClass::Owned)
+            Some(ValueClass::Unknown)
         );
         assert!(!try_insts.iter().any(|inst| matches!(
             inst.kind,
@@ -3215,7 +3398,7 @@ mod tests {
                 .unwrap()
                 .stmts
                 .iter()
-                .any(|stmt| matches!(stmt, HirStmt::Return(Some(Operand::Value(_)))))
+                .any(|stmt| matches!(stmt, HirStmt::Return { value: Some(Operand::Value(_)), .. }))
         );
 
         let finally_insts = insts_in(finally_region.as_ref().expect("finally region"));
@@ -3227,7 +3410,7 @@ mod tests {
     }
 
     #[test]
-    fn lowers_default_parameter_prologues_and_rejects_slot_collision() {
+    fn lowers_default_parameter_metadata_and_allows_slot_collision() {
         let function =
             lower_source("function greet(name = \"world\", times = 2) {\n  return name\n}\n");
         let greet = &function.children[0];
@@ -3235,55 +3418,29 @@ mod tests {
         assert!(greet.params.iter().all(|param| param.has_default));
         assert_eq!(greet.params[0].local, LocalId(1));
         assert_eq!(greet.params[1].local, LocalId(2));
-        assert_eq!(greet.body.stmts.len(), 4);
+        assert_eq!(greet.body.stmts.len(), 2);
         for index in 0..2 {
-            let HirStmt::Try {
-                try_region,
-                catch_binding,
-                catch_region,
-                finally_region,
-            } = &greet.body.stmts[index]
-            else {
-                panic!("expected default prologue Try at index {index}");
-            };
-            assert!(catch_binding.is_none());
-            assert!(finally_region.is_none());
-            let probe = insts_in(try_region);
-            assert!(matches!(
-                probe.as_slice(),
-                [HirInst { kind: HirInstKind::LoadLocal(local), line, .. }]
-                    if *local == LocalId(index as u16 + 1) && *line == Line::new(1)
-            ));
-            let catch = catch_region.as_ref().expect("catch region");
-            assert!(matches!(
-                catch.stmts.last(),
-                Some(HirStmt::Inst(HirInst {
-                    kind: HirInstKind::StoreLocal { local, .. },
-                    line,
-                    ..
-                })) if *local == LocalId(index as u16 + 1) && *line == Line::new(1)
-            ));
+            let default = greet.params[index]
+                .default
+                .as_ref()
+                .expect("default expression region preserved");
+            assert_eq!(default.line, Line::new(1));
+            assert!(matches!(default.value, Operand::Const(_)));
         }
-        assert!(
-            greet
-                .body
-                .stmts
-                .iter()
-                .any(|stmt| matches!(stmt, HirStmt::Return(Some(Operand::Value(_)))))
-        );
 
         let with_param_default = lower_source("function add(a, b = a + 1) {\n  return b\n}\n");
         let add = &with_param_default.children[0];
-        let HirStmt::Try { catch_region, .. } = &add.body.stmts[0] else {
-            panic!("expected add default Try");
-        };
-        let catch_insts = insts_in(catch_region.as_ref().unwrap());
+        let default = add.params[1]
+            .default
+            .as_ref()
+            .expect("dependent default preserved");
+        let default_insts = insts_in(&default.region);
         assert!(
-            catch_insts
+            default_insts
                 .iter()
                 .any(|inst| matches!(inst.kind, HirInstKind::LoadLocal(LocalId(1))))
         );
-        assert!(catch_insts.iter().any(|inst| matches!(
+        assert!(default_insts.iter().any(|inst| matches!(
             &inst.kind,
             HirInstKind::Binary {
                 op: BinaryOp::Add,
@@ -3291,11 +3448,12 @@ mod tests {
             }
         ) && inst.line == Line::new(1)));
 
-        let error = try_lower_source("function dup(dup = 1) {\n  return dup\n}\n")
-            .expect_err("default slot colliding with self must be rejected");
-        assert_eq!(error.construct, "default parameter");
-        assert_eq!(error.line, 1);
-        assert!(error.message.contains("collides"));
+        // A default colliding with the self slot is representable through the
+        // bound-parameter check (no probe-based collision workaround).
+        let dup = lower_source("function dup(dup = 1) {\n  return dup\n}\n");
+        let dup_fn = &dup.children[0];
+        assert_eq!(dup_fn.params[0].local, LocalId(0));
+        assert!(dup_fn.params[0].default.is_some());
     }
 
     #[test]

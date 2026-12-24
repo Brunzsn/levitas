@@ -126,6 +126,12 @@ pub enum VerifyError {
     MissingLoopSafepoint {
         block: BlockId,
     },
+    ParamIndexOutOfRange {
+        block: BlockId,
+        inst: usize,
+        index: u16,
+        params: usize,
+    },
 }
 
 /// Verify a single SSA function. Returns every detected structural error in
@@ -221,14 +227,24 @@ fn validate_pattern(pattern: &Pattern, function: &CFunction, errors: &mut Vec<Ve
             }
         }
         Pattern::Variant {
+            root,
             head,
             variant,
             fields,
+            resolved_head,
         } => {
+            match root {
+                PatternHeadRoot::Slot(slot) => validate_slot_ref(*slot, function, errors),
+                PatternHeadRoot::Const(id) => validate_const(*id, function, errors),
+                PatternHeadRoot::Undefined(name) => validate_name(*name, function, errors),
+            }
             for &name in head {
                 validate_name(name, function, errors);
             }
             validate_name(*variant, function, errors);
+            if let Some(operand) = resolved_head {
+                validate_operand_const(*operand, function, errors);
+            }
             for &(name, ref field_pattern) in fields {
                 validate_name(name, function, errors);
                 validate_pattern(field_pattern, function, errors);
@@ -306,6 +322,19 @@ fn validate_inst_refs(
 
     match kind {
         InstKind::Const(id) => validate_const(*id, function, errors),
+        InstKind::ParamBound(index) => {
+            if *index as usize >= function.param_decls.len() {
+                push_error(
+                    errors,
+                    VerifyError::ParamIndexOutOfRange {
+                        block,
+                        inst: inst_index,
+                        index: *index,
+                        params: function.param_decls.len(),
+                    },
+                );
+            }
+        }
         InstKind::LoadSlot(slot) => validate_slot_ref(*slot, function, errors),
         InstKind::StoreSlot { slot, .. } => {
             validate_slot_ref(*slot, function, errors);
@@ -321,7 +350,12 @@ fn validate_inst_refs(
             }
         }
         InstKind::GetAttr { attr, .. } => validate_name(*attr, function, errors),
-        InstKind::Construct { fields, .. } => {
+        InstKind::CheckConstructHead(_) => {}
+        InstKind::PrepareConstructHead { name, .. } => validate_name(*name, function, errors),
+        InstKind::Construct { head, fields } => {
+            if let ConstructHead::Dotted { variant, .. } = head {
+                validate_name(*variant, function, errors);
+            }
             for &(name, _) in fields {
                 validate_name(name, function, errors);
             }
@@ -331,8 +365,16 @@ fn validate_inst_refs(
                 validate_name(name, function, errors);
             }
         }
-        InstKind::MethodCall { method, kwargs, .. } => {
+        InstKind::MethodCall {
+            receiver,
+            method,
+            kwargs,
+            ..
+        } => {
             validate_name(*method, function, errors);
+            if let MethodReceiver::Place(place) = receiver {
+                validate_place(place, function, errors);
+            }
             for &(name, _) in kwargs {
                 validate_name(name, function, errors);
             }
@@ -343,7 +385,20 @@ fn validate_inst_refs(
                 push_error(errors, VerifyError::PatternOutOfRange(*pattern));
             }
         }
-        InstKind::ResolveVariantHead { variant, .. } => validate_name(*variant, function, errors),
+        InstKind::ResolveVariantHead { variant, fields, .. } => {
+            validate_name(*variant, function, errors);
+            for &name in fields {
+                validate_name(name, function, errors);
+            }
+        }
+        InstKind::IterPrepare { slot, .. } | InstKind::IterNext { slot } => {
+            validate_local(*slot, function, errors)
+        }
+        InstKind::Raise { kind, message } => {
+            validate_name(*kind, function, errors);
+            validate_name(*message, function, errors);
+        }
+        InstKind::LoadUndefined(name) => validate_name(*name, function, errors),
         InstKind::CleanupPoint(id) => {
             if id.index() >= function.cleanups.len() {
                 push_error(errors, VerifyError::CleanupOutOfRange(*id));
@@ -693,6 +748,11 @@ fn check_dominance(
                     check_use(value, block_id, use_pos, defs, reachable, dom, errors);
                 }
             });
+            visit_inst_pattern_uses(&inst.kind, &function.patterns, &mut |operand, _| {
+                if let Operand::Value(value) = operand {
+                    check_use(value, block_id, use_pos, defs, reachable, dom, errors);
+                }
+            });
         }
         let term_pos = block.insts.len() + 1;
         visit_terminator_operands(&block.term, |operand, _| {
@@ -782,16 +842,62 @@ fn visit_format_operands(parts: &[FormatPart], mut visit: impl FnMut(Operand, Us
     }
 }
 
+fn visit_pattern_uses(pattern: &Pattern, visit: &mut impl FnMut(Operand, UseMode)) {
+    match pattern {
+        Pattern::List(items) => {
+            for item in items {
+                visit_pattern_uses(item, visit);
+            }
+        }
+        Pattern::Variant {
+            fields,
+            resolved_head,
+            ..
+        } => {
+            if let Some(operand) = resolved_head {
+                visit(*operand, UseMode::Borrow);
+            }
+            for (_, field) in fields {
+                visit_pattern_uses(field, visit);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn visit_inst_pattern_uses(
+    kind: &InstKind,
+    patterns: &[Pattern],
+    visit: &mut impl FnMut(Operand, UseMode),
+) {
+    let pattern_id = match kind {
+        InstKind::TestPattern { pattern, .. } | InstKind::BindPattern { pattern, .. } => *pattern,
+        _ => return,
+    };
+    if let Some(pattern) = patterns.get(pattern_id.index()) {
+        visit_pattern_uses(pattern, visit);
+    }
+}
+
 fn visit_inst_operands(kind: &InstKind, mut visit: impl FnMut(Operand, UseMode)) {
     match kind {
         InstKind::Const(_)
+        | InstKind::ParamBound(_)
         | InstKind::LoadSlot(_)
         | InstKind::MakeClosure(_)
         | InstKind::Safepoint
         | InstKind::CleanupPoint(_)
-        | InstKind::ClearRange { .. } => {}
+        | InstKind::ClearRange { .. }
+        | InstKind::IterNext { .. }
+        | InstKind::Raise { .. }
+        | InstKind::LoadUndefined(_) => {}
 
-        InstKind::Clone(value) | InstKind::Truthy(value) | InstKind::Guard(value) => {
+        InstKind::Clone(value)
+        | InstKind::Truthy(value)
+        | InstKind::Guard(value)
+        | InstKind::CheckConstructHead(value)
+        | InstKind::ValidateMapKey(value)
+        | InstKind::ValidateEnumerate(value) => {
             visit(*value, UseMode::Borrow);
         }
         InstKind::Drop(value) => visit(*value, UseMode::Consume),
@@ -822,8 +928,19 @@ fn visit_inst_operands(kind: &InstKind, mut visit: impl FnMut(Operand, UseMode))
                 visit(value, UseMode::Consume);
             }
         }
+        InstKind::PrepareConstructHead { head, .. } => visit(*head, UseMode::Consume),
         InstKind::Construct { head, fields } => {
-            visit(*head, UseMode::Borrow);
+            match head {
+                ConstructHead::Value(operand) => visit(*operand, UseMode::Consume),
+                ConstructHead::Dotted {
+                    head,
+                    variant_selected,
+                    ..
+                } => {
+                    visit(*head, UseMode::Consume);
+                    visit(*variant_selected, UseMode::Consume);
+                }
+            }
             for &(_, value) in fields {
                 visit(value, UseMode::Consume);
             }
@@ -847,7 +964,10 @@ fn visit_inst_operands(kind: &InstKind, mut visit: impl FnMut(Operand, UseMode))
             kwargs,
             ..
         } => {
-            visit(*receiver, UseMode::Consume);
+            match receiver {
+                MethodReceiver::Value(operand) => visit(*operand, UseMode::Consume),
+                MethodReceiver::Place(place) => visit_place_operands(place, &mut visit),
+            }
             for arg in args {
                 visit(*arg, UseMode::Consume);
             }
@@ -863,6 +983,15 @@ fn visit_inst_operands(kind: &InstKind, mut visit: impl FnMut(Operand, UseMode))
         InstKind::BindPattern { value, .. } => visit(*value, UseMode::Consume),
         InstKind::ResolveVariantHead { head, .. } => visit(*head, UseMode::Borrow),
         InstKind::NoMatch(value) => visit(*value, UseMode::Borrow),
+        InstKind::RangePrepare { start, stop, step } => {
+            visit(*start, UseMode::Consume);
+            visit(*stop, UseMode::Consume);
+            if let Some(operand) = step {
+                visit(*operand, UseMode::Consume);
+            }
+        }
+        InstKind::RangeNext { state } => visit(*state, UseMode::Consume),
+        InstKind::IterPrepare { iter, .. } => visit(*iter, UseMode::Consume),
     }
 }
 
@@ -1019,6 +1148,7 @@ fn apply_linear_use(
 
 fn step_linear_block(
     block: &Block,
+    function: &CFunction,
     block_id: BlockId,
     value: ValueId,
     mut state: LinearState,
@@ -1033,6 +1163,11 @@ fn step_linear_block(
     }
     for inst in &block.insts {
         visit_inst_operands(&inst.kind, |operand, mode| {
+            if operand == Operand::Value(value) {
+                apply_linear_use(value, block_id, &mut state, mode, check, errors);
+            }
+        });
+        visit_inst_pattern_uses(&inst.kind, &function.patterns, &mut |operand, mode| {
             if operand == Operand::Value(value) {
                 apply_linear_use(value, block_id, &mut state, mode, check, errors);
             }
@@ -1135,6 +1270,7 @@ fn check_linear_ownership(
                 }
                 let out = step_linear_block(
                     &function.blocks[b],
+                    function,
                     BlockId(b as u32),
                     value,
                     in_states[b],
@@ -1158,6 +1294,7 @@ fn check_linear_ownership(
             let block_id = BlockId(b as u32);
             let out = step_linear_block(
                 &function.blocks[b],
+                function,
                 block_id,
                 value,
                 in_states[b],
@@ -1818,5 +1955,74 @@ mod tests {
             .insts
             .push(Inst::new(InstKind::Safepoint, Vec::new(), Line::new(3)));
         verify_ok(&function);
+    }
+
+    #[test]
+    fn checks_extended_operations_and_param_bound_indices() {
+        let mut function = func("extended");
+        function.param_decls = vec![ParamDecl {
+            name: "x".into(),
+            local: LocalId(0),
+            has_default: true,
+            default: None,
+        }];
+        function.locals = vec![crate::interpreter::vm::ir::LocalDecl { name: "iter".into() }];
+        function.entry = BlockId(0);
+        let classes = [
+            (0, ValueClass::Scalar),
+            (1, ValueClass::Owned),
+            (2, ValueClass::Scalar),
+            (3, ValueClass::Scalar),
+            (4, ValueClass::Scalar),
+            (5, ValueClass::Scalar),
+            (6, ValueClass::Scalar),
+            (7, ValueClass::Scalar),
+        ];
+        for (id, class) in classes {
+            function.annotate_value(ValueId(id), class);
+        }
+        function.blocks = vec![reachable_block(
+            Vec::new(),
+            vec![
+                Inst::new(InstKind::ParamBound(0), vec![ValueId(0)], Line::new(1)),
+                Inst::new(InstKind::ValidateMapKey(Operand::Const(ConstId(0))), Vec::new(), Line::new(2)),
+                Inst::new(InstKind::ValidateEnumerate(Operand::Const(ConstId(0))), Vec::new(), Line::new(2)),
+                Inst::new(InstKind::IterPrepare { iter: Operand::Const(ConstId(0)), slot: LocalId(0) }, Vec::new(), Line::new(3)),
+                Inst::new(InstKind::IterNext { slot: LocalId(0) }, vec![ValueId(1), ValueId(2)], Line::new(3)),
+                Inst::new(InstKind::Drop(Operand::Value(ValueId(1))), Vec::new(), Line::new(3)),
+                Inst::new(InstKind::RangePrepare { start: Operand::Const(ConstId(0)), stop: Operand::Const(ConstId(0)), step: None }, vec![ValueId(3)], Line::new(4)),
+                Inst::new(InstKind::RangeNext { state: Operand::Value(ValueId(3)) }, vec![ValueId(4), ValueId(5), ValueId(6)], Line::new(4)),
+                Inst::new(InstKind::LoadUndefined(NameId(0)), vec![ValueId(7)], Line::new(5)),
+                Inst::new(InstKind::Raise { kind: NameId(0), message: NameId(1) }, Vec::new(), Line::new(6)),
+            ],
+            Terminator::Return(None),
+        )];
+        verify_ok(&function);
+
+        function.blocks[0].insts[0] = Inst::new(InstKind::ParamBound(9), vec![ValueId(0)], Line::new(1));
+        function.blocks[0].insts[3] = Inst::new(InstKind::IterPrepare { iter: Operand::Const(ConstId(0)), slot: LocalId(4) }, Vec::new(), Line::new(3));
+        function.names.push("extra".into());
+        function.blocks[0].insts.push(Inst::new(
+            InstKind::Construct {
+                head: ConstructHead::Dotted {
+                    head: Operand::Const(ConstId(0)),
+                    variant_selected: Operand::Const(ConstId(0)),
+                    variant: NameId(9),
+                },
+                fields: vec![(NameId(8), Operand::Const(ConstId(0)))],
+            },
+            vec![ValueId(0)],
+            Line::new(7),
+        ));
+        let errors = verify_err(&function);
+        assert!(errors.contains(&VerifyError::ParamIndexOutOfRange {
+            block: BlockId(0),
+            inst: 0,
+            index: 9,
+            params: 1,
+        }));
+        assert!(errors.contains(&VerifyError::LocalOutOfRange(LocalId(4))));
+        assert!(errors.contains(&VerifyError::NameOutOfRange(NameId(9))));
+        assert!(errors.contains(&VerifyError::DuplicateDefinition(ValueId(0))));
     }
 }

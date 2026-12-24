@@ -1,21 +1,16 @@
 //! HIR normalization passes (IR.md §HIR normalization).
 //!
-//! These passes operate purely on the committed structured HIR data model and
-//! are not wired into the legacy compiler/runtime yet.
+//! These passes operate purely on the structured HIR data model and are not
+//! wired into the legacy compiler/runtime yet.
 //!
-//! - [`fold`] performs exact constant folding/evaluation of pure
-//!   literal/scalar/container expressions using `levitas_core` semantics,
+//! - fold performs exact constant folding/evaluation of pure
+//!   literal/scalar/container expressions using levitas_core semantics,
 //!   leaving any potentially failing operation at runtime with its original
 //!   line.
-//! - [`desugar`] expands ordered compound assignments, binding statements,
-//!   match decision flow, constant-bounded `ForRange` loops, and
-//!   `ForEnumerate` indexed loops using the primitive HIR operations.
-//!
-//! Model gaps and the exact supported subset are documented on
-//! [`desugar`]; the main gaps are statement lines on `HirStmt`, a primitive
-//! range-validation/enumerate-check operation, a per-iteration `While`
-//! condition region, default-parameter expression/prologue fields, and
-//! match-expression result continuations.
+//! - desugar expands ordered compound assignments, binding statements,
+//!   default-parameter prologues, match decision flow/guards/results,
+//!   ForRange (including symbolic/invalid validation), ForEnumerate (with
+//!   validation diagnostics), and destructuring into primitive HIR operations.
 
 pub mod desugar;
 pub mod fold;
