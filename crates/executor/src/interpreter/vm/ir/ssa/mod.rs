@@ -8,7 +8,9 @@ use super::*;
 use levitas_core::ops::{BinaryOp, UnaryOp};
 use std::collections::HashMap;
 
+pub mod build;
 pub mod verify;
+pub use build::{BuildError, build_function};
 pub use verify::{VerifyError, verify_function};
 
 /// One SSA function.
