@@ -4,10 +4,9 @@ Version: **0.1.0** (`lv 0.1.0`)
 
 Status: **Living specification.** This document is the design source of truth
 for Levitas and is kept ahead of the reference implementation: design decisions
-are recorded here first, then implemented accordingly. The 0.1.0 interpreter in
-`crates/executor/` implements the language semantics of §§2–11 with the
-register-based bytecode VM as its default engine; §14.4 tracks implementation
-status and the remaining standard-library and tooling gaps.
+are recorded here first, then implemented accordingly. The 0.1.0 reference
+implementation implements the language semantics of §§2–11; §14.4 tracks
+implementation status and the remaining standard-library and tooling gaps.
 
 Levitas is a general-purpose, dynamically typed scripting language implemented
 in Rust. It is designed to be **welcoming to people coming from high-level
@@ -26,7 +25,7 @@ implementation status is tracked separately in §14.4.
 |---|---|---|
 | I — Orientation | §1 | Identity, goals, stable principles, and the newcomer's guide to deliberate differences. |
 | II — Language | §§2–11 | Lexical structure, grammar, values and types, operators, statements and evaluation, methods, builtins, modules, standard library/native modules, and errors/diagnostics. |
-| III — Runtime and tooling | §§12–13 | CLI, REPL, linter, test runner, formatter; performance, footprint, and the bytecode VM. |
+| III — Runtime and tooling | §§12–13 | CLI, REPL, linter, test runner, formatter; performance, footprint, and execution model. |
 | IV — Status and policy | §§14–15 | Core commitments, under-consideration candidates, non-goals, 0.1.0 implementation status, and compatibility policy. |
 
 Terms used throughout:
@@ -88,7 +87,7 @@ combines:
 
 Levitas 0.1.0 keeps a small core, not the finished identity. The language
 includes modules, recoverable error handling, records/enums/pattern matching,
-bytes, explicit shared state, host/native modules, and the bytecode VM, while
+bytes, explicit shared state, host/native modules, and concurrency, while
 the standard library and tooling continue to grow under the properties in §1.3.
 
 ### 1.2 Design goals
@@ -112,9 +111,9 @@ the standard library and tooling continue to grow under the properties in §1.3.
 4. **Fast to start, small in memory.** Cold start and peak memory are
    first-class product features, not incidental outcomes. They are measured
    and regression-gated (§13).
-5. **Fast enough for real work.** The design in §§2–11 is the semantic
-   reference; the register-based bytecode VM is its execution engine, without
-   sacrificing cold start, memory, safety, or semantics (§13.4).
+5. **Fast enough for real work.** Programs run directly from source with
+   practical execution speed, without sacrificing cold start, memory, safety,
+   or semantics (§13).
 6. **Rust-backed ecosystem.** Scripts get native functionality through
    standard, embedder-registered, and dynamically loaded native modules, with
    opaque host values when a resource is not a plain Levitas value (§10).
@@ -160,8 +159,8 @@ the standard library and tooling continue to grow under the properties in §1.3.
   (including any records, enums, containers, closures, or queued values
   reachable from them), and a thread-safe channel-graph collector reclaims
   cycles that span isolate boundaries through shared channels (§10.7).
-  Normal values carry zero GC header bytes, and scripts that never create a
-  cell, task, or channel pay zero collector cost.
+  Normal values carry no collector metadata overhead, and scripts that never
+  create a cell, task, or channel pay zero collector cost.
 - **Leak-freedom is part of correctness.** The scoped shared-handle collector
   reclaims unreachable cell/task-rooted and isolate-local channel-rooted
   cycles, and the channel-graph collector reclaims cross-isolate
@@ -190,9 +189,9 @@ the standard library and tooling continue to grow under the properties in §1.3.
   is a single self-contained binary.
 - **Didactic diagnostics.** Error messages explain the problem and, where
   useful, the fix.
-- **Specification fidelity.** The bytecode VM must produce the observable
+- **Specification fidelity.** Implementations must preserve the observable
   semantics defined in §§2–11, including diagnostics, copy-on-write behavior,
-  and memory guarantees (§13.4).
+  and memory guarantees (§13).
 
 ### 1.4 Coming from Python, JavaScript, Ruby, or Lua
 
@@ -310,8 +309,7 @@ to meet first. Each is a consequence of the principles above, not an accident:
 This document specifies the full Levitas design; the 0.1.0 reference
 implementation implements the language semantics of §§2–11, including the
 concurrency runtime (async/await, tasks, channels, isolates, and async host
-operations; §§6.7, 10.7), and includes the register-based bytecode VM (§13.4)
-as its execution engine. Some standard-library modules and full tooling
+operations; §§6.7, 10.7). Some standard-library modules and full tooling
 (§§10.5, 12) remain gaps listed in §14.4; the linter,
 test runner, and formatter exist as initial `lint`, `test`, and `fmt`
 subcommands with a small rule/format subset. Where this specification and the
@@ -1007,9 +1005,9 @@ Used by: `if`/`while` conditions, `if` expressions, `and`, `or`, `not`,
 
 ### 4.3 Value semantics / copy-on-write
 
-- Every value is represented by a cheaply cloned handle; `Rc` makes mutation
-  copy-on-write (`Rc::make_mut`): a list, map, record, or bytes is cloned only
-  if its handle is currently shared.
+- Every value behaves as a cheaply copied handle with copy-on-write mutation:
+  a list, map, record, or bytes is cloned only when its current storage is
+  shared.
 - Assigning a variable, passing an argument, returning a value, storing into a
   container, and capturing a variable all copy the handle. Therefore:
   ```levitas
@@ -1063,13 +1061,13 @@ Used by: `if`/`while` conditions, `if` expressions, `and`, `or`, `not`,
   field-wise equal values (recursively). A record is never equal to a map,
   list, enum, or a record of another declaration, even with identical fields.
 - `record type`: handle identity — equal only when both refer to the same
-  declaration (`Rc::ptr_eq`); `copy()` returns the same type value.
+  declaration; `copy()` returns the same type value.
 - `enum`: structurally — same enum type (same declaration, §4.11), same
   variant, and field-wise equal values (recursively). An enum value is never
   equal to a value of another variant or declaration, a record, a map, or a
   list, even with identical fields.
 - `enum type`: handle identity — equal only when both refer to the same
-  declaration (`Rc::ptr_eq`); `copy()` returns the same type value.
+  declaration; `copy()` returns the same type value.
 - `task`: handle identity — equal only when both handles refer to the same
   task; `copy()` returns the same task handle (§6.7).
 - `channel`: handle identity — equal only when both handles refer to the same
@@ -1077,13 +1075,13 @@ Used by: `if`/`while` conditions, `if` expressions, `and`, `or`, `not`,
 - `cell` and `host`: handle identity (by default for host values) as
   described in §§10.4–10.5.
 - `error`: structurally by `(kind, message)` (§3.2).
-- `function`: **reference identity** (`Rc::ptr_eq`). Only aliases/copies of the
+- `function`: **reference identity**. Only aliases/copies of the
   exact same function value are equal; two separately evaluated function
   expressions are not equal even with identical bodies. `copy()` returns the
   same reference, so `f == f.copy()` is true.
 - `builtin`: equal when the builtin names are equal (e.g. two lookups of
   `print` are equal).
-- `cell`: handle identity (`Rc::ptr_eq`); `c == c.copy()` is true and two
+- `cell`: handle identity; `c == c.copy()` is true and two
   separately created cells are never equal, even with equal contents.
 - `host`: identity by default; immutable value-like host types may opt into
   value equality consistently with map keys (§10.3).
@@ -1284,7 +1282,7 @@ q.x = 3            // p is still Point { x: 1, y: 2 }
   returns, storage, and closure capture copy the handle; mutation through a
   place clones the shared record (and any shared ancestors) first. Records
   hold no interior mutability and cannot create reference cycles by
-  themselves; as ordinary values they add no GC or collector cost. A record
+  themselves; as ordinary values they add no collector cost. A record
   that contains a shared handle (directly or through other values) can lie on
   a shared-handle cycle, so the scoped collector traces record fields like
   other containers when they are reachable from a shared handle (§10.4,
@@ -1398,8 +1396,8 @@ s = Shape.Circle { radius: 2 }
   cycles by themselves. When reachable from a shared handle (`cell`, `task`,
   or `channel`), the scoped collector traces record fields and enum payload
   fields like any other container so cycles passing through them are reclaimed
-  (§10.4, §10.5); ordinary records and enums add no collector work and no GC
-  header bytes.
+  (§10.4, §10.5); ordinary records and enums add no collector work and no
+  collector metadata overhead.
 - Enums are always truthy, are not iterable, indexable, or sliceable, have no
   length, and are not orderable (`cannot iterate over Shape`, `cannot index
   Shape.Circle { radius: 2 } (type Shape)`, `length() of ... (type Shape)`,
@@ -1444,7 +1442,7 @@ print(b"\xff".decode())        // error: invalid UTF-8 at byte 0
 
 - `type(b) == "bytes"`. Bytes values are always truthy. Bytes are a leaf value
   (they contain no nested Levitas values), so they cannot participate in
-  reference cycles and add no GC or collector cost (§10.4, §10.5).
+  reference cycles and add no collector cost (§10.4, §10.5).
 - Bytes are COW values like lists: assigning, passing, returning, storing,
   and capturing copy the handle; mutating a bytes value through a place
   (`b[0] = v`, `b.append(x)`, ...) path-copies it first so aliases never
@@ -1952,7 +1950,7 @@ lie in `0..255`; values outside that range raise
 
 There is **no block scope**: `if`, `while`, `for`, `try`/`catch`, `match`
 bodies/arms, and nested blocks do not create lexical scopes. Each function
-call has one function-level frame holding its local slots and its by-value
+call has one function-level environment holding its locals and its by-value
 captures; top-level code uses the defining module's top-level bindings.
 
 - **Function-wide local bindings.** A name is a **local** of a function if it is:
@@ -1972,34 +1970,33 @@ captures; top-level code uses the defining module's top-level bindings.
   body is a function-wide local when read from a default expression, while
   free names not local to the function follow ordinary capture/global/builtin
   lookup.
-- **Uninitialized locals.** A local slot exists from function entry but is
+- **Uninitialized locals.** A local binding exists from function entry but is
   uninitialized until first assigned; parameters and the function's own name are
   initialized at entry. Reading an uninitialized local raises
   `local variable 'NAME' is used before assignment`. It never falls back to a
   captured variable, module global, or builtin. `lv lint` reports
   definite cases (§12.4).
-- **Lookup order (`lookup`):** current call frame's local slot (error if
-  uninitialized), then the current frame's `captured` snapshot; then the
-  defining module's top-level bindings (own globals and read-only imports,
-  §9.6); finally builtins. At top level there is no call frame: lookup checks
-  module globals/imports, then builtins. Caller frames are never consulted;
+- **Lookup order (`lookup`):** current call's local binding (error if
+  uninitialized), then the call's captured bindings; then the defining
+  module's top-level bindings (own globals and read-only imports, §9.6);
+  finally builtins. At top level there is no function call: lookup checks
+  module globals/imports, then builtins. Caller scopes are never consulted;
   scoping is lexical.
 - **Bare assignment:** inside a function, writes the current function's local
-  slot (function-wide rule) and never updates a captured binding or module
+  binding (function-wide rule) and never updates a captured binding or module
   global. At top level, writes the module's own top-level binding; assigning or
   pattern-binding to a read-only imported binding is an error (§9.3).
-- **Capture is a by-value snapshot at definition time
-  (`snapshot_captured`).** When a function value is created (function definition
-  statement, function expression, or arrow desugaring), it captures by value
-  the current frame's `captured` entries plus its initialized local values,
-  merged with local slots taking precedence: any name that is a local slot of
-  the current frame — initialized or not — shadows a same-named captured
-  entry, and only initialized local values are added to the snapshot.
-  Top-level functions capture no locals; module globals and imports are not
-  copied into the snapshot (they are resolved through the defining module
-  environment). Caller frames are never captured. Later reassignments in the
-  defining scope do not affect a closure's snapshot: the closure sees values as
-  of definition time. Snapshot values are handles: containers share
+- **Capture is a by-value snapshot at definition time.** When a function value
+  is created (function definition statement, function expression, or arrow
+  desugaring), it captures by value the enclosing call's captured bindings plus
+  its initialized local values, with locals taking precedence: any name that is
+  a local of the current function — initialized or not — shadows a same-named
+  captured binding, and only initialized local values are added to the
+  snapshot. Top-level functions capture no locals; module globals and imports
+  are not copied into the snapshot (they are resolved through the defining
+  module environment). Caller scopes are never captured. Later reassignments
+  in the defining scope do not affect a closure's snapshot: the closure sees
+  values as of definition time. Snapshot values are handles: containers share
   copy-on-write handles, cells/host values share identity. An outer local that
   is still uninitialized when the closure is created is not captured (and
   suppresses any same-named captured entry from an outer scope); reading that
@@ -2031,10 +2028,10 @@ captures; top-level code uses the defining module's top-level bindings.
   captured/imported `cell` or host handle act through the shared handle and
   remain allowed (§7.1, §10.3, §10.5).
 - **Compound assignment (`x += v`).** The target is a bare assignment, so `x`
-  is local to the function by the function-wide rule. It reads the current local
-  slot (must be initialized), applies the binary/bitwise operator, and stores
-  the result back into the same local slot. At top level it updates the module
-  binding; imported bindings reject it as read-only.
+  is local to the function by the function-wide rule. It reads the current
+  local binding (must be initialized), applies the binary/bitwise operator, and
+  stores the result back into the same local binding. At top level it updates
+  the module binding; imported bindings reject it as read-only.
 - **Recursion.** Named function values bind their own name in the call frame, so
   nested functions can recurse without self-referential cycles. Top-level
   functions recurse and are mutually recursive through dynamic module-global
@@ -2043,10 +2040,10 @@ captures; top-level code uses the defining module's top-level bindings.
   shadowed by locals/parameters/captured variables/imports/globals and are
   first-class values (e.g. `p = print; p(1)`). Builtin names alone are not
   mutable places.
-- **Static-resolution note.** Function-wide locals, captures, and read-only
-  flags are statically determined across the body and parameter default
-  expressions; the bytecode VM resolves locals to frame slots and captures
-  only the free variables actually referenced (§13.4).
+- **Static-resolution note.** Function-wide locals, captured bindings, and
+  read-only flags are determined statically across the body and parameter
+  default expressions; capture covers only the free names the function
+  actually references.
 
 ### 6.5 Assignment and mutation places
 
@@ -2056,31 +2053,32 @@ An assignment target is either a destructuring list pattern or a **place**.
 
 - Only plain `=` is allowed on list-literal targets (compound operators are
   parse errors `invalid assignment target`).
-- The RHS is evaluated first, then `bind_pattern` assigns names recursively
-  into the current function's local slots (function-wide local rule, §6.4) or,
-  at top level, module globals; read-only imported bindings reject the
+- The RHS is evaluated first, then pattern binding assigns names recursively
+  into the current function's local bindings (function-wide local rule, §6.4)
+  or, at top level, module globals; read-only imported bindings reject the
   assignment. Errors as in §6.1. Match pattern bindings (§6.6) follow the same
   assignment rules.
 
 **Place assignment** (`x = v`, `x[i] = v`, `x.a.b[k] = v`, and compound
 forms):
 
-1. Evaluate the RHS expression **first** (`new_value`).
+1. Evaluate the RHS expression **first**.
 2. If the target is a simple variable:
-   - `=`: store `new_value` via `assign_var`.
-   - compound: look up old value, apply binary operator, store result via
-     `assign_var`.
+   - `=`: store the value in that variable's binding.
+   - compound: look up the old value, apply the binary operator, and store the
+     result in that variable's binding.
 3. Otherwise, decompose the target into a root variable name plus path segments
    of `Index(expr)` / `Key(name)` from the outermost `Var` down. If the chain is
    not rooted at a variable, error `invalid assignment target`.
    All index sub-expressions along the path are evaluated **left-to-right**
-   (`place_parts`) after the RHS. (For compound assignment, the old place value
-   is then read before mutation.)
-4. For compound assignment, read the old value through the place, apply the
-   binary operator with `new_value` (via the same arithmetic rules as §5.2).
+   after the RHS. (For compound assignment, the old place value is then read
+   before mutation.)
+4. For compound assignment, read the old value through the place and apply the
+   binary operator with the new value (via the same arithmetic rules as §5.2).
 5. Resolve the root binding:
-   - **local slot** (function-wide local, §6.4): must be initialized (else
-     `local variable 'ROOT' is used before assignment`); mutable place allowed;
+   - **local binding** (function-wide local rule, §6.4): must be initialized
+     (else `local variable 'ROOT' is used before assignment`); mutable place
+     allowed;
    - else **captured binding**: rejected as read-only
      (`cannot mutate captured binding 'ROOT' (captured by value; use a cell)`);
    - else **defining-module global**: mutable place allowed; mutation persists
@@ -2091,8 +2089,8 @@ forms):
    A `cell` root is never a mutable place as a binding: `c.set(v)` mutates the
    cell interior through its handle and does not require a mutable place
    (§10.5).
-6. Descend intermediate segments with `descend_mut`, path-copying each
-   container with `Rc::make_mut`:
+6. Descend intermediate segments, path-copying each modified container on the
+   way so aliases never observe the mutation:
    - **Index into list:** resolves integer index (negative allowed); index must
      be in bounds (otherwise `index out of bounds`); descends into that element.
    - **Index into map:** key must already exist and must not be or contain NaN
@@ -2205,7 +2203,7 @@ function eval(e) {
   `_name` is an ordinary variable binding.
 - `name` — variable binding: matches any value and assigns it to the binding
   under the same rules as destructuring assignment (§6.5): inside a function to
-  the function-wide local slot (§6.4); at top level to the module's top-level
+  the function-wide local binding (§6.4); at top level to the module's top-level
   binding; assigning to a read-only imported binding raises `cannot assign to
   imported binding 'name'` when the pattern binds. A binding pattern is
   irrefutable: it matches every value.
@@ -2238,10 +2236,10 @@ function eval(e) {
   function-wide local of the enclosing function (§6.4), or a module top-level
   binding at top level — there is no per-arm block scope. Duplicate bindings
   within one pattern are a parse error (`duplicate binding 'x' in pattern`);
-  the same name bound in different arms refers to the same local slot.
+  the same name bound in different arms refers to the same local binding.
   Bindings are assigned when their pattern matches, before the guard and body
   run, and may be reassigned like any local. Because bindings are function-wide
-  locals, a value bound in an arm remains in its slot after the `match`: if a
+  locals, a value bound in an arm remains bound after the `match`: if a
   later arm is selected, names bound only by earlier tested arms keep the
   values from those tests (including an arm whose guard failed); names no arm
   assigned keep their previous value or stay uninitialized.
@@ -2443,8 +2441,8 @@ the request.
     delivered at its next **cancellation point**, which is any operation that
     would suspend the task, an async channel operation (send/receive) before
     it commits or registers a waiter, an async host operation before it starts
-    or while it is pending, `std.task.yield_now`, or a **synchronous VM
-    cancellation safepoint** (loop back-edge or function call boundary);
+    or while it is pending, `std.task.yield_now`, or a **synchronous cancellation
+    check** (loop back-edge or function call boundary);
   - awaiting an unstarted or running incomplete task delivers the cancellation
     error before attaching/starting the target or waiting (the target is not
     started or awaited), unless that target is shielded (see shield rule
@@ -2455,9 +2453,9 @@ the request.
     operation cancelled without consuming a channel message or corrupting a
     task result, and resumes to raise the cancellation error at that
     await/operation;
-  - the synchronous VM cancellation safepoint exists so that a CPU-bound
-    script loop can observe cancellation promptly even without an `await`;
-    it is cancellation delivery only, never scheduling preemption, automatic
+  - the synchronous cancellation check exists so that a CPU-bound script loop
+    can observe cancellation promptly even without an `await`; it is
+    cancellation delivery only, never scheduling preemption, automatic
     yielding, or reordering of the ready queue;
   - after a cancellation error is caught, the request remains pending and each
     subsequent unmasked cancellation point raises a fresh cancellation error.
@@ -2488,8 +2486,8 @@ the request.
     attaches it normally; cancellation requests on the owner are recorded on
     the shielded child but not delivered.
 - A synchronous native call is never interrupted mid-call: cancellation is
-  observed after the call returns at the next VM safepoint/cancellation point,
-  unless the native function calls `HostContext::check_cancelled()`
+  observed after the call returns at the next cancellation point, unless the
+  native function calls `HostContext::check_cancelled()`
   (§10.6) and returns the resulting error. Long-running synchronous native
   calls therefore delay cancellation and block the whole isolate; waiting
   operations are provided as async host operations (§10.6).
@@ -2504,7 +2502,7 @@ the request.
   task, can delay its own cancellation and its owner's completion
   indefinitely; structured concurrency guarantees ordering and ownership, not
   forcible preemption. Script loops that are not shielded are interrupted at
-  VM cancellation safepoints.
+  cancellation points.
 
 **Scheduling, yielding, and determinism**
 
@@ -2513,7 +2511,7 @@ the request.
   at an arbitrary instruction to schedule another task. A task runs until it
   completes, suspends at an `await`/async host operation/channel wait, calls
   an operation that yields, or receives an unmasked cancellation error at a
-  cancellation point/VM safepoint.
+  cancellation point.
 - The ready queue is **FIFO**. Starting a task (spawn or starting an unstarted
   task by `await`), waking a task after an awaited task completes, completing
   a channel operation that readies a waiter, and a host completion delivery
@@ -2536,9 +2534,9 @@ the request.
   error instead (a shielded caller yields and completes with `none`).
 - There is no time slicing and no automatic yield in loops. A synchronous loop
   that never awaits or yields monopolizes its isolate's executor until it
-  finishes or observes cancellation at a VM safepoint; use
-  `await std.task.yield_now()` to cooperate or move CPU-bound work to another
-  isolate. Determinism is guaranteed for a single isolate given the same
+  finishes or observes cancellation at a cancellation point (a loop boundary or
+  function call); use `await std.task.yield_now()` to cooperate or move
+  CPU-bound work to another isolate. Determinism is guaranteed for a single isolate given the same
   external completion order: synchronous execution, ready-queue order, task
   ownership, and channel waiter order are specified, while completion order of
   external host operations is observed in delivery order and cross-isolate
@@ -2611,10 +2609,10 @@ For a mutating method of a copy-on-write container (list, map, or bytes) whose
 receiver is a place rooted at a variable (`Var`, `Index`, or `Get` rooted at
 `Var`), the root binding is resolved:
 
-- **local slot** (initialized) or **module global**: allowed. Each container
-  level on the path is path-copied via `Rc::make_mut`, so the mutation affects
-  that binding's path only and persists (in the local slot, or in the defining
-  module's global) while preserving copy-on-write isolation from aliases.
+- **local binding** (initialized) or **module global**: allowed. Each container
+  level on the path is path-copied on write, so the mutation affects that
+  binding's path only and persists (in the local, or in the defining module's
+  global) while preserving copy-on-write isolation from aliases.
 - **captured binding**: rejected with `cannot mutate captured binding 'NAME'
   (captured by value; use a cell)`.
 - **imported binding or module namespace**: rejected as read-only (§9.3,
@@ -2677,8 +2675,8 @@ Additional rules:
   during sorting (numbers use `partial_cmp`, strings lexicographic by scalar
   order, bytes lexicographic by byte value).
 - `sort()` is a mutating method (§7.1). The sorted result is written back
-  into the receiver if the receiver is a mutable place rooted at a local slot
-  or module global; captured bindings, imported bindings, and namespaces reject
+  into the receiver if the receiver is a mutable place rooted at a local
+  binding or module global; captured bindings, imported bindings, and namespaces reject
   it as read-only. If the receiver is a temporary (literal, call result, etc.),
   the sorted temporary is discarded.
 - Always returns `none`.
@@ -3137,12 +3135,12 @@ executes. The order is:
 - Every module (including the entry module) has its **own environment**: its
   own top-level bindings plus its read-only imported bindings and frozen
   exports. The entry module's globals are never visible to imported modules.
-- **Lookup** for code executing in a module follows the existing frame rules
+- **Lookup** for code executing in a module follows the existing lexical rules
   plus module isolation:
 
-  1. the current call frame's local slots (function-wide locals; error if
-     uninitialized), then its `captured` snapshot (by-value, unchanged from
-     §6.4); caller frames are never consulted;
+  1. the current call's local bindings (function-wide locals; error if
+     uninitialized), then its captured bindings (by-value, unchanged from
+     §6.4); caller scopes are never consulted;
   2. the **defining module's** top-level bindings (own globals and read-only
      imported bindings of the module where the currently executing function was
      defined);
@@ -3159,28 +3157,25 @@ executes. The order is:
     binding table; attempting to assign/rebind an imported binding is an error
     as described in §9.3;
   - place assignment and mutating methods of copy-on-write containers resolve
-    the root against the current call frame first: a local slot (initialized)
-    or the defining module's own global is mutable (path-copied per §6.5);
+    the root against the current call first: a local binding (initialized) or
+    the defining module's own global is mutable (path-copied per §6.5);
     captured bindings, imported bindings, and namespaces are read-only and
     rejected for these mutations. Place mutation never crosses into another
     module's environment. Shared-handle mutation (`cell.set()`, mutating
     host-value methods) acts through the handle and remains allowed wherever
     the handle is reachable (§7.1, §10.3, §10.5).
 - **Function values carry their defining module identity.** When a function is
-  defined in module `m`, its value records `m` (a module-environment
-  identifier/arena index, not a borrowed reference into the caller). Calling
-  it from any other module still resolves globals and captures relative to
-  `m`. This allows module functions to recurse, call other functions in their
-  module, and use module-level bindings and imports regardless of who calls
-  them — while preserving the acyclic `Rc` value graph: module environments
-  are owned by the interpreter's module arena, and function values refer to
-  them by identifier, avoiding `Rc` cycles for mutually recursive functions
-  and closures.
+  defined in module `m`, its value is bound to `m`. Calling it from any other
+  module still resolves globals and captures relative to `m`. This allows
+  module functions to recurse, call other functions in their module, and use
+  module-level bindings and imports regardless of who calls them, without
+  copying the module environment into each function value or creating
+  ownership cycles.
 - **Builtins** are resolved last in every module; each module may shadow them
   independently through its own bindings/imports.
 - **Capture semantics are unchanged:** function definitions/expressions take a
-  by-value snapshot of the current frame's captures and initialized locals at
-  definition time (§6.4). Module top-level bindings are not copied into that
+  by-value snapshot of the current call's captured bindings and initialized
+  locals at definition time (§6.4). Module top-level bindings are not copied into that
   snapshot; they are resolved dynamically through the defining module's
   environment.
 
@@ -3292,7 +3287,7 @@ database connections, or embedder-defined objects. Its type name is
 `"host"` as specified:
 
 - `type(x) == "host"`; host values are truthy.
-- **Equality:** identity by default (`Rc::ptr_eq`); immutable value-like host
+- **Equality:** identity by default; immutable value-like host
   types may opt into value equality, which must stay consistent with map-key
   lookup (§4.4). NaN rejection applies only to numeric keys, not host handles.
 - **Display:** declared by the host type (default `<host TYPE>`).
@@ -3385,11 +3380,11 @@ API, not of this protocol.
   (§10.6) stores script callbacks only through weak, scope-owned `Callback`
   handles created by `HostContext::callback`. Dropping the last handle to a
   host value runs the type's Rust destructor and releases the resource;
-  explicit `close()` releases it earlier. Weak/scope-owned
-  callback handles also guarantee host objects cannot participate in
-  uncollectable Rc cycles with closures or cells. Task frames/results, channel
-  queues, and shared handles that can form cycles are covered by the scoped
-  collector described in §10.5 and §10.7.
+  explicit `close()` releases it earlier. Weak/scope-owned callback handles
+  also guarantee host objects cannot keep closures or cells alive in
+  uncollectable reference cycles. Task state/results, channel queues, and
+  shared handles that can form cycles are covered by the scoped collector
+  described in §10.5 and §10.7.
 - **Stress-tested.** Long-running collection cycles, repeated host-handle
   creation and destruction, callback registration, and module initialization
   are covered by leak-regression tests (§13.5).
@@ -3415,37 +3410,31 @@ and cost nothing when unused.
   - Type, display, truthiness: `type(c) == "cell"`; truthy (only `false`/`none`
     are falsy); Display and Repr are always the atomic `<cell>` and never
     descend into the contents, so `c.set([c]); print(c)` is cycle-safe.
-  - Identity and copy: cells compare by handle identity (`Rc::ptr_eq`):
+  - Identity and copy: cells compare by handle identity:
     `c == c.copy()` is true, two separately created cells are never equal even
     with equal contents. Assignment, parameter passing, returning, closure
     capture, and `copy()` copy the handle to the same cell; all aliases observe
     `set()` changes.
   - **Cycle collection:** every possible reference cycle in Levitas must pass
-    through at least one shared handle: a `cell`, a `task` (its frame,
-    result, or awaiter graph), or a `channel` (its queue, snapshots, or waiter
-    graph). Copy-on-write lists, maps, records, enums, bytes, strings, errors,
+    through at least one shared handle: a `cell`, a `task` (its state,
+    result, or awaiters), or a `channel` (its queue, queued messages, or
+    waiters). Copy-on-write lists, maps, records, enums, bytes, strings, errors,
     and by-value closures form a strict DAG without shared handles. Scripts
     that never create a cell, task, or channel therefore pay **zero**
-    collection cost and normal values carry **zero** GC header bytes.
+    collection cost and normal values carry **zero** collector metadata
+    overhead.
     - The isolate-local **scoped collector** reclaims cycles rooted at cells
-      and local task handles: during a sweep it performs trial-decrement across
-      an index of reachable nodes, including live and suspended task
-      frames/results/waiters, using temporary external-reference counts, so
-      intermediate containers, records, enums, closures, and tasks reachable
-      from them (for example `b = [c]; c.set(b)`, `c.set([c])`, a cell stored
-      in a record field, a closure stored in the cell it captures, or a task
-      result holding a cell) are counted correctly without adding GC headers
-      to ordinary values. Channel handles reachable from an isolate heap are
-      opaque shared leaves to this collector and count as external references
-      to the channel graph; when the local sweep drops one, the external
-      reference is released.
+      and local tasks, including cycles through containers, records, enums,
+      closures, or task results reachable from them (for example
+      `b = [c]; c.set(b)`, `c.set([c])`, a cell stored in a record field, a
+      closure stored in the cell it captures, or a task result holding a
+      cell). Channel handles held by an isolate keep the shared channel alive
+      and are released when no longer held by that isolate.
     - Cycles spanning isolate boundaries can only pass through shared
       **channels**; they are reclaimed by the thread-safe channel-graph
-      collector specified in §10.7 (mark from channels with external
-      references through channel handles inside queued/waiting transfer
-      snapshots, sweep unmarked channels and their snapshots). Isolate-local
-      cycles and cross-isolate channel cycles share the same "no general GC,
-      no GC headers on ordinary values" discipline.
+      collector specified in §10.7, while both isolates and channel cycles
+      share the same "no general tracing GC, no collector metadata on ordinary
+      values" discipline.
     - Host values remain opaque leaves: neither collector traces through their
       internal state, and host objects keep script callbacks via
       weak/scope-owned handles (§10.4) so they cannot form hidden cycles.
@@ -3963,9 +3952,9 @@ and modules registered by an embedder) and applications embedding the
 interpreter. Both use one shared contract, defined next to `Value`
 in `levitas-core` (a `host` module). It requires no external dependencies and
 no `unsafe` code (§1.3). Native modules depend only on `levitas-core`, never on
-engine internals (frames, bytecode), keeping native modules decoupled from
-VM implementation details (§13.4). The engine supplies the implementation of
-the contract; native code never constructs or touches engine state directly.
+execution-engine internals, keeping native modules decoupled from
+implementation details. The engine supplies the implementation of the
+contract; native code never constructs or touches engine state directly.
 
 **Call contract**
 
@@ -4035,9 +4024,10 @@ the contract; native code never constructs or touches engine state directly.
     call that never checks or returns cannot be interrupted mid-call (§6.7).
   - `callback(callee)` returns a `Callback`: a **weak, scope-owned handle**
     that may be stored inside host objects. It keeps no strong reference to
-    the callee or the interpreter, so storing it cannot form an `Rc` cycle
-    (§10.4). `invoke(&callback, args)` calls it while its interpreting scope is
-    alive; after that scope or interpreter is gone it returns a catchable
+    the callee or the interpreter, so storing it cannot create an ownership
+    cycle or leak (§10.4). `invoke(&callback, args)` calls it while its
+    interpreting scope is alive; after that scope or interpreter is gone it
+    returns a catchable
     `"host"` error. A callback is bound to the isolate/scope that created it:
     invocation from another isolate or another thread returns a catchable
     `"host"` error. Storing a strong closure `Value` inside a host object is
@@ -4206,10 +4196,8 @@ The runtime provides isolates, async tasks, channels, and the script-facing
 `std.task`, `std.channel`, and `std.isolate` modules. Async/await, task
 semantics, structured ownership, cancellation, and scheduling are specified in
 §6.7; this section specifies the runtime boundary, values crossing it, the
-module APIs, and shared-handle collection. Concurrency primitives are
-implemented safely in the runtime on Rust `std` primitives (`std::thread`,
-`Arc`, `Mutex`, `Condvar`, `std::task` wakeups); the core has no external
-async-runtime dependency and requires no `unsafe` code.
+module APIs, and shared-handle collection. The concurrency design requires no
+external async-runtime dependency and no `unsafe` code in the core runtime.
 
 **Execution model and isolates**
 
@@ -4222,10 +4210,9 @@ async-runtime dependency and requires no `unsafe` code.
   are added to ordinary values. Values crossing a boundary are transferred by
   the rules below; channels and `Shared` host values are explicit shared
   handles.
-- Immutable compiled program data (module code objects, prototypes, constant
-  tables, diagnostics/source maps) is shared read-only across isolates of the
-  same program. Each isolate has its own VM, frames, module binding storage,
-  and heap.
+- Immutable program code and diagnostics/source-map data are shared read-only
+  across isolates of the same program. Each isolate has its own value heap,
+  module bindings, task executor, and other mutable runtime state.
 - **Isolates are coarse-grained parallel workers, not lightweight actor
   processes.** The reference thread policy is: `std.isolate.spawn` lazily
   creates one dedicated OS thread for the new live isolate; the thread is
@@ -4244,7 +4231,7 @@ async-runtime dependency and requires no `unsafe` code.
 - Each isolate's executor drains only when its root task completes (including
   structured scope closing, §6.7). Host async completions and cross-thread
   wakeups use a thread-safe insertion queue into the owning isolate's ready
-  queue; a waker never touches ordinary values or script frames. Stale or
+  queue; a waker never touches ordinary values or running task state. Stale or
   duplicate wakes are ignored.
 
 **Channels (`std.channel`)**
@@ -4363,7 +4350,7 @@ async-runtime dependency and requires no `unsafe` code.
   child isolate before the result transfer, so a returned task handle is
   never itself transferred back.
 - **Child isolate initial state:** the child has a fresh heap and fresh native
-  module instances. Immutable compiled program data is shared read-only. The
+  module instances. Immutable program code is shared read-only. The
   included user module environments are copied by value from the spawning
   isolate using the module environment transfer rules below (module top-level
   statements are not re-executed); native module imports are rebound to the
@@ -4405,7 +4392,7 @@ environments transitively required by those functions:
   import refers to the child's corresponding copied module environment and
   binding/export; imports of native modules or native function values are
   rebound to the child's freshly initialized native module instances and
-  exports; builtins and immutable compiled code remain shared read-only.
+  exports; builtins and immutable program code remain shared read-only.
   Module namespace values encountered explicitly as callable arguments,
   values, closure captures, or message data remain non-transferable
   (`cannot transfer module namespace across isolate boundary`).
@@ -4423,19 +4410,18 @@ values, whether sender and receiver are in the same or different isolates.
 Transfer is atomic and complete before the isolate starts or the send commits;
 failure leaves no partial isolate or queued message.
 
-- **Transfer snapshots.** Every transfer builds an isolate-neutral owned
-  **transfer snapshot**. Snapshot nodes contain no local `Rc`/`RefCell`
-  heap references and no local host handles; identity and cycles inside one
-  snapshot (through copied cells or capturing closures) are represented by
-  snapshot-local node indices, so the snapshot is acyclic as an owned Rust
-  value and drops deterministically. Channel handles and `Shared` host
-  handles inside a snapshot are strong thread-safe shared-handle references.
-  Materializing a snapshot in the destination isolate reconstructs an
-  independent local heap graph (fresh cells, preserved cycles and internal
-  identity), converts shared handles into additional destination aliases, and
-  atomically installs the result; the snapshot is then dropped. Channel
-  messages in queues or waiting sender entries are snapshots; isolate results
-  and errors cross back as snapshots as well.
+- **Transfer snapshots.** Every transfer builds an isolate-neutral,
+  self-contained copy graph. It holds no references into any isolate's heap
+  and no isolate-local handles; identity and cycles inside one transfer
+  (through copied cells or capturing closures) are preserved internally, and
+  channel handles and `Shared` host handles remain references to the same
+  thread-safe shared handles. Materializing the transfer in the destination
+  isolate reconstructs an independent local heap graph (fresh cells with
+  preserved cycles and internal identity), converts shared handles into
+  additional destination aliases, and atomically installs the result; source
+  and destination heaps never alias. Channel messages in queues or waiting
+  sender entries are transferred this way; isolate results and errors cross
+  back as transfers as well.
 - **Ordinary values** — `none`, bool, number, string, bytes, list, map,
   record, enum, error — are copied by value into the destination isolate's
   heap. Copy-on-write data keeps its value semantics; no reference-counted
@@ -4447,8 +4433,8 @@ failure leaves no partial isolate or queued message.
   corresponding destination paths refer to the same new cell; cycles through
   cells are preserved as cycles within the destination heap and are handled by
   that isolate's scoped collector. The source cell is never aliased by the
-  destination. A snapshot that is never materialized simply drops its
-  snapshot-local nodes without leaking cycles.
+  destination. A transfer that is never materialized simply drops its copied
+  values without leaking cycles.
 - **Functions and closures** — function values are transferred as code identity
   in the shared program plus copied closure captures using these rules. Named
   module functions resolve through the destination's copied module environment
@@ -4463,7 +4449,7 @@ failure leaves no partial isolate or queued message.
   environments, and messages. A channel handle stored in a transfer snapshot
   is an internal strong edge in the global channel graph; a channel handle
   materialized into an isolate heap (or otherwise held by an isolate) is an
-  external reference (§ Collector and leak-freedom integration).
+  external reference (§10.7 Memory reclamation and leak-freedom).
 - **Tasks and module namespaces** — `task` handles are isolate-local and are
   **not transferable**: encountering one raises a catchable error of kind
   `"value"` with message `cannot transfer task across isolate boundary`.
@@ -4489,64 +4475,34 @@ failure leaves no partial isolate or queued message.
   boundary is a normal error value in the destination and can be caught or
   re-thrown.
 
-**Collector and leak-freedom integration**
+**Memory reclamation and leak-freedom**
 
-- **Isolate-local cycles.** The scoped collector of §10.5 runs per isolate and
-  treats live and suspended task frames, registers, task results/errors,
-  awaiter lists, cells, and isolate-local heap values as roots/traversable
-  nodes. A cycle wholly inside one isolate passes through a local `cell` or
-  `task` shared handle (or both). Channel handles held by an isolate are
-  opaque shared nodes to this collector and count as external references to
-  the channel graph; when a local cycle holding a channel handle is swept, the
-  external reference is released. Owned children prune completed results/frames
-  and observed error bookkeeping as specified in §6.7, so a long-lived owner
-  does not retain completed child state.
+- **Isolate-local cycles.** Each isolate reclaims cycles rooted at local
+  `cell` and `task` shared handles as specified in §10.5. Values reachable
+  from live or suspended tasks, in-progress operations, and isolate-local
+  bindings stay live; channel handles held by an isolate keep the shared
+  channel alive. Completed task results and error bookkeeping are released
+  when no handle or live task retains them, so a long-lived owner does not
+  retain completed child state (§6.7).
 - **Cross-isolate cycles.** Tasks are isolate-local, cells are copied at every
-  isolate/channel boundary, local host values are rejected, and shared host
-  values are opaque leaves with no strong script-value edges (their script
-  callbacks are weak and scope-bound). Therefore any cycle spanning isolates
-  can only pass through shared **channels**: a channel queue or waiting-sender
-  snapshot contains a transfer graph that may hold channel handles, and those
-  channel handles reference other channels. Transfer snapshots themselves are
-  acyclic owned arena/index graphs, so snapshot-local copied cells and closures
-  cannot leak independently.
-- **Channel-graph collector.** Shared channels form a thread-safe global graph.
-  Each channel maintains an external reference count (handles held by isolate
-  heaps/frames/registers and in-progress roots) and internal edges (channel
-  handles stored inside queued or waiting transfer snapshots). A dedicated
-  channel-graph collector marks all channels reachable from channels with a
-  positive external reference count, following channel references through
-  queued and waiting snapshots (including channel handles nested in copied
-  cells, closures, containers, or records inside those snapshots). It then
-  sweeps unmarked channels: their queued/waiting snapshots are dropped
-  deterministically, releasing values and decrementing internal channel
-  references, cascading through the unreachable cycle and removing the
-  channels from the live registry. Creating a message snapshot adds internal
-  edges/references for its channel handles; materializing a snapshot converts
-  its channel handles to external references in the destination isolate.
-  A waiting task always holds an external handle to the channel it waits on,
-  so a channel with a live waiter is marked and never swept. Collection
-  synchronizes with channel operations using the channels' locks in a fixed
-  order and never races a mutating operation on a channel being swept; closed
-  channels with buffered messages remain alive while externally referenced.
-- **Safepoints and reclamation.** Isolate-local collection safepoints include
-  statement boundaries, await suspension and resumption, task completion, and
-  host-operation returns. Channel-graph collection runs at channel
-  close/last-external-reference release and at isolate collection safepoints;
-  it only observes thread-safe channel state and never traces isolate-local
-  plain values. Active task frames and active operations are roots and are
-  never collected; completed task results/errors and queued channel values
-  are released when their owning handles and roots become unreachable, or when
-  the channel-graph collector sweeps an unreachable channel cycle. Ordinary
-  values still carry no GC headers, and scripts that create no cell, task, or
-  channel never initialize either collector.
-- Cancelled tasks unwind deterministically (including shielded cleanup where
-  requested), dropping their frame values and cancelling unshielded host
-  operations as specified in §6.7; completed/cancelled task state and dropped
-  channel queues release their values without leaks. Long-running tests cover
-  repeated task/channel/isolate lifecycles, cancellation and shielding paths,
-  module-transfer isolation, and isolate-local and cross-isolate channel cycle
-  collection (§13.5).
+  isolate/channel boundary, `Local` host values are rejected, and `Shared` host
+  values are opaque leaves with weak script callbacks. Any cycle spanning
+  isolates therefore passes through shared channels (a queued or waiting
+  message transfer may hold channel handles referencing other channels).
+  These cycles are reclaimed automatically: a channel stays alive while
+  reachable from a live isolate handle, a waiting task, or a transfer held by
+  a live channel, and unreachable channel cycles together with their queued or
+  waiting transferred values are reclaimed. Closed channels with buffered
+  messages remain alive while referenced. Reclamation never races a mutating
+  channel operation and never delivers, loses, or reorders a live message.
+- **Deterministic cleanup.** Cancellation and error unwinding release task
+  state and cancel or drop unshielded host operations as specified in §6.7;
+  dropped channel queues and cancelled transfers release their values without
+  leaking. Ordinary values carry no collector metadata, and scripts that
+  create no cell, task, or channel never initialize either collector.
+  Long-running tests cover repeated task/channel/isolate lifecycles,
+  cancellation and shielding paths, module-transfer isolation, and
+  isolate-local and cross-isolate channel cycle collection (§13.5).
 
 ### 10.8 Dynamic native plugins
 
@@ -4999,10 +4955,12 @@ Invocation forms:
 ```
 lv                                     start the REPL
 lv run [--root DIR] [--no-plugins] [--] <file.lv> [args...]
+lv <file.lv> [args...]                 shorthand for 'lv run <file.lv> [args...]'
 lv repl [--root DIR] [--no-plugins]
-lv lint [--root DIR] [paths...]
+lv lint [--root DIR] [--deny-warnings] [paths...]
 lv test [--root DIR] [--no-plugins] [paths...] [--filter PATTERN]
 lv fmt [--root DIR] [--check] [paths...]
+lv disasm [--root DIR] <paths...>      diagnostic program disassembly (non-contractual)
 lv --help | -h                         print help
 lv help                                same as --help
 lv --version | -V                      print lv VERSION
@@ -5010,9 +4968,12 @@ lv version                             same as --version
 ```
 
 - A first argument matching one of the reserved subcommands (`run`, `repl`,
-  `lint`, `test`, `fmt`, `disasm`, `help`, `version`) selects that command;
-  any other first argument is a usage error and exits 2. A source file whose
-  name collides with a subcommand is run explicitly with `lv run ./lint`.
+  `lint`, `test`, `fmt`, `disasm`, `help`, `version`) selects that command.
+  Any other first argument not starting with `-` is treated as a script path
+  and runs as shorthand for `lv run` (arguments after it are passed to the
+  script). An unknown option or other invalid first argument is a usage error
+  and exits 2. A source file whose name collides with a subcommand is run
+  explicitly with `lv run ./lint`.
 - `--no-plugins` disables dynamic native plugin loading for that invocation.
   It is accepted by `run`, `repl`, and `test` (before the source file path);
   when given, no plugin search directory is consulted and no plugin library
@@ -5045,10 +5006,14 @@ lv version                             same as --version
   Machine-readable output and stable diagnostic identifiers are extensions of
   this interface.
 - *0.1.0 reference detail:* the current binary implements the invocation forms
-  above, including `run`, `repl`, `lint`, `test`, `fmt`, `help`,
-  `version`, `--root`, `--no-plugins`, and dynamic native plugin loading
+  above, including `run`, the bare-script shorthand, `repl`, `lint`, `test`,
+  `fmt`, `disasm`, `help`, `version`, `--root`, `--deny-warnings`,
+  `--check`, `--filter`, `--no-plugins`, and dynamic native plugin loading
   (§10.8); the tool subcommands provide the initial subsets listed in §14.4,
   and arguments after the script path become `args()`.
+- `lv disasm <paths...>` is a diagnostic tooling command that prints a
+  non-contractual program disassembly; its output format is not part of the
+  language or CLI compatibility contract.
 
 ### 12.2 Running files
 
@@ -5126,10 +5091,10 @@ Started by `lv` with no arguments or by `lv repl`.
   prefix, and do not change the exit code. A match that is statically certain
   to fail (a known scrutinee no arm can match, with no wildcard or binding
   arm) is a definite error. Runtime failure remains governed by §6.6.
-- Builds the same static resolver and slot information the bytecode VM uses
-  (§13.4), so lint and runtime agree on names and captures; parameter default
-  expressions are included in function-wide local analysis and free-variable
-  capture sets (§6.3, §6.4).
+- Uses the same static scoping rules as execution (§6.4, §13.4), so lint and
+  runtime agree on names and captures; parameter default expressions are
+  included in function-wide local analysis and free-variable capture sets
+  (§6.3, §6.4).
 - Style and quality rules are warnings by default and do not change the exit
   code; `--deny-warnings` makes them exit `1`. They flag likely mistakes and
   style drift, for example unused bindings, shadowed builtins, suspicious
@@ -5215,11 +5180,11 @@ Started by `lv` with no arguments or by `lv repl`.
 
 ---
 
-## 13. Performance, Footprint, and the Bytecode VM
+## 13. Performance, Footprint, and Execution Model
 
 This section specifies Levitas's performance goals, the 2026-12 reference
-benchmark snapshot, footprint rules, and the bytecode VM design. The VM is the
-execution engine (§13.4).
+benchmark snapshot, footprint rules, and implementation-neutral execution
+requirements (§13.4).
 
 ### 13.1 Performance goals
 
@@ -5231,14 +5196,14 @@ Levitas aims at the opposite end of the spectrum from heavyweight runtimes:
    definitions, and config parsing), measured as time to first print rather
    than process exit—not an empty script and not a bare `print`.
 2. **Lowest peak memory** in that class across real workloads.
-3. **Competitive compute throughput**, reached by moving execution to a
-   bytecode VM, without giving up goals 1 and 2.
+3. **Competitive compute throughput** through a dedicated execution engine,
+   without giving up goals 1 and 2.
 4. **No regression without evidence.** Cold start and peak memory are
    regression-gated by `lang-bench` (§13.5).
-5. **Memory safety and leak-freedom are non-negotiable.** No optimization, VM
-   feature, or native module may introduce memory unsafety, undefined behavior,
-   or leaks. "Lowest peak memory" also means flat memory over long-running
-   workloads.
+5. **Memory safety and leak-freedom are non-negotiable.** No optimization,
+   runtime feature, or native module may introduce memory unsafety, undefined
+   behavior, or leaks. "Lowest peak memory" also means flat memory over
+   long-running workloads.
 
 ### 13.2 Reference benchmark snapshot (non-contractual)
 
@@ -5268,13 +5233,13 @@ Reading of this snapshot:
 - **Memory:** Levitas has the lowest peak in six of seven workloads. The
   exception is `sieve_primes` (21.1 MiB vs Python's 16.0 MiB), which is a
   tracked memory target.
-- **Throughput:** this snapshot was recorded before the bytecode VM became the
-  execution engine. That baseline was slower than Bun on total time in every
+- **Throughput:** this snapshot was recorded against an earlier reference
+  implementation. That baseline was slower than Bun on total time in every
   workload and slower than Python in six of seven; the exception was
   `word_frequency`, where Levitas (45.1 ms) beat Python (64.1 ms) but was
-  still slower than Bun (42.1 ms). Closing that throughput gap remains an
-  optimization target for the register-based bytecode VM (§13.4); cold start
-  and memory take priority over throughput in every trade-off.
+  still slower than Bun (42.1 ms). Closing that throughput gap remains a
+  performance target (§13.1); cold start and memory take priority over
+  throughput in every trade-off.
 
 These numbers are a dated baseline for regression tracking, not a contractual
 guarantee.
@@ -5288,9 +5253,9 @@ guarantee.
   host async loop is started at startup. The root task executes on the calling
   thread; async executor state is allocated only when async operations/tasks
   are actually used. The first OS thread is created only by
-  `std.isolate.spawn` or by backward support for an actually pending async
-  host operation (for example the CLI's lazy `std.time.sleep` timer driver);
-  never at startup and never for synchronous scripts (§6.7, §10.7).
+  `std.isolate.spawn` or when an async operation actually needs it (for
+  example the CLI's lazy `std.time.sleep` timer driver); never at startup and
+  never for synchronous scripts (§6.7, §10.7).
 - **Lazy project-root discovery.** The upward `levitas.toml` manifest search
   (§9.2) runs only when a source file actually contains top-level `import` or
   `from` declarations. Single-file scripts perform zero extra filesystem
@@ -5302,214 +5267,56 @@ guarantee.
   imports pay no plugin cost (§10.8).
 - **Zero cost without shared handles.** Scripts that never create a `cell`,
   `task`, or `channel` never run or initialize the shared-handle cycle
-  collector, and ordinary values carry no GC header bytes (§10.5, §10.7).
+  collector, and ordinary values carry no collector metadata overhead (§10.5,
+  §10.7).
 - **Lean defaults.** Keep runtime dependencies small; initialize optional
   subsystems (standard library modules, regex engine, host services) lazily on
-  first use. The core concurrency executor, task/channel/transfer machinery,
-  and host async polling use only Rust `std` primitives and add no external
-  async runtime dependency.
+  first use. The concurrency runtime and host async operations require no
+  external async runtime dependency.
 - **Cheap values.** Preserve copy-on-write so copies stay pointer copies;
   avoid eager container copies, per-call captures beyond what semantics
   require, and unnecessary allocations in hot paths.
 - **Compile only what is needed.** Tooling features (`fmt`, `lint`, `test`)
-  and the VM compiler must fit inside the cold-start budget; the
-  benchmark harness gates this.
+  and program preparation must fit inside the cold-start budget; the benchmark
+  harness gates this.
 - **Measure every change.** Cold start, total time, warm time, and peak memory
   are compared before and after performance-sensitive changes.
 
-### 13.4 Bytecode VM
+### 13.4 Execution model and conformance
 
-The runtime executes programs with a register-based bytecode VM. The specified
-semantics in §§2–11 are the semantic reference, and conformance tests compare
-the VM's observable behavior against it.
+Levitas is defined by its observable semantics in §§2–11. Internal execution
+strategy, program representation, memory layout, and optimization techniques
+are implementation details, not part of the language contract (see §15.4).
+Any implementation must satisfy these requirements:
 
-- **Pipeline:** lexer → parser → static resolver → bytecode compiler → VM.
-  The resolver implements function-wide locals and frame slots (including free
-  variables in parameter default expressions), free-variable capture sets,
-  read-only binding flags for captured/imported bindings, uninitialized-local
-  checks, `try`/`catch`/`finally` targets, async-function/suspend-point
-  classification (including the contexts where `await` is legal, §6.7), and
-  static classification of every variable reference (local slot, capture
-  index, module-global slot, import slot, builtin, undefined, or dynamic
-  fallback for REPL/host-injected names). It is shared with `lv lint` (§12.4),
-  so lint and runtime agree on names and captures.
-- **Compilation unit:** each module compiles to an immutable module code
-  object holding a top-level function proto and child protos for function and
-  lambda definitions. Compilation is a linear AST pass with no control-flow
-  graph or graph-coloring register allocator: function-wide locals occupy fixed
-  slot indices and expression temporaries are allocated and released with
-  stack discipline. A proto carries its code words, constant pool, child proto
-  table, parameter metadata, name table, compressed instruction-to-line map,
-  and an async flag/resume-point metadata for async functions. The AST is not
-  retained for compiled script modules; the REPL compiles snippets
-  incrementally.
-- **VM architecture:** register-based. A call frame owns a heap-allocated
-  register array covering its local slots and expression temporaries; there is
-  no separate operand stack. Instructions are fixed-width 32-bit words with an
-  8-bit opcode, compact register and immediate layouts, and a wide escape for
-  indices or jumps beyond the compact range. Execution uses a portable safe
-  Rust dispatch loop; computed goto, guaranteed tail calls, JIT compilation,
-  and executable memory are not part of the design.
-- **Async frames and tasks:** an async function compiles to resumable VM
-  frames. Calling it creates an unstarted task holding the proto, bound
-  arguments, and receiver (if any) without running defaults or body. Starting
-  the task pushes its frame; an `await` suspension saves the instruction
-  pointer, register array/frame stack, and exception-handler state in the task
-  and returns control to the isolate executor; resumption restores that state
-  and continues at the await result instruction with the value or error.
-  Loop backedges and call boundaries are synchronous cancellation safepoints
-  that test the task's sticky pending cancellation flag and raise the
-  `"cancelled"` error when unmasked; they never schedule or yield to another
-  task. Suspended/active frames are collector roots; frame values and host
-  handles are dropped deterministically on normal completion, error, or
-  cancellation. There is no second execution engine.
-- **Value and closure layout:** `Value` is a compact safe tagged value
-  targeting two machine words (16 bytes on 64-bit targets): exact `i64` and
-  `f64` numbers stay inline, builtins are interned compact ids, and oversized
-  payloads such as module values are boxed. NaN boxing is rejected because
-  full-range exact `i64` and `f64` values must both remain inline and
-  undistorted. Closures capture only the free variables they actually reference
-  as a compact immutable snapshot (for example `Rc<[Value]>`), eliminating
-  full-frame `HashMap` cloning at definition time and on every call; captured
-  bindings are read-only, so no per-capture copy-on-write map is needed. A
-  capture whose outer local was uninitialized at definition time is stored as
-  an uninitialized-capture marker and raises the uninitialized-local error if
-  read. Values remain copy-on-write `Rc` handles for normal containers; cells
-  and host values are shared handles; closures record their defining module and
-  interpreter identity.
-- **Variables, globals, and imports:** every function's static locals
-  (parameters, the function's own name, and all function-wide bindings) have
-  fixed slots; uninitialized reads raise the uninitialized-local error when
-  executed. Module globals use module-owned slot storage with a defined state
-  distinct from locals: reading a statically known global before its first
-  assignment raises `undefined variable`, not an uninitialized-local error.
-  Imports have separate read-only slots, and attempts to assign or mutate an
-  imported binding or namespace raise the immutable error only if executed.
-  References statically classified as undefined compile to instructions that
-  raise `undefined variable` at runtime. Builtins resolve last and remain
-  shadowable first-class values.
-- **Calls, defaults, and keyword arguments:** a compiled function proto
-  carries its parameter names (for keyword lookup), required/optional slot
-  metadata, and compiled default code in its prologue. Argument expressions are
-  evaluated left to right by the caller, which validates too many, unknown,
-  duplicate, and missing required arguments against the callee's parameter
-  table at the call site (preserving the call-site line) before any default
-  expression is evaluated. Defaults for omitted optional parameters run left to
-  right in the callee frame before the body. When the callee is statically
-  known, keyword argument names resolve to parameter slots at compile time;
-  otherwise they are checked at runtime against the function's parameter
-  table. Formatted strings compile to a sequence of literal string parts and
-  Display conversions of embedded expressions, evaluated left to right.
-- **Assignment and places:** assignment, compound assignment, destructuring,
-  and place mutation compile to instruction sequences that preserve the exact
-  evaluation order of §§6.1 and 6.5: right-hand side first, index
-  subexpressions left to right, then root-binding resolution, then
-  copy-on-write descent through containers. Root-binding errors (captured
-  binding, imported or namespace binding, uninitialized local, undefined
-  variable) are raised at execution time in that order, never at compile time,
-  so unreachable error paths do not fail.
-- **Container representation:** small maps use linear scan; large maps switch
-  to an auxiliary hash index while preserving insertion order. Because
-  copy-on-write keys are immutable while stored, key hashes are stable; bytes
-  hash by content; cells, tasks, channels, and identity host values hash by
-  handle identity; whole-number floats in the `i64` range hash like the equal
-  integer; NaN-containing keys are rejected (§4.8).
-- **Enums and matching:** an enum type value is a shared nominal definition
-  (declaration identity by handle); an enum value is a compact handle carrying
-  the type handle, a variant index, and an immutable field array, so a variant
-  test is a type-handle identity check plus an integer tag comparison and a
-  `match` compiles to ordered tests or a tag jump table. Pattern field names
-  resolve to field indices when the enum type is statically known and by name
-  otherwise; pattern heads are resolved once at match entry, and pattern
-  bindings write their preallocated function-wide local slots. Enum values are
-  pure immutable data with no interior mutability and add no GC cost.
-- **Bytes:** bytes values use a compact `Rc<Vec<u8>>` handle (no external
-  byte-buffer crate is required): cloning copies the handle, and mutating
-  methods or index assignment use `Rc::make_mut` for copy-on-write growth when
-  uniquely owned. Slicing, concatenation, and repetition allocate new buffers;
-  there are no shared byte views. Indexing and iteration yield exact integers
-  0–255; hashing and equality use byte content; bytes are leaves with no
-  nested `Value`s, so they add no GC cost.
-- **Exceptions and unwinding:** `try`/`catch`/`finally` compile to per-proto
-  exception-table metadata covering instruction ranges, so the normal path
-  through a `try` region executes no handler bookkeeping. A throw or any
-  catchable runtime error looks up the innermost covering handler in the
-  current proto and unwinds frames until one is found. `finally` runs exactly
-  once on every exit path — normal fallthrough, `return`, `break`, `continue`,
-  thrown error, runtime error, or cooperative cancellation — using a
-  compiler-lowered completion record; a non-normal `finally` outcome overrides
-  the pending completion, and a `catch` body never catches its own errors.
-  Handler metadata, register waterlines, and handler state are preserved across
-  `await` suspends and restored on resumption; cancellation is raised as the
-  catchable `"cancelled"` error at the next unmasked cancellation point (a
-  suspending await, async channel/host operation, or synchronous VM
-  backedge/call safepoint). Cancellation is persistent: catching it does not
-  clear the task's pending request, so the next unmasked cancellation point
-  raises it again; `std.task.shield` tasks and their descendants mask delivery
-  for their lifetime, and async cleanup runs inside
-  `await std.task.shield(...)`. Unwinding clears dead
-  temporaries; frame registers, locals, and host handles are deterministically
-  dropped when a frame exits. Every runtime error is catchable (§6.2).
-- **Host calls and reentrancy:** native modules and host values run unchanged
-  through the existing host interface. Synchronous host calls run to
-  completion; host callbacks may re-enter the VM, each call running until its
-  own frame returns, and host errors convert to catchable runtime errors at
-  the calling instruction's line. Async host calls create lazy tasks whose
-  `HostOp` is polled by the VM bridge on the owning isolate thread with a
-  live `HostContext`, so pending operations may call back into the engine
-  under the normal reentrancy rule and may retain strong `Value` handles in
-  isolate-thread-owned state until completion, cancellation, or drop;
-  wakers enqueue the task through the thread-safe ready queue, and an
-  unmasked cancellation request calls the operation's cancel hook/drops it
-  before raising the cancellation error; requests arriving while the task is
-  shielded are recorded but do not cancel its operation (§10.6, §10.7).
-  Native code never holds a borrow/lock guard across a call into the engine
-  or across returning `Pending`.
-- **Cells, tasks, channels, and cycle collection:** `std.cell` and tasks
-  use shared handles collected by the isolate-local scoped collector of
-  §10.5/§10.7 (temporary trial-decrement map over traceable shared-handle
-  nodes during sweep, zero GC header bytes on ordinary values, zero cost when
-  no shared handle exists). Channel handles held in isolate heaps are opaque
-  external references to the global channel graph rather than local collector
-  nodes. VM frame registers (including temporaries), suspended async task
-  frames/results/waiter graphs, closure captures, and module globals and
-  imports are local collector roots; collection safepoints occur at statement
-  boundaries, await suspension/resumption, task completion, and after host
-  returns. Cycles spanning isolates pass only through shared channels and are
-  reclaimed by the thread-safe channel-graph collector over queued/waiting
-  transfer snapshots (§10.7); transfer snapshots are owned index-arena graphs
-  so snapshot-local cycles drop deterministically. Completed child frames/
-  results and observed error state are pruned when no handle retains them
-  (§6.7).
-- **Adaptive optimization:** canonical module and proto bytecode is immutable
-  and is never patched in place. Type feedback and specialized execution
-  (quickening/type-specialized op variants, inline caches, builtin fastcalls,
-  superinstructions) may be enabled only through lazily allocated feedback side
-  storage for hot code, with the generic instruction as the deoptimization
-  fallback. Feedback must not change observable behavior, error diagnostics,
-  copy-on-write isolation, drop timing, cell collection behavior, or the
-  cold-start and peak-memory gates. Bytecode is generated in-process from
-  source and is never loaded as an untrusted serialized artifact, so no
-  bytecode verifier runs on the startup path.
-- **Acceptance criteria:**
-  1. Observable semantics and diagnostics conform to the specification on the
-     conformance test suite.
-  2. No regression in cold start or peak memory versus the current baseline.
-  3. Materially improved compute throughput so real scripts are practical.
-  4. Native modules and host values run unchanged through the same host
-     interface (with the async/isolate extensions of §§10.6–10.7).
-  5. Memory safety, leak-freedom, and zero-GC-cost guarantees for scripts
-     without shared handles remain intact.
-  6. Cooperative scheduling order, structured task scope closing
-     (including scope-close cancellation of siblings and per-owner error
-     observation), persistent cancellation and shielding, transfer snapshots
-     and module-environment transfer, cross-isolate channel ordering, and
-     isolate-local plus cross-isolate channel cycle collection conform to
-     §§6.7 and 10.7 on conformance and leak-regression tests.
+- **Observable conformance.** Evaluation order, scoping and capture rules,
+  diagnostics, copy-on-write isolation, equality/ordering, error conditions
+  and error values, module loading, and concurrency behavior must match the
+  semantics specified in §§2–11. Optimization and internal representation may
+  not change observable behavior, error timing, or diagnostic meaning.
 - **No semantic shortcuts.** Optimizations may not weaken memory safety,
   copy-on-write isolation, deterministic errors, explicit type rules, or
-  function-wide lexical semantics. Any proposal that trades cold start, memory,
-  or safety for throughput requires an explicit spec revision.
+  function-wide lexical semantics. Any proposal that trades cold start,
+  memory, or safety for throughput requires an explicit spec revision.
+- **Deterministic cleanup and leak-freedom.** Exiting a call, catching or
+  unwinding an error, cancelling a task, dropping the last reference, or
+  completing an isolate must deterministically release the values and host
+  resources no longer reachable, as specified in §§4.3, 6.7, 10.4, 10.5, and
+  10.7. The collector and isolated-transfer guarantees of §§10.5 and 10.7
+  apply regardless of execution strategy.
+- **Concurrency semantics.** Cooperative scheduling order, structured task
+  scope closing (including scope-close cancellation of siblings and
+  per-owner error observation), persistent cancellation and shielding,
+  value transfers and module-environment transfer, cross-isolate channel
+  ordering, and isolate-local plus cross-isolate channel cycle collection
+  must conform to §§6.7 and 10.7.
+- **Host boundary stability.** Native modules and host values obey the host
+  interface and reentrancy rules of §10.6 and the plugin boundary of §10.8;
+  implementation details remain opaque to native code.
+- **Performance and footprint gates.** Cold-start, peak-memory,
+  leak-regression, and conformance gates of §13.5 apply to every change.
+  Implementations must preserve the lazy initialization, zero-cost-without-
+  shared-handles, and small-footprint properties of §13.3.
 
 ### 13.5 Measurement and regression gate
 
@@ -5518,15 +5325,15 @@ the VM's observable behavior against it.
   exit status, and reports medians for cold start (process spawn to first
   printed line of each runtime's realistic `coldstart/startup.*` script, after
   typical initial setup), total time, warm time, and peak memory. The internal
-  criterion suite `levitas-bench` (`crates/bench/`)
-  covers front-end, core value/operator, VM opcode/path, standard-library, and
-  host-interop microbenchmarks for targeted optimization work.
+  criterion suite `levitas-bench` (`crates/bench/`) covers front-end, core
+  value/operator, execution-engine, standard-library, and host-interop
+  microbenchmarks for targeted optimization work.
 - A change that regresses cold start or peak memory beyond measurement noise
   is rejected unless it also advances a stated goal and is documented in the
   spec. Leak-regression checks (long-running allocation/collection loops,
   repeated host-handle and callback lifecycles) are part of the same gate.
-- New standard-library modules, VM features, and tooling are expected to add
-  benchmark cases covering their startup and memory behavior.
+- New standard-library modules, runtime features, and tooling are expected to
+  add benchmark cases covering their startup and memory behavior.
 - Concurrency tests cover persistent cancellation and shielding, nested
   `std.task.scope` lifetimes, cross-isolate channel cycles, transfer
   snapshot cycles, reachable module-environment transfer, and repeated
@@ -5575,8 +5382,8 @@ The following are not expected to change as Levitas grows:
   unwinding and `finally` execution on every exit path.
 - Single-binary, no-build-step execution with fast cold start and small peak
   memory (§13).
-- A single register-based bytecode execution engine whose observable
-  semantics conform to the specification.
+- Deterministic execution whose observable semantics conform to this
+  specification, independent of internal execution strategy.
 - Concurrency architecture (settled and implemented, validated by the
   conformance and leak-regression suites of §13.5): isolates with private
   heaps execute in parallel, each isolate runs a cooperative single-threaded
@@ -5644,7 +5451,8 @@ requires an explicit spec revision; they are not merely unimplemented:
   ordinary assignment, capture, and imports stay value-semantic or read-only,
   and cells are copied independently across isolate boundaries.
 - **A general tracing garbage collector for ordinary values.** Normal COW
-  values carry zero GC header bytes and never enter a tracing collector. A
+  values carry no collector metadata overhead and never enter a tracing
+  collector. A
   scoped cycle collector exists only for cycles rooted at shared handles
   (\`cell\`, \`task\`, \`channel\`; every possible cycle must pass through one);
   scripts that create none pay zero cost (§1.3, §10.5, §10.7).
@@ -5672,15 +5480,14 @@ requires an explicit spec revision; they are not merely unimplemented:
   GIL.
 - **Automatic preemptive/time-sliced scheduling of async tasks inside one
   isolate.** Tasks are cooperative and yield at explicit suspension points;
-  synchronous cancellation checks at VM safepoints deliver cancellation but
-  never schedule another task. CPU-bound work uses isolates or explicit
-  `await std.task.yield_now()` (§6.7).
+  synchronous cancellation checks at loop boundaries and function calls deliver
+  cancellation but never schedule another task. CPU-bound work uses isolates or
+  explicit `await std.task.yield_now()` (§6.7).
 
 ### 14.4 Current 0.1.0 implementation status
 
 The 0.1.0 reference implementation implements the language semantics of
-§§2–11 and includes the register-based bytecode VM (§13.4) as its execution
-engine. The implemented language and runtime surface includes newline-aware
+§§2–11. The implemented language and runtime surface includes newline-aware
 parsing, function-wide locals and by-value captures, read-only
 captured/imported bindings and place semantics, exact integer/float numbers and
 bitwise operators, NaN-key rejection, bytes, formatted strings, `elif`,
@@ -5689,7 +5496,7 @@ errors with `try`/`catch`/`finally`/`throw`, modules and imports with
 project-root resolution, host values and native modules (including dynamically
 loaded plugins through the versioned C ABI, §10.8), the embedding API, the
 scoped cycle collector for `std.cell`/`task`/`channel` shared-handle cycles,
-the concurrency runtime of §§6.7 and 10.7 (async/await syntax and VM frames,
+the concurrency runtime of §§6.7 and 10.7 (async/await syntax,
 per-isolate FIFO task executors and structured scope closing, persistent
 cooperative cancellation and shielding, nested `std.task.scope`/`std.task.shield`
 tasks, bounded channels with atomic multi-wait registration, isolates with
@@ -5711,8 +5518,8 @@ The following gaps remain in 0.1.0; the specification is authoritative.
   `--deny-warnings`; import-aware diagnostics, uninitialized-local and
   read-only-mutation checks, match exhaustiveness analysis, lint configuration,
   and additional rules remain to be built. `test` discovers `*_test.lv` files
-  and runs each in a fresh interpreter environment with filename filtering;
-  project-root-aware test imports, `std.test` registration and assertions,
+  and runs each in a fresh interpreter environment with filename filtering and
+  project-root-aware imports; `std.test` registration and assertions,
   per-test reporting, and skip support remain to be built. `fmt` validates syntax and performs conservative
   whitespace normalization (line endings, trailing whitespace, blank-line runs,
   trailing newline) with in-place and `--check` modes; the full canonical
@@ -5734,8 +5541,7 @@ The following gaps remain in 0.1.0; the specification is authoritative.
   1.0 is expected to freeze the language contract, standard-library surface,
   embedding API, and CLI command interface.
 - The specified language in §§2–11 is the semantic reference that conformance
-  tests and the bytecode VM must match; remaining implementation gaps are
-  tracked in §14.4.
+  tests must match; remaining implementation gaps are tracked in §14.4.
 
 ### 15.2 Contract and reference details
 
@@ -5743,8 +5549,8 @@ The following gaps remain in 0.1.0; the specification is authoritative.
   conditions and exit codes, error value `kind` categories (new kinds may be
   added; existing meanings stay stable), supported syntax, module resolution
   (including dynamic plugin search order and policy, §10.8),
-  `levitas.toml` root discovery behavior, and (once implemented) tool
-  subcommand exit codes. The exact C ABI layouts, symbol names, and version
+  `levitas.toml` root discovery behavior, and tool subcommand exit codes. The
+  exact C ABI layouts, symbol names, and version
   constants for dynamic plugins are defined by the separate versioned
   `levitas-abi` interface reference (§10.8).
 - **Non-contractual:** exact diagnostic message wording, incidental
@@ -5779,9 +5585,10 @@ conformance and leak-regression tests (§13.5); refinements follow §15.3. The
 remaining choices are implementation details that do not change the language
 contract:
 
-- **Bytecode encoding details:** exact opcode mnemonics, operand bit layouts,
-  and feedback/specialization thresholds are internal format details; they may
-  evolve as long as the locked design and guarantees of §13.4 hold.
+- **Execution strategy and representation:** the execution engine,
+  compilation/interpretation strategy, program representation, value layout,
+  and optimization thresholds are internal implementation details; they may
+  evolve as long as the observable semantics and guarantees of §§2–13 hold.
 - **Remaining standard-library APIs:** exact exports and signatures of the
   planned modules `std.random` and `std.regex`, and the remaining assertion
   helper set in `std.test` (§10.5). `std.fs`, `std.math`, `std.json`,
@@ -5798,6 +5605,4 @@ contract:
 - **Rust host API names:** exact public type, method, and module-path names of
   the host and embedding API (§10.6) may be refined before 1.0; its semantics
   are settled.
-
-ettled.
 
