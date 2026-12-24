@@ -988,6 +988,7 @@ pub(in crate::interpreter) fn try_fast_step(
     regs: &mut [Option<Value>],
     captures: &Captures,
     loop_states: &mut Vec<Option<LoopState>>,
+    bound_params: &[bool],
     proto: &Proto,
     word: u32,
     start_ip: usize,
@@ -1181,6 +1182,42 @@ pub(in crate::interpreter) fn try_fast_step(
                 let Some(&target) = proto.code.get(start_ip + 1) else { return false };
                 *ip = target as usize;
             }
+            true
+        }
+        OP_JUMP_IF_BOUND => {
+            if bound_params.get(a).copied().unwrap_or(false) {
+                let delta = sign_extend16(word >> 16) as isize;
+                let target = start_ip as isize + delta;
+                if target < 0 || target as usize > proto.code.len() {
+                    return false;
+                }
+                *ip = target as usize;
+            } else {
+                *ip = next;
+            }
+            true
+        }
+        OP_JUMP_IF_BOUND_ABS => {
+            if bound_params.get(a).copied().unwrap_or(false) {
+                let Some(&target) = proto.code.get(start_ip + 1) else { return false };
+                *ip = target as usize;
+            } else {
+                *ip = start_ip + 2;
+            }
+            true
+        }
+        OP_DEFAULT_CONST => {
+            // Default parameter prologue: already-bound params skip the
+            // default constant, omitted ones copy it into their slot.
+            if bound_params.get(a).copied().unwrap_or(false) {
+                *ip = next;
+                return true;
+            }
+            let Some(param) = proto.params.get(a) else { return false };
+            let Some(value) = proto.constants.get(b).cloned() else { return false };
+            let Some(slot) = regs.get_mut(param.slot as usize) else { return false };
+            *slot = Some(value);
+            *ip = next;
             true
         }
         OP_COMPOUND_GLOBAL => {

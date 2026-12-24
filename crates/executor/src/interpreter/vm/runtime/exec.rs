@@ -57,6 +57,7 @@ impl VmDispatch {
 
     /// Refresh after a frame push/pop/error-handler transition: the
     /// current frame's proto and saved ip become the dispatch state.
+    #[inline]
     pub(in crate::interpreter) fn refresh(&mut self, interp: &Interpreter) {
         let depth = interp.vm_frames.len();
         self.depth = depth;
@@ -308,13 +309,39 @@ impl Interpreter {
                 // first slow/wide instruction and let vm_step handle it.
                 loop {
                     let Some(&word) = proto.code.get(ip) else { break };
-                    if (word & 0xFF) as u8 == OP_WIDE {
+                    let op = (word & 0xFF) as u8;
+                    if op == OP_WIDE {
                         break;
+                    }
+                    // Returns and synchronous user-function calls are handled
+                    // by the dispatch-level transition path below; only let
+                    // try_fast_step see call shapes it can complete inline
+                    // (pure builtin values and static builtin calls).
+                    if matches!(op, OP_RETURN | OP_RETURN_CONST | OP_RETURN_NONE) {
+                        break;
+                    }
+                    if op == OP_CALL_STATIC {
+                        let b = ((word >> 16) & 0xFF) as usize;
+                        if !matches!(
+                            proto.calls.get(b).and_then(|m| m.callee.as_ref()),
+                            Some(StaticCallee::Builtin(_))
+                        ) {
+                            break;
+                        }
+                    } else if op == OP_CALL {
+                        let a = ((word >> 8) & 0xFF) as usize;
+                        if matches!(
+                            frame.registers.get(a).and_then(|s| s.as_ref()),
+                            Some(Value::VmFunction(_))
+                        ) {
+                            break;
+                        }
                     }
                     if !try_fast_step(
                         &mut frame.registers,
                         &frame.captures,
                         &mut frame.loop_states,
+                        &frame.bound_params,
                         proto,
                         word,
                         ip,
@@ -328,10 +355,71 @@ impl Interpreter {
                         break;
                     }
                     #[cfg(feature = "vm-counters")]
-                    self.exec_counters.record_step((word & 0xFF) as u8);
+                    self.exec_counters.record_step(op);
                 }
                 d.ip = ip;
                 start_ip = ip;
+            }
+            // Handle synchronous user-function calls and returns directly in
+            // the dispatch loop instead of round-tripping through vm_step's
+            // full decode/match and refresh path. Unsupported/erroring shapes
+            // fall through untouched to vm_step for exact diagnostics.
+            if d.depth > 0 && self.vm_frames.len() == d.depth {
+                let fi = d.depth - 1;
+                if let Some(&word) = d.proto.code.get(d.ip) {
+                    let op = (word & 0xFF) as u8;
+                    let a = ((word >> 8) & 0xFF) as usize;
+                    let b = ((word >> 16) & 0xFF) as usize;
+                    let c = ((word >> 24) & 0xFF) as usize;
+                    match op {
+                        OP_RETURN | OP_RETURN_CONST | OP_RETURN_NONE => {
+                            let value = match op {
+                                OP_RETURN => self.vm_frames[fi]
+                                    .registers
+                                    .get_mut(a)
+                                    .and_then(|s| s.take()),
+                                OP_RETURN_CONST => d.proto.constants.get(a).cloned(),
+                                _ => Some(Value::None),
+                            };
+                            if let Some(value) = value {
+                                #[cfg(feature = "vm-counters")]
+                                self.exec_counters.record_step(op);
+                                match self.vm_return_frame(value) {
+                                    Ok(Step::Continue) => {
+                                        d.refresh(self);
+                                        continue;
+                                    }
+                                    Ok(Step::Finished(value)) => {
+                                        return DispatchEnd::Finished(value);
+                                    }
+                                    Ok(Step::Suspended) => return DispatchEnd::Suspended,
+                                    Err(err) => return DispatchEnd::Failed(err),
+                                }
+                            }
+                        }
+                        OP_CALL | OP_CALL_STATIC => {
+                            if self.vm_try_push_sync_call(
+                                op,
+                                fi,
+                                &d.proto,
+                                a,
+                                b,
+                                c,
+                                start_ip,
+                                start_ip + 1,
+                            ) {
+                                #[cfg(feature = "vm-counters")]
+                                {
+                                    self.exec_counters.record_step(op);
+                                    self.exec_counters.calls += 1;
+                                }
+                                d.refresh(self);
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
             let result = self.vm_step(&d.proto, &mut d.ip);
             match result {
