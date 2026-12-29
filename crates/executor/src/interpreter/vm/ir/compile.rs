@@ -7,6 +7,7 @@ use super::lir::{lower_function_owned_verified, verify_lir_function, LFunction, 
 use super::passes::normalize_function;
 use super::ssa::build_function_owned;
 use super::ssa::opt::optimize_function_verified;
+use super::ssa::CFunction;
 use super::FunctionId;
 use crate::interpreter::vm::bytecode::core::{encode_lir, verify_proto, CoreProto};
 use crate::interpreter::vm::bytecode::core_isa::CoreOp;
@@ -99,4 +100,116 @@ pub fn compile_program(
 ) -> IResult<Vec<Rc<CoreProto>>> {
     let (compiled, _root_id) = compile_program_at(stmts, module, options, 0)?;
     Ok(compiled)
+}
+
+/// Diagnostic pipeline stage selection for tooling such as `lv disasm`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompileStage {
+    /// Normalized structured HIR.
+    Hir,
+    /// Optimized block-parameter SSA CFG functions (pre-order, root last).
+    Ssa,
+    /// Lowered LIR functions (pre-order, root last).
+    Lir,
+    /// Encoded immutable core protos (pre-order, root last).
+    Bytecode,
+}
+
+/// Output of compiling one source unit through a selected pipeline stage.
+pub enum CompiledStage {
+    Hir(HirFunction),
+    Ssa(Vec<CFunction>),
+    Lir(Vec<LFunction>),
+    Bytecode(Vec<Rc<CoreProto>>),
+}
+
+fn compile_ssa_tree(mut hir: HirFunction, out: &mut Vec<CFunction>) -> IResult<()> {
+    let name = hir.name.clone();
+    let children = std::mem::take(&mut hir.children);
+    for child in children {
+        compile_ssa_tree(child, out)?;
+    }
+    let mut cfn = build_function_owned(hir)
+        .map_err(|e| core_compile_error("HIR -> SSA", format!("function '{name}': {e:?}")))?;
+    optimize_function_verified(&mut cfn)
+        .map_err(|e| core_compile_error("SSA optimize", format!("function '{name}': {e:?}")))?;
+    out.push(cfn);
+    Ok(())
+}
+
+fn compile_lir_tree(
+    mut hir: HirFunction,
+    proto_base: usize,
+    out: &mut Vec<LFunction>,
+    is_root: bool,
+    root_options: RootOptions,
+) -> IResult<usize> {
+    let name = hir.name.clone();
+    let children = std::mem::take(&mut hir.children);
+    let mut child_ids = Vec::with_capacity(children.len());
+    for child in children {
+        let id = compile_lir_tree(child, proto_base, out, false, root_options)?;
+        child_ids.push(id);
+    }
+    let mut cfn = build_function_owned(hir)
+        .map_err(|e| core_compile_error("HIR -> SSA", format!("function '{name}': {e:?}")))?;
+    optimize_function_verified(&mut cfn)
+        .map_err(|e| core_compile_error("SSA optimize", format!("function '{name}': {e:?}")))?;
+    let mut lir: LFunction = lower_function_owned_verified(cfn)
+        .map_err(|e| core_compile_error("SSA -> LIR", format!("function '{name}': {e:?}")))?;
+    for inst in &mut lir.insts {
+        if inst.op == CoreOp::MakeClosure {
+            if let LirOperand::Proto(FunctionId(local)) = inst.b {
+                let Some(&global_id) = child_ids.get(local as usize) else {
+                    return Err(core_compile_error(
+                        "LIR child proto remap",
+                        format!("function '{name}': MakeClosure child {} out of range", local),
+                    ));
+                };
+                inst.b = LirOperand::Proto(FunctionId(global_id as u32));
+            }
+        }
+    }
+    if is_root {
+        lir.flow_line_zero = root_options.flow_line_zero;
+        lir.repl_result = root_options.repl_result;
+    }
+    verify_lir_function(&lir).map_err(|errors| {
+        core_compile_error("LIR verify", format!("function '{name}': {errors:?}"))
+    })?;
+    let global_id = proto_base + out.len();
+    out.push(lir);
+    Ok(global_id)
+}
+
+/// Compile one source unit and return the artifact at the requested pipeline
+/// stage. This is intended for diagnostic tooling and tests; runtime
+/// compilation uses `compile_program_at`.
+pub fn compile_program_stage(
+    stmts: &[Stmt],
+    module: &ModuleContext,
+    options: RootOptions,
+    stage: CompileStage,
+) -> IResult<CompiledStage> {
+    let mut hir = lower_program(stmts, module, options)
+        .map_err(|e| core_compile_error("AST -> HIR", format!("{e:?}")))?;
+    normalize_function(&mut hir);
+    match stage {
+        CompileStage::Hir => Ok(CompiledStage::Hir(hir)),
+        CompileStage::Ssa => {
+            let mut out = Vec::new();
+            compile_ssa_tree(hir, &mut out)?;
+            Ok(CompiledStage::Ssa(out))
+        }
+        CompileStage::Lir => {
+            let mut out = Vec::new();
+            compile_lir_tree(hir, 0, &mut out, true, options)?;
+            Ok(CompiledStage::Lir(out))
+        }
+        CompileStage::Bytecode => {
+            let mut out = Vec::new();
+            compile_hir_tree(hir, 0, &mut out, true, options)?;
+            Ok(CompiledStage::Bytecode(out))
+        }
+    }
 }

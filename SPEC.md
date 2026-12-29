@@ -4960,7 +4960,8 @@ lv repl [--root DIR] [--no-plugins]
 lv lint [--root DIR] [--deny-warnings] [paths...]
 lv test [--root DIR] [--no-plugins] [paths...] [--filter PATTERN]
 lv fmt [--root DIR] [--check] [paths...]
-lv disasm [--root DIR] <paths...>      diagnostic program disassembly (non-contractual)
+lv disasm [--root DIR] [--stage STAGE] <paths...>
+                                       diagnostic IR/bytecode disassembly (non-contractual)
 lv --help | -h                         print help
 lv help                                same as --help
 lv --version | -V                      print lv VERSION
@@ -5008,11 +5009,12 @@ lv version                             same as --version
 - *0.1.0 reference detail:* the current binary implements the invocation forms
   above, including `run`, the bare-script shorthand, `repl`, `lint`, `test`,
   `fmt`, `disasm`, `help`, `version`, `--root`, `--deny-warnings`,
-  `--check`, `--filter`, `--no-plugins`, and dynamic native plugin loading
+  `--check`, `--filter`, `--stage`, `--no-plugins`, and dynamic native plugin loading
   (§10.8); the tool subcommands provide the initial subsets listed in §14.4,
   and arguments after the script path become `args()`.
-- `lv disasm <paths...>` is a diagnostic tooling command that prints a
-  non-contractual program disassembly; its output format is not part of the
+- `lv disasm [--stage STAGE] <paths...>` is a diagnostic tooling command
+  that prints a non-contractual program dump. `STAGE` selects `hir`, `ssa`,
+  `lir`, or `bytecode` (the default); its output format is not part of the
   language or CLI compatibility contract.
 
 ### 12.2 Running files

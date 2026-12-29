@@ -661,8 +661,9 @@ Modules inside `crates/executor/src/interpreter/vm/`:
 - `disasm.rs` — `lv disasm` support: compiles through the core pipeline and
   delegates to `bytecode/core/disasm.rs`.
 
-`ir/dump.rs` prints HIR, SSA, and LIR diagnostic views; `lv disasm` prints
-core bytecode. Only the core bytecode dump is non-contractual.
+`ir/dump.rs` prints HIR, SSA, and LIR diagnostic views; `lv disasm --stage
+hir|ssa|lir|bytecode` selects the diagnostic view (default bytecode). All
+diagnostic dumps are non-contractual.
 
 ## Implementation status and validation
 

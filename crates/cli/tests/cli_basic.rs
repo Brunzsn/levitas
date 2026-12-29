@@ -12,7 +12,10 @@ fn cli_help_and_version_flags_and_words() {
         let text = stdout(&out);
         assert!(text.contains("Usage:"), "args={args:?} stdout={text}");
         assert!(text.contains("lv lint [--root DIR] [--deny-warnings] [paths...]"), "{text}");
-        assert!(text.contains("lv disasm [--root DIR] <paths...>"), "{text}");
+        assert!(
+            text.contains("lv disasm [--root DIR] [--stage hir|ssa|lir|bytecode] <paths...>"),
+            "{text}"
+        );
     }
     for args in [&["--version"][..], &["-V"][..], &["version"][..]] {
         let out = run_cli(args, None);
@@ -136,6 +139,34 @@ fn cli_disasm_dumps_bytecode_and_validates_arguments() {
     assert!(text.contains("[module]"), "{text}");
     assert!(text.contains("ADD"), "{text}");
     assert!(text.contains("CALL"), "{text}");
+
+    for (stage, marker) in [
+        ("hir", "hir fn"),
+        ("ssa", "ssa fn"),
+        ("lir", "== LIR program"),
+        ("bytecode", "=== core proto"),
+    ] {
+        let out = run_cli(&["disasm", "--stage", stage, path], None);
+        assert!(out.status.success(), "stage={stage} stderr={}", stderr(&out));
+        let text = stdout(&out);
+        assert!(text.contains(marker), "stage={stage} stdout={text}");
+    }
+
+    let out = run_cli(&["disasm", "--stage", "bogus", path], None);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        stderr(&out).starts_with("error: unknown disasm stage 'bogus'"),
+        "{}",
+        stderr(&out)
+    );
+
+    let out = run_cli(&["disasm", "--stage"], None);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        stderr(&out).starts_with("error: missing value for '--stage'\n"),
+        "{}",
+        stderr(&out)
+    );
 
     let out = run_cli(&["disasm"], None);
     assert_eq!(out.status.code(), Some(2));

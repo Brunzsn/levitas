@@ -68,7 +68,7 @@ Embedding and tooling sit above the executor:
                      ├─► levitas-repl
                      ├─► levitas-test
                      ├─► levitas-lint / levitas-fmt (feature-gated)
-                     └─► lv disasm (core bytecode dump, non-contractual)
+                     └─► lv disasm (HIR/SSA/LIR/core-bytecode dump, non-contractual)
 ```
 
 ## Bytecode VM pipeline
@@ -166,7 +166,9 @@ runtime adaptation state, if added later, is per isolate.
    - `bytecode/core_isa.rs` is the core operation schema source of truth for
      operands, effects, ownership, encoding/decoding, verification, and
      disassembly; `bytecode/core/disasm.rs` renders the non-contractual core
-     bytecode dump used by `lv disasm`.
+     bytecode dump, while `ir/dump.rs` renders HIR/SSA/LIR views; `lv disasm
+     --stage hir|ssa|lir|bytecode` selects the diagnostic stage (default
+     bytecode).
 4. **Core runtime**
    (`executor/src/interpreter/vm/runtime/core_runtime/mod.rs`, `exec.rs`,
    `decode.rs`, `frames.rs`, `calls.rs`, `places.rs`, `construct.rs`,

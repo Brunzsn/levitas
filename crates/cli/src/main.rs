@@ -4,6 +4,7 @@
 use levitas_diagnostics::Severity;
 #[cfg(any(feature = "fmt", feature = "lint"))]
 use levitas_diagnostics::SourceMap;
+use levitas_executor::vm::disasm::DisasmStage;
 use std::path::{Path, PathBuf};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -84,7 +85,7 @@ fn print_help() {
     println!("  lv test [--root DIR] [--no-plugins] [paths...] [--filter PATTERN]");
     #[cfg(feature = "fmt")]
     println!("  lv fmt [--root DIR] [--check] [paths...]");
-    println!("  lv disasm [--root DIR] <paths...> (diagnostic bytecode dump)");
+    println!("  lv disasm [--root DIR] [--stage hir|ssa|lir|bytecode] <paths...> (diagnostic IR/bytecode dump)");
     println!("  lv --help | -h");
     println!("  lv --version | -V");
 }
@@ -167,6 +168,7 @@ struct ParsedCommand {
     deny_warnings: bool,
     filter: Option<String>,
     check_only: bool,
+    disasm_stage: Option<DisasmStage>,
     paths: Vec<String>,
     file: Option<String>,
     script_args: Vec<String>,
@@ -180,6 +182,7 @@ impl Default for ParsedCommand {
             deny_warnings: false,
             filter: None,
             check_only: false,
+            disasm_stage: None,
             paths: Vec::new(),
             file: None,
             script_args: Vec::new(),
@@ -212,6 +215,21 @@ fn parse_command_args(command: Command, rest: &[String]) -> Result<ParsedCommand
                     return Err(missing_value("--filter"));
                 };
                 parsed.filter = Some(value.clone());
+            }
+            "--stage" if command == Command::Disasm => {
+                i += 1;
+                let Some(value) = rest.get(i) else {
+                    return Err(missing_value("--stage"));
+                };
+                let Some(stage) = DisasmStage::parse(value) else {
+                    eprintln!(
+                        "error: unknown disasm stage '{}' (expected hir, ssa, lir, or bytecode)",
+                        value
+                    );
+                    usage_error();
+                    return Err(2);
+                };
+                parsed.disasm_stage = Some(stage);
             }
             "--" if command == Command::Run => {
                 i += 1;
@@ -346,6 +364,7 @@ fn cmd_disasm(rest: &[String]) -> i32 {
         usage_error();
         return 2;
     }
+    let stage = parsed.disasm_stage.unwrap_or(DisasmStage::Bytecode);
     let root = resolve_root(parsed.root);
     let files = match gather_files(&parsed.paths, &root, false) {
         Ok(files) => files,
@@ -373,9 +392,9 @@ fn cmd_disasm(rest: &[String]) -> i32 {
                 continue;
             }
         };
-        let (protos, globals) =
-            match levitas_executor::vm::disasm::compile_for_disassembly(&stmts) {
-                Ok(v) => v,
+        let rendered =
+            match levitas_executor::vm::disasm::disassemble_for_source(&stmts, stage) {
+                Ok(text) => text,
                 Err(e) => {
                     eprintln!("error: {}: {}", display, e);
                     failed = true;
@@ -388,10 +407,7 @@ fn cmd_disasm(rest: &[String]) -> i32 {
             }
             println!("// ==== {} ====", display);
         }
-        print!(
-            "{}",
-            levitas_executor::vm::disasm::disassemble_protos(&protos, &globals)
-        );
+        print!("{}", rendered);
     }
     if failed { 1 } else { 0 }
 }
