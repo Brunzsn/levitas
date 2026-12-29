@@ -503,7 +503,8 @@ fn core_disasm_reports_enumerate_loops_without_legacy_specializations() {
     let (protos, globals) = compile_for_disassembly(&stmts).expect("compile");
     let direct = disassemble_protos(&protos, &globals);
     assert!(direct.contains("=== core proto"), "{direct}");
-    assert!(direct.contains("BIND_PATTERN") || direct.contains("ASSIGN_PLACE"), "{direct}");
+    assert!(direct.contains("FOR_PREPARE"), "{direct}");
+    assert!(direct.contains("FOR_NEXT"), "{direct}");
     assert!(!direct.contains("FOR_ENUMERATE_PREPARE"), "{direct}");
     assert!(!direct.contains("FOR_ENUMERATE_NEXT"), "{direct}");
     assert!(!direct.contains("CALL_STATIC"), "{direct}");

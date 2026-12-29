@@ -2506,8 +2506,7 @@ hir fn "<module>" kind=module async=false flow_line_zero=false repl_result=false
           l5 name="inner"
           l6 name="out"
           l7 name="outer"
-          l8 name="<range current#8>"
-          l9 name="<range remaining#9>"
+          l8 name="<range state#8>"
         children: 0
         constants:
           k0 = 0
@@ -2520,12 +2519,7 @@ hir fn "<module>" kind=module async=false flow_line_zero=false repl_result=false
           k7 = 2
           k8 = 100
           k9 = 3
-          k10 = 0
-          k11 = 4
-          k12 = 1
-          k13 = 0
-          k14 = 1
-          k15 = true
+          k10 = true
         names:
           n0 = "message"
           n1 = "kind"
@@ -2571,15 +2565,12 @@ hir fn "<module>" kind=module async=false flow_line_zero=false repl_result=false
           v36 = scalar
           v37 = scalar
           v38 = scalar
-          v39 = scalar
-          v40 = scalar
-          v41 = scalar
+          v39 = unknown
+          v40 = unknown
+          v41 = unknown
           v42 = unknown
           v43 = unknown
           v44 = unknown
-          v45 = unknown
-          v46 = unknown
-          v47 = unknown
         body:
           store_local l6 = k0(0) ; line=269 effects=writes_env
           try ; line=270
@@ -2632,27 +2623,16 @@ hir fn "<module>" kind=module async=false flow_line_zero=false repl_result=false
               v28:unknown = read_place place=local(l6) ; line=286 effects=can_error|reads_env
               v29:unknown = binary add v28, v13 ; line=286 effects=can_error
               assign_place place=local(l6) value=v29 op=none ; line=286 effects=can_error|reads_env|writes_env|allocates
-          store_local l8 = k10(0) ; line=288 effects=writes_env
-          store_local l9 = k11(4) ; line=288 effects=writes_env
-          while k15(true) ; line=288
+          v34:scalar = range_prepare start=k0(0) stop=k6(4) step=none ; line=288 effects=can_error
+          store_local l8 = v34 ; line=288 effects=writes_env
+          while k10(true) ; line=288
             body:
-              v34:scalar = load_local l9 ; line=288 effects=can_error|reads_env
-              v35:scalar = binary gt v34, k13(0) ; line=288 effects=can_error
-              if v35 ; line=288
+              v35:scalar = load_local l8 ; line=288 effects=can_error|reads_env
+              (v36:scalar, v37:scalar, v38:scalar) = range_next state=v35 ; line=288 effects=pure
+              if v37 ; line=288
                 then:
-                  v36:scalar = load_local l8 ; line=288 effects=can_error|reads_env
+                  store_local l8 = v38 ; line=288 effects=writes_env
                   store_local l4 = v36 ; line=288 effects=writes_env
-                  v37:scalar = load_local l9 ; line=288 effects=can_error|reads_env
-                  v38:scalar = binary sub v37, k14(1) ; line=288 effects=can_error
-                  store_local l9 = v38 ; line=288 effects=writes_env
-                  v39:scalar = binary gt v38, k13(0) ; line=288 effects=can_error
-                  if v39 ; line=288
-                    then:
-                      v40:scalar = load_local l8 ; line=288 effects=can_error|reads_env
-                      v41:scalar = binary add v40, k12(1) ; line=288 effects=can_error
-                      store_local l8 = v41 ; line=288 effects=writes_env
-                    else:
-                      (empty)
                   try ; line=289
                     try:
                       v14:unknown = load_local l4 ; line=290 effects=can_error|reads_env
@@ -2681,17 +2661,17 @@ hir fn "<module>" kind=module async=false flow_line_zero=false repl_result=false
                   break ; line=288
           try ; line=297
             try:
-              v42:unknown = read_place place=local(l6) ; line=298 effects=can_error|reads_env
-              v43:unknown = binary add v42, k2(1) ; line=298 effects=can_error
-              assign_place place=local(l6) value=v43 op=none ; line=298 effects=can_error|reads_env|writes_env|allocates
+              v39:unknown = read_place place=local(l6) ; line=298 effects=can_error|reads_env
+              v40:unknown = binary add v39, k2(1) ; line=298 effects=can_error
+              assign_place place=local(l6) value=v40 op=none ; line=298 effects=can_error|reads_env|writes_env|allocates
             catch binding=local(l3):
-              v44:unknown = read_place place=local(l6) ; line=300 effects=can_error|reads_env
-              v45:unknown = binary add v44, k7(2) ; line=300 effects=can_error
-              assign_place place=local(l6) value=v45 op=none ; line=300 effects=can_error|reads_env|writes_env|allocates
+              v41:unknown = read_place place=local(l6) ; line=300 effects=can_error|reads_env
+              v42:unknown = binary add v41, k7(2) ; line=300 effects=can_error
+              assign_place place=local(l6) value=v42 op=none ; line=300 effects=can_error|reads_env|writes_env|allocates
             finally:
-              v46:unknown = read_place place=local(l6) ; line=302 effects=can_error|reads_env
-              v47:unknown = binary add v46, k9(3) ; line=302 effects=can_error
-              assign_place place=local(l6) value=v47 op=none ; line=302 effects=can_error|reads_env|writes_env|allocates
+              v43:unknown = read_place place=local(l6) ; line=302 effects=can_error|reads_env
+              v44:unknown = binary add v43, k9(3) ; line=302 effects=can_error
+              assign_place place=local(l6) value=v44 op=none ; line=302 effects=can_error|reads_env|writes_env|allocates
           v19:unknown = load_local l6 ; line=304 effects=can_error|reads_env
           return v19 ; line=304
     child[13]:

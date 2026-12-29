@@ -724,6 +724,24 @@ impl<'a> Checker<'a> {
         self.push(LirVerifyError::InvalidOperand { index, op, reason });
     }
 
+    fn expect_rk(
+        &mut self,
+        index: usize,
+        op: CoreOp,
+        operand: LirOperand,
+        context: &'static str,
+    ) {
+        match operand {
+            LirOperand::Register(reg) => {
+                self.check_reg(context, reg);
+            }
+            LirOperand::Const(id) => {
+                self.check_const(context, id);
+            }
+            _ => self.invalid_op(index, op, "expected register or constant operand"),
+        }
+    }
+
     fn expect_reg(
         &mut self,
         index: usize,
@@ -960,8 +978,8 @@ impl<'a> Checker<'a> {
             | CoreOp::GtEq
             | CoreOp::In => {
                 self.expect_reg(index, op, inst.a, "binary.dst");
-                self.expect_reg(index, op, inst.b, "binary.lhs");
-                self.expect_reg(index, op, inst.c, "binary.rhs");
+                self.expect_rk(index, op, inst.b, "binary.lhs");
+                self.expect_rk(index, op, inst.c, "binary.rhs");
                 self.expect_no_target(index, op, inst.target);
             }
             CoreOp::Jump => {

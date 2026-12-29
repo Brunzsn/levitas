@@ -943,6 +943,37 @@ impl<'a> Builder<'a> {
             return Ok(());
         }
         let resolved_cond = self.resolve_operand(cond);
+        // A statically true loop condition needs no loop-header parameter or
+        // runtime branch; the body block becomes the loop header directly.
+        let always_true = match resolved_cond {
+            Operand::Const(id) => self
+                .function
+                .constants
+                .get(id.index())
+                .is_some_and(|value| value.truthy()),
+            Operand::Value(_) => false,
+        };
+        if always_true {
+            let header = self.new_block(Vec::new())?;
+            let exit_block = self.new_block(Vec::new())?;
+            self.set_term(Terminator::Jump(header, Vec::new()));
+            let mut loop_ctx = ctx.clone();
+            loop_ctx.loops.push(LoopTarget {
+                break_target: exit_block,
+                continue_target: header,
+                continue_args: Vec::new(),
+                finally_depth: ctx.finallys.len(),
+                pending_depth: ctx.pending.len(),
+            });
+            self.current = Some(header);
+            self.lower_region(body, &loop_ctx)?;
+            if self.current.is_some() {
+                self.emit_safepoint(line, ctx.error_target);
+                self.set_term(Terminator::Jump(header, Vec::new()));
+            }
+            self.current = Some(exit_block);
+            return Ok(());
+        }
         let cond_param = self.fresh_value(ValueClass::Scalar)?;
         let header = self.new_block(vec![cond_param])?;
         let body_block = self.new_block(Vec::new())?;
@@ -1050,15 +1081,33 @@ impl<'a> Builder<'a> {
 
         self.current = Some(body_block);
         let pattern = self.resolve_pattern_id(pattern)?;
-        self.emit_inst(
-            InstKind::BindPattern {
-                pattern,
-                value: Operand::Value(item),
-            },
-            Vec::new(),
-            line,
-            &loop_ctx,
-        );
+        let simple_local = match self.function.patterns.get(pattern.index()) {
+            Some(Pattern::Bind(ValueTarget::Local(local))) => Some(*local),
+            _ => None,
+        };
+        if let Some(local) = simple_local {
+            // Simple `for x in ...` binds directly to its local slot; no
+            // pattern descriptor or error path is needed.
+            self.emit_inst(
+                InstKind::StoreSlot {
+                    slot: SlotRef::Local(local),
+                    value: Operand::Value(item),
+                },
+                Vec::new(),
+                line,
+                &loop_ctx,
+            );
+        } else {
+            self.emit_inst(
+                InstKind::BindPattern {
+                    pattern,
+                    value: Operand::Value(item),
+                },
+                Vec::new(),
+                line,
+                &loop_ctx,
+            );
+        }
         self.lower_region(body, &loop_ctx)?;
         if self.current.is_some() {
             self.emit_safepoint(line, ctx.error_target);
@@ -2011,7 +2060,7 @@ impl<'a> Builder<'a> {
 
         let mut borrow_count: BTreeMap<ValueId, usize> = BTreeMap::new();
         let mut consume_count: BTreeMap<ValueId, usize> = BTreeMap::new();
-        let mut consume_site: BTreeMap<ValueId, (usize, usize)> = BTreeMap::new();
+        let mut consume_sites: BTreeMap<ValueId, Vec<(usize, usize)>> = BTreeMap::new();
 
         for (bi, block) in self.blocks.iter().enumerate() {
             for (ii, inst) in block.insts.iter().enumerate() {
@@ -2025,7 +2074,10 @@ impl<'a> Builder<'a> {
                                 }
                                 LinearUse::Consume => {
                                     *consume_count.entry(value).or_insert(0) += 1;
-                                    consume_site.entry(value).or_insert((bi, ii + 1));
+                                    consume_sites
+                                        .entry(value)
+                                        .or_default()
+                                        .push((bi, ii + 1));
                                 }
                             }
                         }
@@ -2057,7 +2109,10 @@ impl<'a> Builder<'a> {
                             }
                             LinearUse::Consume => {
                                 *consume_count.entry(value).or_insert(0) += 1;
-                                consume_site.entry(value).or_insert((bi, term_pos));
+                                consume_sites
+                                    .entry(value)
+                                    .or_default()
+                                    .push((bi, term_pos));
                             }
                         }
                     }
@@ -2074,8 +2129,23 @@ impl<'a> Builder<'a> {
             let consumes = consume_count.get(&value).copied().unwrap_or(0);
             let borrows = borrow_count.get(&value).copied().unwrap_or(0);
             if consumes == 1 && borrows == 0 {
-                if let Some(&(use_bi, use_pos)) = consume_site.get(&value) {
-                    if use_bi == def_bi && def_pos < use_pos {
+                if let Some(sites) = consume_sites.get(&value) {
+                    if let Some(&(use_bi, use_pos)) = sites.first() {
+                        if use_bi == def_bi && def_pos < use_pos {
+                            continue;
+                        }
+                    }
+                }
+            }
+            if consumes > 1 && borrows == 0 {
+                if let Some(sites) = consume_sites.get(&value) {
+                    if branch_exclusive_linear_consumes(
+                        &self.blocks,
+                        value,
+                        def_bi,
+                        def_pos,
+                        sites,
+                    ) {
                         continue;
                     }
                 }
@@ -3283,6 +3353,121 @@ fn max_hir_value_id(hir: &HirFunction) -> Option<ValueId> {
 }
 
 // ---- tests -------------------------------------------------------------------
+
+/// Whether every path from a linear value definition reaches exactly one
+/// consumption before any sink/redefinition, and no path can reach two
+/// consumption sites. Such values need no Clone/Drop repair: the verifier's
+/// per-path linear dataflow accepts the direct consumes (for example a loop
+/// item consumed by the body pattern on the next-iteration edge and by the
+/// exhaustion drop on the done edge).
+fn branch_exclusive_linear_consumes(
+    blocks: &[Block],
+    _value: ValueId,
+    def_bi: usize,
+    def_pos: usize,
+    sites: &[(usize, usize)],
+) -> bool {
+    // Keep the direct multi-consume optimization to plain CFGs: any
+    // exceptional edge or await error edge can observe a value before its
+    // branch-local consume/drop, where Clone/Drop repair is required.
+    if blocks.iter().any(|block| {
+        block.insts.iter().any(|inst| inst.error_edge.is_some())
+            || matches!(
+                block.term,
+                Terminator::Await {
+                    error_edge: Some(_),
+                    ..
+                }
+            )
+    }) {
+        return false;
+    }
+    let n = blocks.len();
+    let mut positions: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for &(bi, pos) in sites {
+        if bi >= n {
+            return false;
+        }
+        positions[bi].push(pos);
+    }
+    for list in &mut positions {
+        list.sort_unstable();
+        if list.windows(2).any(|pair| pair[0] == pair[1]) {
+            return false;
+        }
+    }
+    if positions[def_bi].iter().any(|&pos| pos <= def_pos) {
+        return false;
+    }
+    fn dfs(
+        blocks: &[Block],
+        positions: &[Vec<usize>],
+        def_bi: usize,
+        block_idx: usize,
+        start_pos: usize,
+        visiting: &mut [bool],
+    ) -> bool {
+        if block_idx == def_bi && start_pos == 0 {
+            return true;
+        }
+        if block_idx >= blocks.len() || visiting[block_idx] {
+            return false;
+        }
+        visiting[block_idx] = true;
+        let block = &blocks[block_idx];
+        for (ii, inst) in block.insts.iter().enumerate() {
+            let pos = ii + 1;
+            if pos <= start_pos {
+                continue;
+            }
+            if positions[block_idx].binary_search(&pos).is_ok() {
+                visiting[block_idx] = false;
+                return true;
+            }
+            if inst.error_edge.is_some() {
+                visiting[block_idx] = false;
+                return false;
+            }
+        }
+        let term_pos = block.insts.len() + 1;
+        if positions[block_idx].binary_search(&term_pos).is_ok() {
+            visiting[block_idx] = false;
+            return true;
+        }
+        let ok = match &block.term {
+            Terminator::Jump(target, _) => {
+                dfs(blocks, positions, def_bi, target.index(), 0, visiting)
+            }
+            Terminator::Branch {
+                then_target,
+                else_target,
+                ..
+            } => {
+                dfs(blocks, positions, def_bi, then_target.0.index(), 0, visiting)
+                    && dfs(blocks, positions, def_bi, else_target.0.index(), 0, visiting)
+            }
+            Terminator::Switch { cases, default, .. } => {
+                cases.iter().all(|case| {
+                    dfs(blocks, positions, def_bi, case.target.index(), 0, visiting)
+                }) && dfs(blocks, positions, def_bi, default.0.index(), 0, visiting)
+            }
+            Terminator::Await {
+                resume, error_edge, ..
+            } => {
+                error_edge.is_none()
+                    && dfs(blocks, positions, def_bi, resume.0.index(), 0, visiting)
+            }
+            Terminator::Return(_)
+            | Terminator::Flow { .. }
+            | Terminator::Throw { .. }
+            | Terminator::Unreachable => false,
+        };
+        visiting[block_idx] = false;
+        ok
+    }
+    let mut visiting = vec![false; n];
+    dfs(blocks, &positions, def_bi, def_bi, def_pos, &mut visiting)
+}
 
 #[cfg(test)]
 mod tests {

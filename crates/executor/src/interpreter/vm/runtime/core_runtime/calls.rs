@@ -54,7 +54,7 @@ impl Interpreter {
         kwargs: &[(u32, CoreValue)],
         line: usize,
     ) -> IResult<CoreCallArgs> {
-        let mut inline: [Value; 8] = std::array::from_fn(|_| Value::None);
+        let mut inline: [Value; 8] = [const { Value::None }; 8];
         let mut inline_len = 0usize;
         let mut heap = None;
         if args.len() <= 8 {
@@ -90,6 +90,64 @@ impl Interpreter {
         })
     }
 
+    /// Fast synchronous callee frame build for the dominant case: no
+    /// keywords, no defaults, and all arguments supplied positionally. Values
+    /// are moved out of the stack-resident argument array instead of cloned.
+    fn try_build_fast_sync_frame(
+        &mut self,
+        f: &Rc<VmFunctionVal>,
+        proto: &CoreProto,
+        args: &mut CoreCallArgs,
+        line: usize,
+        return_reg: Option<u16>,
+    ) -> IResult<Option<Frame>> {
+        if !args.keywords.is_empty() || args.heap.is_some() {
+            return Ok(None);
+        }
+        let params = &proto.params;
+        if args.inline_len != params.len() || params.iter().any(|p| p.has_default) {
+            return Ok(None);
+        }
+        let reg_size = proto.max_registers.max(proto.local_count).max(1) as usize;
+        let try_count = if proto.try_states.is_empty() {
+            0
+        } else {
+            proto
+                .try_states
+                .iter()
+                .map(|s| s.id as usize + 1)
+                .max()
+                .unwrap_or(proto.try_states.len())
+                .max(proto.try_states.len())
+        };
+        let mut frame = self.vm_alloc_frame(
+            f.proto_id,
+            f.module_id,
+            reg_size,
+            0,
+            try_count,
+            f.captures.clone(),
+            return_reg,
+            line,
+            false,
+        );
+        if let Some(slot) = proto.self_slot {
+            let slot = slot as usize;
+            if slot < frame.registers.len() {
+                frame.registers[slot] = Some(Value::VmFunction(f.clone()));
+            }
+        }
+        for (i, param) in params.iter().enumerate() {
+            let slot = param.slot as usize;
+            if slot >= frame.registers.len() {
+                frame.registers.resize(slot + 1, None);
+            }
+            let value = std::mem::replace(&mut args.inline[i], Value::None);
+            frame.registers[slot] = Some(value);
+        }
+        Ok(Some(frame))
+    }
+
     pub(in crate::interpreter) fn vm_core_call(
         &mut self,
         fi: usize,
@@ -105,11 +163,12 @@ impl Interpreter {
             self.exec_counters.calls += 1;
         }
         let callee = self.core_value_take_operand(fi, proto, &desc.callee, line)?;
-        let args = self.core_collect_call_args(fi, proto, &desc.args, &desc.kwargs, line)?;
+        let mut args = self.core_collect_call_args(fi, proto, &desc.args, &desc.kwargs, line)?;
         match &callee {
             Value::VmFunction(f) => {
                 let f = f.clone();
-                let is_async = self.core_is_async_function(&f);
+                let proto_rc = self.vm_core_protos.get(f.proto_id).cloned();
+                let is_async = proto_rc.as_ref().is_some_and(|proto| proto.is_async);
                 if !is_async && self.safepoint_checks_active {
                     self.vm_check_safepoint(line)?;
                 }
@@ -132,14 +191,27 @@ impl Interpreter {
                     let task = self.vm_make_task(TaskKind::VmFrame(frame), false);
                     self.reg_set(fi, dest, task);
                 } else {
-                    let frame = self.vm_build_core_callee_frame(
-                        &f,
-                        args.positional(),
-                        args.keywords(),
-                        line,
-                        Some(dest as u16),
-                        false,
-                    )?;
+                    let fast_frame = match proto_rc.as_ref() {
+                        Some(proto_ref) => self.try_build_fast_sync_frame(
+                            &f,
+                            proto_ref,
+                            &mut args,
+                            line,
+                            Some(dest as u16),
+                        )?,
+                        None => None,
+                    };
+                    let frame = match fast_frame {
+                        Some(frame) => frame,
+                        None => self.vm_build_core_callee_frame(
+                            &f,
+                            args.positional(),
+                            args.keywords(),
+                            line,
+                            Some(dest as u16),
+                            false,
+                        )?,
+                    };
                     self.vm_frames[fi].last_ip = start_ip;
                     self.vm_frames[fi].ip = next_ip;
                     self.vm_frames.push(frame);

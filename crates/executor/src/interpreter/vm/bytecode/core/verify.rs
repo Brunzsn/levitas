@@ -287,7 +287,16 @@ impl<'a> Checker<'a> {
                         slot: wide.slot,
                     });
                 } else {
-                    if wide.value <= MAX_COMPACT_OPERAND {
+                    let compact_limit = match operand_kind(op, slot) {
+                        Some(OperandKind::RegisterOrConst) => COMPACT_RK_REGISTER_MAX,
+                        _ => MAX_COMPACT_OPERAND,
+                    };
+                    let redundant = if operand_is_const(wide.value) {
+                        operand_const_index(wide.value) <= compact_limit
+                    } else {
+                        wide.value <= compact_limit
+                    };
+                    if redundant {
                         self.push(VerifyError::RedundantWide {
                             ip: wide.prefix_ip,
                             op,
@@ -460,6 +469,15 @@ impl<'a> Checker<'a> {
         match kind {
             OperandKind::Register => {
                 if value >= proto.max_registers as u32 {
+                    out_of_range(self, "register index must be < max_registers");
+                }
+            }
+            OperandKind::RegisterOrConst => {
+                if operand_is_const(value) {
+                    if operand_const_index(value) >= proto.constants.len() as u32 {
+                        out_of_range(self, "constant index must be < constants.len()");
+                    }
+                } else if value >= proto.max_registers as u32 {
                     out_of_range(self, "register index must be < max_registers");
                 }
             }

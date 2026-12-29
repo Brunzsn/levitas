@@ -521,240 +521,82 @@ impl Ctx<'_> {
         step: &Option<Operand>,
         body: Region,
     ) -> Result<Vec<HirStmt>, Region> {
-        let Some(spec) = self.range_spec(start, stop, step) else {
-            // Symbolic or statically invalid ranges lower through the exact
-            // runtime validation primitive; the diagnostic line is the
-            // original range(...) call line.
-            let Some(state_local) = self.alloc_local("range state") else {
-                return Err(body);
-            };
-            let Some(state_init) = self.alloc_value(ValueClass::Scalar) else {
-                return Err(body);
-            };
-            let Some(state_load) = self.alloc_value(ValueClass::Scalar) else {
-                return Err(body);
-            };
-            let Some(item) = self.alloc_value(ValueClass::Scalar) else {
-                return Err(body);
-            };
-            let Some(has_next) = self.alloc_value(ValueClass::Scalar) else {
-                return Err(body);
-            };
-            let Some(next_state) = self.alloc_value(ValueClass::Scalar) else {
-                return Err(body);
-            };
-            let c_true = self.add_const(Value::Bool(true));
-            let prepare = HirStmt::Inst(HirInst::new(
-                HirInstKind::RangePrepare {
-                    start: start.clone(),
-                    stop: stop.clone(),
-                    step: step.clone(),
-                },
-                vec![state_init],
-                iter_line,
-            ));
-            let store_init = HirStmt::Inst(HirInst::new(
-                HirInstKind::StoreLocal {
-                    local: state_local,
-                    value: Operand::Value(state_init),
-                },
-                Vec::new(),
-                line,
-            ));
-            let mut then_region = Region::new(vec![
-                HirStmt::Inst(HirInst::new(
-                    HirInstKind::StoreLocal {
-                        local: state_local,
-                        value: Operand::Value(next_state),
-                    },
-                    Vec::new(),
-                    line,
-                )),
-            ]);
-            then_region
-                .stmts
-                .extend(self.bind_operand(target, Operand::Value(item), line));
-            then_region.stmts.extend(body.stmts);
-            let loop_body = Region::new(vec![
-                HirStmt::Inst(HirInst::new(
-                    HirInstKind::LoadLocal(state_local),
-                    vec![state_load],
-                    line,
-                )),
-                HirStmt::Inst(HirInst::new(
-                    HirInstKind::RangeNext {
-                        state: Operand::Value(state_load),
-                    },
-                    vec![item, has_next, next_state],
-                    line,
-                )),
-                HirStmt::If {
-                    line,
-                    cond: Operand::Value(has_next),
-                    then_region,
-                    else_region: Region::new(vec![HirStmt::Break { line }]),
-                },
-            ]);
-            self.stats.for_ranges += 1;
-            return Ok(vec![
-                prepare,
-                store_init,
-                HirStmt::While {
-                    line,
-                    cond: Operand::Const(c_true),
-                    body: loop_body,
-                },
-            ]);
-        };
-        if spec.count == 0 {
-            let false_const = self.add_const(Value::Bool(false));
-            self.stats.for_ranges += 1;
-            return Ok(vec![HirStmt::While {
-                line,
-                cond: Operand::Const(false_const),
-                body,
-            }]);
-        }
-        let Some(cur) = self.alloc_local("range current") else {
+        // All ranges lower through the exact runtime validation/iteration
+        // primitive (and then FOR_PREPARE/FOR_NEXT) so constant ranges get
+        // the same tight loop shape as symbolic ranges instead of an expanded
+        // counted while-loop with extra local slots and per-iteration guards.
+        let Some(state_local) = self.alloc_local("range state") else {
             return Err(body);
         };
-        let Some(remaining) = self.alloc_local("range remaining") else {
+        let Some(state_init) = self.alloc_value(ValueClass::Scalar) else {
             return Err(body);
         };
-        let mut values = Vec::new();
-        for _ in 0..8 {
-            let Some(value) = self.alloc_value(ValueClass::Scalar) else {
-                return Err(body);
-            };
-            values.push(value);
-        }
-        let v_rem = values[0];
-        let v_has = values[1];
-        let v_cur = values[2];
-        let v_rem2 = values[3];
-        let v_rem_next = values[4];
-        let v_more = values[5];
-        let v_cur2 = values[6];
-        let v_next = values[7];
-
-        let c_start = self.add_const(Value::int(spec.start));
-        let c_count = self.add_const(Value::int(spec.count as i64));
-        let c_step = self.add_const(Value::int(spec.step));
-        let c_zero = self.add_const(Value::int(0));
-        let c_one = self.add_const(Value::int(1));
+        let Some(state_load) = self.alloc_value(ValueClass::Scalar) else {
+            return Err(body);
+        };
+        let Some(item) = self.alloc_value(ValueClass::Scalar) else {
+            return Err(body);
+        };
+        let Some(has_next) = self.alloc_value(ValueClass::Scalar) else {
+            return Err(body);
+        };
+        let Some(next_state) = self.alloc_value(ValueClass::Scalar) else {
+            return Err(body);
+        };
         let c_true = self.add_const(Value::Bool(true));
-
-        let bind_target = self.bind_operand(target, Operand::Value(v_cur), line);
-        let mut then_body = Vec::new();
-        then_body.push(HirStmt::Inst(HirInst::new(
-            HirInstKind::LoadLocal(cur),
-            vec![v_cur],
-            line,
-        )));
-        then_body.extend(bind_target);
-        then_body.push(HirStmt::Inst(HirInst::new(
-            HirInstKind::LoadLocal(remaining),
-            vec![v_rem2],
-            line,
-        )));
-        then_body.push(HirStmt::Inst(HirInst::new(
-            HirInstKind::Binary {
-                op: BinaryOp::Sub,
-                lhs: Operand::Value(v_rem2),
-                rhs: Operand::Const(c_one),
+        let prepare = HirStmt::Inst(HirInst::new(
+            HirInstKind::RangePrepare {
+                start: start.clone(),
+                stop: stop.clone(),
+                step: step.clone(),
             },
-            vec![v_rem_next],
-            line,
-        )));
-        then_body.push(HirStmt::Inst(HirInst::new(
+            vec![state_init],
+            iter_line,
+        ));
+        let store_init = HirStmt::Inst(HirInst::new(
             HirInstKind::StoreLocal {
-                local: remaining,
-                value: Operand::Value(v_rem_next),
+                local: state_local,
+                value: Operand::Value(state_init),
             },
             Vec::new(),
             line,
-        )));
-        then_body.push(HirStmt::Inst(HirInst::new(
-            HirInstKind::Binary {
-                op: BinaryOp::Gt,
-                lhs: Operand::Value(v_rem_next),
-                rhs: Operand::Const(c_zero),
+        ));
+        let mut then_region = Region::new(vec![HirStmt::Inst(HirInst::new(
+            HirInstKind::StoreLocal {
+                local: state_local,
+                value: Operand::Value(next_state),
             },
-            vec![v_more],
+            Vec::new(),
             line,
-        )));
-        let advance_body = Region::new(vec![
-            HirStmt::Inst(HirInst::new(
-                HirInstKind::LoadLocal(cur),
-                vec![v_cur2],
-                line,
-            )),
-            HirStmt::Inst(HirInst::new(
-                HirInstKind::Binary {
-                    op: BinaryOp::Add,
-                    lhs: Operand::Value(v_cur2),
-                    rhs: Operand::Const(c_step),
-                },
-                vec![v_next],
-                line,
-            )),
-            HirStmt::Inst(HirInst::new(
-                HirInstKind::StoreLocal {
-                    local: cur,
-                    value: Operand::Value(v_next),
-                },
-                Vec::new(),
-                line,
-            )),
-        ]);
-        then_body.push(HirStmt::If {
-            line,
-            cond: Operand::Value(v_more),
-            then_region: advance_body,
-            else_region: Region::default(),
-        });
-        then_body.extend(body.stmts);
-
+        ))]);
+        then_region
+            .stmts
+            .extend(self.bind_operand(target, Operand::Value(item), line));
+        then_region.stmts.extend(body.stmts);
         let loop_body = Region::new(vec![
             HirStmt::Inst(HirInst::new(
-                HirInstKind::LoadLocal(remaining),
-                vec![v_rem],
+                HirInstKind::LoadLocal(state_local),
+                vec![state_load],
                 line,
             )),
             HirStmt::Inst(HirInst::new(
-                HirInstKind::Binary {
-                    op: BinaryOp::Gt,
-                    lhs: Operand::Value(v_rem),
-                    rhs: Operand::Const(c_zero),
+                HirInstKind::RangeNext {
+                    state: Operand::Value(state_load),
                 },
-                vec![v_has],
+                vec![item, has_next, next_state],
                 line,
             )),
             HirStmt::If {
                 line,
-                cond: Operand::Value(v_has),
-                then_region: Region::new(then_body),
+                cond: Operand::Value(has_next),
+                then_region,
                 else_region: Region::new(vec![HirStmt::Break { line }]),
             },
         ]);
         self.stats.for_ranges += 1;
         Ok(vec![
-            HirStmt::Inst(HirInst::new(
-                HirInstKind::StoreLocal {
-                    local: cur,
-                    value: Operand::Const(c_start),
-                },
-                Vec::new(),
-                line,
-            )),
-            HirStmt::Inst(HirInst::new(
-                HirInstKind::StoreLocal {
-                    local: remaining,
-                    value: Operand::Const(c_count),
-                },
-                Vec::new(),
-                line,
-            )),
+            prepare,
+            store_init,
             HirStmt::While {
                 line,
                 cond: Operand::Const(c_true),
@@ -2467,7 +2309,7 @@ mod tests {
     }
 
     #[test]
-    fn for_range_constant_bounds_lowers_to_counted_while_and_preserves_body() {
+    fn for_range_constant_bounds_lowers_through_range_prepare_and_preserves_body() {
         let mut function = function(
             vec![Value::int(0), Value::int(5), Value::int(2)],
             vec![
@@ -2518,19 +2360,23 @@ mod tests {
         assert_eq!(stats.for_ranges, 1);
         assert_eq!(stats.skipped_for_ranges, 0);
         assert!(!region_has(&function.body, |stmt| matches!(stmt, HirStmt::ForRange { .. })));
-        // Hidden scalar locals: current and remaining.
-        assert_eq!(function.local_decls.len(), 3);
-        assert!(function.local_decls[1].name.contains("range current"));
-        assert!(function.local_decls[2].name.contains("range remaining"));
+        // Hidden scalar local: the range state carrier. Constant ranges use
+        // the same tight primitive loop as symbolic ranges.
+        assert_eq!(function.local_decls.len(), 2);
+        assert!(function.local_decls[1].name.contains("range state"));
         // Top-level preserves original cleanup markers around the lowered loop.
         assert_eq!(function.body.stmts.len(), 5);
         assert!(matches!(function.body.stmts[0], HirStmt::Cleanup(CleanupId(0))));
         assert!(matches!(function.body.stmts[4], HirStmt::Cleanup(CleanupId(2))));
-        assert!(matches!(function.body.stmts[1], HirStmt::Inst(HirInst { kind: HirInstKind::StoreLocal { .. }, .. })));
+        assert!(matches!(function.body.stmts[1], HirStmt::Inst(HirInst { kind: HirInstKind::RangePrepare { .. }, .. })));
         assert!(matches!(function.body.stmts[2], HirStmt::Inst(HirInst { kind: HirInstKind::StoreLocal { .. }, .. })));
         let HirStmt::While { cond, body, ..} = &function.body.stmts[3] else {
             panic!("expected While");
         };
+        assert!(region_has(body, |stmt| matches!(
+            stmt,
+            HirStmt::Inst(HirInst { kind: HirInstKind::RangeNext { .. }, .. })
+        )));
         assert!(matches!(cond, Operand::Const(_)));
         // The lowered body still ends in the original cleanup + body line.
         assert!(region_has(body, |stmt| matches!(stmt, HirStmt::Cleanup(CleanupId(1)))));
@@ -2547,9 +2393,8 @@ mod tests {
             HirStmt::If { else_region, .. }
                 if matches!(else_region.stmts.as_slice(), [HirStmt::Break { .. }])
         )));
-        // Counted arithmetic uses count=3, step=2, start=0.
+        // Range operands are passed straight to the runtime primitive.
         let constants = &function.constants;
-        assert!(constants.contains(&Value::int(3)));
         assert!(constants.contains(&Value::int(2)));
         assert!(constants.contains(&Value::int(0)));
         assert!(constants.contains(&Value::Bool(true)));
@@ -2581,7 +2426,10 @@ mod tests {
         let stats = desugar_function(&mut negative);
         assert_eq!(stats.for_ranges, 1);
         assert!(!region_has(&negative.body, |stmt| matches!(stmt, HirStmt::ForRange { .. })));
-        assert!(negative.constants.contains(&Value::int(3)));
+        assert!(region_has(&negative.body, |stmt| matches!(
+            stmt,
+            HirStmt::Inst(HirInst { kind: HirInstKind::RangePrepare { .. }, .. })
+        )));
 
         // Empty range: preserved as a never-entered loop with body/cleanup kept.
         let mut empty = function(
@@ -2597,15 +2445,12 @@ mod tests {
         empty.local_decls = vec![LocalDecl { name: "i".into() }];
         let stats = desugar_function(&mut empty);
         assert_eq!(stats.for_ranges, 1);
-        assert_eq!(empty.local_decls.len(), 1);
-        let HirStmt::While { cond, body, ..} = &empty.body.stmts[0] else {
-            panic!("expected While");
-        };
+        assert_eq!(empty.local_decls.len(), 2);
         assert!(matches!(
-            cond,
-            Operand::Const(id) if empty.constants[id.index()] == Value::Bool(false)
+            empty.body.stmts[0],
+            HirStmt::Inst(HirInst { kind: HirInstKind::RangePrepare { .. }, .. })
         ));
-        assert_eq!(cleanup_order(body), vec![CleanupId(0)]);
+        assert_eq!(cleanup_order(&empty.body), vec![CleanupId(0)]);
 
         // Zero step is invalid: left high-level so runtime error semantics stay
         // with the future primitive lowering, counted as skipped.

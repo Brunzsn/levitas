@@ -44,7 +44,8 @@ pub fn cleanup_cfg(function: &mut CFunction) -> CfgStats {
     let mut stats = CfgStats::default();
     loop {
         let removed = prune_unreachable(function);
-        let forwarded = forward_scalar_block_params(function);
+        let forwarded = forward_scalar_block_params(function)
+            + forward_loop_invariant_scalar_params(function);
         let merged = merge_trivial_jump_blocks(function);
         stats.unreachable_blocks_removed += removed;
         stats.scalar_params_forwarded += forwarded;
@@ -268,6 +269,153 @@ pub(crate) fn forward_scalar_block_params(function: &mut CFunction) -> usize {
         if !changed {
             break;
         }
+    }
+    forwarded
+}
+
+/// Forward scalar block parameters whose incoming arguments are all the same
+/// non-linear operand or a self-reference to the parameter itself. This is
+/// what collapses loop-invariant carried values (for example a constant
+/// `while true` condition parameter on a loop header whose back-edge passes
+/// the parameter back unchanged) to the original operand.
+pub(crate) fn forward_loop_invariant_scalar_params(function: &mut CFunction) -> usize {
+    let any_param_blocks = function
+        .blocks
+        .iter()
+        .enumerate()
+        .any(|(bi, block)| bi != function.entry.index() && !block.params.is_empty());
+    if !any_param_blocks {
+        return 0;
+    }
+    let mut forwarded = 0usize;
+    'restart: loop {
+        let pattern_values = util::pattern_referenced_values(function);
+        let n = function.blocks.len();
+        let (error_incoming, await_resume) = exceptional_incoming(function);
+        for bi in 0..n {
+            if bi == function.entry.index() || error_incoming[bi] || await_resume[bi] {
+                continue;
+            }
+            let params = function.blocks[bi].params.clone();
+            for (pi, param) in params.iter().enumerate() {
+                if function.value_class(*param) != Some(ValueClass::Scalar)
+                    || pattern_values.contains(param)
+                {
+                    continue;
+                }
+                let mut common: Option<Operand> = None;
+                let mut valid = true;
+                {
+                    let mut consider = |arg: Option<Operand>| -> bool {
+                        let Some(arg) = arg else { return true };
+                        if arg == Operand::Value(*param) {
+                            return true;
+                        }
+                        match common {
+                            None => {
+                                common = Some(arg);
+                                true
+                            }
+                            Some(existing) => existing == arg,
+                        }
+                    };
+                    for block in &function.blocks {
+                        match &block.term {
+                            Terminator::Jump(next, args) if next.index() == bi => {
+                                if !consider(args.get(pi).copied()) {
+                                    valid = false;
+                                    break;
+                                }
+                            }
+                            Terminator::Branch {
+                                then_target,
+                                else_target,
+                                ..
+                            } => {
+                                if then_target.0.index() == bi
+                                    && !consider(then_target.1.get(pi).copied())
+                                {
+                                    valid = false;
+                                    break;
+                                }
+                                if else_target.0.index() == bi
+                                    && !consider(else_target.1.get(pi).copied())
+                                {
+                                    valid = false;
+                                    break;
+                                }
+                            }
+                            Terminator::Switch { cases, default, .. } => {
+                                for case in cases {
+                                    if case.target.index() == bi
+                                        && !consider(case.args.get(pi).copied())
+                                    {
+                                        valid = false;
+                                        break;
+                                    }
+                                }
+                                if !valid {
+                                    break;
+                                }
+                                if default.0.index() == bi
+                                    && !consider(default.1.get(pi).copied())
+                                {
+                                    valid = false;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if !valid {
+                    continue;
+                }
+                let Some(replacement) = common else {
+                    continue;
+                };
+                if !util::operand_is_non_linear(function, replacement) {
+                    continue;
+                }
+                function.blocks[bi].params.remove(pi);
+                for block in &mut function.blocks {
+                    match &mut block.term {
+                        Terminator::Jump(next, args) if next.index() == bi => {
+                            if pi < args.len() {
+                                args.remove(pi);
+                            }
+                        }
+                        Terminator::Branch {
+                            then_target,
+                            else_target,
+                            ..
+                        } => {
+                            if then_target.0.index() == bi && pi < then_target.1.len() {
+                                then_target.1.remove(pi);
+                            }
+                            if else_target.0.index() == bi && pi < else_target.1.len() {
+                                else_target.1.remove(pi);
+                            }
+                        }
+                        Terminator::Switch { cases, default, .. } => {
+                            for case in cases {
+                                if case.target.index() == bi && pi < case.args.len() {
+                                    case.args.remove(pi);
+                                }
+                            }
+                            if default.0.index() == bi && pi < default.1.len() {
+                                default.1.remove(pi);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                util::substitute_single_operand(function, *param, replacement);
+                forwarded += 1;
+                continue 'restart;
+            }
+        }
+        break;
     }
     forwarded
 }

@@ -1,7 +1,13 @@
 //! Core VM dispatch loop, execution entry points, and error unwinding.
 
 use super::*;
-use super::core_runtime::CoreDispatch;
+use super::core_runtime::{try_core_fast_step, CoreDispatch};
+use crate::interpreter::vm::bytecode::core::{word_a, word_b, word_opcode, WIDE_OPCODE};
+use crate::interpreter::vm::bytecode::core_isa::CoreOp;
+
+fn proto_word_at(proto: &crate::interpreter::vm::bytecode::core::CoreProto, ip: usize) -> Option<u32> {
+    proto.code.get(ip).copied()
+}
 
 pub(in crate::interpreter) enum Step {
     Continue,
@@ -69,25 +75,109 @@ impl Interpreter {
                 .map(|d| d.matches(self))
                 .unwrap_or(false)
             {
-                core_dispatch = CoreDispatch::new(self);
+                match core_dispatch.as_mut() {
+                    Some(d) => d.refresh(self),
+                    None => core_dispatch = CoreDispatch::new(self),
+                }
             }
-            let (result, start_ip, next_ip, cd_depth) = {
-                let Some(cd) = core_dispatch.as_mut() else {
-                    return DispatchEnd::Failed(err_kind(
-                        0,
-                        "value",
-                        "internal error: empty VM stack",
-                    ));
-                };
-                let proto = cd.proto.clone();
-                let start_ip = cd.ip;
-                let result = self.vm_core_step(&proto, &mut cd.ip);
-                (result, start_ip, cd.ip, cd.depth)
+            let Some(d) = core_dispatch.as_mut() else {
+                return DispatchEnd::Failed(err_kind(
+                    0,
+                    "value",
+                    "internal error: empty VM stack",
+                ));
+            };
+            let cd_depth = d.depth;
+            let mut start_ip = d.ip;
+            let fi = cd_depth.saturating_sub(1);
+            if cd_depth > 0 && self.vm_frames.len() == cd_depth {
+                let safepoint_inactive = !self.safepoint_checks_active;
+                let sweep_armed = self.collector.scoped_sweep_armed();
+                let module_id = self.vm_frames[fi].module_id;
+                let proto = &d.proto;
+                let mut ip = d.ip;
+                let frame = &mut self.vm_frames[fi];
+                let mut empty_slots: [Option<Value>; 0] = [];
+                let global_slots: &mut [Option<Value>] =
+                    match self.loader.modules.get_mut(module_id) {
+                        Some(env) => &mut env.global_slots,
+                        None => &mut empty_slots,
+                    };
+                loop {
+                    let Some(&word) = proto.code.get(ip) else {
+                        break;
+                    };
+                    if (word & 0xFF) as u8 == WIDE_OPCODE {
+                        break;
+                    }
+                    if !try_core_fast_step(
+                        proto,
+                        word,
+                        &mut frame.registers,
+                        &mut frame.loop_states,
+                        &frame.captures,
+                        &frame.bound_params,
+                        global_slots,
+                        safepoint_inactive,
+                        sweep_armed,
+                        &mut ip,
+                    ) {
+                        break;
+                    }
+                    #[cfg(feature = "vm-counters")]
+                    self.exec_counters
+                        .record_step(CoreOp::from_opcode((word & 0xFF) as u8).unwrap().opcode());
+                }
+                d.ip = ip;
+                start_ip = ip;
+            }
+            // Bypass the generic decoder for the two hot frame-transition
+            // instructions (CALL and RETURN) when encoded compactly.
+            let result = {
+                let ip = d.ip;
+                let special = proto_word_at(&d.proto, ip);
+                match special {
+                    Some(word) if word_opcode(word) == CoreOp::Call.opcode() => {
+                        let a = word_a(word);
+                        let b = word_b(word);
+                        match d.proto.calls.get(b as usize) {
+                            Some(desc) => {
+                                let line = d.proto.line_for(ip) as usize;
+                                d.ip = ip + 1;
+                                self.vm_core_call(fi, &d.proto, desc, a, line, ip, ip + 1)
+                                    .map(|_| Step::Continue)
+                            }
+                            None => self.vm_core_step(&d.proto, &mut d.ip),
+                        }
+                    }
+                    Some(word)
+                        if word_opcode(word) == CoreOp::Return.opcode()
+                            && d.proto.is_function =>
+                    {
+                        let a = word_a(word) as usize;
+                        match self.vm_frames[fi]
+                            .registers
+                            .get(a)
+                            .and_then(|slot| slot.clone())
+                        {
+                            Some(value) => {
+                                d.ip = ip + 1;
+                                self.vm_return_frame(value)
+                            }
+                            None => self.vm_core_step(&d.proto, &mut d.ip),
+                        }
+                    }
+                    Some(word) if word_opcode(word) == CoreOp::ReturnNone.opcode() => {
+                        d.ip = ip + 1;
+                        self.vm_return_frame(Value::None)
+                    }
+                    _ => self.vm_core_step(&d.proto, &mut d.ip),
+                }
             };
             match result {
                 Ok(Step::Continue) => {
                     if self.vm_frames.len() != cd_depth {
-                        core_dispatch = None;
+                        d.refresh(self);
                     }
                 }
                 Ok(Step::Finished(value)) => return DispatchEnd::Finished(value),
@@ -95,7 +185,7 @@ impl Interpreter {
                     if self.vm_frames.len() == cd_depth {
                         if let Some(frame) = self.vm_frames.last_mut() {
                             frame.last_ip = start_ip;
-                            frame.ip = next_ip;
+                            frame.ip = d.ip;
                         }
                     }
                     return DispatchEnd::Suspended;
@@ -104,14 +194,14 @@ impl Interpreter {
                     if self.vm_frames.len() == cd_depth {
                         if let Some(frame) = self.vm_frames.last_mut() {
                             frame.last_ip = start_ip;
-                            frame.ip = next_ip;
+                            frame.ip = d.ip;
                         }
                     }
                     if self.vm_frames.len() <= base_depth {
                         return DispatchEnd::Failed(err);
                     }
                     match self.vm_handle_error(err, base_depth) {
-                        Ok(()) => core_dispatch = None,
+                        Ok(()) => d.refresh(self),
                         Err(err) => return DispatchEnd::Failed(err),
                     }
                 }

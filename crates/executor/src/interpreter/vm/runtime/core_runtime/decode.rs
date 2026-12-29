@@ -1,6 +1,8 @@
 //! Core bytecode instruction decoder for the runtime dispatch loop.
 
 use super::*;
+use crate::interpreter::vm::bytecode::core::{operand_kind, CONST_OPERAND_FLAG};
+use crate::interpreter::vm::bytecode::core_isa::{OperandKind, OperandSlot};
 
 /// One decoded semantic core instruction (WIDE prefixes folded into operands).
 pub(in crate::interpreter) struct CoreInst {
@@ -16,7 +18,74 @@ pub(in crate::interpreter) struct CoreInst {
 
 /// Decode one instruction at `start` with WIDE prefixes, relaxed jump
 /// targets, and signed compact jump deltas resolved to absolute word offsets.
+#[inline]
 pub(in crate::interpreter) fn decode_core_instruction(
+    code: &[u32],
+    start: usize,
+    line: usize,
+) -> IResult<CoreInst> {
+    let Some(&word) = code.get(start) else {
+        return Err(err_kind(line, "value", "internal error: bytecode overrun"));
+    };
+    let opcode_byte = word_opcode(word);
+    if opcode_byte == WIDE_OPCODE {
+        return decode_core_instruction_wide(code, start, line);
+    }
+    let Some(op) = CoreOp::from_opcode(opcode_byte) else {
+        return Err(err_kind(
+            line,
+            "value",
+            "internal error: unknown core opcode",
+        ));
+    };
+    if op == CoreOp::Wide {
+        return Err(err_kind(line, "value", "internal error: unexpected WIDE opcode"));
+    }
+    let a = word_a(word);
+    let mut b = word_b(word);
+    let mut c = word_c(word);
+    if b & 0x80 != 0
+        && matches!(
+            operand_kind(op, OperandSlot::B),
+            Some(OperandKind::RegisterOrConst)
+        )
+    {
+        b = CONST_OPERAND_FLAG | (b & 0x7F);
+    }
+    if c & 0x80 != 0
+        && matches!(
+            operand_kind(op, OperandSlot::C),
+            Some(OperandKind::RegisterOrConst)
+        )
+    {
+        c = CONST_OPERAND_FLAG | (c & 0x7F);
+    }
+    let next_ip = start + 1;
+    let jump_target = if is_jump_core(op) {
+        let target = if matches!(op, CoreOp::JumpIfFalse | CoreOp::JumpIfBound) {
+            start as i64 + sign_extend_16(word >> 16) as i64
+        } else {
+            start as i64 + sign_extend_24(word >> 8) as i64
+        };
+        if target < 0 || target > code.len() as i64 {
+            return Err(err_kind(line, "value", "internal error: invalid jump target"));
+        }
+        Some(target as usize)
+    } else {
+        None
+    };
+    Ok(CoreInst {
+        next_ip,
+        op,
+        a,
+        b,
+        c,
+        jump_target,
+    })
+}
+
+#[cold]
+fn decode_core_instruction_wide(
     code: &[u32],
     start: usize,
     line: usize,
@@ -56,8 +125,14 @@ pub(in crate::interpreter) fn decode_core_instruction(
     };
     let op = CoreOp::from_opcode(opcode).expect("checked above");
     let a = overrides[0].unwrap_or_else(|| word_a(compact_word));
-    let b = overrides[1].unwrap_or_else(|| word_b(compact_word));
-    let c = overrides[2].unwrap_or_else(|| word_c(compact_word));
+    let b = match overrides[1] {
+        Some(value) => value,
+        None => canonical_compact_operand(op, OperandSlot::B, word_b(compact_word)),
+    };
+    let c = match overrides[2] {
+        Some(value) => value,
+        None => canonical_compact_operand(op, OperandSlot::C, word_c(compact_word)),
+    };
     let next_ip = opcode_word + 1;
     let jump_target = if is_jump_core(op) {
         let target = if let Some(absolute) = overrides[3] {

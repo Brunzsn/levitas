@@ -22,8 +22,9 @@ use crate::interpreter::vm::bytecode::core::{
 };
 use crate::interpreter::vm::bytecode::core_isa::CoreOp;
 use crate::interpreter::vm::bytecode::core::{
-    sign_extend_16, sign_extend_24, wide_reserved_bits, wide_slot, word_a, word_b, word_c,
-    word_opcode, WIDE_OPCODE,
+    canonical_compact_operand, operand_const_index, operand_is_const, sign_extend_16,
+    sign_extend_24, wide_reserved_bits, wide_slot, word_a, word_b, word_c, word_opcode,
+    WIDE_OPCODE,
 };
 use levitas_core::ops::apply_binary;
 use levitas_core::value::{validate_map_key, Captures, EnumTypeVal, Value};
@@ -34,8 +35,11 @@ mod compile;
 mod construct;
 mod decode;
 mod exec;
+mod fast;
 mod frames;
 mod places;
+
+pub(in crate::interpreter) use fast::try_core_fast_step;
 
 use decode::{decode_core_instruction, CoreInst};
 pub(in crate::interpreter) use exec::CoreDispatch;
@@ -71,6 +75,24 @@ pub(in crate::interpreter) fn core_const<'a>(
         .constants
         .get(idx as usize)
         .ok_or_else(|| err_kind(line, "value", "internal error: missing constant"))
+}
+
+/// Borrowed operand read for binary RK operands: a constant-pool entry or a
+/// frame register. Never clones; callers compute the result before writing.
+#[inline]
+pub(in crate::interpreter) fn core_operand_ref<'a>(
+    regs: &'a [Option<Value>],
+    proto: &'a CoreProto,
+    operand: u32,
+    line: usize,
+) -> IResult<&'a Value> {
+    if operand_is_const(operand) {
+        core_const(proto, operand_const_index(operand), line)
+    } else {
+        regs.get(operand as usize)
+            .and_then(|v| v.as_ref())
+            .ok_or_else(|| core_unset_reg_error(proto, operand, line))
+    }
 }
 
 impl Interpreter {

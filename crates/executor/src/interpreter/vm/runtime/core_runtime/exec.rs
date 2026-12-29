@@ -13,6 +13,11 @@ pub(in crate::interpreter) struct CoreDispatch {
     pub(in crate::interpreter) depth: usize,
     pub(in crate::interpreter) proto_id: usize,
     pub(in crate::interpreter) proto: Rc<CoreProto>,
+    /// Previous frame transition's proto: call/return and recursive
+    /// ping-pong revisit the last two protos, so swapping this cache back in
+    /// avoids an `Rc<CoreProto>` clone and drop on every transition.
+    pub(in crate::interpreter) prev_proto_id: usize,
+    pub(in crate::interpreter) prev_proto: Option<Rc<CoreProto>>,
     pub(in crate::interpreter) ip: usize,
 }
 
@@ -24,6 +29,8 @@ impl CoreDispatch {
             depth: interp.vm_frames.len(),
             proto_id: frame.proto_id,
             proto,
+            prev_proto_id: usize::MAX,
+            prev_proto: None,
             ip: frame.ip,
         })
     }
@@ -33,6 +40,31 @@ impl CoreDispatch {
             return false;
         };
         interp.vm_frames.len() == self.depth && frame.proto_id == self.proto_id
+    }
+
+    /// Refresh after a frame push/pop/error-handler transition: the current
+    /// frame's proto and saved ip become the dispatch state.
+    pub(in crate::interpreter) fn refresh(&mut self, interp: &Interpreter) {
+        let depth = interp.vm_frames.len();
+        self.depth = depth;
+        if depth == 0 {
+            self.ip = 0;
+            return;
+        }
+        let fi = depth - 1;
+        let proto_id = interp.vm_frames[fi].proto_id;
+        if proto_id != self.proto_id {
+            if self.prev_proto_id == proto_id && self.prev_proto.is_some() {
+                std::mem::swap(&mut self.proto, self.prev_proto.as_mut().expect("checked above"));
+                std::mem::swap(&mut self.proto_id, &mut self.prev_proto_id);
+            } else if let Some(proto) = interp.vm_core_protos.get(proto_id).cloned() {
+                let old_proto = std::mem::replace(&mut self.proto, proto);
+                self.prev_proto = Some(old_proto);
+                self.prev_proto_id = self.proto_id;
+                self.proto_id = proto_id;
+            }
+        }
+        self.ip = interp.vm_frames[fi].ip;
     }
 }
 
@@ -383,9 +415,12 @@ impl Interpreter {
                     CoreOp::GtEq => BinaryOp::GtEq,
                     _ => BinaryOp::In,
                 };
-                let lhs = self.core_reg_get_named(fi, proto, b, line)?;
-                let rhs = self.core_reg_get_named(fi, proto, c, line)?;
-                let out = apply_binary(bop, &lhs, &rhs, line)?;
+                let out = {
+                    let regs = &self.vm_frames[fi].registers;
+                    let lhs = core_operand_ref(regs, proto, b, line)?;
+                    let rhs = core_operand_ref(regs, proto, c, line)?;
+                    apply_binary(bop, lhs, rhs, line)?
+                };
                 self.reg_set(fi, a, out);
                 Ok(Step::Continue)
             }
@@ -1095,13 +1130,17 @@ impl Interpreter {
                                                 self.reg_set(fi, *item as u32, next_item);
                                             }
                                             None => {
-                                                self.reg_set(fi, *item as u32, Value::None);
+                                                if (*item as usize) >= proto.local_count as usize {
+                                    self.reg_set(fi, *item as u32, Value::None);
+                                }
                                                 *ip = *done as usize;
                                             }
                                         }
                                     }
                                     _ => {
-                                        self.reg_set(fi, *item as u32, Value::None);
+                                        if (*item as usize) >= proto.local_count as usize {
+                                    self.reg_set(fi, *item as u32, Value::None);
+                                }
                                         *ip = *done as usize;
                                     }
                                 }
@@ -1122,12 +1161,16 @@ impl Interpreter {
                                         });
                                     }
                                 } else {
+                                    if (*item as usize) >= proto.local_count as usize {
                                     self.reg_set(fi, *item as u32, Value::None);
+                                }
                                     *ip = *done as usize;
                                 }
                             }
                             None => {
-                                self.reg_set(fi, *item as u32, Value::None);
+                                if (*item as usize) >= proto.local_count as usize {
+                                    self.reg_set(fi, *item as u32, Value::None);
+                                }
                                 *ip = *done as usize;
                             }
                         }
@@ -1181,7 +1224,9 @@ impl Interpreter {
                                 }
                             }
                             _ => {
-                                self.reg_set(fi, *item as u32, Value::None);
+                                if (*item as usize) >= proto.local_count as usize {
+                                    self.reg_set(fi, *item as u32, Value::None);
+                                }
                                 *ip = *done as usize;
                             }
                         }

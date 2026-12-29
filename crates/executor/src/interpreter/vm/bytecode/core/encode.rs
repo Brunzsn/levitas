@@ -246,7 +246,15 @@ impl<'a> Encoder<'a> {
                 operand_to_raw(index, op, slot_name, kind, operand)?
             };
             values[slot_index] = raw;
-            wide[slot_index] = raw > MAX_COMPACT_OPERAND;
+            wide[slot_index] = if kind == OperandKind::RegisterOrConst {
+                match operand {
+                    LirOperand::Const(id) => id.0 > COMPACT_RK_REGISTER_MAX,
+                    LirOperand::Register(reg) => reg as u32 > COMPACT_RK_REGISTER_MAX,
+                    _ => raw > MAX_COMPACT_OPERAND,
+                }
+            } else {
+                raw > MAX_COMPACT_OPERAND
+            };
         }
 
         Ok(InstSpec {
@@ -698,6 +706,17 @@ fn operand_to_raw(
     match kind {
         OperandKind::Register | OperandKind::RegisterBase | OperandKind::RegisterEnd => match operand {
             O::Register(register) => Ok(register as u32),
+            _ => Err(mismatch()),
+        },
+        OperandKind::RegisterOrConst => match operand {
+            O::Register(register) => Ok(register as u32),
+            O::Const(constant) => {
+                if constant.0 <= COMPACT_RK_REGISTER_MAX {
+                    Ok(COMPACT_CONST_FLAG | constant.0)
+                } else {
+                    Ok(CONST_OPERAND_FLAG | constant.0)
+                }
+            }
             _ => Err(mismatch()),
         },
         OperandKind::LocalSlot => match operand {

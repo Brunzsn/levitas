@@ -489,9 +489,12 @@ and effect/ownership behavior.
 ### Encoding and proto
 
 - Code is fixed-width 32-bit words: 8-bit opcode, compact operand fields, and a
-  `WIDE` escape prefix followed by one raw word per widened operand. Jumps are
-  relaxed from compact relative offsets to wide/absolute encodings; absolute
-  jump opcodes are not separate semantic operations.
+  `WIDE` escape prefix followed by one raw word per widened operand. Binary
+  B/C operand slots are register-or-constant (RK): a compact high bit (or the
+  top bit of a `WIDE` raw word) selects a constant-pool index, otherwise the
+  slot is a register. Jumps are relaxed from compact relative offsets to
+  wide/absolute encodings; absolute jump opcodes are not separate semantic
+  operations.
 - Each `CoreProto` keeps a direct per-word instruction-to-line table and
   descriptor side tables only:
   - calls, methods, assigns/places, patterns, constructs, slices, formats,

@@ -374,6 +374,13 @@ fn format_operands(proto: &CoreProto, inst: &DecodedInst) -> String {
 fn format_operand_value(proto: &CoreProto, kind: OperandKind, value: u32) -> String {
     match kind {
         OperandKind::Register => format!("r{value}"),
+        OperandKind::RegisterOrConst => {
+            if operand_is_const(value) {
+                format!("k{}", operand_const_index(value))
+            } else {
+                format!("r{value}")
+            }
+        }
         OperandKind::RegisterBase => format!("r{value}"),
         OperandKind::RegisterEnd => {
             if value == 0 {

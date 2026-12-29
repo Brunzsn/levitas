@@ -3,11 +3,12 @@
 use std::fmt;
 
 use super::{
-    is_conditional_jump_op, is_jump_op, sign_extend_16, sign_extend_24, wide_reserved_bits,
-    wide_slot, word_a, word_b, word_c, word_opcode, JUMP16_SHIFT, JUMP24_SHIFT, WIDE_OPCODE,
-    WIDE_SLOT_A, WIDE_SLOT_B, WIDE_SLOT_C, WIDE_SLOT_COUNT, WIDE_SLOT_JUMP,
+    canonical_compact_operand, is_conditional_jump_op, is_jump_op, sign_extend_16, sign_extend_24,
+    wide_reserved_bits, wide_slot, word_a, word_b, word_c, word_opcode, JUMP16_SHIFT,
+    JUMP24_SHIFT, WIDE_OPCODE, WIDE_SLOT_A, WIDE_SLOT_B, WIDE_SLOT_C, WIDE_SLOT_COUNT,
+    WIDE_SLOT_JUMP,
 };
-use crate::interpreter::vm::bytecode::core_isa::CoreOp;
+use crate::interpreter::vm::bytecode::core_isa::{CoreOp, OperandSlot};
 
 /// A `WIDE` prefix operand and its raw 32-bit value word.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -249,12 +250,14 @@ fn decode_one(code: &[u32], start: usize) -> Result<DecodedInst, DecodeError> {
         let a = overrides[WIDE_SLOT_A as usize]
             .map(|wide| wide.value)
             .unwrap_or(compact[0] as u32);
-        let b = overrides[WIDE_SLOT_B as usize]
-            .map(|wide| wide.value)
-            .unwrap_or(compact[1] as u32);
-        let c = overrides[WIDE_SLOT_C as usize]
-            .map(|wide| wide.value)
-            .unwrap_or(compact[2] as u32);
+        let b = match overrides[WIDE_SLOT_B as usize] {
+            Some(wide) => wide.value,
+            None => canonical_compact_operand(op, OperandSlot::B, compact[1] as u32),
+        };
+        let c = match overrides[WIDE_SLOT_C as usize] {
+            Some(wide) => wide.value,
+            None => canonical_compact_operand(op, OperandSlot::C, compact[2] as u32),
+        };
 
         let jump = if is_jump_op(op) {
             if let Some(wide) = overrides[WIDE_SLOT_JUMP as usize] {

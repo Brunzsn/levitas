@@ -21,11 +21,11 @@
 //! retained for later SSA passes and checked by the LIR verifier.
 
 use super::*;
-use crate::interpreter::vm::bytecode::core_isa::CoreOp;
+use crate::interpreter::vm::bytecode::core_isa::{CoreOp, OperandRole, OperandSlot};
 use crate::interpreter::vm::ir::ssa::{Block, CFunction, FlowKind, Inst, InstKind, Terminator};
 use levitas_core::ops::{BinaryOp, UnaryOp};
 use levitas_core::value::Value;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 
 /// Explicit failure while lowering SSA to LIR. Lowering never guesses or
@@ -572,6 +572,7 @@ struct Lowerer {
     param_bound_branches: HashMap<BlockId, (u16, Line)>,
     iter_loop_bases: HashMap<LocalId, Register>,
     range_loop_bases: HashMap<ValueId, Register>,
+    range_state_locals: HashMap<LocalId, Register>,
     range_next_bases: HashMap<(BlockId, usize), Register>,
     next_plans: Vec<NextPlan>,
     block_next_plan: HashMap<BlockId, usize>,
@@ -580,6 +581,10 @@ struct Lowerer {
     await_spills: HashMap<BlockId, Vec<Register>>,
     await_metas: Vec<AwaitMeta>,
     pending_cleanup_start: Option<(u32, CleanupId)>,
+    block_init_in: Vec<u64>,
+    init_words: usize,
+    current_init_locals: Vec<u64>,
+    forwardable_loads: Vec<usize>,
 }
 
 impl Lowerer {
@@ -1091,7 +1096,11 @@ impl Lowerer {
                     })?,
                 _ => unreachable!(),
             };
-            let done_label = new_label(&mut labels)?;
+            let done_label = if else_args.is_empty() {
+                block_labels[else_target.index()]
+            } else {
+                new_label(&mut labels)?
+            };
             let plan = NextPlan {
                 base,
                 item: item_reg,
@@ -1107,6 +1116,9 @@ impl Lowerer {
             next_plans.push(plan);
             block_next_plan.insert(block_id, plan_index);
         }
+
+        let init_words = function.locals.len().div_ceil(64).max(1);
+        let block_init_in = compute_block_initialized_locals(&function, init_words);
 
         // Convert patterns with register/slot bindings resolved.
         let mut patterns = Vec::with_capacity(function.patterns.len());
@@ -1151,6 +1163,7 @@ impl Lowerer {
             param_bound_branches,
             iter_loop_bases,
             range_loop_bases,
+            range_state_locals,
             range_next_bases,
             next_plans,
             block_next_plan,
@@ -1159,6 +1172,10 @@ impl Lowerer {
             await_spills,
             await_metas: Vec::new(),
             pending_cleanup_start: None,
+            block_init_in,
+            init_words,
+            current_init_locals: vec![0u64; init_words],
+            forwardable_loads: Vec::with_capacity(32),
         })
     }
 
@@ -1216,6 +1233,13 @@ impl Lowerer {
         match operand {
             Operand::Value(value) => Ok(LirValue::Reg(self.reg(value)?)),
             Operand::Const(id) => Ok(LirValue::Const(id)),
+        }
+    }
+
+    fn binary_operand(&self, operand: Operand) -> Result<LirOperand, LowerError> {
+        match operand {
+            Operand::Value(value) => Ok(LirOperand::Register(self.reg(value)?)),
+            Operand::Const(id) => Ok(LirOperand::Const(id)),
         }
     }
 
@@ -1379,6 +1403,62 @@ impl Lowerer {
                 line,
             ))
         }
+    }
+
+    /// Emit a direct local-slot store. Constants load straight into the
+    /// local register, a self-copy is a no-op, and linear temporary sources
+    /// are cleared after the copying STORE_LOCAL.
+    fn emit_local_store(
+        &mut self,
+        local: LocalId,
+        value: Operand,
+        line: Line,
+    ) -> Result<(), LowerError> {
+        if local.index() >= self.local_count as usize {
+            return Err(LowerError::LocalOutOfRange(local));
+        }
+        if let Operand::Const(id) = value {
+            self.push_inst(LirInst::new(
+                CoreOp::LoadConst,
+                LirOperand::Register(local.0),
+                LirOperand::Const(id),
+                LirOperand::None,
+                None,
+                line,
+            ))?;
+            return Ok(());
+        }
+        let src = self.materialize_reg(value, line)?;
+        if src == local.0 {
+            return Ok(());
+        }
+        self.push_inst(LirInst::new(
+            CoreOp::StoreLocal,
+            LirOperand::Local(local),
+            LirOperand::Register(src),
+            LirOperand::None,
+            None,
+            line,
+        ))?;
+        let consumed_linear_temp = src >= self.local_count
+            && match value {
+                Operand::Const(_) => true,
+                Operand::Value(value_id) => self
+                    .function
+                    .value_class(value_id)
+                    .is_some_and(|class| class.is_linear()),
+            };
+        if consumed_linear_temp {
+            self.push_inst(LirInst::new(
+                CoreOp::LoadNone,
+                LirOperand::Register(src),
+                LirOperand::None,
+                LirOperand::None,
+                None,
+                line,
+            ))?;
+        }
+        Ok(())
     }
 
     fn emit_drop(&mut self, operand: Operand, line: Line) -> Result<(), LowerError> {
@@ -1628,8 +1708,16 @@ impl Lowerer {
         Ok(())
     }
 
-    fn emit_edge_jump(&mut self, target: BlockId, args: &[Operand]) -> Result<(), LowerError> {
+    fn emit_edge_jump(
+        &mut self,
+        target: BlockId,
+        args: &[Operand],
+        fallthrough: Option<BlockId>,
+    ) -> Result<(), LowerError> {
         self.emit_parallel_copies(target, args)?;
+        if fallthrough == Some(target) {
+            return Ok(());
+        }
         let label = self.block_labels[target.index()];
         self.push_inst(LirInst::new(
             CoreOp::Jump,
@@ -1639,6 +1727,766 @@ impl Lowerer {
             Some(label),
             Line::INTERNAL,
         ))
+    }
+
+    // ---- LIR peepholes ---------------------------------------------------
+
+    fn inst_descriptor_use_count(&self, inst: &LirInst, reg: Register) -> usize {
+        let mut count = 0usize;
+        match inst.op {
+            CoreOp::Call => {
+                if let LirOperand::CallDesc(idx) = inst.b {
+                    if let Some(desc) = self.calls.get(idx as usize) {
+                        count += lir_value_uses_reg(desc.callee, reg);
+                        for arg in &desc.args {
+                            count += lir_value_uses_reg(*arg, reg);
+                        }
+                        for (_, value) in &desc.kwargs {
+                            count += lir_value_uses_reg(*value, reg);
+                        }
+                    }
+                }
+            }
+            CoreOp::MethodCall => {
+                if let LirOperand::MethodDesc(idx) = inst.b {
+                    if let Some(desc) = self.methods.get(idx as usize) {
+                        match &desc.receiver {
+                            MethodReceiverDesc::Value(v) => count += lir_value_uses_reg(*v, reg),
+                            MethodReceiverDesc::Place(place) => {
+                                count += place_desc_uses_reg(place, reg)
+                            }
+                        }
+                        for arg in &desc.args {
+                            count += lir_value_uses_reg(*arg, reg);
+                        }
+                        for (_, value) in &desc.kwargs {
+                            count += lir_value_uses_reg(*value, reg);
+                        }
+                    }
+                }
+            }
+            CoreOp::GetIndex => {
+                if let LirOperand::IndexDesc(idx) = inst.c {
+                    if let Some(desc) = self.index_descs.get(idx as usize) {
+                        count += lir_value_uses_reg(desc.key, reg);
+                    }
+                }
+            }
+            CoreOp::Slice => {
+                if let LirOperand::SliceDesc(idx) = inst.c {
+                    if let Some(desc) = self.slice_descs.get(idx as usize) {
+                        for value in [desc.start, desc.stop, desc.step].into_iter().flatten() {
+                            count += lir_value_uses_reg(value, reg);
+                        }
+                    }
+                }
+            }
+            CoreOp::Format => {
+                if let LirOperand::FormatDesc(idx) = inst.b {
+                    if let Some(desc) = self.format_descs.get(idx as usize) {
+                        for part in &desc.parts {
+                            if let FormatPartDesc::Value(value) = part {
+                                count += lir_value_uses_reg(*value, reg);
+                            }
+                        }
+                    }
+                }
+            }
+            CoreOp::MakeList => {
+                if let LirOperand::ListDesc(idx) = inst.b {
+                    if let Some(desc) = self.list_descs.get(idx as usize) {
+                        for item in &desc.items {
+                            count += lir_value_uses_reg(*item, reg);
+                        }
+                    }
+                }
+            }
+            CoreOp::MakeMap => {
+                if let LirOperand::MapDesc(idx) = inst.b {
+                    if let Some(desc) = self.map_descs.get(idx as usize) {
+                        for (key, value) in &desc.entries {
+                            count += lir_value_uses_reg(*key, reg);
+                            count += lir_value_uses_reg(*value, reg);
+                        }
+                    }
+                }
+            }
+            CoreOp::Construct => {
+                if let LirOperand::ConstructDesc(idx) = inst.b {
+                    if let Some(desc) = self.constructs.get(idx as usize) {
+                        count += construct_desc_uses_reg(desc, reg);
+                    }
+                }
+            }
+            CoreOp::AssignPlace => {
+                if let LirOperand::AssignDesc(idx) = inst.a {
+                    if let Some(desc) = self.assigns.get(idx as usize) {
+                        count += lir_value_uses_reg(desc.value, reg);
+                        count += place_desc_uses_reg(&desc.place, reg);
+                    }
+                }
+            }
+            CoreOp::ForPrepare => {
+                if let LirOperand::ForDesc(idx) = inst.b {
+                    if let Some(desc) = self.for_descs.get(idx as usize) {
+                        match desc {
+                            ForDesc::PrepareRange { start, stop, step } => {
+                                count += lir_value_uses_reg(*start, reg);
+                                count += lir_value_uses_reg(*stop, reg);
+                                if let Some(step) = step {
+                                    count += lir_value_uses_reg(*step, reg);
+                                }
+                            }
+                            ForDesc::ValidateEnumerate { source } => {
+                                count += lir_value_uses_reg(*source, reg);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            CoreOp::TestPattern | CoreOp::BindPattern => {
+                if let LirOperand::PatternDesc(idx) = inst.a {
+                    if let Some(pattern) = self.patterns.get(idx as usize) {
+                        count += pattern_desc_uses_reg(pattern, reg);
+                    }
+                }
+            }
+            _ => {}
+        }
+        count
+    }
+
+    fn rewrite_inst_descriptor_uses(
+        &mut self,
+        inst: &LirInst,
+        from: Register,
+        to: Register,
+    ) -> usize {
+        let mut changed = 0usize;
+        match inst.op {
+            CoreOp::Call => {
+                if let LirOperand::CallDesc(idx) = inst.b {
+                    if let Some(desc) = self.calls.get_mut(idx as usize) {
+                        changed += rewrite_lir_value(&mut desc.callee, from, to);
+                        for arg in &mut desc.args {
+                            changed += rewrite_lir_value(arg, from, to);
+                        }
+                        for (_, value) in &mut desc.kwargs {
+                            changed += rewrite_lir_value(value, from, to);
+                        }
+                    }
+                }
+            }
+            CoreOp::MethodCall => {
+                if let LirOperand::MethodDesc(idx) = inst.b {
+                    if let Some(desc) = self.methods.get_mut(idx as usize) {
+                        match &mut desc.receiver {
+                            MethodReceiverDesc::Value(v) => {
+                                changed += rewrite_lir_value(v, from, to);
+                            }
+                            MethodReceiverDesc::Place(place) => {
+                                changed += rewrite_place_desc(place, from, to);
+                            }
+                        }
+                        for arg in &mut desc.args {
+                            changed += rewrite_lir_value(arg, from, to);
+                        }
+                        for (_, value) in &mut desc.kwargs {
+                            changed += rewrite_lir_value(value, from, to);
+                        }
+                    }
+                }
+            }
+            CoreOp::GetIndex => {
+                if let LirOperand::IndexDesc(idx) = inst.c {
+                    if let Some(desc) = self.index_descs.get_mut(idx as usize) {
+                        changed += rewrite_lir_value(&mut desc.key, from, to);
+                    }
+                }
+            }
+            CoreOp::Slice => {
+                if let LirOperand::SliceDesc(idx) = inst.c {
+                    if let Some(desc) = self.slice_descs.get_mut(idx as usize) {
+                        for value in [&mut desc.start, &mut desc.stop, &mut desc.step] {
+                            if let Some(value) = value {
+                                changed += rewrite_lir_value(value, from, to);
+                            }
+                        }
+                    }
+                }
+            }
+            CoreOp::Format => {
+                if let LirOperand::FormatDesc(idx) = inst.b {
+                    if let Some(desc) = self.format_descs.get_mut(idx as usize) {
+                        for part in &mut desc.parts {
+                            if let FormatPartDesc::Value(value) = part {
+                                changed += rewrite_lir_value(value, from, to);
+                            }
+                        }
+                    }
+                }
+            }
+            CoreOp::MakeList => {
+                if let LirOperand::ListDesc(idx) = inst.b {
+                    if let Some(desc) = self.list_descs.get_mut(idx as usize) {
+                        for item in &mut desc.items {
+                            changed += rewrite_lir_value(item, from, to);
+                        }
+                    }
+                }
+            }
+            CoreOp::MakeMap => {
+                if let LirOperand::MapDesc(idx) = inst.b {
+                    if let Some(desc) = self.map_descs.get_mut(idx as usize) {
+                        for (key, value) in &mut desc.entries {
+                            changed += rewrite_lir_value(key, from, to);
+                            changed += rewrite_lir_value(value, from, to);
+                        }
+                    }
+                }
+            }
+            CoreOp::Construct => {
+                if let LirOperand::ConstructDesc(idx) = inst.b {
+                    if let Some(desc) = self.constructs.get_mut(idx as usize) {
+                        changed += rewrite_construct_desc(desc, from, to);
+                    }
+                }
+            }
+            CoreOp::AssignPlace => {
+                if let LirOperand::AssignDesc(idx) = inst.a {
+                    if let Some(desc) = self.assigns.get_mut(idx as usize) {
+                        changed += rewrite_lir_value(&mut desc.value, from, to);
+                        changed += rewrite_place_desc(&mut desc.place, from, to);
+                    }
+                }
+            }
+            CoreOp::ForPrepare => {
+                if let LirOperand::ForDesc(idx) = inst.b {
+                    if let Some(desc) = self.for_descs.get_mut(idx as usize) {
+                        match desc {
+                            ForDesc::PrepareRange { start, stop, step } => {
+                                changed += rewrite_lir_value(start, from, to);
+                                changed += rewrite_lir_value(stop, from, to);
+                                if let Some(step) = step {
+                                    changed += rewrite_lir_value(step, from, to);
+                                }
+                            }
+                            ForDesc::ValidateEnumerate { source } => {
+                                changed += rewrite_lir_value(source, from, to);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            CoreOp::TestPattern | CoreOp::BindPattern => {
+                if let LirOperand::PatternDesc(idx) = inst.a {
+                    if let Some(pattern) = self.patterns.get_mut(idx as usize) {
+                        changed += rewrite_pattern_desc(pattern, from, to);
+                    }
+                }
+            }
+            _ => {}
+        }
+        changed
+    }
+
+    fn inst_clobbers_local(&self, inst: &LirInst, local: u16) -> bool {
+        for desc in inst.op.meta().operands {
+            if !matches!(desc.role, OperandRole::Write | OperandRole::ReadWrite) {
+                continue;
+            }
+            let operand = match desc.slot {
+                OperandSlot::A => inst.a,
+                OperandSlot::B => inst.b,
+                OperandSlot::C => inst.c,
+                OperandSlot::Extra => continue,
+            };
+            if operand == LirOperand::Register(local) {
+                return true;
+            }
+        }
+        match inst.op {
+            CoreOp::StoreLocal => inst.a == LirOperand::Local(LocalId(local)),
+            CoreOp::AssignPlace => {
+                if let LirOperand::AssignDesc(idx) = inst.a {
+                    self.assigns.get(idx as usize).is_some_and(|desc| {
+                        matches!(desc.place.root, LirSlotRef::Local(l) if l.0 == local)
+                    })
+                } else {
+                    false
+                }
+            }
+            CoreOp::MethodCall => {
+                if let LirOperand::MethodDesc(idx) = inst.b {
+                    self.methods.get(idx as usize).is_some_and(|desc| {
+                        matches!(&desc.receiver, MethodReceiverDesc::Place(place)
+                            if matches!(place.root, LirSlotRef::Local(l) if l.0 == local))
+                    })
+                } else {
+                    false
+                }
+            }
+            CoreOp::BindPattern => {
+                if let LirOperand::PatternDesc(idx) = inst.a {
+                    self.patterns
+                        .get(idx as usize)
+                        .is_some_and(|pattern| pattern_binds_register(pattern, local))
+                } else {
+                    false
+                }
+            }
+            CoreOp::BindCaught => {
+                if let LirOperand::BindingTargetDesc(idx) = inst.a {
+                    matches!(
+                        self.binding_targets.get(idx as usize),
+                        Some(LirBindingTarget::Register(reg)) if *reg == local
+                    )
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Remove redundant local load/store round-trips, fold constant loads and
+    /// operation results directly into local registers, and drop the dead
+    /// temp clears left behind. This keeps the 73-op ISA while approximating
+    /// the legacy specialized ADD_CONST/register-local forms.
+    fn peephole_optimize(&mut self) {
+        let len = self.insts.len();
+        if len == 0 {
+            return;
+        }
+        let mut keep = vec![true; len];
+
+        loop {
+            let mut changed = false;
+            // Rule 0: a Clone of a temp whose only read is the clone itself
+            // (its original is immediately dropped) is a plain MOVE_REG.
+            if let Some(scratch) = self.copy_scratch_local {
+                for i in 0..len.saturating_sub(2) {
+                    if !(keep[i] && keep[i + 1] && keep[i + 2]) {
+                        continue;
+                    }
+                    let (LirOperand::Local(store_local), LirOperand::Register(src)) =
+                        (self.insts[i].a, self.insts[i].b)
+                    else {
+                        continue;
+                    };
+                    if self.insts[i].op != CoreOp::StoreLocal
+                        || store_local != scratch
+                        || src < self.local_count
+                    {
+                        continue;
+                    }
+                    let LirOperand::Register(dst) = self.insts[i + 1].a else {
+                        continue;
+                    };
+                    if self.insts[i + 1].op != CoreOp::LoadLocal
+                        || self.insts[i + 1].b != LirOperand::Local(scratch)
+                        || self.insts[i + 2].op != CoreOp::LoadNone
+                        || self.insts[i + 2].a != LirOperand::Register(scratch.0)
+                    {
+                        continue;
+                    }
+                    if self
+                        .labels
+                        .iter()
+                        .flatten()
+                        .any(|&t| t as usize > i && t as usize <= i + 2)
+                    {
+                        continue;
+                    }
+                    if !(i + 3 < len
+                        && keep[i + 3]
+                        && self.insts[i + 3].op == CoreOp::LoadNone
+                        && self.insts[i + 3].a == LirOperand::Register(src))
+                    {
+                        continue;
+                    }
+                    let mut total_uses = 0usize;
+                    for j in 0..len {
+                        if !keep[j] || j == i {
+                            continue;
+                        }
+                        let inst = &self.insts[j];
+                        if inst.op == CoreOp::LoadNone
+                            && inst.a == LirOperand::Register(src)
+                        {
+                            continue;
+                        }
+                        total_uses += inst_direct_read_count(inst, src)
+                            + self.inst_descriptor_use_count(inst, src);
+                    }
+                    if total_uses != 0 {
+                        continue;
+                    }
+                    self.insts[i].op = CoreOp::MoveReg;
+                    self.insts[i].a = LirOperand::Register(dst);
+                    self.insts[i].b = LirOperand::Register(src);
+                    keep[i + 1] = false;
+                    keep[i + 2] = false;
+                    keep[i + 3] = false;
+                    changed = true;
+                }
+                if changed {
+                    continue;
+                }
+            }
+            // Rule 1: forward a single-use LOAD_LOCAL temp into a direct
+            // local-register read, and remove the load plus its dead clear.
+            for i in 0..len {
+                if !keep[i]
+                    || self.insts[i].op != CoreOp::LoadLocal
+                    || !self.forwardable_loads.contains(&i)
+                {
+                    continue;
+                }
+                let (LirOperand::Register(dst), LirOperand::Local(local)) =
+                    (self.insts[i].a, self.insts[i].b)
+                else {
+                    continue;
+                };
+                if dst < self.local_count {
+                    continue;
+                }
+                let mut total_uses = 0usize;
+                let mut use_site: Option<usize> = None;
+                let mut descriptor_site = false;
+                for j in 0..len {
+                    if !keep[j] || j == i {
+                        continue;
+                    }
+                    let inst = &self.insts[j];
+                    if inst.op == CoreOp::LoadNone && inst.a == LirOperand::Register(dst) {
+                        continue;
+                    }
+                    let direct = inst_direct_read_count(inst, dst);
+                    let desc = self.inst_descriptor_use_count(inst, dst);
+                    if direct + desc > 0 {
+                        total_uses += direct + desc;
+                        if use_site.is_none() && direct + desc == 1 {
+                            use_site = Some(j);
+                            descriptor_site = desc > 0;
+                        }
+                    }
+                }
+                if total_uses != 1 {
+                    continue;
+                }
+                let Some(j) = use_site else { continue };
+                if j <= i
+                    || self
+                        .labels
+                        .iter()
+                        .flatten()
+                        .any(|&t| t as usize > i && t as usize <= j)
+                {
+                    continue;
+                }
+                // MOVE_REG takes its source (clearing it) and STORE_GLOBAL
+                // takes the source register; forwarding a local load into
+                // those slots would move out of the lexical local.
+                if matches!(
+                    self.insts[j].op,
+                    CoreOp::MoveReg | CoreOp::StoreGlobal
+                ) {
+                    continue;
+                }
+                let local16 = local.0;
+                if (i + 1..j).any(|k| keep[k] && self.inst_clobbers_local(&self.insts[k], local16))
+                {
+                    continue;
+                }
+                if descriptor_site {
+                    let inst = self.insts[j].clone();
+                    let rewritten = self.rewrite_inst_descriptor_uses(&inst, dst, local16);
+                    if rewritten == 0 {
+                        continue;
+                    }
+                } else {
+                    let changed_uses = rewrite_inst_direct_reads(&mut self.insts[j], dst, local16);
+                    if changed_uses == 0 {
+                        continue;
+                    }
+                }
+                keep[i] = false;
+                for k in 0..len {
+                    if keep[k]
+                        && self.insts[k].op == CoreOp::LoadNone
+                        && self.insts[k].a == LirOperand::Register(dst)
+                    {
+                        keep[k] = false;
+                    }
+                }
+                // A local-to-same-local copy produced by forwarding is a
+                // no-op.
+                if self.insts[j].op == CoreOp::StoreLocal
+                    && self.insts[j].a == LirOperand::Local(local)
+                    && self.insts[j].b == LirOperand::Register(local16)
+                {
+                    keep[j] = false;
+                }
+                changed = true;
+            }
+            if changed {
+                continue;
+            }
+
+            // Rule 2: fold a single-use operation result directly into the
+            // local slot of the following STORE_LOCAL.
+            for i in 0..len {
+                if !keep[i] || !is_local_foldable_producer(self.insts[i].op) {
+                    continue;
+                }
+                let LirOperand::Register(dst) = self.insts[i].a else {
+                    continue;
+                };
+                if dst < self.local_count {
+                    continue;
+                }
+                let mut total_uses = 0usize;
+                let mut use_site: Option<usize> = None;
+                for j in 0..len {
+                    if !keep[j] || j == i {
+                        continue;
+                    }
+                    let inst = &self.insts[j];
+                    if inst.op == CoreOp::LoadNone && inst.a == LirOperand::Register(dst) {
+                        continue;
+                    }
+                    let uses = inst_direct_read_count(inst, dst)
+                        + self.inst_descriptor_use_count(inst, dst);
+                    if uses > 0 {
+                        total_uses += uses;
+                        if use_site.is_none() {
+                            use_site = Some(j);
+                        }
+                    }
+                }
+                if total_uses != 1 {
+                    continue;
+                }
+                let Some(j) = use_site else { continue };
+                if j <= i
+                    || self
+                        .labels
+                        .iter()
+                        .flatten()
+                        .any(|&t| t as usize > i && t as usize <= j)
+                {
+                    continue;
+                }
+                let store = &self.insts[j];
+                if store.op != CoreOp::StoreLocal
+                    || store.b != LirOperand::Register(dst)
+                {
+                    continue;
+                }
+                let LirOperand::Local(local) = store.a else {
+                    continue;
+                };
+                let mut intervening_ok = true;
+                for k in (i + 1)..j {
+                    if !keep[k] {
+                        continue;
+                    }
+                    let k_inst = &self.insts[k];
+                    if k_inst.op != CoreOp::LoadNone
+                        || k_inst.a == LirOperand::Register(local.0)
+                    {
+                        intervening_ok = false;
+                        break;
+                    }
+                }
+                if !intervening_ok {
+                    continue;
+                }
+                self.insts[i].a = LirOperand::Register(local.0);
+                keep[j] = false;
+                for k in 0..len {
+                    if keep[k]
+                        && self.insts[k].op == CoreOp::LoadNone
+                        && self.insts[k].a == LirOperand::Register(dst)
+                    {
+                        keep[k] = false;
+                    }
+                }
+                changed = true;
+            }
+            if changed {
+                continue;
+            }
+            // Rule 2b: fold a loop-iteration item temp directly into the
+            // local target when the only use is the immediately following
+            // STORE_LOCAL target bind.
+            for i in 0..len {
+                if !keep[i] || self.insts[i].op != CoreOp::ForNext {
+                    continue;
+                }
+                let LirOperand::ForDesc(desc_idx) = self.insts[i].b else {
+                    continue;
+                };
+                let Some(item) = self
+                    .for_descs
+                    .get(desc_idx as usize)
+                    .and_then(|desc| desc.item_register())
+                else {
+                    continue;
+                };
+                if item < self.local_count {
+                    continue;
+                }
+                let mut total_uses = 0usize;
+                let mut use_site: Option<usize> = None;
+                for j in 0..len {
+                    if !keep[j] || j == i {
+                        continue;
+                    }
+                    let inst = &self.insts[j];
+                    if inst.op == CoreOp::LoadNone && inst.a == LirOperand::Register(item) {
+                        continue;
+                    }
+                    let uses = inst_direct_read_count(inst, item)
+                        + self.inst_descriptor_use_count(inst, item);
+                    if uses > 0 {
+                        total_uses += uses;
+                        if use_site.is_none() {
+                            use_site = Some(j);
+                        }
+                    }
+                }
+                if total_uses != 1 {
+                    continue;
+                }
+                let Some(j) = use_site else { continue };
+                if j != i + 1
+                    || self
+                        .labels
+                        .iter()
+                        .flatten()
+                        .any(|&t| (t as usize) > i && (t as usize) < j)
+                {
+                    continue;
+                }
+                let store = &self.insts[j];
+                if store.op != CoreOp::StoreLocal || store.b != LirOperand::Register(item) {
+                    continue;
+                }
+                let LirOperand::Local(local) = store.a else {
+                    continue;
+                };
+                match self.for_descs.get_mut(desc_idx as usize) {
+                    Some(ForDesc::IterNext { item: item_reg, .. })
+                    | Some(ForDesc::RangeNext { item: item_reg, .. }) => {
+                        *item_reg = local.0;
+                    }
+                    _ => continue,
+                }
+                keep[j] = false;
+                for k in 0..len {
+                    if keep[k]
+                        && self.insts[k].op == CoreOp::LoadNone
+                        && self.insts[k].a == LirOperand::Register(item)
+                    {
+                        keep[k] = false;
+                    }
+                }
+                changed = true;
+            }
+            if changed {
+                continue;
+            }
+            // Rule 3: remove self local stores.
+            for i in 0..len {
+                if !keep[i] || self.insts[i].op != CoreOp::StoreLocal {
+                    continue;
+                }
+                if let (LirOperand::Local(local), LirOperand::Register(reg)) =
+                    (self.insts[i].a, self.insts[i].b)
+                {
+                    if local.0 == reg {
+                        keep[i] = false;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        if keep.iter().all(|&kept| kept) {
+            return;
+        }
+        let mut write = 0usize;
+        for read in 0..len {
+            if keep[read] {
+                if write != read {
+                    self.insts.swap(read, write);
+                    self.protected.swap(read, write);
+                }
+                write += 1;
+            }
+        }
+        self.insts.truncate(write);
+        self.protected.truncate(write);
+        let new_len = write;
+        if new_len == 0 {
+            return;
+        }
+        let map_index = |old: usize| -> u32 {
+            let bound = old.min(len);
+            let kept = keep[..bound].iter().filter(|&&k| k).count() as u32;
+            kept.min(new_len as u32 - 1)
+        };
+        for target in &mut self.labels {
+            if let Some(old) = *target {
+                *target = Some(map_index(old as usize));
+            }
+        }
+        let mut write = 0usize;
+        for read in 0..self.block_spans.len() {
+            let mut span = self.block_spans[read];
+            let start = map_index(span.start as usize);
+            let end = if (span.end as usize) <= len {
+                let bound = span.end as usize;
+                keep[..bound].iter().filter(|&&k| k).count() as u32
+            } else {
+                new_len as u32
+            };
+            if start < end {
+                span.start = start;
+                span.end = end;
+                self.block_spans[write] = span;
+                write += 1;
+            }
+        }
+        self.block_spans.truncate(write);
+        let mut write = 0usize;
+        for read in 0..self.inline_ranges.len() {
+            let mut range = self.inline_ranges[read];
+            let map_range = |old: u32| -> u32 {
+                let old = old as usize;
+                if old >= len {
+                    new_len as u32
+                } else {
+                    keep[..old].iter().filter(|&&k| k).count() as u32
+                }
+            };
+            let start = map_range(range.start);
+            let end = map_range(range.end);
+            if start < end {
+                range.start = start;
+                range.end = end;
+                self.inline_ranges[write] = range;
+                write += 1;
+            }
+        }
+        self.inline_ranges.truncate(write);
     }
 
     // ---- block/slow lowering ---------------------------------------------
@@ -1651,21 +2499,23 @@ impl Lowerer {
             self.block_params.push(std::mem::take(&mut block.params));
             self.block_inst_lens.push(block.insts.len());
         }
-        let entry_index = self.function.entry.index();
-        let mut order = Vec::with_capacity(blocks.len());
-        order.push(self.function.entry);
-        for index in 0..blocks.len() {
-            if index != entry_index {
-                order.push(BlockId(index as u32));
-            }
-        }
+        let order = layout_block_order(&blocks, self.function.entry);
 
-        for block_id in order {
+        for (position, &block_id) in order.iter().enumerate() {
+            let next_block = order.get(position + 1).copied();
             let block = &blocks[block_id.index()];
             let label = self.block_labels[block_id.index()];
             let start =
                 u32::try_from(self.insts.len()).map_err(|_| LowerError::DescriptorOverflow)?;
             self.place_label(label)?;
+            self.current_init_locals.fill(0);
+            let words = self.init_words;
+            if let Some(src) = self
+                .block_init_in
+                .get(block_id.index() * words..(block_id.index() + 1) * words)
+            {
+                self.current_init_locals.copy_from_slice(src);
+            }
             let mut pending_safepoint: Option<(Line, Option<BlockId>)> = None;
             for (index, inst) in block.insts.iter().enumerate() {
                 if matches!(inst.kind, InstKind::Safepoint) {
@@ -1691,6 +2541,13 @@ impl Lowerer {
                 let inst_start = self.insts.len();
                 self.lower_inst(block_id, index, inst)?;
                 self.temp_cursor = saved_cursor;
+                {
+                    let function = &self.function;
+                    let current = &mut self.current_init_locals;
+                    for_each_ssa_inst_def_local(inst, function, |local| {
+                        bitset_set(current, local);
+                    });
+                }
                 if let Some(handler) = inst.error_edge {
                     for slot in &mut self.protected[inst_start..] {
                         *slot = Some(handler);
@@ -1707,15 +2564,17 @@ impl Lowerer {
                 }
                 let plan = self.next_plans[plan_index].clone();
                 self.emit_parallel_copies(plan.then_target, &plan.then_args)?;
-                let label = self.block_labels[plan.then_target.index()];
-                self.push_inst(LirInst::new(
-                    CoreOp::Jump,
-                    LirOperand::None,
-                    LirOperand::None,
-                    LirOperand::None,
-                    Some(label),
-                    Line::INTERNAL,
-                ))?;
+                if next_block != Some(plan.then_target) {
+                    let label = self.block_labels[plan.then_target.index()];
+                    self.push_inst(LirInst::new(
+                        CoreOp::Jump,
+                        LirOperand::None,
+                        LirOperand::None,
+                        LirOperand::None,
+                        Some(label),
+                        Line::INTERNAL,
+                    ))?;
+                }
             } else {
                 let terminally_errors = block.insts.last().is_some_and(|inst| {
                     matches!(
@@ -1730,22 +2589,30 @@ impl Lowerer {
                     &block.term,
                     pending_safepoint,
                     terminally_errors,
+                    next_block,
                 )?;
             }
             self.temp_cursor = saved_cursor;
             let end =
                 u32::try_from(self.insts.len()).map_err(|_| LowerError::DescriptorOverflow)?;
-            self.block_spans.push(LirBlockSpan {
-                block: block_id,
-                label,
-                start,
-                end,
-            });
+            if start < end {
+                self.block_spans.push(LirBlockSpan {
+                    block: block_id,
+                    label,
+                    start,
+                    end,
+                });
+            }
         }
 
-        // Done/else edge blocks for iteration Next operations.
+        // Done/else edge blocks for iteration Next operations. Plans whose
+        // else edge has no block arguments branch directly to the else
+        // block's label (no trampoline block/JUMP).
         let plans = self.next_plans.clone();
         for plan in &plans {
+            if plan.else_args.is_empty() {
+                continue;
+            }
             self.place_label(plan.done_label)?;
             self.emit_parallel_copies(plan.else_target, &plan.else_args)?;
             let label = self.block_labels[plan.else_target.index()];
@@ -1783,6 +2650,8 @@ impl Lowerer {
                 Line::INTERNAL,
             ))?;
         }
+
+        self.peephole_optimize();
 
         // Resolve final frame size including cleanup watermarks and scratch
         // temporaries.
@@ -1963,6 +2832,7 @@ impl Lowerer {
         term: &Terminator,
         pending_safepoint: Option<(Line, Option<BlockId>)>,
         terminally_errors: bool,
+        next_block: Option<BlockId>,
     ) -> Result<(), LowerError> {
         match term {
             Terminator::Jump(target, args) => {
@@ -1983,6 +2853,8 @@ impl Lowerer {
                             *slot = Some(handler);
                         }
                     }
+                    Ok(())
+                } else if next_block == Some(*target) {
                     Ok(())
                 } else {
                     self.push_inst(LirInst::new(
@@ -2018,14 +2890,33 @@ impl Lowerer {
                         line,
                     ))?;
                     let saved = self.temp_cursor;
-                    self.emit_edge_jump(else_target.0, &else_target.1)?;
+                    self.emit_edge_jump(else_target.0, &else_target.1, None)?;
                     self.temp_cursor = saved;
                     self.place_label(bound_arm)?;
-                    self.emit_edge_jump(then_target.0, &then_target.1)?;
+                    self.emit_edge_jump(then_target.0, &then_target.1, next_block)?;
                     self.temp_cursor = saved;
                 } else {
                     let saved = self.temp_cursor;
                     let cond_reg = self.materialize_reg(*cond, Line::INTERNAL)?;
+                    // Preferred layout puts the then block next in the
+                    // instruction stream. When the else edge needs no
+                    // parameter copies, branch directly to it and let the
+                    // true path fall through without an extra JUMP.
+                    if next_block == Some(then_target.0) && else_target.1.is_empty() {
+                        let else_label = self.block_labels[else_target.0.index()];
+                        self.push_inst(LirInst::new(
+                            CoreOp::JumpIfFalse,
+                            LirOperand::Register(cond_reg),
+                            LirOperand::None,
+                            LirOperand::None,
+                            Some(else_label),
+                            Line::INTERNAL,
+                        ))?;
+                        self.temp_cursor = saved;
+                        self.emit_parallel_copies(then_target.0, &then_target.1)?;
+                        self.temp_cursor = saved;
+                        return Ok(());
+                    }
                     let else_arm = self.fresh_label()?;
                     self.push_inst(LirInst::new(
                         CoreOp::JumpIfFalse,
@@ -2036,10 +2927,10 @@ impl Lowerer {
                         Line::INTERNAL,
                     ))?;
                     self.temp_cursor = saved;
-                    self.emit_edge_jump(then_target.0, &then_target.1)?;
+                    self.emit_edge_jump(then_target.0, &then_target.1, None)?;
                     self.temp_cursor = saved;
                     self.place_label(else_arm)?;
-                    self.emit_edge_jump(else_target.0, &else_target.1)?;
+                    self.emit_edge_jump(else_target.0, &else_target.1, next_block)?;
                     self.temp_cursor = saved;
                 }
                 Ok(())
@@ -2080,12 +2971,12 @@ impl Lowerer {
                         Line::INTERNAL,
                     ))?;
                     self.temp_cursor = after_scrutinee;
-                    self.emit_edge_jump(case.target, &case.args)?;
+                    self.emit_edge_jump(case.target, &case.args, None)?;
                     self.temp_cursor = after_scrutinee;
                     self.place_label(skip)?;
                 }
                 self.temp_cursor = after_scrutinee;
-                self.emit_edge_jump(default.0, &default.1)?;
+                self.emit_edge_jump(default.0, &default.1, next_block)?;
                 self.temp_cursor = saved;
                 Ok(())
             }
@@ -2328,14 +3219,24 @@ impl Lowerer {
                         if local.index() >= self.local_count as usize {
                             return Err(LowerError::LocalOutOfRange(*local));
                         }
-                        self.push_inst(LirInst::new(
-                            CoreOp::LoadLocal,
-                            LirOperand::Register(dst),
-                            LirOperand::Local(*local),
-                            LirOperand::None,
-                            None,
-                            line,
-                        ))?;
+                        // Hidden range-state locals are only SSA carriers for
+                        // FOR_PREPARE/FOR_NEXT; their loop state lives in the
+                        // frame loop-state block, never in the local slot.
+                        if !self.range_state_locals.contains_key(local) {
+                            let forwardable =
+                                bitset_has(&self.current_init_locals, local.0);
+                            self.push_inst(LirInst::new(
+                                CoreOp::LoadLocal,
+                                LirOperand::Register(dst),
+                                LirOperand::Local(*local),
+                                LirOperand::None,
+                                None,
+                                line,
+                            ))?;
+                            if forwardable {
+                                self.forwardable_loads.push(self.insts.len() - 1);
+                            }
+                        }
                     }
                     SlotRef::Capture(idx) => self.push_inst(LirInst::new(
                         CoreOp::LoadCapture,
@@ -2372,6 +3273,7 @@ impl Lowerer {
                 }
             }
             InstKind::StoreSlot { slot, value } => match slot {
+                SlotRef::Local(local) if self.range_state_locals.contains_key(local) => {}
                 SlotRef::Local(local) if self.iter_loop_bases.contains_key(local) => {
                     let is_none = match value {
                         Operand::Const(id) => self
@@ -2397,42 +3299,7 @@ impl Lowerer {
                     }
                 }
                 SlotRef::Local(local) => {
-                    if local.index() >= self.local_count as usize {
-                        return Err(LowerError::LocalOutOfRange(*local));
-                    }
-                    let src = self.materialize_reg(*value, line)?;
-                    self.push_inst(LirInst::new(
-                        CoreOp::StoreLocal,
-                        LirOperand::Local(*local),
-                        LirOperand::Register(src),
-                        LirOperand::None,
-                        None,
-                        line,
-                    ))?;
-                    // STORE_LOCAL copies its source register into the local
-                    // slot. The SSA StoreSlot consumes a linear value (and a
-                    // constant materialization is instruction-local scratch),
-                    // so release the consumed temp immediately; otherwise the
-                    // value would stay reachable in the dead temp slot until
-                    // frame exit, delaying deterministic RC drops.
-                    let consumed_linear_temp = src >= self.local_count
-                        && match value {
-                            Operand::Const(_) => true,
-                            Operand::Value(value_id) => self
-                                .function
-                                .value_class(*value_id)
-                                .is_some_and(|class| class.is_linear()),
-                        };
-                    if consumed_linear_temp {
-                        self.push_inst(LirInst::new(
-                            CoreOp::LoadNone,
-                            LirOperand::Register(src),
-                            LirOperand::None,
-                            LirOperand::None,
-                            None,
-                            line,
-                        ))?;
-                    }
+                    self.emit_local_store(*local, *value, line)?;
                 }
                 SlotRef::Global(global) => {
                     let src = self.materialize_reg(*value, line)?;
@@ -2469,15 +3336,17 @@ impl Lowerer {
             }
             InstKind::Binary { op, lhs, rhs } => {
                 let dst = first_result(0)?;
-                let lhs_reg = self.materialize_reg(*lhs, line)?;
-                let rhs_reg = self.materialize_reg(*rhs, line)?;
+                // Constants ride directly in RK operand slots; no scratch
+                // LOAD_CONST is emitted for binary operands.
+                let lhs_operand = self.binary_operand(*lhs)?;
+                let rhs_operand = self.binary_operand(*rhs)?;
                 let core =
                     binary_core_op(*op).ok_or(LowerError::UnsupportedBinaryOp { op: *op, line })?;
                 self.push_inst(LirInst::new(
                     core,
                     LirOperand::Register(dst),
-                    LirOperand::Register(lhs_reg),
-                    LirOperand::Register(rhs_reg),
+                    lhs_operand,
+                    rhs_operand,
                     None,
                     line,
                 ))?;
@@ -2754,6 +3623,12 @@ impl Lowerer {
                 ))?;
             }
             InstKind::AssignPlace { place, value, op } => {
+                if op.is_none() && place.segments.is_empty() {
+                    if let SlotRef::Local(local) = place.root {
+                        self.emit_local_store(local, *value, line)?;
+                        return Ok(());
+                    }
+                }
                 let place_desc = PlaceDesc::from_place(place, &self.value_regs);
                 let value = self.value_operand(*value)?;
                 let desc = self.add_assign_desc(AssignDesc {
@@ -2853,7 +3728,7 @@ impl Lowerer {
                 ))?;
             }
             InstKind::RangePrepare { start, stop, step } => {
-                let state_dst = first_result(0)?;
+                let _state_dst = first_result(0)?;
                 let result_value = inst.results[0];
                 let base = *self.range_loop_bases.get(&result_value).ok_or(
                     LowerError::UnresolvedRangeLoop {
@@ -2876,14 +3751,6 @@ impl Lowerer {
                     CoreOp::ForPrepare,
                     LirOperand::Register(base),
                     LirOperand::ForDesc(desc),
-                    LirOperand::None,
-                    None,
-                    line,
-                ))?;
-                self.push_inst(LirInst::new(
-                    CoreOp::LoadNone,
-                    LirOperand::Register(state_dst),
-                    LirOperand::None,
                     LirOperand::None,
                     None,
                     line,
@@ -2929,16 +3796,7 @@ impl Lowerer {
                     None,
                     line,
                 ))?;
-                if let Some(next_state) = plan.next_state {
-                    self.push_inst(LirInst::new(
-                        CoreOp::LoadNone,
-                        LirOperand::Register(next_state),
-                        LirOperand::None,
-                        LirOperand::None,
-                        None,
-                        line,
-                    ))?;
-                }
+                let _ = plan.next_state;
             }
             InstKind::IterPrepare { iter, slot } => {
                 let base = *self
@@ -3141,6 +3999,565 @@ impl Lowerer {
 }
 
 // ---- helpers ---------------------------------------------------------------
+
+/// Deterministic trace layout: start at entry and prefer a block's
+/// unconditional target / branch-then target as the next contiguous block so
+/// jumps can fall through. Remaining successors stay queued and unplaced
+/// blocks are appended in original SSA order.
+fn layout_block_order(blocks: &[Block], entry: BlockId) -> Vec<BlockId> {
+    let n = blocks.len();
+    let mut placed = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    let mut queue: VecDeque<BlockId> = VecDeque::new();
+    if entry.index() < n {
+        queue.push_back(entry);
+    }
+    while let Some(id) = queue.pop_front() {
+        if id.index() >= n || placed[id.index()] {
+            continue;
+        }
+        placed[id.index()] = true;
+        order.push(id);
+        let block = &blocks[id.index()];
+        match &block.term {
+            Terminator::Jump(target, _) => {
+                if target.index() < n && !placed[target.index()] {
+                    queue.push_front(*target);
+                }
+            }
+            Terminator::Branch {
+                then_target,
+                else_target,
+                ..
+            } => {
+                if else_target.0.index() < n && !placed[else_target.0.index()] {
+                    queue.push_back(else_target.0);
+                }
+                if then_target.0.index() < n && !placed[then_target.0.index()] {
+                    queue.push_front(then_target.0);
+                }
+            }
+            Terminator::Switch { cases, default, .. } => {
+                for case in cases {
+                    if case.target.index() < n && !placed[case.target.index()] {
+                        queue.push_back(case.target);
+                    }
+                }
+                if default.0.index() < n && !placed[default.0.index()] {
+                    queue.push_front(default.0);
+                }
+            }
+            Terminator::Await { resume, .. } => {
+                if resume.0.index() < n && !placed[resume.0.index()] {
+                    queue.push_front(resume.0);
+                }
+            }
+            _ => {}
+        }
+    }
+    for (index, was_placed) in placed.iter().enumerate() {
+        if !was_placed {
+            order.push(BlockId(index as u32));
+        }
+    }
+    order
+}
+
+#[inline]
+fn bitset_set(bits: &mut [u64], index: u16) {
+    let index = index as usize;
+    if index / 64 < bits.len() {
+        bits[index / 64] |= 1u64 << (index % 64);
+    }
+}
+
+#[inline]
+fn bitset_has(bits: &[u64], index: u16) -> bool {
+    let index = index as usize;
+    bits.get(index / 64)
+        .is_some_and(|word| word & (1u64 << (index % 64)) != 0)
+}
+
+fn collect_pattern_bound_locals(pattern: &Pattern, out: &mut impl FnMut(u16)) {
+    match pattern {
+        Pattern::Bind(ValueTarget::Local(local)) => out(local.0),
+        Pattern::List(items) => {
+            for item in items {
+                collect_pattern_bound_locals(item, out);
+            }
+        }
+        Pattern::Variant { fields, .. } => {
+            for (_, field) in fields {
+                collect_pattern_bound_locals(field, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn for_each_ssa_inst_def_local(
+    inst: &Inst,
+    function: &CFunction,
+    mut out: impl FnMut(u16),
+) {
+    match &inst.kind {
+        InstKind::StoreSlot {
+            slot: SlotRef::Local(local),
+            ..
+        } => out(local.0),
+        InstKind::AssignPlace { place, .. } => {
+            if let SlotRef::Local(local) = place.root {
+                out(local.0);
+            }
+        }
+        InstKind::BindPattern { pattern, .. } => {
+            if let Some(pattern) = function.patterns.get(pattern.index()) {
+                collect_pattern_bound_locals(pattern, &mut out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Must-initialized local-slot analysis over the SSA CFG, stored as a flat
+/// bitset matrix (one u64 word group per block; the returned buffer has
+/// three matrix regions for in/out/scratch work). Used only to gate load
+/// forwarding: a LoadLocal proved initialized by this analysis cannot raise
+/// the uninitialized-local diagnostic, so rewriting its single use to read
+/// the local register directly preserves exact error semantics.
+fn write_entry_initialized(slice: &mut [u64], function: &CFunction) {
+    slice.fill(0);
+    if let Some(self_slot) = infer_self_slot(function) {
+        bitset_set(slice, self_slot.0);
+    }
+    for param in &function.param_decls {
+        if !param.has_default && param.local.index() < function.locals.len() {
+            bitset_set(slice, param.local.0);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn intersect_edge_state(
+    dst: &mut [u64],
+    in_states: &[u64],
+    out_states: &[u64],
+    from: usize,
+    to: usize,
+    is_error: bool,
+    entry: usize,
+    n: usize,
+    words: usize,
+) {
+    if to == entry || to >= n {
+        return;
+    }
+    let src = if is_error {
+        &in_states[from * words..(from + 1) * words]
+    } else {
+        &out_states[from * words..(from + 1) * words]
+    };
+    let dst = &mut dst[to * words..(to + 1) * words];
+    for word in 0..words {
+        dst[word] &= src[word];
+    }
+}
+
+fn compute_block_initialized_locals(function: &CFunction, words: usize) -> Vec<u64> {
+    let n = function.blocks.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let matrix = n * words;
+    let all_bits = u64::MAX;
+    let mut states = vec![all_bits; 3 * matrix];
+    let entry = function.entry.index();
+    let entry_params: &[ValueId] = function
+        .blocks
+        .get(entry)
+        .map(|block| block.params.as_slice())
+        .unwrap_or(&[]);
+    {
+        let (in_states, rest) = states.split_at_mut(matrix);
+        let (out_states, new_in) = rest.split_at_mut(matrix);
+        if entry < n {
+            write_entry_initialized(
+                &mut in_states[entry * words..(entry + 1) * words],
+                function,
+            );
+        }
+        loop {
+            out_states.copy_from_slice(in_states);
+            for bi in 0..n {
+                let state = &mut out_states[bi * words..(bi + 1) * words];
+                for inst in &function.blocks[bi].insts {
+                    let entry_param_store = bi == entry
+                        && matches!(
+                            &inst.kind,
+                            InstKind::StoreSlot {
+                                slot: SlotRef::Local(_),
+                                value: Operand::Value(v),
+                            } if entry_params.contains(v)
+                        );
+                    if entry_param_store {
+                        continue;
+                    }
+                    for_each_ssa_inst_def_local(inst, function, |local| {
+                        bitset_set(state, local);
+                    });
+                }
+            }
+            new_in.fill(all_bits);
+            if entry < n {
+                write_entry_initialized(
+                    &mut new_in[entry * words..(entry + 1) * words],
+                    function,
+                );
+            }
+            for (bi, block) in function.blocks.iter().enumerate() {
+                for inst in &block.insts {
+                    if let Some(target) = inst.error_edge {
+                        intersect_edge_state(
+                            new_in,
+                            in_states,
+                            out_states,
+                            bi,
+                            target.index(),
+                            true,
+                            entry,
+                            n,
+                            words,
+                        );
+                    }
+                }
+                match &block.term {
+                    Terminator::Jump(target, _) => intersect_edge_state(
+                        new_in,
+                        in_states,
+                        out_states,
+                        bi,
+                        target.index(),
+                        false,
+                        entry,
+                        n,
+                        words,
+                    ),
+                    Terminator::Branch {
+                        then_target,
+                        else_target,
+                        ..
+                    } => {
+                        intersect_edge_state(
+                            new_in,
+                            in_states,
+                            out_states,
+                            bi,
+                            then_target.0.index(),
+                            false,
+                            entry,
+                            n,
+                            words,
+                        );
+                        intersect_edge_state(
+                            new_in,
+                            in_states,
+                            out_states,
+                            bi,
+                            else_target.0.index(),
+                            false,
+                            entry,
+                            n,
+                            words,
+                        );
+                    }
+                    Terminator::Switch { cases, default, .. } => {
+                        for case in cases {
+                            intersect_edge_state(
+                                new_in,
+                                in_states,
+                                out_states,
+                                bi,
+                                case.target.index(),
+                                false,
+                                entry,
+                                n,
+                                words,
+                            );
+                        }
+                        intersect_edge_state(
+                            new_in,
+                            in_states,
+                            out_states,
+                            bi,
+                            default.0.index(),
+                            false,
+                            entry,
+                            n,
+                            words,
+                        );
+                    }
+                    Terminator::Await {
+                        resume, error_edge, ..
+                    } => {
+                        intersect_edge_state(
+                            new_in,
+                            in_states,
+                            out_states,
+                            bi,
+                            resume.0.index(),
+                            false,
+                            entry,
+                            n,
+                            words,
+                        );
+                        if let Some(target) = error_edge {
+                            intersect_edge_state(
+                                new_in,
+                                in_states,
+                                out_states,
+                                bi,
+                                target.index(),
+                                true,
+                                entry,
+                                n,
+                                words,
+                            );
+                        }
+                    }
+                    Terminator::Return(_)
+                    | Terminator::Flow { .. }
+                    | Terminator::Throw { .. }
+                    | Terminator::Unreachable => {}
+                }
+            }
+            if new_in == in_states {
+                break;
+            }
+            in_states.copy_from_slice(new_in);
+        }
+    }
+    states
+}
+
+fn inst_direct_read_count(inst: &LirInst, reg: Register) -> usize {
+    let mut count = 0usize;
+    for desc in inst.op.meta().operands {
+        if !matches!(desc.role, OperandRole::Read | OperandRole::ReadWrite) {
+            continue;
+        }
+        let operand = match desc.slot {
+            OperandSlot::A => inst.a,
+            OperandSlot::B => inst.b,
+            OperandSlot::C => inst.c,
+            OperandSlot::Extra => continue,
+        };
+        if operand == LirOperand::Register(reg) {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn rewrite_inst_direct_reads(inst: &mut LirInst, from: Register, to: Register) -> usize {
+    let mut changed = 0usize;
+    let slots: Vec<OperandSlot> = inst
+        .op
+        .meta()
+        .operands
+        .iter()
+        .filter(|desc| matches!(desc.role, OperandRole::Read | OperandRole::ReadWrite))
+        .map(|desc| desc.slot)
+        .collect();
+    for slot in slots {
+        let operand = match slot {
+            OperandSlot::A => &mut inst.a,
+            OperandSlot::B => &mut inst.b,
+            OperandSlot::C => &mut inst.c,
+            OperandSlot::Extra => continue,
+        };
+        if *operand == LirOperand::Register(from) {
+            *operand = LirOperand::Register(to);
+            changed += 1;
+        }
+    }
+    changed
+}
+
+fn lir_value_uses_reg(value: LirValue, reg: Register) -> usize {
+    usize::from(value == LirValue::Reg(reg))
+}
+
+fn rewrite_lir_value(value: &mut LirValue, from: Register, to: Register) -> usize {
+    if *value == LirValue::Reg(from) {
+        *value = LirValue::Reg(to);
+        1
+    } else {
+        0
+    }
+}
+
+fn place_desc_uses_reg(place: &PlaceDesc, reg: Register) -> usize {
+    place
+        .segments
+        .iter()
+        .map(|segment| match segment {
+            PlaceSegmentDesc::Index(value) => lir_value_uses_reg(*value, reg),
+            PlaceSegmentDesc::Attr(_) => 0,
+        })
+        .sum()
+}
+
+fn rewrite_place_desc(place: &mut PlaceDesc, from: Register, to: Register) -> usize {
+    let mut changed = 0usize;
+    for segment in &mut place.segments {
+        if let PlaceSegmentDesc::Index(value) = segment {
+            changed += rewrite_lir_value(value, from, to);
+        }
+    }
+    changed
+}
+
+fn pattern_desc_uses_reg(pattern: &PatternDesc, reg: Register) -> usize {
+    match pattern {
+        PatternDesc::Wildcard | PatternDesc::Bind(_) | PatternDesc::Literal(_) => 0,
+        PatternDesc::List(items) => items
+            .iter()
+            .map(|item| pattern_desc_uses_reg(item, reg))
+            .sum(),
+        PatternDesc::Variant {
+            fields,
+            resolved_head,
+            ..
+        } => {
+            let head = resolved_head.map_or(0, |value| lir_value_uses_reg(value, reg));
+            head + fields
+                .iter()
+                .map(|(_, sub)| pattern_desc_uses_reg(sub, reg))
+                .sum::<usize>()
+        }
+    }
+}
+
+fn rewrite_pattern_desc(pattern: &mut PatternDesc, from: Register, to: Register) -> usize {
+    match pattern {
+        PatternDesc::Wildcard | PatternDesc::Bind(_) | PatternDesc::Literal(_) => 0,
+        PatternDesc::List(items) => items
+            .iter_mut()
+            .map(|item| rewrite_pattern_desc(item, from, to))
+            .sum(),
+        PatternDesc::Variant {
+            fields,
+            resolved_head,
+            ..
+        } => {
+            let mut changed = 0usize;
+            if let Some(head) = resolved_head {
+                changed += rewrite_lir_value(head, from, to);
+            }
+            for (_, sub) in fields {
+                changed += rewrite_pattern_desc(sub, from, to);
+            }
+            changed
+        }
+    }
+}
+
+fn construct_desc_uses_reg(desc: &ConstructDesc, reg: Register) -> usize {
+    match desc {
+        ConstructDesc::CheckHead { head } => lir_value_uses_reg(*head, reg),
+        ConstructDesc::PrepareHead { head, .. } => lir_value_uses_reg(*head, reg),
+        ConstructDesc::Construct { head, fields } => {
+            let head_count = match head {
+                ConstructHeadDesc::Value(value) => lir_value_uses_reg(*value, reg),
+                ConstructHeadDesc::Dotted { head, variant_selected, .. } => {
+                    lir_value_uses_reg(*head, reg)
+                        + lir_value_uses_reg(*variant_selected, reg)
+                }
+            };
+            head_count
+                + fields
+                    .iter()
+                    .map(|(_, value)| lir_value_uses_reg(*value, reg))
+                    .sum::<usize>()
+        }
+    }
+}
+
+fn rewrite_construct_desc(desc: &mut ConstructDesc, from: Register, to: Register) -> usize {
+    match desc {
+        ConstructDesc::CheckHead { head } => rewrite_lir_value(head, from, to),
+        ConstructDesc::PrepareHead { head, .. } => rewrite_lir_value(head, from, to),
+        ConstructDesc::Construct { head, fields } => {
+            let mut changed = 0usize;
+            match head {
+                ConstructHeadDesc::Value(value) => {
+                    changed += rewrite_lir_value(value, from, to);
+                }
+                ConstructHeadDesc::Dotted {
+                    head,
+                    variant_selected,
+                    ..
+                } => {
+                    changed += rewrite_lir_value(head, from, to);
+                    changed += rewrite_lir_value(variant_selected, from, to);
+                }
+            }
+            for (_, value) in fields {
+                changed += rewrite_lir_value(value, from, to);
+            }
+            changed
+        }
+    }
+}
+
+fn pattern_binds_register(pattern: &PatternDesc, reg: u16) -> bool {
+    match pattern {
+        PatternDesc::Bind(LirBindingTarget::Register(target)) => *target == reg,
+        PatternDesc::List(items) => items.iter().any(|item| pattern_binds_register(item, reg)),
+        PatternDesc::Variant { fields, .. } => fields
+            .iter()
+            .any(|(_, sub)| pattern_binds_register(sub, reg)),
+        _ => false,
+    }
+}
+
+fn is_local_foldable_producer(op: CoreOp) -> bool {
+    matches!(
+        op,
+        CoreOp::LoadConst
+            | CoreOp::UnaryNeg
+            | CoreOp::UnaryNot
+            | CoreOp::UnaryBitNot
+            | CoreOp::Add
+            | CoreOp::Sub
+            | CoreOp::Mul
+            | CoreOp::Div
+            | CoreOp::Rem
+            | CoreOp::Pow
+            | CoreOp::BitAnd
+            | CoreOp::BitOr
+            | CoreOp::BitXor
+            | CoreOp::Shl
+            | CoreOp::Shr
+            | CoreOp::Eq
+            | CoreOp::NotEq
+            | CoreOp::Lt
+            | CoreOp::LtEq
+            | CoreOp::Gt
+            | CoreOp::GtEq
+            | CoreOp::In
+            | CoreOp::Truthy
+            | CoreOp::GetAttr
+            | CoreOp::GetIndex
+            | CoreOp::Slice
+            | CoreOp::MakeList
+            | CoreOp::MakeMap
+            | CoreOp::MakeClosure
+            | CoreOp::Call
+            | CoreOp::MethodCall
+            | CoreOp::Construct
+    )
+}
 
 fn new_label(labels: &mut Vec<Option<u32>>) -> Result<LabelId, LowerError> {
     let index = u32::try_from(labels.len()).map_err(|_| LowerError::DescriptorOverflow)?;

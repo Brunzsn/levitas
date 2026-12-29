@@ -133,6 +133,24 @@ pub const OPERAND_B_MASK: u32 = 0xFF << OPERAND_B_SHIFT;
 pub const OPERAND_C_MASK: u32 = 0xFF << OPERAND_C_SHIFT;
 /// Largest operand value representable in a compact field.
 pub const MAX_COMPACT_OPERAND: u32 = 0xFF;
+/// Top bit flag marking a constant-pool operand in a WIDE raw operand word.
+pub const CONST_OPERAND_FLAG: u32 = 0x8000_0000;
+/// High bit marking a constant-pool operand in a compact byte field.
+pub const COMPACT_CONST_FLAG: u32 = 0x80;
+/// Largest compact register index for an operand that accepts constants.
+pub const COMPACT_RK_REGISTER_MAX: u32 = 0x7F;
+
+/// Whether a canonical operand value encodes a constant-pool index.
+#[inline]
+pub const fn operand_is_const(value: u32) -> bool {
+    value & CONST_OPERAND_FLAG != 0
+}
+
+/// Constant-pool index carried by a canonical constant operand.
+#[inline]
+pub const fn operand_const_index(value: u32) -> u32 {
+    value & !CONST_OPERAND_FLAG
+}
 /// Shift of the slot byte in a `WIDE` prefix word.
 pub const WIDE_SLOT_SHIFT: u32 = 8;
 /// Reserved bits of a `WIDE` prefix word (must be zero).
@@ -293,6 +311,20 @@ pub fn operand_kind(op: CoreOp, slot: OperandSlot) -> Option<OperandKind> {
 /// Whether `op` has a compact operand in `slot`.
 pub fn has_operand(op: CoreOp, slot: OperandSlot) -> bool {
     operand_kind(op, slot).is_some()
+}
+
+/// Convert a compact byte operand into canonical form: on RK operand slots,
+/// a set high bit means a small constant index and becomes
+/// [`CONST_OPERAND_FLAG`] plus the index.
+#[inline]
+pub fn canonical_compact_operand(op: CoreOp, slot: OperandSlot, value: u32) -> u32 {
+    if matches!(operand_kind(op, slot), Some(OperandKind::RegisterOrConst))
+        && value & COMPACT_CONST_FLAG != 0
+    {
+        CONST_OPERAND_FLAG | (value & 0x7F)
+    } else {
+        value
+    }
 }
 
 /// Compact operand slot order used for WIDE prefix emission and verification.

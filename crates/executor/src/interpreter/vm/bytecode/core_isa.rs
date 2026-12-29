@@ -322,6 +322,10 @@ impl OperandSlot {
 pub enum OperandKind {
     /// Frame register index.
     Register,
+    /// Register or constant-pool operand (Lua-style RK operand): compact
+    /// high-bit set encodes a small constant index; WIDE raw operands use
+    /// the top bit as the constant flag.
+    RegisterOrConst,
     /// Base register of a contiguous frame register block.
     RegisterBase,
     /// Exclusive end register index (`0` means frame end for `CLEAR_TEMPS`).
@@ -871,8 +875,8 @@ pub static CORE_OPS: [CoreOpMeta; CORE_OPCODE_COUNT] = [
         effects: E_CAN_ERROR.union(Effects::ALLOCATES),
         operands: &[
             operand("dst", OperandSlot::A, OperandKind::Register, OperandRole::Write),
-            operand("lhs", OperandSlot::B, OperandKind::Register, OperandRole::Read),
-            operand("rhs", OperandSlot::C, OperandKind::Register, OperandRole::Read),
+            operand("lhs", OperandSlot::B, OperandKind::RegisterOrConst, OperandRole::Read),
+            operand("rhs", OperandSlot::C, OperandKind::RegisterOrConst, OperandRole::Read),
         ],
         result_count: 1,
         result_ownership: ResultOwnership::Dynamic,
@@ -886,8 +890,8 @@ pub static CORE_OPS: [CoreOpMeta; CORE_OPCODE_COUNT] = [
         effects: E_CAN_ERROR,
         operands: &[
             operand("dst", OperandSlot::A, OperandKind::Register, OperandRole::Write),
-            operand("lhs", OperandSlot::B, OperandKind::Register, OperandRole::Read),
-            operand("rhs", OperandSlot::C, OperandKind::Register, OperandRole::Read),
+            operand("lhs", OperandSlot::B, OperandKind::RegisterOrConst, OperandRole::Read),
+            operand("rhs", OperandSlot::C, OperandKind::RegisterOrConst, OperandRole::Read),
         ],
         result_count: 1,
         result_ownership: ResultOwnership::Scalar,
@@ -901,8 +905,8 @@ pub static CORE_OPS: [CoreOpMeta; CORE_OPCODE_COUNT] = [
         effects: E_CAN_ERROR.union(Effects::ALLOCATES),
         operands: &[
             operand("dst", OperandSlot::A, OperandKind::Register, OperandRole::Write),
-            operand("lhs", OperandSlot::B, OperandKind::Register, OperandRole::Read),
-            operand("rhs", OperandSlot::C, OperandKind::Register, OperandRole::Read),
+            operand("lhs", OperandSlot::B, OperandKind::RegisterOrConst, OperandRole::Read),
+            operand("rhs", OperandSlot::C, OperandKind::RegisterOrConst, OperandRole::Read),
         ],
         result_count: 1,
         result_ownership: ResultOwnership::Dynamic,
@@ -916,8 +920,8 @@ pub static CORE_OPS: [CoreOpMeta; CORE_OPCODE_COUNT] = [
         effects: E_CAN_ERROR,
         operands: &[
             operand("dst", OperandSlot::A, OperandKind::Register, OperandRole::Write),
-            operand("lhs", OperandSlot::B, OperandKind::Register, OperandRole::Read),
-            operand("rhs", OperandSlot::C, OperandKind::Register, OperandRole::Read),
+            operand("lhs", OperandSlot::B, OperandKind::RegisterOrConst, OperandRole::Read),
+            operand("rhs", OperandSlot::C, OperandKind::RegisterOrConst, OperandRole::Read),
         ],
         result_count: 1,
         result_ownership: ResultOwnership::Scalar,
@@ -931,8 +935,8 @@ pub static CORE_OPS: [CoreOpMeta; CORE_OPCODE_COUNT] = [
         effects: E_CAN_ERROR,
         operands: &[
             operand("dst", OperandSlot::A, OperandKind::Register, OperandRole::Write),
-            operand("lhs", OperandSlot::B, OperandKind::Register, OperandRole::Read),
-            operand("rhs", OperandSlot::C, OperandKind::Register, OperandRole::Read),
+            operand("lhs", OperandSlot::B, OperandKind::RegisterOrConst, OperandRole::Read),
+            operand("rhs", OperandSlot::C, OperandKind::RegisterOrConst, OperandRole::Read),
         ],
         result_count: 1,
         result_ownership: ResultOwnership::Scalar,
@@ -946,8 +950,8 @@ pub static CORE_OPS: [CoreOpMeta; CORE_OPCODE_COUNT] = [
         effects: E_CAN_ERROR,
         operands: &[
             operand("dst", OperandSlot::A, OperandKind::Register, OperandRole::Write),
-            operand("lhs", OperandSlot::B, OperandKind::Register, OperandRole::Read),
-            operand("rhs", OperandSlot::C, OperandKind::Register, OperandRole::Read),
+            operand("lhs", OperandSlot::B, OperandKind::RegisterOrConst, OperandRole::Read),
+            operand("rhs", OperandSlot::C, OperandKind::RegisterOrConst, OperandRole::Read),
         ],
         result_count: 1,
         result_ownership: ResultOwnership::Scalar,
@@ -961,8 +965,8 @@ pub static CORE_OPS: [CoreOpMeta; CORE_OPCODE_COUNT] = [
         effects: E_CAN_ERROR,
         operands: &[
             operand("dst", OperandSlot::A, OperandKind::Register, OperandRole::Write),
-            operand("lhs", OperandSlot::B, OperandKind::Register, OperandRole::Read),
-            operand("rhs", OperandSlot::C, OperandKind::Register, OperandRole::Read),
+            operand("lhs", OperandSlot::B, OperandKind::RegisterOrConst, OperandRole::Read),
+            operand("rhs", OperandSlot::C, OperandKind::RegisterOrConst, OperandRole::Read),
         ],
         result_count: 1,
         result_ownership: ResultOwnership::Scalar,
@@ -976,8 +980,8 @@ pub static CORE_OPS: [CoreOpMeta; CORE_OPCODE_COUNT] = [
         effects: E_CAN_ERROR,
         operands: &[
             operand("dst", OperandSlot::A, OperandKind::Register, OperandRole::Write),
-            operand("lhs", OperandSlot::B, OperandKind::Register, OperandRole::Read),
-            operand("rhs", OperandSlot::C, OperandKind::Register, OperandRole::Read),
+            operand("lhs", OperandSlot::B, OperandKind::RegisterOrConst, OperandRole::Read),
+            operand("rhs", OperandSlot::C, OperandKind::RegisterOrConst, OperandRole::Read),
         ],
         result_count: 1,
         result_ownership: ResultOwnership::Scalar,
@@ -991,8 +995,8 @@ pub static CORE_OPS: [CoreOpMeta; CORE_OPCODE_COUNT] = [
         effects: E_CAN_ERROR,
         operands: &[
             operand("dst", OperandSlot::A, OperandKind::Register, OperandRole::Write),
-            operand("lhs", OperandSlot::B, OperandKind::Register, OperandRole::Read),
-            operand("rhs", OperandSlot::C, OperandKind::Register, OperandRole::Read),
+            operand("lhs", OperandSlot::B, OperandKind::RegisterOrConst, OperandRole::Read),
+            operand("rhs", OperandSlot::C, OperandKind::RegisterOrConst, OperandRole::Read),
         ],
         result_count: 1,
         result_ownership: ResultOwnership::Scalar,
@@ -1006,8 +1010,8 @@ pub static CORE_OPS: [CoreOpMeta; CORE_OPCODE_COUNT] = [
         effects: E_CAN_ERROR,
         operands: &[
             operand("dst", OperandSlot::A, OperandKind::Register, OperandRole::Write),
-            operand("lhs", OperandSlot::B, OperandKind::Register, OperandRole::Read),
-            operand("rhs", OperandSlot::C, OperandKind::Register, OperandRole::Read),
+            operand("lhs", OperandSlot::B, OperandKind::RegisterOrConst, OperandRole::Read),
+            operand("rhs", OperandSlot::C, OperandKind::RegisterOrConst, OperandRole::Read),
         ],
         result_count: 1,
         result_ownership: ResultOwnership::Scalar,
@@ -1021,8 +1025,8 @@ pub static CORE_OPS: [CoreOpMeta; CORE_OPCODE_COUNT] = [
         effects: E_CAN_ERROR,
         operands: &[
             operand("dst", OperandSlot::A, OperandKind::Register, OperandRole::Write),
-            operand("lhs", OperandSlot::B, OperandKind::Register, OperandRole::Read),
-            operand("rhs", OperandSlot::C, OperandKind::Register, OperandRole::Read),
+            operand("lhs", OperandSlot::B, OperandKind::RegisterOrConst, OperandRole::Read),
+            operand("rhs", OperandSlot::C, OperandKind::RegisterOrConst, OperandRole::Read),
         ],
         result_count: 1,
         result_ownership: ResultOwnership::Scalar,
@@ -1036,8 +1040,8 @@ pub static CORE_OPS: [CoreOpMeta; CORE_OPCODE_COUNT] = [
         effects: E_PURE,
         operands: &[
             operand("dst", OperandSlot::A, OperandKind::Register, OperandRole::Write),
-            operand("lhs", OperandSlot::B, OperandKind::Register, OperandRole::Read),
-            operand("rhs", OperandSlot::C, OperandKind::Register, OperandRole::Read),
+            operand("lhs", OperandSlot::B, OperandKind::RegisterOrConst, OperandRole::Read),
+            operand("rhs", OperandSlot::C, OperandKind::RegisterOrConst, OperandRole::Read),
         ],
         result_count: 1,
         result_ownership: ResultOwnership::Scalar,
@@ -1051,8 +1055,8 @@ pub static CORE_OPS: [CoreOpMeta; CORE_OPCODE_COUNT] = [
         effects: E_PURE,
         operands: &[
             operand("dst", OperandSlot::A, OperandKind::Register, OperandRole::Write),
-            operand("lhs", OperandSlot::B, OperandKind::Register, OperandRole::Read),
-            operand("rhs", OperandSlot::C, OperandKind::Register, OperandRole::Read),
+            operand("lhs", OperandSlot::B, OperandKind::RegisterOrConst, OperandRole::Read),
+            operand("rhs", OperandSlot::C, OperandKind::RegisterOrConst, OperandRole::Read),
         ],
         result_count: 1,
         result_ownership: ResultOwnership::Scalar,
@@ -1066,8 +1070,8 @@ pub static CORE_OPS: [CoreOpMeta; CORE_OPCODE_COUNT] = [
         effects: E_CAN_ERROR,
         operands: &[
             operand("dst", OperandSlot::A, OperandKind::Register, OperandRole::Write),
-            operand("lhs", OperandSlot::B, OperandKind::Register, OperandRole::Read),
-            operand("rhs", OperandSlot::C, OperandKind::Register, OperandRole::Read),
+            operand("lhs", OperandSlot::B, OperandKind::RegisterOrConst, OperandRole::Read),
+            operand("rhs", OperandSlot::C, OperandKind::RegisterOrConst, OperandRole::Read),
         ],
         result_count: 1,
         result_ownership: ResultOwnership::Scalar,
@@ -1081,8 +1085,8 @@ pub static CORE_OPS: [CoreOpMeta; CORE_OPCODE_COUNT] = [
         effects: E_CAN_ERROR,
         operands: &[
             operand("dst", OperandSlot::A, OperandKind::Register, OperandRole::Write),
-            operand("lhs", OperandSlot::B, OperandKind::Register, OperandRole::Read),
-            operand("rhs", OperandSlot::C, OperandKind::Register, OperandRole::Read),
+            operand("lhs", OperandSlot::B, OperandKind::RegisterOrConst, OperandRole::Read),
+            operand("rhs", OperandSlot::C, OperandKind::RegisterOrConst, OperandRole::Read),
         ],
         result_count: 1,
         result_ownership: ResultOwnership::Scalar,
@@ -1096,8 +1100,8 @@ pub static CORE_OPS: [CoreOpMeta; CORE_OPCODE_COUNT] = [
         effects: E_CAN_ERROR,
         operands: &[
             operand("dst", OperandSlot::A, OperandKind::Register, OperandRole::Write),
-            operand("lhs", OperandSlot::B, OperandKind::Register, OperandRole::Read),
-            operand("rhs", OperandSlot::C, OperandKind::Register, OperandRole::Read),
+            operand("lhs", OperandSlot::B, OperandKind::RegisterOrConst, OperandRole::Read),
+            operand("rhs", OperandSlot::C, OperandKind::RegisterOrConst, OperandRole::Read),
         ],
         result_count: 1,
         result_ownership: ResultOwnership::Scalar,
@@ -1111,8 +1115,8 @@ pub static CORE_OPS: [CoreOpMeta; CORE_OPCODE_COUNT] = [
         effects: E_CAN_ERROR,
         operands: &[
             operand("dst", OperandSlot::A, OperandKind::Register, OperandRole::Write),
-            operand("lhs", OperandSlot::B, OperandKind::Register, OperandRole::Read),
-            operand("rhs", OperandSlot::C, OperandKind::Register, OperandRole::Read),
+            operand("lhs", OperandSlot::B, OperandKind::RegisterOrConst, OperandRole::Read),
+            operand("rhs", OperandSlot::C, OperandKind::RegisterOrConst, OperandRole::Read),
         ],
         result_count: 1,
         result_ownership: ResultOwnership::Scalar,
@@ -1126,8 +1130,8 @@ pub static CORE_OPS: [CoreOpMeta; CORE_OPCODE_COUNT] = [
         effects: E_CAN_ERROR,
         operands: &[
             operand("dst", OperandSlot::A, OperandKind::Register, OperandRole::Write),
-            operand("lhs", OperandSlot::B, OperandKind::Register, OperandRole::Read),
-            operand("rhs", OperandSlot::C, OperandKind::Register, OperandRole::Read),
+            operand("lhs", OperandSlot::B, OperandKind::RegisterOrConst, OperandRole::Read),
+            operand("rhs", OperandSlot::C, OperandKind::RegisterOrConst, OperandRole::Read),
         ],
         result_count: 1,
         result_ownership: ResultOwnership::Scalar,

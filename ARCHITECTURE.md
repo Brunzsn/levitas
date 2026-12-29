@@ -148,10 +148,13 @@ runtime adaptation state, if added later, is per isolate.
      operations plus the `WIDE` encoding escape): loads/stores/frame,
      unary/binary/comparison/truthiness, control flow, calls/closures/async/
      returns, collections/attributes/format, construction/assignment/patterns,
-     exceptions/non-local flow, and generic iteration. Binary/unary operations
-     use register operands; constant operands are materialized by lowering.
-     `CALL` carries a callee descriptor rather than a separate static-call
-     opcode.
+     exceptions/non-local flow, and generic iteration. Binary operations use
+     Lua-style RK operands: each B/C operand slot encodes either a compact
+     register or a constant-pool index (high-bit flag in compact bytes or the
+     raw `WIDE` word), so `x + 1` needs no separate `LOAD_CONST`. LIR lowering
+     also peepholes single-use local loads/stores, dead none-result clears, and
+     constant local initializers without changing the 73-op allowlist. `CALL`
+     carries a callee descriptor rather than a separate static-call opcode.
    - `CoreProto` carries constants, names, local/capture names and sources,
      parameter metadata, entry/code/lines, descriptors for calls, methods,
      assigns/places, patterns, constructs, slices, formats, loops/finally,
@@ -179,8 +182,14 @@ runtime adaptation state, if added later, is per isolate.
      runs them through module-init/REPL/script entry points.
    - Reusable, pool-bounded heap frames hold a register array (locals +
      temporaries), capture snapshot, loop state, bound parameters, try state,
-     and completion state. `vm_core_step` decodes and executes core
-     instructions directly; calls between VM functions run on the frame stack.
+     and completion state. The dispatch loop runs a tight non-`WIDE` fast path
+     over the active frame registers for loads/stores/moves, numeric/unary and
+     RK binary ops, truthiness, jumps, generic iteration, simple index reads,
+     and common place methods; compare+branch and loop-back-edge+`FOR_NEXT`
+     pairs are fused inside the fast step without adding opcodes. Unsupported,
+     erroring, or `WIDE` cases fall back to `vm_core_step` for exact
+     diagnostics; calls between VM functions run on the frame stack with a
+     fast synchronous-frame builder and direct compact `CALL`/`RETURN` dispatch.
    - Exception tables map instruction ranges to handlers; finally completion
      records live in frame-side try state and run on every exit path,
      including cancellation. Statement boundaries clear dead temporaries and
