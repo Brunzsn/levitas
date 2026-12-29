@@ -26,6 +26,9 @@ pub struct CFunction {
     /// Entry block parameters (mirrors `blocks[entry].params`).
     pub params: Vec<ValueId>,
     pub locals: Vec<LocalDecl>,
+    /// Locals of this function that are captured by a nested closure
+    /// (their frame slots must remain materialized for closure creation).
+    pub captured_locals: Vec<LocalId>,
     pub captures: Vec<CaptureSource>,
     /// Capture names parallel to `captures`.
     pub capture_names: Vec<String>,
@@ -49,6 +52,7 @@ impl CFunction {
             entry: BlockId(0),
             params: Vec::new(),
             locals: Vec::new(),
+            captured_locals: Vec::new(),
             captures: Vec::new(),
             capture_names: Vec::new(),
             param_decls: Vec::new(),

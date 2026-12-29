@@ -17,7 +17,7 @@
 //! Source lines, result ids, ownership classes, and descriptor tables are
 //! preserved; folded constants are appended to the constant table.
 
-use super::super::{CFunction, Inst, InstKind, Terminator};
+use super::super::{Block, CFunction, Inst, InstKind, Terminator};
 use super::super::super::*;
 use super::cfg;
 use super::util;
@@ -37,6 +37,7 @@ pub struct SimplifyStats {
     pub branches_simplified: usize,
     pub dead_insts_removed: usize,
     pub unreachable_blocks_removed: usize,
+    pub clone_drops_folded: usize,
 }
 
 impl SimplifyStats {
@@ -48,6 +49,7 @@ impl SimplifyStats {
             || self.branches_simplified != 0
             || self.dead_insts_removed != 0
             || self.unreachable_blocks_removed != 0
+            || self.clone_drops_folded != 0
     }
 
     pub fn add(&mut self, other: Self) {
@@ -58,6 +60,7 @@ impl SimplifyStats {
         self.branches_simplified += other.branches_simplified;
         self.dead_insts_removed += other.dead_insts_removed;
         self.unreachable_blocks_removed += other.unreachable_blocks_removed;
+        self.clone_drops_folded += other.clone_drops_folded;
     }
 }
 
@@ -74,10 +77,16 @@ pub fn simplify_function(function: &mut CFunction) -> SimplifyStats {
         iteration.constant_uses_propagated = propagated;
 
         iteration.truthy_eliminated = simplify_truthy_values(function);
-        iteration.branches_simplified = simplify_branches(function);
+        iteration.branches_simplified =
+            simplify_branches(function) + simplify_not_branches(function);
+        iteration.dead_insts_removed += remove_redundant_construct_checks(function);
         iteration.unreachable_blocks_removed = cfg::prune_unreachable(function);
         iteration.scalar_params_forwarded = cfg::forward_scalar_block_params(function);
         iteration.dead_insts_removed = eliminate_dead_pure_insts(function);
+        iteration.dead_insts_removed += forward_adjacent_local_store_loads(function);
+        iteration.dead_insts_removed += forward_branch_temp_stores(function);
+        iteration.clone_drops_folded = fold_clone_drop(function);
+        iteration.truthy_eliminated += unfold_scalar_branch_truthy(function);
 
         let changed = iteration.changed();
         total.add(iteration);
@@ -359,6 +368,789 @@ fn simplify_branches(function: &mut CFunction) -> usize {
         if let Some(term) = replacement {
             function.blocks[bi].term = term;
             simplified += 1;
+        }
+    }
+    simplified
+}
+
+/// Fold an ownership-repair clone immediately followed by the original's
+/// drop into direct ownership transfer:
+/// `r = Clone(v); Drop(v); ... uses(r)` where `r` is only used later in the
+/// same block and all other uses of `v` are earlier in that block. The clone
+/// and drop cancel; `v` flows directly into `r`'s consumers.
+fn fold_clone_drop(function: &mut CFunction) -> usize {
+    let pattern_values = util::pattern_referenced_values(function);
+    let mut folded = 0usize;
+    let n = function.blocks.len();
+    for bi in 0..n {
+        let mut index = 0usize;
+        while index + 1 < function.blocks[bi].insts.len() {
+            let candidate = {
+                let insts = &function.blocks[bi].insts;
+                match (&insts[index].kind, &insts[index + 1].kind) {
+                    (
+                        InstKind::Clone(Operand::Value(v)),
+                        InstKind::Drop(Operand::Value(dropped)),
+                    ) if insts[index].results.len() == 1 && v == dropped => {
+                        Some((insts[index].results[0], *v))
+                    }
+                    _ => None,
+                }
+            };
+            let Some((r, v)) = candidate else {
+                index += 1;
+                continue;
+            };
+            let class = function.value_class(v);
+            if !matches!(class, Some(ValueClass::Owned) | Some(ValueClass::Unknown))
+                || pattern_values.contains(&r)
+                || pattern_values.contains(&v)
+            {
+                index += 1;
+                continue;
+            }
+            // Validate use positions on the whole function.
+            let mut ok = true;
+            let mut r_uses = 0usize;
+            for (other_bi, block) in function.blocks.iter().enumerate() {
+                for (ii, inst) in block.insts.iter().enumerate() {
+                    let mut check_operand = |operand: Operand| {
+                        if operand == Operand::Value(r) {
+                            if other_bi != bi || ii <= index + 1 {
+                                ok = false;
+                            } else {
+                                r_uses += 1;
+                            }
+                        }
+                        if operand == Operand::Value(v)
+                            && !(other_bi == bi
+                                && (ii == index || ii == index + 1))
+                        {
+                            if other_bi != bi || ii >= index {
+                                ok = false;
+                            }
+                        }
+                    };
+                    util::visit_inst_operands(&inst.kind, &mut check_operand);
+                }
+                util::visit_terminator_operands(&block.term, &mut |operand| {
+                    if operand == Operand::Value(r) || operand == Operand::Value(v) {
+                        ok = false;
+                    }
+                });
+            }
+            if !ok || r_uses == 0 {
+                index += 1;
+                continue;
+            }
+            util::substitute_single_operand(function, r, Operand::Value(v));
+            function.blocks[bi].insts.drain(index..index + 2);
+            folded += 1;
+        }
+    }
+    folded
+}
+
+fn simplify_self_slot(function: &CFunction) -> Option<LocalId> {
+    if !function.is_function
+        || function.name.is_empty()
+        || function.name == "<function>"
+        || function.name == "<module>"
+    {
+        return None;
+    }
+    function
+        .locals
+        .first()
+        .is_some_and(|local| local.name == function.name)
+        .then_some(LocalId(0))
+}
+
+fn collect_pattern_locals_for_simplify(pattern: &Pattern, locals: &mut HashSet<LocalId>) {
+    match pattern {
+        Pattern::Bind(ValueTarget::Local(local)) => {
+            locals.insert(*local);
+        }
+        Pattern::List(items) => {
+            for item in items {
+                collect_pattern_locals_for_simplify(item, locals);
+            }
+        }
+        Pattern::Variant {
+            root, fields, ..
+        } => {
+            if let PatternHeadRoot::Slot(SlotRef::Local(local)) = root {
+                locals.insert(*local);
+            }
+            for (_, field) in fields {
+                collect_pattern_locals_for_simplify(field, locals);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Eliminate hidden copy locals of the form
+/// `StoreSlot l = v; x = LoadSlot l` (adjacent in one block) where `l` is
+/// never captured, bound by a live pattern, or used as a place, and has no
+/// other load or non-clear store in the function.
+fn forward_adjacent_local_store_loads(function: &mut CFunction) -> usize {
+    let mut removed_total = 0usize;
+    let pattern_values = util::pattern_referenced_values(function);
+    let self_slot = simplify_self_slot(function);
+    'restart: loop {
+        let n_locals = function.locals.len();
+        let mut excluded = vec![false; n_locals];
+        if let Some(slot) = self_slot {
+            if slot.index() < n_locals {
+                excluded[slot.index()] = true;
+            }
+        }
+        for local in &function.captured_locals {
+            if local.index() < n_locals {
+                excluded[local.index()] = true;
+            }
+        }
+        struct Info {
+            stores: Vec<(usize, usize, Operand)>,
+            loads: Vec<(usize, usize, ValueId)>,
+        }
+        let mut infos: Vec<Info> = (0..n_locals)
+            .map(|_| Info {
+                stores: Vec::new(),
+                loads: Vec::new(),
+            })
+            .collect();
+        for (bi, block) in function.blocks.iter().enumerate() {
+            for (ii, inst) in block.insts.iter().enumerate() {
+                match &inst.kind {
+                    InstKind::StoreSlot {
+                        slot: SlotRef::Local(local),
+                        value,
+                    } => {
+                        if local.index() < n_locals {
+                            infos[local.index()].stores.push((bi, ii, *value));
+                        }
+                    }
+                    InstKind::StoreSlot { .. } => {}
+                    InstKind::AssignPlace { place, .. } => {
+                        if let SlotRef::Local(local) = place.root {
+                            if local.index() < n_locals {
+                                excluded[local.index()] = true;
+                            }
+                        }
+                    }
+                    InstKind::MethodCall {
+                        receiver: MethodReceiver::Place(place),
+                        ..
+                    } => {
+                        if let SlotRef::Local(local) = place.root {
+                            if local.index() < n_locals {
+                                excluded[local.index()] = true;
+                            }
+                        }
+                    }
+                    InstKind::IterPrepare { slot, .. } | InstKind::IterNext { slot } => {
+                        if slot.index() < n_locals {
+                            excluded[slot.index()] = true;
+                        }
+                    }
+                    InstKind::LoadSlot(SlotRef::Local(local)) => {
+                        if local.index() < n_locals {
+                            if inst.results.len() == 1 {
+                                infos[local.index()]
+                                    .loads
+                                    .push((bi, ii, inst.results[0]));
+                            } else {
+                                excluded[local.index()] = true;
+                            }
+                        }
+                    }
+                    InstKind::TestPattern { pattern, .. }
+                    | InstKind::BindPattern { pattern, .. } => {
+                        if let Some(pattern) = function.patterns.get(pattern.index()) {
+                            let mut locals = HashSet::new();
+                            collect_pattern_locals_for_simplify(pattern, &mut locals);
+                            for local in locals {
+                                if local.index() < n_locals {
+                                    excluded[local.index()] = true;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut candidate: Option<(ValueId, Operand, Vec<(usize, usize)>)> = None;
+        for local in 0..n_locals {
+            if excluded[local] {
+                continue;
+            }
+            let info = &infos[local];
+            if info.loads.len() != 1 {
+                continue;
+            }
+            let mut non_clear = Vec::new();
+            let mut clears = Vec::new();
+            for &(bi, ii, value) in &info.stores {
+                let is_none = match value {
+                    Operand::Const(id) => function
+                        .constants
+                        .get(id.index())
+                        .is_some_and(|v| matches!(v, Value::None)),
+                    Operand::Value(_) => false,
+                };
+                if is_none {
+                    clears.push((bi, ii));
+                } else {
+                    non_clear.push((bi, ii, value));
+                }
+            }
+            if non_clear.len() != 1 {
+                continue;
+            }
+            let (store_bi, store_ii, value) = non_clear[0];
+            let (load_bi, load_ii, result) = info.loads[0];
+            if store_bi != load_bi || load_ii != store_ii + 1 {
+                continue;
+            }
+            if pattern_values.contains(&result) {
+                continue;
+            }
+            if matches!(value, Operand::Const(_))
+                && function.value_class(result) != Some(ValueClass::Scalar)
+            {
+                continue;
+            }
+            let mut removals = vec![(store_bi, store_ii), (load_bi, load_ii)];
+            removals.extend(clears);
+            candidate = Some((result, value, removals));
+            break;
+        }
+        let Some((result, value, mut positions)) = candidate else {
+            break;
+        };
+        util::substitute_single_operand(function, result, value);
+        positions.sort_unstable_by(|a, b| b.cmp(a));
+        positions.dedup();
+        for (bi, ii) in positions {
+            if bi < function.blocks.len() && ii < function.blocks[bi].insts.len() {
+                function.blocks[bi].insts.remove(ii);
+                removed_total += 1;
+            }
+        }
+        continue 'restart;
+    }
+    removed_total
+}
+
+fn collect_all_referenced_pattern_locals(function: &CFunction) -> HashSet<LocalId> {
+    let mut locals = HashSet::new();
+    for block in &function.blocks {
+        for inst in &block.insts {
+            if let InstKind::TestPattern { pattern, .. }
+            | InstKind::BindPattern { pattern, .. } = &inst.kind
+            {
+                if let Some(pattern) = function.patterns.get(pattern.index()) {
+                    collect_pattern_locals_for_simplify(pattern, &mut locals);
+                }
+            }
+        }
+    }
+    locals
+}
+
+fn is_none_const(function: &CFunction, id: ConstId) -> bool {
+    function
+        .constants
+        .get(id.index())
+        .is_some_and(|value| matches!(value, Value::None))
+}
+
+/// Fold an if-expression-style branch temp:
+///   preds: `StoreSlot tmp = value; Jump(join)`
+///   join:  `x = LoadSlot tmp; StoreSlot tmp = none; StoreSlot dst = x`
+/// into directly storing each predecessor value into `dst` and removing the
+/// join copy. Requires `tmp` to have no other accesses, `x` no other uses,
+/// and `dst` not read until its original store site.
+fn forward_branch_temp_stores(function: &mut CFunction) -> usize {
+    let mut folded = 0usize;
+    let pattern_values = util::pattern_referenced_values(function);
+    let self_slot = simplify_self_slot(function);
+    'restart: loop {
+        let n = function.blocks.len();
+        let n_locals = function.locals.len();
+        let mut forbidden = collect_all_referenced_pattern_locals(function);
+        if let Some(slot) = self_slot {
+            forbidden.insert(slot);
+        }
+        for local in &function.captured_locals {
+            forbidden.insert(*local);
+        }
+        let implicit = {
+            let mut flags = vec![false; n];
+            for block in &function.blocks {
+                for inst in &block.insts {
+                    if let Some(target) = inst.error_edge {
+                        if let Some(flag) = flags.get_mut(target.index()) {
+                            *flag = true;
+                        }
+                    }
+                }
+                if let Terminator::Await {
+                    resume, error_edge, ..
+                } = &block.term
+                {
+                    if let Some(flag) = flags.get_mut(resume.0.index()) {
+                        *flag = true;
+                    }
+                    if let Some(target) = error_edge {
+                        if let Some(flag) = flags.get_mut(target.index()) {
+                            *flag = true;
+                        }
+                    }
+                }
+            }
+            flags
+        };
+        let mut candidate = None;
+        'blocks: for bi in 0..n {
+            if bi == function.entry.index() || implicit[bi] {
+                continue;
+            }
+            let block = &function.blocks[bi];
+            if !block.params.is_empty() || block.insts.len() < 3 {
+                continue;
+            }
+            let (tmp_local, x) = match (&block.insts[0].kind, block.insts[0].results.len()) {
+                (InstKind::LoadSlot(SlotRef::Local(local)), 1) => {
+                    (*local, block.insts[0].results[0])
+                }
+                _ => continue,
+            };
+            if tmp_local.index() >= n_locals || forbidden.contains(&tmp_local) {
+                continue;
+            }
+            let clear_ok = matches!(
+                &block.insts[1].kind,
+                InstKind::StoreSlot {
+                    slot: SlotRef::Local(local),
+                    value: Operand::Const(id),
+                } if *local == tmp_local && is_none_const(function, *id)
+            );
+            if !clear_ok {
+                continue;
+            }
+            let dst_local = match &block.insts[2].kind {
+                InstKind::StoreSlot {
+                    slot: SlotRef::Local(dst),
+                    value: Operand::Value(value),
+                } if *value == x && *dst != tmp_local => *dst,
+                _ => continue,
+            };
+            if dst_local.index() >= n_locals || forbidden.contains(&dst_local) {
+                continue;
+            }
+            if pattern_values.contains(&x) {
+                continue;
+            }
+            // Collect explicit predecessors of this join.
+            let mut pred_blocks: Vec<usize> = Vec::new();
+            for (source, source_block) in function.blocks.iter().enumerate() {
+                match &source_block.term {
+                    Terminator::Jump(target, args) if *target == BlockId(bi as u32) && args.is_empty() => {
+                        pred_blocks.push(source);
+                    }
+                    Terminator::Branch {
+                        then_target,
+                        else_target,
+                        ..
+                    } => {
+                        if (then_target.0 == BlockId(bi as u32) && !then_target.1.is_empty())
+                            || (else_target.0 == BlockId(bi as u32) && !else_target.1.is_empty())
+                        {
+                            continue 'blocks;
+                        }
+                        if then_target.0 == BlockId(bi as u32)
+                            || else_target.0 == BlockId(bi as u32)
+                        {
+                            // A conditional predecessor cannot be rewritten
+                            // unconditionally without touching other paths.
+                            continue 'blocks;
+                        }
+                    }
+                    Terminator::Switch { cases, default, .. } => {
+                        if default.0 == BlockId(bi as u32)
+                            || cases.iter().any(|case| case.target == BlockId(bi as u32))
+                        {
+                            continue 'blocks;
+                        }
+                    }
+                    Terminator::Await {
+                        resume, error_edge, ..
+                    } => {
+                        if resume.0 == BlockId(bi as u32)
+                            || error_edge.is_some_and(|t| t == BlockId(bi as u32))
+                        {
+                            continue 'blocks;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if pred_blocks.is_empty() {
+                continue;
+            }
+            // Count every use of x across the function.
+            let x_target = Operand::Value(x);
+            let mut x_uses = 0usize;
+            for (other_bi, other_block) in function.blocks.iter().enumerate() {
+                for (ii, inst) in other_block.insts.iter().enumerate() {
+                    if other_bi == bi && ii == 2 {
+                        continue;
+                    }
+                    util::visit_inst_operands(&inst.kind, |operand| {
+                        if operand == x_target {
+                            x_uses += 1;
+                        }
+                    });
+                    util::visit_inst_pattern_operands(
+                        &inst.kind,
+                        &function.patterns,
+                        |operand| {
+                            if operand == x_target {
+                                x_uses += 1;
+                            }
+                        },
+                    );
+                }
+                util::visit_terminator_operands(&other_block.term, |operand| {
+                    if operand == x_target {
+                        x_uses += 1;
+                    }
+                });
+            }
+            if x_uses != 0 {
+                continue;
+            }
+            // Validate all accesses to tmp_local are exactly the expected
+            // predecessor stores plus the join load/clear.
+            let mut tmp_accesses_ok = true;
+            let mut expected_stores: HashSet<(usize, usize)> = HashSet::new();
+            for &pred in &pred_blocks {
+                let last_index = match function.blocks[pred].insts.len().checked_sub(1) {
+                    Some(index) => index,
+                    None => {
+                        tmp_accesses_ok = false;
+                        break;
+                    }
+                };
+                let last = &function.blocks[pred].insts[last_index];
+                if !matches!(
+                    &last.kind,
+                    InstKind::StoreSlot {
+                        slot: SlotRef::Local(local),
+                        ..
+                    } if *local == tmp_local
+                ) {
+                    tmp_accesses_ok = false;
+                    break;
+                }
+                expected_stores.insert((pred, last_index));
+            }
+            if !tmp_accesses_ok {
+                continue;
+            }
+            for (other_bi, other_block) in function.blocks.iter().enumerate() {
+                for (ii, inst) in other_block.insts.iter().enumerate() {
+                    let is_expected = expected_stores.contains(&(other_bi, ii))
+                        || (other_bi == bi && (ii == 0 || ii == 1));
+                    if is_expected {
+                        continue;
+                    }
+                    let mut mentions = false;
+                    match &inst.kind {
+                        InstKind::LoadSlot(SlotRef::Local(local))
+                        | InstKind::StoreSlot {
+                            slot: SlotRef::Local(local),
+                            ..
+                        }
+                        | InstKind::IterPrepare { slot: local, .. }
+                        | InstKind::IterNext { slot: local } => {
+                            mentions = *local == tmp_local;
+                        }
+                        InstKind::AssignPlace { place, .. } => {
+                            mentions = place.root == SlotRef::Local(tmp_local);
+                        }
+                        InstKind::MethodCall {
+                            receiver: MethodReceiver::Place(place),
+                            ..
+                        } => {
+                            mentions = place.root == SlotRef::Local(tmp_local);
+                        }
+                        _ => {}
+                    }
+                    if mentions {
+                        tmp_accesses_ok = false;
+                        break;
+                    }
+                }
+                if !tmp_accesses_ok {
+                    break;
+                }
+            }
+            if !tmp_accesses_ok {
+                continue;
+            }
+            candidate = Some((bi, dst_local, pred_blocks));
+            break;
+        }
+        let Some((bi, dst_local, pred_blocks)) = candidate else {
+            break;
+        };
+        for &pred in &pred_blocks {
+            let last_index = function.blocks[pred].insts.len() - 1;
+            match &mut function.blocks[pred].insts[last_index].kind {
+                InstKind::StoreSlot { slot, .. } => {
+                    *slot = SlotRef::Local(dst_local);
+                }
+                _ => unreachable!(),
+            }
+        }
+        function.blocks[bi].insts.drain(0..3);
+        folded += 1;
+        continue 'restart;
+    }
+    folded
+}
+
+fn is_inert_between_construct_check(block: &Block, index: usize) -> bool {
+    let inst = &block.insts[index];
+    match &inst.kind {
+        InstKind::Const(_) | InstKind::ParamBound(_) | InstKind::Truthy(_)
+        | InstKind::TestPattern { .. } => true,
+        InstKind::LoadSlot(SlotRef::Local(local)) => block.insts[..index]
+            .iter()
+            .any(|prev| is_simple_local_store(&prev.kind, *local).is_some()),
+        _ => false,
+    }
+}
+
+fn is_simple_local_store(kind: &InstKind, local: LocalId) -> Option<Operand> {
+    match kind {
+        InstKind::StoreSlot {
+            slot: SlotRef::Local(slot),
+            value,
+        } if *slot == local => Some(*value),
+        InstKind::AssignPlace { place, value, op }
+            if op.is_none()
+                && place.segments.is_empty()
+                && place.root == SlotRef::Local(local) =>
+        {
+            Some(*value)
+        }
+        _ => None,
+    }
+}
+
+/// Remove `CheckConstructHead` when it is guaranteed valid (a constant
+/// record type) or when the matching `Construct` consumes the same head
+/// later in the same block with only inert instructions between: `Construct`
+/// validates the head before evaluating fields, so the separate check is
+/// redundant.
+fn remove_redundant_construct_checks(function: &mut CFunction) -> usize {
+    let mut removed = 0usize;
+    for bi in 0..function.blocks.len() {
+        let mut index = 0usize;
+        while index < function.blocks[bi].insts.len() {
+            let head = match &function.blocks[bi].insts[index].kind {
+                InstKind::CheckConstructHead(head) => *head,
+                _ => {
+                    index += 1;
+                    continue;
+                }
+            };
+            let const_valid = matches!(
+                head,
+                Operand::Const(id)
+                    if matches!(function.constants.get(id.index()), Some(Value::RecordType(_)))
+            );
+            let removable = if const_valid {
+                true
+            } else {
+                let block = &function.blocks[bi];
+                let mut construct_at = None;
+                let mut intervening_ok = true;
+                let mut other_head_use = false;
+                for j in index + 1..block.insts.len() {
+                    let inst = &block.insts[j];
+                    if let InstKind::Construct {
+                        head: ConstructHead::Value(h),
+                        ..
+                    } = &inst.kind
+                    {
+                        if *h == head {
+                            construct_at = Some(j);
+                            break;
+                        }
+                    }
+                    let mut mentions_head = false;
+                    util::visit_inst_operands(&inst.kind, |operand| {
+                        if operand == head {
+                            mentions_head = true;
+                        }
+                    });
+                    if mentions_head {
+                        other_head_use = true;
+                        break;
+                    }
+                    if !is_inert_between_construct_check(block, j) {
+                        intervening_ok = false;
+                        break;
+                    }
+                }
+                intervening_ok && !other_head_use && construct_at.is_some()
+            };
+            if removable {
+                function.blocks[bi].insts.remove(index);
+                removed += 1;
+            } else {
+                index += 1;
+            }
+        }
+    }
+    removed
+}
+
+fn count_value_uses(function: &CFunction, value: ValueId) -> usize {
+    let mut uses = 0usize;
+    let target = Operand::Value(value);
+    for block in &function.blocks {
+        for inst in &block.insts {
+            util::visit_inst_operands(&inst.kind, |operand| {
+                if operand == target {
+                    uses += 1;
+                }
+            });
+            util::visit_inst_pattern_operands(&inst.kind, &function.patterns, |operand| {
+                if operand == target {
+                    uses += 1;
+                }
+            });
+        }
+        util::visit_terminator_operands(&block.term, |operand| {
+            if operand == target {
+                uses += 1;
+            }
+        });
+    }
+    uses
+}
+
+/// Rotate `Branch(Unary(Not(x)))` into the swapped branch on `x` when `x` is
+/// a non-linear scalar, then delete now-unused scalar `Not` instructions.
+fn simplify_not_branches(function: &mut CFunction) -> usize {
+    let mut not_operands: HashMap<ValueId, Operand> = HashMap::new();
+    for block in &function.blocks {
+        for inst in &block.insts {
+            if inst.results.len() == 1
+                && function.value_class(inst.results[0]) == Some(ValueClass::Scalar)
+            {
+                if let InstKind::Unary {
+                    op: UnaryOp::Not,
+                    value,
+                } = &inst.kind
+                {
+                    if util::operand_is_non_linear(function, *value) {
+                        not_operands.insert(inst.results[0], *value);
+                    }
+                }
+            }
+        }
+    }
+    if not_operands.is_empty() {
+        return 0;
+    }
+    let mut rotated = 0usize;
+    for block in &mut function.blocks {
+        if let Terminator::Branch {
+            cond,
+            then_target,
+            else_target,
+        } = &mut block.term
+        {
+            if let Operand::Value(value) = *cond {
+                if let Some(&operand) = not_operands.get(&value) {
+                    *cond = operand;
+                    std::mem::swap(then_target, else_target);
+                    rotated += 1;
+                }
+            }
+        }
+    }
+    if rotated > 0 {
+        let pattern_values = util::pattern_referenced_values(function);
+        let dead: HashSet<ValueId> = not_operands
+            .iter()
+            .filter_map(|(&result, _)| {
+                if !pattern_values.contains(&result) && count_value_uses(function, result) == 0 {
+                    Some(result)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !dead.is_empty() {
+            for block in &mut function.blocks {
+                block.insts.retain(|inst| {
+                    !(inst.results.len() == 1
+                        && dead.contains(&inst.results[0])
+                        && matches!(
+                            inst.kind,
+                            InstKind::Unary {
+                                op: UnaryOp::Not,
+                                ..
+                            }
+                        ))
+                });
+            }
+        }
+    }
+    rotated
+}
+
+/// Branch on a `Truthy(v)` result where `v` is a non-linear scalar: the
+/// branch's truthiness test is identical to `Truthy`, so branch directly on
+/// `v` and let the now-dead `Truthy` be removed by DCE.
+fn unfold_scalar_branch_truthy(function: &mut CFunction) -> usize {
+    let mut truthy_operands: HashMap<ValueId, Operand> = HashMap::new();
+    for block in &function.blocks {
+        for inst in &block.insts {
+            if inst.results.len() == 1 {
+                if let InstKind::Truthy(operand) = &inst.kind {
+                    if inst.error_edge.is_none()
+                        && util::operand_is_non_linear(function, *operand)
+                        && function.value_class(inst.results[0]) == Some(ValueClass::Scalar)
+                    {
+                        truthy_operands.insert(inst.results[0], *operand);
+                    }
+                }
+            }
+        }
+    }
+    if truthy_operands.is_empty() {
+        return 0;
+    }
+    let mut simplified = 0usize;
+    for block in &mut function.blocks {
+        if let Terminator::Branch { cond, .. } = &mut block.term {
+            if let Operand::Value(value) = *cond {
+                if let Some(operand) = truthy_operands.get(&value) {
+                    *cond = *operand;
+                    simplified += 1;
+                }
+            }
         }
     }
     simplified

@@ -290,7 +290,7 @@ impl Interpreter {
                     self.vm_frames[fi]
                         .registers
                         .get_mut(r as usize)
-                        .and_then(|slot| slot.take())
+                        .and_then(core_take_temp_slot)
                         .ok_or_else(|| {
                             err_kind(0, "value", "internal error: read of unset VM register")
                         })
@@ -1158,7 +1158,7 @@ impl Interpreter {
         let raw = self.vm_frames[fi]
             .registers
             .get_mut(reg as usize)
-            .and_then(|slot| slot.take())
+            .and_then(core_take_temp_slot)
             .ok_or_else(|| err_kind(0, "value", "internal error: read of unset VM register"))?;
         let result = self.core_bind_pattern(fi, proto, desc, &raw, line);
         let slot_unset = self.vm_frames[fi]

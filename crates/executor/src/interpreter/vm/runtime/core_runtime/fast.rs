@@ -285,7 +285,7 @@ pub(in crate::interpreter) fn try_core_fast_step(
             if a >= regs.len() || b >= regs.len() {
                 return false;
             }
-            let value = regs[b].take();
+            let value = core_take_temp_slot(&mut regs[b]);
             regs[a] = value;
             *ip = next;
             true
@@ -320,7 +320,7 @@ pub(in crate::interpreter) fn try_core_fast_step(
             if slot >= global_slots.len() || b >= regs.len() {
                 return false;
             }
-            let value = regs[b].take();
+            let value = core_take_temp_slot(&mut regs[b]);
             global_slots[slot] = value;
             *ip = next;
             true
@@ -706,7 +706,7 @@ pub(in crate::interpreter) fn try_core_fast_step(
                         }
                     };
                     if let Some(reg) = clear_temp {
-                        let _ = regs[reg].take();
+                        core_release_temp_slot(&mut regs[reg]);
                     }
                     regs[a_idx] = Some(Value::int(len));
                     *ip = next;
@@ -763,7 +763,7 @@ pub(in crate::interpreter) fn try_core_fast_step(
                         CoreValue::Register(reg) => {
                             let reg = reg as usize;
                             if reg >= proto.local_count as usize {
-                                let Some(value) = regs[reg].take() else {
+                                let Some(value) = core_take_temp_slot(&mut regs[reg]) else {
                                     return false;
                                 };
                                 value
@@ -835,7 +835,7 @@ pub(in crate::interpreter) fn try_core_fast_step(
                     if let Some(CoreValue::Register(reg)) = arg_source {
                         let reg = reg as usize;
                         if reg >= proto.local_count as usize {
-                            if regs[reg].take().is_none() {
+                            if core_take_temp_slot(&mut regs[reg]).is_none() {
                                 return false;
                             }
                         }
@@ -888,7 +888,7 @@ pub(in crate::interpreter) fn try_core_fast_step(
                         return false;
                     }
                     if reg >= proto.local_count as usize {
-                        match regs[reg].take() {
+                        match core_take_temp_slot(&mut regs[reg]) {
                             Some(value) => value,
                             None => return false,
                         }

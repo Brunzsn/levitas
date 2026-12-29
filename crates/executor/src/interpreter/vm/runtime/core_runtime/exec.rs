@@ -278,7 +278,7 @@ impl Interpreter {
                 let value = self.vm_frames[fi]
                     .registers
                     .get_mut(b as usize)
-                    .and_then(|slot| slot.take());
+                    .and_then(core_take_temp_slot);
                 let module_id = self.vm_frames[fi].module_id;
                 let slot = a as usize;
                 if slot >= self.loader.modules[module_id].global_slots.len() {
@@ -358,7 +358,7 @@ impl Interpreter {
                 let value = self.vm_frames[fi]
                     .registers
                     .get_mut(b as usize)
-                    .and_then(|slot| slot.take());
+                    .and_then(core_take_temp_slot);
                 let dest = a as usize;
                 if dest >= self.vm_frames[fi].registers.len() {
                     self.vm_frames[fi].registers.resize(dest + 1, None);
@@ -683,7 +683,7 @@ impl Interpreter {
                     self.vm_frames[fi]
                         .registers
                         .get_mut(b as usize)
-                        .and_then(|slot| slot.take())
+                        .and_then(core_take_temp_slot)
                         .ok_or_else(|| {
                             err_kind(0, "value", "internal error: read of unset VM register")
                         })?

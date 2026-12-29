@@ -431,23 +431,36 @@ optimization, after every changed pass, and at the end:
    where required.
 2. **Verify** — operands defined/dominating, block-param arities, ownership
    linearity, cleanup/safepoint barriers, and effect/line metadata.
-3. **Simplify** — scalar constant propagation/folding with exact number/error/
-   line semantics, scalar copy propagation, truthiness/branch simplification,
-   dead pure scalar instruction elimination, and unreachable pruning.
-4. **CSE** — intra-block common-subexpression elimination for pure scalar
-   non-erroring operations only; effecting, ownership, erroring, and marker
-   operations are ordering barriers.
-5. **CFG cleanup** — unreachable block cleanup and single-edge scalar
-   block-parameter forwarding.
-6. **Iterate to fixed point** — deterministic bounded iteration
-   (simplify -> CSE -> CFG cleanup), then final verification and LIR lowering.
+3. **Scalar locals** (`opt/scalar.rs`) — proves provably-scalar non-captured
+   locals using fixed-point ownership-class refinement (including builtin
+   scalar-returning calls and known non-host builtin method results), removes
+   scalar `Drop`/`Clone` scaffolding, promotes single-store locals and
+   acyclic diamond/join locals into SSA values, forwards stored constants
+   through remaining scalar slots, and deletes dead scalar stores.
+4. **Simplify** — scalar constant propagation/folding with exact number/error/
+   line semantics, scalar copy propagation, truthiness/branch simplification
+   (including scalar `Truthy` branch unfolding and `Not` branch rotation),
+   clone+drop ownership-transfer folding, redundant construct-head check
+   removal, adjacent/branch-temp local copy forwarding, dead pure scalar
+   instruction elimination, and unreachable pruning.
+5. **CSE/GVN** — dominator-scoped value numbering for deterministic scalar
+   operations (`Const`, `ParamBound`, `Truthy`, `TestPattern`, `Unary`,
+   `Binary`) within and across dominated blocks; environment, allocation,
+   call, ownership, marker, and linear-value operations are never numbered.
+6. **CFG cleanup** — unreachable block cleanup, single-edge and
+   loop-invariant scalar block-parameter forwarding, unused scalar parameter
+   removal, constant-condition branch-parameter threading, empty jump-block
+   threading, and trivial jump-block merging.
+7. **Iterate to fixed point** — deterministic bounded iteration
+   (scalar -> simplify -> CSE/GVN -> CFG cleanup), then final verification and
+   LIR lowering.
 
-Locals, globals, captures, and imports remain explicit slot operations rather
-than being promoted to SSA values by a mem2reg pass. Optional future passes
-(static target specialization, inlining, loop/index strength reduction, and
-additional algebraic simplification) must preserve the same verifier
-invariants and semantics; every rewrite keeps the owning instruction's line
-and effect/ownership behavior.
+Captured locals, self slots, iteration/range state, pattern targets/roots,
+and locals mutated through places remain explicit slot operations. Optional
+future passes (static target specialization, inlining, loop/index strength
+reduction, and additional algebraic simplification) must preserve the same
+verifier invariants and semantics; every rewrite keeps the owning
+instruction's line and effect/ownership behavior.
 
 ## Lowering to LIR and bytecode
 
@@ -478,6 +491,12 @@ and effect/ownership behavior.
   unwinding and future finally-dispatch support. Error waterlines and inline
   cleanup ranges are recorded in proto metadata so unwinding drops callee/inner
   values before caller values.
+- Lowering runs deterministic LIR peepholes before encoding: single-use local
+  load forwarding, producer-to-local folding, loop-item folding into target
+  locals, single-use producer/MOVE_REG coalescing, dead-operand register reuse
+  for binary/truthiness results, duplicate clear removal, out-of-line else
+  edge trampolines for fallthrough branches, and loop-state clears limited to
+  the two registers that can hold owned values.
 
 ### Await
 

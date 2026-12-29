@@ -21,7 +21,7 @@
 //! retained for later SSA passes and checked by the LIR verifier.
 
 use super::*;
-use crate::core_isa::{CoreOp, OperandRole, OperandSlot};
+use crate::core_isa::{CoreOp, OperandKind, OperandRole, OperandSlot};
 use levitas_ir::ssa::{Block, CFunction, FlowKind, Inst, InstKind, Terminator};
 use levitas_core::ops::{BinaryOp, UnaryOp};
 use levitas_core::value::Value;
@@ -567,6 +567,7 @@ struct Lowerer {
     for_descs: Vec<ForDesc>,
     finally_descs: Vec<FinallyDesc>,
     inline_ranges: Vec<InlineCleanupRange>,
+    deferred_branch_edges: Vec<(LabelId, BlockId, Vec<Operand>)>,
     // plans
     param_bounds: HashMap<ValueId, ParamBoundInfo>,
     param_bound_branches: HashMap<BlockId, (u16, Line)>,
@@ -1159,6 +1160,7 @@ impl Lowerer {
             for_descs: Vec::new(),
             finally_descs: Vec::new(),
             inline_ranges: Vec::new(),
+            deferred_branch_edges: Vec::new(),
             param_bounds,
             param_bound_branches,
             iter_loop_bases,
@@ -1992,6 +1994,63 @@ impl Lowerer {
         changed
     }
 
+    fn inst_writes_reg(&self, inst: &LirInst, reg: Register) -> bool {
+        for desc in inst.op.meta().operands {
+            if !matches!(desc.role, OperandRole::Write | OperandRole::ReadWrite) {
+                continue;
+            }
+            if !matches!(desc.kind, OperandKind::Register | OperandKind::RegisterOrConst) {
+                continue;
+            }
+            let operand = match desc.slot {
+                OperandSlot::A => inst.a,
+                OperandSlot::B => inst.b,
+                OperandSlot::C => inst.c,
+                OperandSlot::Extra => continue,
+            };
+            if operand == LirOperand::Register(reg) {
+                return true;
+            }
+        }
+        match inst.op {
+            CoreOp::BindCaught => {
+                if let LirOperand::BindingTargetDesc(idx) = inst.a {
+                    matches!(
+                        self.binding_targets.get(idx as usize),
+                        Some(LirBindingTarget::Register(target)) if *target == reg
+                    )
+                } else {
+                    false
+                }
+            }
+            CoreOp::Construct => {
+                if let LirOperand::ConstructDesc(idx) = inst.b {
+                    matches!(
+                        self.constructs.get(idx as usize),
+                        Some(ConstructDesc::PrepareHead { variant_selected, .. })
+                            if *variant_selected == reg
+                    )
+                } else {
+                    false
+                }
+            }
+            CoreOp::ForNext => {
+                if let LirOperand::ForDesc(idx) = inst.b {
+                    match self.for_descs.get(idx as usize) {
+                        Some(ForDesc::IterNext { item, .. }) => *item == reg,
+                        Some(ForDesc::RangeNext {
+                            item, next_state, ..
+                        }) => *item == reg || *next_state == reg,
+                        _ => false,
+                    }
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
     fn inst_clobbers_local(&self, inst: &LirInst, local: u16) -> bool {
         for desc in inst.op.meta().operands {
             if !matches!(desc.role, OperandRole::Write | OperandRole::ReadWrite) {
@@ -2132,9 +2191,104 @@ impl Lowerer {
                     keep[i + 3] = false;
                     changed = true;
                 }
-                if changed {
+            }
+            // Rule 0b: coalesce a single-use producer and its edge
+            // MOVE_REG by writing the producer result directly into the
+            // destination register.
+            for i in 0..len {
+                if !keep[i] || self.insts[i].op != CoreOp::MoveReg {
                     continue;
                 }
+                let (LirOperand::Register(dst), LirOperand::Register(src)) =
+                    (self.insts[i].a, self.insts[i].b)
+                else {
+                    continue;
+                };
+                if dst == src || dst < self.local_count || src < self.local_count {
+                    continue;
+                }
+                let mut def_idx: Option<usize> = None;
+                let mut unique_def = true;
+                for j in 0..len {
+                    if !keep[j] {
+                        continue;
+                    }
+                    let inst = &self.insts[j];
+                    if inst.op == CoreOp::LoadNone && inst.a == LirOperand::Register(src) {
+                        continue;
+                    }
+                    if j == i {
+                        continue;
+                    }
+                    if self.inst_writes_reg(inst, src) {
+                        if def_idx.is_some() || j >= i {
+                            unique_def = false;
+                            break;
+                        }
+                        if !matches!(inst.a, LirOperand::Register(r) if r == src)
+                            || !is_simple_register_producer(inst.op)
+                        {
+                            unique_def = false;
+                            break;
+                        }
+                        def_idx = Some(j);
+                    }
+                }
+                let Some(j) = def_idx else { continue };
+                if !unique_def || !keep[j] {
+                    continue;
+                }
+                let mut src_reads = 0usize;
+                for k in 0..len {
+                    if !keep[k] || k == i {
+                        continue;
+                    }
+                    let inst = &self.insts[k];
+                    if inst.op == CoreOp::LoadNone && inst.a == LirOperand::Register(src) {
+                        continue;
+                    }
+                    src_reads += inst_direct_read_count(inst, src)
+                        + self.inst_descriptor_use_count(inst, src);
+                }
+                if src_reads != 0 {
+                    continue;
+                }
+                if self
+                    .labels
+                    .iter()
+                    .flatten()
+                    .any(|&t| t as usize > j && t as usize <= i)
+                {
+                    continue;
+                }
+                let mut dst_conflict = false;
+                for k in (j + 1)..i {
+                    if !keep[k] {
+                        continue;
+                    }
+                    let inst = &self.insts[k];
+                    if inst_direct_read_count(inst, dst) > 0
+                        || self.inst_descriptor_use_count(inst, dst) > 0
+                        || self.inst_writes_reg(inst, dst)
+                    {
+                        dst_conflict = true;
+                        break;
+                    }
+                }
+                if dst_conflict {
+                    continue;
+                }
+                self.insts[j].a = LirOperand::Register(dst);
+                keep[i] = false;
+                for k in 0..len {
+                    if keep[k]
+                        && self.insts[k].op == CoreOp::LoadNone
+                        && self.insts[k].a == LirOperand::Register(src)
+                    {
+                        keep[k] = false;
+                    }
+                }
+                changed = true;
             }
             // Rule 1: forward a single-use LOAD_LOCAL temp into a direct
             // local-register read, and remove the load plus its dead clear.
@@ -2232,9 +2386,6 @@ impl Lowerer {
                 }
                 changed = true;
             }
-            if changed {
-                continue;
-            }
 
             // Rule 2: fold a single-use operation result directly into the
             // local slot of the following STORE_LOCAL.
@@ -2317,9 +2468,6 @@ impl Lowerer {
                 }
                 changed = true;
             }
-            if changed {
-                continue;
-            }
             // Rule 2b: fold a loop-iteration item temp directly into the
             // local target when the only use is the immediately following
             // STORE_LOCAL target bind.
@@ -2363,7 +2511,7 @@ impl Lowerer {
                     continue;
                 }
                 let Some(j) = use_site else { continue };
-                if j != i + 1
+                if j <= i
                     || self
                         .labels
                         .iter()
@@ -2379,6 +2527,31 @@ impl Lowerer {
                 let LirOperand::Local(local) = store.a else {
                     continue;
                 };
+                let mut intervening_ok = true;
+                for k in (i + 1)..j {
+                    if !keep[k] {
+                        continue;
+                    }
+                    let inst = &self.insts[k];
+                    let is_safe_load = inst.op == CoreOp::LoadConst
+                        || (inst.op == CoreOp::LoadLocal
+                            && self.forwardable_loads.contains(&k)
+                            && inst.b != LirOperand::Local(local)
+                            && matches!(inst.a, LirOperand::Register(dst) if dst != local.0));
+                    if !is_safe_load
+                        || inst_direct_read_count(inst, item) > 0
+                        || self.inst_descriptor_use_count(inst, item) > 0
+                        || self.inst_clobbers_local(inst, local.0)
+                        || inst_direct_read_count(inst, local.0) > 0
+                        || self.inst_descriptor_use_count(inst, local.0) > 0
+                    {
+                        intervening_ok = false;
+                        break;
+                    }
+                }
+                if !intervening_ok {
+                    continue;
+                }
                 match self.for_descs.get_mut(desc_idx as usize) {
                     Some(ForDesc::IterNext { item: item_reg, .. })
                     | Some(ForDesc::RangeNext { item: item_reg, .. }) => {
@@ -2397,9 +2570,6 @@ impl Lowerer {
                 }
                 changed = true;
             }
-            if changed {
-                continue;
-            }
             // Rule 3: remove self local stores.
             for i in 0..len {
                 if !keep[i] || self.insts[i].op != CoreOp::StoreLocal {
@@ -2414,9 +2584,213 @@ impl Lowerer {
                     }
                 }
             }
-            if !changed {
-                break;
+            // Rule 0c: fold `TRUTHY dst <- src; LOAD_NONE src` into an
+            // in-place `TRUTHY src <- src` when the source is otherwise dead
+            // and no other instruction reads `dst` before the conversion.
+            for i in 0..len {
+                if !keep[i] || self.insts[i].op != CoreOp::Truthy {
+                    continue;
+                }
+                let (LirOperand::Register(dst), LirOperand::Register(src)) =
+                    (self.insts[i].a, self.insts[i].b)
+                else {
+                    continue;
+                };
+                if dst == src || dst < self.local_count || src < self.local_count {
+                    continue;
+                }
+                let Some(j) = (i + 1..len).find(|&k| keep[k]) else {
+                    continue;
+                };
+                if self.insts[j].op != CoreOp::LoadNone || self.insts[j].a != LirOperand::Register(src)
+                {
+                    continue;
+                }
+                if self
+                    .labels
+                    .iter()
+                    .flatten()
+                    .any(|&t| t as usize > i && t as usize <= j)
+                {
+                    continue;
+                }
+                let mut dst_uses = 0usize;
+                let mut dst_used_before = false;
+                let mut dst_store_use = false;
+                let mut src_other_reads = 0usize;
+                for k in 0..len {
+                    if !keep[k] || k == i || k == j {
+                        continue;
+                    }
+                    let inst = &self.insts[k];
+                    if inst.op == CoreOp::LoadNone && inst.a == LirOperand::Register(src) {
+                        continue;
+                    }
+                    if inst.op == CoreOp::StoreLocal
+                        && inst.b == LirOperand::Register(dst)
+                    {
+                        dst_store_use = true;
+                    }
+                    let direct_dst = inst_direct_read_count(inst, dst);
+                    let desc_dst = self.inst_descriptor_use_count(inst, dst);
+                    if direct_dst + desc_dst > 0 {
+                        dst_uses += direct_dst + desc_dst;
+                        if k < i {
+                            dst_used_before = true;
+                        }
+                    }
+                    src_other_reads += inst_direct_read_count(inst, src)
+                        + self.inst_descriptor_use_count(inst, src);
+                }
+                if dst_used_before
+                    || dst_uses == 0
+                    || dst_store_use
+                    || src_other_reads != 0
+                {
+                    continue;
+                }
+                self.insts[i].a = LirOperand::Register(src);
+                self.insts[i].b = LirOperand::Register(src);
+                for k in 0..len {
+                    if !keep[k] || k == i {
+                        continue;
+                    }
+                    let direct = inst_direct_read_count(&self.insts[k], dst);
+                    if direct > 0 {
+                        rewrite_inst_direct_reads(&mut self.insts[k], dst, src);
+                    }
+                    let desc = self.inst_descriptor_use_count(&self.insts[k], dst);
+                    if desc > 0 {
+                        let inst = self.insts[k].clone();
+                        self.rewrite_inst_descriptor_uses(&inst, dst, src);
+                    }
+                }
+                keep[j] = false;
+                for k in 0..len {
+                    if keep[k]
+                        && self.insts[k].op == CoreOp::LoadNone
+                        && self.insts[k].a == LirOperand::Register(dst)
+                    {
+                        keep[k] = false;
+                    }
+                }
+                changed = true;
             }
+            // Rule 0d: reuse a dead temporary operand register as the binary
+            // operation's result register when that operand is cleared by the
+            // immediately following instruction, eliminating the clear.
+            for i in 0..len {
+                if !keep[i] || !is_aliasable_binary_result_op(self.insts[i].op) {
+                    continue;
+                }
+                let LirOperand::Register(dst) = self.insts[i].a else {
+                    continue;
+                };
+                if dst < self.local_count {
+                    continue;
+                }
+                let Some(j) = (i + 1..len).find(|&k| keep[k]) else {
+                    continue;
+                };
+                if self.insts[j].op != CoreOp::LoadNone {
+                    continue;
+                }
+                let LirOperand::Register(src) = self.insts[j].a else {
+                    continue;
+                };
+                if src == dst || src < self.local_count {
+                    continue;
+                }
+                if self.insts[i].b != LirOperand::Register(src)
+                    && self.insts[i].c != LirOperand::Register(src)
+                {
+                    continue;
+                }
+                if self
+                    .labels
+                    .iter()
+                    .flatten()
+                    .any(|&t| t as usize > i && t as usize <= j)
+                {
+                    continue;
+                }
+                let mut src_reads = 0usize;
+                let mut src_written_after = false;
+                let mut dst_store_use = false;
+                for k in 0..len {
+                    if !keep[k] || k == i || k == j {
+                        continue;
+                    }
+                    let inst = &self.insts[k];
+                    if inst.op == CoreOp::LoadNone && inst.a == LirOperand::Register(src) {
+                        continue;
+                    }
+                    if inst.op == CoreOp::StoreLocal
+                        && inst.b == LirOperand::Register(dst)
+                    {
+                        dst_store_use = true;
+                    }
+                    src_reads += inst_direct_read_count(inst, src)
+                        + self.inst_descriptor_use_count(inst, src);
+                    if k > i && self.inst_writes_reg(inst, src) {
+                        src_written_after = true;
+                    }
+                }
+                if src_reads != 0 || src_written_after || dst_store_use {
+                    continue;
+                }
+                self.insts[i].a = LirOperand::Register(src);
+                for k in 0..len {
+                    if !keep[k] || k == i {
+                        continue;
+                    }
+                    if self.insts[k].op == CoreOp::LoadNone
+                        && self.insts[k].a == LirOperand::Register(dst)
+                    {
+                        self.insts[k].a = LirOperand::Register(src);
+                        continue;
+                    }
+                    let direct = inst_direct_read_count(&self.insts[k], dst);
+                    if direct > 0 {
+                        rewrite_inst_direct_reads(&mut self.insts[k], dst, src);
+                    }
+                    let desc = self.inst_descriptor_use_count(&self.insts[k], dst);
+                    if desc > 0 {
+                        let inst = self.insts[k].clone();
+                        self.rewrite_inst_descriptor_uses(&inst, dst, src);
+                    }
+                }
+                keep[j] = false;
+                changed = true;
+            }
+            // Rule 0e: remove a duplicate immediate clear of the same
+            // register (the register is already empty).
+            for i in 1..len {
+                if !keep[i] {
+                    continue;
+                }
+                if self.insts[i].op != CoreOp::LoadNone {
+                    continue;
+                }
+                let Some(prev) = (0..i).rev().find(|&k| keep[k]) else {
+                    continue;
+                };
+                if self.insts[prev].op == CoreOp::LoadNone
+                    && self.insts[prev].a == self.insts[i].a
+                    && !self
+                        .labels
+                        .iter()
+                        .flatten()
+                        .any(|&t| t as usize > prev && t as usize <= i)
+                {
+                    keep[i] = false;
+                    changed = true;
+                }
+            }
+            if changed {
+                continue;
+            }
+            break;
         }
 
         if keep.iter().all(|&kept| kept) {
@@ -2603,6 +2977,25 @@ impl Lowerer {
                     end,
                 });
             }
+        }
+
+        // Out-of-line branch edge trampolines recorded for straight-line
+        // fallthrough branches.
+        let deferred_edges = std::mem::take(&mut self.deferred_branch_edges);
+        for (label, target, args) in deferred_edges {
+            self.place_label(label)?;
+            let saved = self.temp_cursor;
+            self.emit_parallel_copies(target, &args)?;
+            self.temp_cursor = saved;
+            let target_label = self.block_labels[target.index()];
+            self.push_inst(LirInst::new(
+                CoreOp::Jump,
+                LirOperand::None,
+                LirOperand::None,
+                LirOperand::None,
+                Some(target_label),
+                Line::INTERNAL,
+            ))?;
         }
 
         // Done/else edge blocks for iteration Next operations. Plans whose
@@ -2902,19 +3295,41 @@ impl Lowerer {
                     // instruction stream. When the else edge needs no
                     // parameter copies, branch directly to it and let the
                     // true path fall through without an extra JUMP.
-                    if next_block == Some(then_target.0) && else_target.1.is_empty() {
-                        let else_label = self.block_labels[else_target.0.index()];
+                    if next_block == Some(then_target.0) {
+                        if else_target.1.is_empty() {
+                            let else_label = self.block_labels[else_target.0.index()];
+                            self.push_inst(LirInst::new(
+                                CoreOp::JumpIfFalse,
+                                LirOperand::Register(cond_reg),
+                                LirOperand::None,
+                                LirOperand::None,
+                                Some(else_label),
+                                Line::INTERNAL,
+                            ))?;
+                            self.temp_cursor = saved;
+                            self.emit_parallel_copies(then_target.0, &then_target.1)?;
+                            self.temp_cursor = saved;
+                            return Ok(());
+                        }
+                        // Out-of-line the else-edge copies and fall through
+                        // to the next (then) block without an extra JUMP.
+                        let else_trampoline = self.fresh_label()?;
                         self.push_inst(LirInst::new(
                             CoreOp::JumpIfFalse,
                             LirOperand::Register(cond_reg),
                             LirOperand::None,
                             LirOperand::None,
-                            Some(else_label),
+                            Some(else_trampoline),
                             Line::INTERNAL,
                         ))?;
                         self.temp_cursor = saved;
                         self.emit_parallel_copies(then_target.0, &then_target.1)?;
                         self.temp_cursor = saved;
+                        self.deferred_branch_edges.push((
+                            else_trampoline,
+                            else_target.0,
+                            else_target.1.clone(),
+                        ));
                         return Ok(());
                     }
                     let else_arm = self.fresh_label()?;
@@ -3287,7 +3702,11 @@ impl Lowerer {
                         return Err(LowerError::UnsupportedIterStateStore { slot: *local });
                     }
                     let base = self.iter_loop_bases[local];
-                    for offset in 0..4 {
+                    // Only base (host iterator value) and base+1 (snapshot of
+                    // the iterated container) can hold an owned value;
+                    // base+2/base+3 are always initialized to None by
+                    // FOR_PREPARE and never written afterwards.
+                    for offset in 0..2 {
                         self.push_inst(LirInst::new(
                             CoreOp::LoadNone,
                             LirOperand::Register(base + offset),
@@ -4519,6 +4938,75 @@ fn pattern_binds_register(pattern: &PatternDesc, reg: u16) -> bool {
             .any(|(_, sub)| pattern_binds_register(sub, reg)),
         _ => false,
     }
+}
+
+fn is_aliasable_binary_result_op(op: CoreOp) -> bool {
+    matches!(
+        op,
+        CoreOp::Add
+            | CoreOp::Sub
+            | CoreOp::Mul
+            | CoreOp::Div
+            | CoreOp::Rem
+            | CoreOp::Pow
+            | CoreOp::BitAnd
+            | CoreOp::BitOr
+            | CoreOp::BitXor
+            | CoreOp::Shl
+            | CoreOp::Shr
+            | CoreOp::Eq
+            | CoreOp::NotEq
+            | CoreOp::Lt
+            | CoreOp::LtEq
+            | CoreOp::Gt
+            | CoreOp::GtEq
+            | CoreOp::In
+    )
+}
+
+fn is_simple_register_producer(op: CoreOp) -> bool {
+    matches!(
+        op,
+        CoreOp::LoadConst
+            | CoreOp::LoadNone
+            | CoreOp::LoadTrue
+            | CoreOp::LoadFalse
+            | CoreOp::LoadLocal
+            | CoreOp::LoadGlobal
+            | CoreOp::LoadCapture
+            | CoreOp::LoadName
+            | CoreOp::UnaryNeg
+            | CoreOp::UnaryNot
+            | CoreOp::UnaryBitNot
+            | CoreOp::Add
+            | CoreOp::Sub
+            | CoreOp::Mul
+            | CoreOp::Div
+            | CoreOp::Rem
+            | CoreOp::Pow
+            | CoreOp::BitAnd
+            | CoreOp::BitOr
+            | CoreOp::BitXor
+            | CoreOp::Shl
+            | CoreOp::Shr
+            | CoreOp::Eq
+            | CoreOp::NotEq
+            | CoreOp::Lt
+            | CoreOp::LtEq
+            | CoreOp::Gt
+            | CoreOp::GtEq
+            | CoreOp::In
+            | CoreOp::Truthy
+            | CoreOp::GetAttr
+            | CoreOp::GetIndex
+            | CoreOp::Slice
+            | CoreOp::Format
+            | CoreOp::MakeList
+            | CoreOp::MakeMap
+            | CoreOp::MakeClosure
+            | CoreOp::Call
+            | CoreOp::MethodCall
+    )
 }
 
 fn is_local_foldable_producer(op: CoreOp) -> bool {

@@ -24,6 +24,7 @@ use std::fmt;
 
 pub mod cfg;
 pub mod cse;
+pub mod scalar;
 pub mod simplify;
 mod util;
 
@@ -32,6 +33,7 @@ pub(crate) mod test_support;
 
 pub use cfg::{CfgStats, cleanup_cfg};
 pub use cse::{CseStats, cse_function};
+pub use scalar::{ScalarStats, optimize_scalars};
 pub use simplify::{SimplifyStats, simplify_function};
 
 /// Optimization failure (currently only verifier invariant violations).
@@ -60,6 +62,7 @@ impl std::error::Error for OptError {}
 /// Aggregate statistics from [`optimize_function`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OptStats {
+    pub scalar: ScalarStats,
     pub simplify: SimplifyStats,
     pub cse: CseStats,
     pub cfg: CfgStats,
@@ -91,6 +94,14 @@ pub fn optimize_function_verified(function: &mut CFunction) -> Result<OptStats, 
     let mut stats = OptStats::default();
     for iteration in 0..MAX_OPTIMIZATION_ITERATIONS {
         let mut changed = false;
+
+        let scalar_stats = optimize_scalars(function);
+        let scalar_changed = scalar_stats.changed();
+        changed |= scalar_changed;
+        stats.scalar.add(scalar_stats);
+        if scalar_changed {
+            verify_or_err(function)?;
+        }
 
         let simplify_stats = simplify_function(function);
         let simplify_changed = simplify_stats.changed();

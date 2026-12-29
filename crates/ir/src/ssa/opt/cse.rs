@@ -1,19 +1,17 @@
-//! Intra-block CSE/GVN for pure scalar SSA operations.
+//! Value-numbering CSE/GVN for deterministic scalar SSA operations.
 //!
-//! Only variants that are `Pure` (no observable effect, cannot error, do not
-//! allocate, and do not touch environment state) with a single `Scalar`
-//! result are candidates. All operands must be constants or `Scalar` values,
-//! so eliminating a duplicate cannot alter linear ownership (`Clone`/`Drop`),
-//! cleanup, or safepoint behavior.
-//!
-//! Every non-candidate instruction is an ordering barrier that clears the
-//! local value table: effecting, erroring, allocating, environment, call,
-//! ownership, and marker instructions are never CSE'd and no expression is
-//! merged across them.
+//! Candidates are side-effect-free apart from possible deterministic errors
+//! (`Pure` or `CanError` only), have a single `Scalar` result, and take only
+//! constants or `Scalar` SSA values as operands. Such operations depend only
+//! on immutable scalar SSA operands, so duplicate evaluations can be merged
+//! within a block and across blocks dominated by the first evaluation. All
+//! environment, allocation, call, ownership, marker, and linear-value
+//! operations are never candidates; they remain in place and are not removed.
 
-use super::super::{CFunction, Inst, InstKind};
+use super::super::{CFunction, Inst, InstKind, Terminator};
 use super::super::super::*;
 use super::util;
+use levitas_core::ops::{BinaryOp, UnaryOp};
 use std::collections::HashMap;
 
 /// Summary of one CSE run.
@@ -40,6 +38,42 @@ enum CseKey {
     ParamBound(u16),
     Truthy(Operand),
     TestPattern { pattern: PatternId, value: Operand },
+    Unary { op: u8, value: Operand },
+    Binary { op: u8, lhs: Operand, rhs: Operand },
+}
+
+fn unary_tag(op: UnaryOp) -> u8 {
+    match op {
+        UnaryOp::Neg => 0,
+        UnaryOp::Not => 1,
+        UnaryOp::BitNot => 2,
+        UnaryOp::Await => 3,
+    }
+}
+
+fn binary_tag(op: BinaryOp) -> u8 {
+    match op {
+        BinaryOp::Add => 0,
+        BinaryOp::Sub => 1,
+        BinaryOp::Mul => 2,
+        BinaryOp::Div => 3,
+        BinaryOp::Rem => 4,
+        BinaryOp::Pow => 5,
+        BinaryOp::BitAnd => 6,
+        BinaryOp::BitOr => 7,
+        BinaryOp::BitXor => 8,
+        BinaryOp::Shl => 9,
+        BinaryOp::Shr => 10,
+        BinaryOp::Eq => 11,
+        BinaryOp::NotEq => 12,
+        BinaryOp::Lt => 13,
+        BinaryOp::LtEq => 14,
+        BinaryOp::Gt => 15,
+        BinaryOp::GtEq => 16,
+        BinaryOp::In => 17,
+        BinaryOp::And => 18,
+        BinaryOp::Or => 19,
+    }
 }
 
 fn pattern_operands_non_linear(function: &CFunction, pattern_id: PatternId) -> bool {
@@ -56,16 +90,14 @@ fn pattern_operands_non_linear(function: &CFunction, pattern_id: PatternId) -> b
 }
 
 fn cse_key(function: &CFunction, inst: &Inst) -> Option<CseKey> {
-    if inst.error_edge.is_some() {
-        return None;
-    }
-    if !inst.kind.effects().is_pure() {
-        return None;
-    }
     if inst.results.len() != 1 || inst.kind.result_count() != 1 {
         return None;
     }
     if function.value_class(inst.results[0]) != Some(ValueClass::Scalar) {
+        return None;
+    }
+    let effects = inst.kind.effects();
+    if !(effects == Effects::PURE || effects == Effects::CAN_ERROR) {
         return None;
     }
     match &inst.kind {
@@ -85,48 +117,213 @@ fn cse_key(function: &CFunction, inst: &Inst) -> Option<CseKey> {
                 value: *value,
             })
         }
+        InstKind::Unary { op, value }
+            if *op != UnaryOp::Await
+                && util::operand_is_non_linear(function, *value) =>
+        {
+            Some(CseKey::Unary {
+                op: unary_tag(*op),
+                value: *value,
+            })
+        }
+        InstKind::Binary { op, lhs, rhs }
+            if util::operand_is_non_linear(function, *lhs)
+                && util::operand_is_non_linear(function, *rhs) =>
+        {
+            Some(CseKey::Binary {
+                op: binary_tag(*op),
+                lhs: *lhs,
+                rhs: *rhs,
+            })
+        }
         _ => None,
     }
 }
 
-/// Run intra-block CSE for pure scalar operations. Returns the number of
+fn compute_predecessors(function: &CFunction) -> Vec<Vec<usize>> {
+    let n = function.blocks.len();
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut push = |from: usize, target: BlockId| {
+        if target.index() < n {
+            preds[target.index()].push(from);
+        }
+    };
+    for (bi, block) in function.blocks.iter().enumerate() {
+        match &block.term {
+            Terminator::Jump(target, _) => push(bi, *target),
+            Terminator::Branch {
+                then_target,
+                else_target,
+                ..
+            } => {
+                push(bi, then_target.0);
+                push(bi, else_target.0);
+            }
+            Terminator::Switch { cases, default, .. } => {
+                for case in cases {
+                    push(bi, case.target);
+                }
+                push(bi, default.0);
+            }
+            Terminator::Await {
+                resume, error_edge, ..
+            } => {
+                push(bi, resume.0);
+                if let Some(target) = error_edge {
+                    push(bi, *target);
+                }
+            }
+            Terminator::Return(_)
+            | Terminator::Flow { .. }
+            | Terminator::Throw { .. }
+            | Terminator::Unreachable => {}
+        }
+        for inst in &block.insts {
+            if let Some(target) = inst.error_edge {
+                push(bi, target);
+            }
+        }
+    }
+    preds
+}
+
+/// Dominator-tree children indexed by block index.
+fn dominator_children(function: &CFunction) -> Option<Vec<Vec<usize>>> {
+    let n = function.blocks.len();
+    let entry = function.entry.index();
+    if n == 0 || entry >= n {
+        return None;
+    }
+    let preds = compute_predecessors(function);
+    let mut dom = vec![vec![false; n]; n];
+    for b in 0..n {
+        dom[entry][b] = b == entry;
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in 0..n {
+            if b == entry || preds[b].is_empty() {
+                continue;
+            }
+            for d in 0..n {
+                let all = d == b || preds[b].iter().all(|&p| dom[p][d]);
+                if dom[b][d] != all {
+                    dom[b][d] = all;
+                    changed = true;
+                }
+            }
+        }
+    }
+    let mut children = vec![Vec::new(); n];
+    for b in 0..n {
+        if b == entry {
+            continue;
+        }
+        let strict: Vec<usize> = (0..n).filter(|&d| d != b && dom[b][d]).collect();
+        let mut best = None;
+        for &d in &strict {
+            if strict.iter().all(|&s| s == d || dom[d][s]) {
+                best = Some(d);
+                break;
+            }
+        }
+        if let Some(parent) = best {
+            children[parent].push(b);
+        }
+    }
+    Some(children)
+}
+
+struct Frame {
+    bi: usize,
+    next_child: usize,
+    entered: bool,
+    inserted: Vec<CseKey>,
+}
+
+/// Run CSE/GVN for deterministic scalar operations. Returns the number of
 /// eliminated duplicate instructions and rewritten uses.
 pub fn cse_function(function: &mut CFunction) -> CseStats {
     let mut stats = CseStats::default();
+    if function.blocks.is_empty() {
+        return stats;
+    }
     let pattern_values = util::pattern_referenced_values(function);
-    for bi in 0..function.blocks.len() {
-        let mut table: HashMap<CseKey, ValueId> = HashMap::new();
-        let mut index = 0usize;
-        while index < function.blocks[bi].insts.len() {
-            let (key, result) = {
-                let inst = &function.blocks[bi].insts[index];
-                match cse_key(function, inst) {
-                    Some(key) => (key, inst.results[0]),
-                    None => {
-                        // Ordering barrier: never CSE across effects,
-                        // ownership operations, markers, or erroring ops.
-                        table.clear();
-                        index += 1;
-                        continue;
+    let Some(children) = dominator_children(function) else {
+        return stats;
+    };
+    let entry = function.entry.index();
+    let mut table: HashMap<CseKey, ValueId> = HashMap::new();
+    let mut stack = vec![Frame {
+        bi: entry,
+        next_child: 0,
+        entered: false,
+        inserted: Vec::new(),
+    }];
+
+    while let Some(&Frame { bi, .. }) = stack.last() {
+        let entered = stack.last().unwrap().entered;
+        if !entered {
+            let mut inserted: Vec<CseKey> = Vec::new();
+            let mut index = 0usize;
+            while index < function.blocks[bi].insts.len() {
+                let (key, result) = {
+                    let inst = &function.blocks[bi].insts[index];
+                    match cse_key(function, inst) {
+                        Some(key) => (key, inst.results[0]),
+                        None => {
+                            index += 1;
+                            continue;
+                        }
                     }
+                };
+                if pattern_values.contains(&result) {
+                    if !table.contains_key(&key) {
+                        table.insert(key.clone(), result);
+                        inserted.push(key);
+                    }
+                    index += 1;
+                    continue;
                 }
-            };
-            if pattern_values.contains(&result) {
-                // Pattern table metadata references this result; keep its
-                // definition, but allow later duplicates to reuse it.
-                table.entry(key).or_insert(result);
-                index += 1;
-                continue;
+                if let Some(&previous) = table.get(&key) {
+                    function.blocks[bi].insts.remove(index);
+                    let mut replacements = HashMap::new();
+                    replacements.insert(result, Operand::Value(previous));
+                    stats.rewritten_uses += util::substitute_operands(function, &replacements);
+                    stats.eliminated_insts += 1;
+                } else {
+                    table.insert(key.clone(), result);
+                    inserted.push(key);
+                    index += 1;
+                }
             }
-            if let Some(&previous) = table.get(&key) {
-                function.blocks[bi].insts.remove(index);
-                let mut replacements = HashMap::new();
-                replacements.insert(result, Operand::Value(previous));
-                stats.rewritten_uses += util::substitute_operands(function, &replacements);
-                stats.eliminated_insts += 1;
-            } else {
-                table.insert(key, result);
-                index += 1;
+            let safe_export = !function.blocks[bi]
+                .insts
+                .iter()
+                .any(|inst| inst.error_edge.is_some());
+            if !safe_export {
+                for key in &inserted {
+                    table.remove(key);
+                }
+                inserted.clear();
+            }
+            let frame = stack.last_mut().unwrap();
+            frame.entered = true;
+            frame.inserted = inserted;
+        } else if stack.last().unwrap().next_child < children[bi].len() {
+            let child = children[bi][stack.last().unwrap().next_child];
+            stack.last_mut().unwrap().next_child += 1;
+            stack.push(Frame {
+                bi: child,
+                next_child: 0,
+                entered: false,
+                inserted: Vec::new(),
+            });
+        } else {
+            let frame = stack.pop().unwrap();
+            for key in frame.inserted {
+                table.remove(&key);
             }
         }
     }
@@ -142,7 +339,7 @@ mod tests {
     use levitas_core::value::Value;
 
     #[test]
-    fn cses_identical_pure_scalar_ops_within_a_block() {
+    fn cses_identical_scalar_ops_within_a_block() {
         let mut f = test_function(vec![Value::int(1)]);
         f.entry = BlockId(0);
         for value in 0..4 {
@@ -186,7 +383,48 @@ mod tests {
     }
 
     #[test]
-    fn does_not_cse_erroring_env_call_or_allocating_ops() {
+    fn cses_deterministic_scalar_binary_ops_across_blocks() {
+        let mut f = test_function(vec![Value::int(4), Value::int(5)]);
+        f.entry = BlockId(0);
+        for value in 0..5 {
+            f.annotate_value(ValueId(value), ValueClass::Scalar);
+        }
+        let add = |results: Vec<ValueId>, line: u32| {
+            test_inst(
+                InstKind::Binary {
+                    op: BinaryOp::Add,
+                    lhs: Operand::Const(ConstId(0)),
+                    rhs: Operand::Const(ConstId(1)),
+                },
+                results,
+                line,
+            )
+        };
+        f.blocks = vec![
+            test_block(
+                vec![],
+                vec![add(vec![ValueId(0)], 1)],
+                Terminator::Jump(BlockId(1), vec![]),
+            ),
+            test_block(
+                vec![],
+                vec![add(vec![ValueId(1)], 2)],
+                Terminator::Return(Some(Operand::Value(ValueId(1)))),
+            ),
+        ];
+        verify_ok(&f);
+        let stats = cse_function(&mut f);
+        verify_ok(&f);
+        assert_eq!(stats.eliminated_insts, 1);
+        assert_eq!(stats.rewritten_uses, 1);
+        assert_eq!(
+            f.blocks[1].term,
+            Terminator::Return(Some(Operand::Value(ValueId(0))))
+        );
+    }
+
+    #[test]
+    fn does_not_cse_env_call_or_allocating_ops() {
         let mut f = test_function(vec![Value::int(1), Value::int(2)]);
         f.entry = BlockId(0);
         f.locals = vec![LocalDecl { name: "x".into() }];
@@ -197,50 +435,32 @@ mod tests {
             vec![],
             vec![
                 test_inst(
-                    InstKind::Binary {
-                        op: levitas_core::ops::BinaryOp::Add,
-                        lhs: Operand::Const(ConstId(0)),
-                        rhs: Operand::Const(ConstId(1)),
-                    },
+                    InstKind::LoadSlot(SlotRef::Local(LocalId(0))),
                     vec![ValueId(0)],
                     1,
                 ),
                 test_inst(
-                    InstKind::Binary {
-                        op: levitas_core::ops::BinaryOp::Add,
-                        lhs: Operand::Const(ConstId(0)),
-                        rhs: Operand::Const(ConstId(1)),
-                    },
+                    InstKind::LoadSlot(SlotRef::Local(LocalId(0))),
                     vec![ValueId(1)],
                     2,
                 ),
                 test_inst(
-                    InstKind::LoadSlot(SlotRef::Local(LocalId(0))),
+                    InstKind::Call {
+                        callee: Operand::Const(ConstId(0)),
+                        args: vec![Operand::Const(ConstId(0))],
+                        kwargs: vec![],
+                    },
                     vec![ValueId(2)],
                     3,
                 ),
                 test_inst(
-                    InstKind::LoadSlot(SlotRef::Local(LocalId(0))),
+                    InstKind::Call {
+                        callee: Operand::Const(ConstId(0)),
+                        args: vec![Operand::Const(ConstId(0))],
+                        kwargs: vec![],
+                    },
                     vec![ValueId(3)],
                     4,
-                ),
-                test_inst(
-                    InstKind::Call {
-                        callee: Operand::Const(ConstId(0)),
-                        args: vec![Operand::Const(ConstId(0))],
-                        kwargs: vec![],
-                    },
-                    vec![ValueId(4)],
-                    5,
-                ),
-                test_inst(
-                    InstKind::Call {
-                        callee: Operand::Const(ConstId(0)),
-                        args: vec![Operand::Const(ConstId(0))],
-                        kwargs: vec![],
-                    },
-                    vec![ValueId(5)],
-                    6,
                 ),
             ],
             Terminator::Return(None),
@@ -249,15 +469,15 @@ mod tests {
         let stats = cse_function(&mut f);
         verify_ok(&f);
         assert_eq!(stats.eliminated_insts, 0);
-        assert_eq!(f.blocks[0].insts.len(), 6);
+        assert_eq!(f.blocks[0].insts.len(), 4);
     }
 
     #[test]
-    fn does_not_cse_across_barriers() {
+    fn cses_scalar_ops_across_effecting_barriers() {
         let mut f = test_function(vec![Value::int(3)]);
         f.entry = BlockId(0);
         f.locals = vec![LocalDecl { name: "x".into() }];
-        for value in 0..3 {
+        for value in 0..4 {
             f.annotate_value(ValueId(value), ValueClass::Scalar);
         }
         f.blocks = vec![test_block(
@@ -293,12 +513,13 @@ mod tests {
         verify_ok(&f);
         let stats = cse_function(&mut f);
         verify_ok(&f);
-        assert_eq!(stats.eliminated_insts, 0);
-        assert_eq!(f.blocks[0].insts.len(), 5);
+        assert_eq!(stats.eliminated_insts, 2);
+        assert_eq!(f.blocks[0].insts.len(), 3);
+        assert!(f.blocks[0].insts.iter().any(|inst| matches!(inst.kind, InstKind::Safepoint)));
     }
 
     #[test]
-    fn does_not_cse_pure_ops_on_linear_operands() {
+    fn does_not_cse_ops_on_linear_operands() {
         let mut f = test_function(vec![]);
         f.entry = BlockId(0);
         f.params = vec![ValueId(0)];

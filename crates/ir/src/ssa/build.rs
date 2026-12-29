@@ -120,6 +120,24 @@ impl fmt::Display for BuildError {
 
 impl std::error::Error for BuildError {}
 
+/// Locals of `hir` referenced as `ParentLocal` by any direct child
+/// closure's capture sources. Those slots are read by closure creation and
+/// must stay materialized in the parent frame.
+fn parent_captured_locals(hir: &HirFunction) -> Vec<LocalId> {
+    let mut locals: Vec<LocalId> = Vec::new();
+    for child in &hir.children {
+        for source in &child.capture_sources {
+            if let CaptureSource::ParentLocal(local) = source {
+                if !locals.contains(local) {
+                    locals.push(*local);
+                }
+            }
+        }
+    }
+    locals.sort();
+    locals
+}
+
 /// Build a block-parameter SSA `CFunction` from one HIR function.
 ///
 /// Child functions in `hir.children` are built separately by calling this
@@ -131,6 +149,7 @@ pub fn build_function(hir: &HirFunction) -> Result<CFunction, BuildError> {
     function.is_function = hir.is_function;
     function.is_async = hir.is_async;
     function.locals = hir.local_decls.clone();
+    function.captured_locals = parent_captured_locals(hir);
     function.captures = hir.capture_sources.clone();
     function.capture_names = hir.capture_names.clone();
     function.param_decls = hir.params.clone();
@@ -147,10 +166,12 @@ pub fn build_function(hir: &HirFunction) -> Result<CFunction, BuildError> {
 pub fn build_function_owned(hir: HirFunction) -> Result<CFunction, BuildError> {
     let mut hir = hir;
     let max_value = max_hir_value_id(&hir);
+    let captured_locals = parent_captured_locals(&hir);
     let mut function = CFunction::new(std::mem::take(&mut hir.name));
     function.is_function = hir.is_function;
     function.is_async = hir.is_async;
     function.locals = std::mem::take(&mut hir.local_decls);
+    function.captured_locals = captured_locals;
     function.captures = std::mem::take(&mut hir.capture_sources);
     function.capture_names = std::mem::take(&mut hir.capture_names);
     function.param_decls = std::mem::take(&mut hir.params);

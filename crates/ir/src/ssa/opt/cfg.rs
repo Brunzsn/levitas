@@ -11,7 +11,7 @@
 //! parameters and unreachable blocks and never introduce new blocks or move
 //! operations across edges.
 
-use super::super::{Block, CFunction, Terminator};
+use super::super::{Block, CFunction, InstKind, Terminator};
 use super::super::super::*;
 use super::util;
 
@@ -21,6 +21,9 @@ pub struct CfgStats {
     pub unreachable_blocks_removed: usize,
     pub scalar_params_forwarded: usize,
     pub jump_blocks_merged: usize,
+    pub empty_blocks_threaded: usize,
+    pub unused_params_removed: usize,
+    pub branches_threaded: usize,
 }
 
 impl CfgStats {
@@ -28,12 +31,18 @@ impl CfgStats {
         self.unreachable_blocks_removed != 0
             || self.scalar_params_forwarded != 0
             || self.jump_blocks_merged != 0
+            || self.empty_blocks_threaded != 0
+            || self.unused_params_removed != 0
+            || self.branches_threaded != 0
     }
 
     pub fn add(&mut self, other: Self) {
         self.unreachable_blocks_removed += other.unreachable_blocks_removed;
         self.scalar_params_forwarded += other.scalar_params_forwarded;
         self.jump_blocks_merged += other.jump_blocks_merged;
+        self.empty_blocks_threaded += other.empty_blocks_threaded;
+        self.unused_params_removed += other.unused_params_removed;
+        self.branches_threaded += other.branches_threaded;
     }
 }
 
@@ -46,11 +55,23 @@ pub fn cleanup_cfg(function: &mut CFunction) -> CfgStats {
         let removed = prune_unreachable(function);
         let forwarded = forward_scalar_block_params(function)
             + forward_loop_invariant_scalar_params(function);
+        let unused = remove_unused_scalar_block_params(function);
+        let branches = thread_constant_branch_params(function);
+        let threaded = thread_empty_jump_blocks(function);
         let merged = merge_trivial_jump_blocks(function);
         stats.unreachable_blocks_removed += removed;
         stats.scalar_params_forwarded += forwarded;
+        stats.unused_params_removed += unused;
+        stats.branches_threaded += branches;
+        stats.empty_blocks_threaded += threaded;
         stats.jump_blocks_merged += merged;
-        if removed == 0 && forwarded == 0 && merged == 0 {
+        if removed == 0
+            && forwarded == 0
+            && merged == 0
+            && unused == 0
+            && branches == 0
+            && threaded == 0
+        {
             break;
         }
     }
@@ -418,6 +439,511 @@ pub(crate) fn forward_loop_invariant_scalar_params(function: &mut CFunction) -> 
         break;
     }
     forwarded
+}
+
+/// Thread explicit predecessor edges that pass a constant into a block
+/// parameter used as a parameterless-waypoint `Branch` condition. The
+/// predecessor jumps directly to the selected successor with substituted
+/// branch arguments, allowing the intermediate branch block to be merged or
+/// eliminated by the surrounding cleanup passes.
+fn thread_constant_branch_params(function: &mut CFunction) -> usize {
+    let n = function.blocks.len();
+    let mut threaded = 0usize;
+    for bi in 0..n {
+        if bi == function.entry.index() {
+            continue;
+        }
+        if !function.blocks[bi].insts.is_empty() {
+            continue;
+        }
+        let (cond_param, then_target, else_target) = match &function.blocks[bi].term {
+            Terminator::Branch {
+                cond: Operand::Value(param),
+                then_target,
+                else_target,
+            } => (*param, then_target.clone(), else_target.clone()),
+            _ => continue,
+        };
+        let Some(param_index) = function.blocks[bi]
+            .params
+            .iter()
+            .position(|&param| param == cond_param)
+        else {
+            continue;
+        };
+        let params = function.blocks[bi].params.clone();
+        if !params
+            .iter()
+            .all(|&param| function.value_class(param) == Some(ValueClass::Scalar))
+        {
+            continue;
+        }
+        // Bypassing this block may remove its parameter definitions from
+        // paths that dominate successor blocks; only thread when no other
+        // block (or pattern table) refers to its parameters directly.
+        let pattern_values = util::pattern_referenced_values(function);
+        if params.iter().any(|param| pattern_values.contains(param)) {
+            continue;
+        }
+        let mut external_param_use = false;
+        for (other_bi, block) in function.blocks.iter().enumerate() {
+            if other_bi == bi {
+                continue;
+            }
+            for inst in &block.insts {
+                util::visit_inst_operands(&inst.kind, |operand| {
+                    if let Operand::Value(value) = operand {
+                        if params.contains(&value) {
+                            external_param_use = true;
+                        }
+                    }
+                });
+                util::visit_inst_pattern_operands(
+                    &inst.kind,
+                    &function.patterns,
+                    |operand| {
+                        if let Operand::Value(value) = operand {
+                            if params.contains(&value) {
+                                external_param_use = true;
+                            }
+                        }
+                    },
+                );
+            }
+            util::visit_terminator_operands(&block.term, |operand| {
+                if let Operand::Value(value) = operand {
+                    if params.contains(&value) {
+                        external_param_use = true;
+                    }
+                }
+            });
+        }
+        if external_param_use {
+            continue;
+        }
+        let block_id = BlockId(bi as u32);
+        let mut edge_sites: Vec<EdgeSite> = Vec::new();
+        for (from, block) in function.blocks.iter().enumerate() {
+            match &block.term {
+                Terminator::Jump(next, _) if *next == block_id => {
+                    edge_sites.push(EdgeSite {
+                        from,
+                        kind: EdgeKind::Jump,
+                    });
+                }
+                Terminator::Branch {
+                    then_target,
+                    else_target,
+                    ..
+                } => {
+                    if then_target.0 == block_id {
+                        edge_sites.push(EdgeSite {
+                            from,
+                            kind: EdgeKind::BranchThen,
+                        });
+                    }
+                    if else_target.0 == block_id {
+                        edge_sites.push(EdgeSite {
+                            from,
+                            kind: EdgeKind::BranchElse,
+                        });
+                    }
+                }
+                Terminator::Switch { cases, default, .. } => {
+                    for (index, case) in cases.iter().enumerate() {
+                        if case.target == block_id {
+                            edge_sites.push(EdgeSite {
+                                from,
+                                kind: EdgeKind::SwitchCase(index),
+                            });
+                        }
+                    }
+                    if default.0 == block_id {
+                        edge_sites.push(EdgeSite {
+                            from,
+                            kind: EdgeKind::SwitchDefault,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        for site in edge_sites {
+            if site.from == bi {
+                continue;
+            }
+            let Some(args) = edge_args(&function.blocks[site.from].term, site.kind) else {
+                continue;
+            };
+            if args.len() != params.len() {
+                continue;
+            }
+            let arg = args[param_index];
+            let Operand::Const(const_id) = arg else {
+                continue;
+            };
+            let Some(value) = function.constants.get(const_id.index()) else {
+                continue;
+            };
+            let truthy = value.truthy();
+            let chosen_target = if truthy { then_target.clone() } else { else_target.clone() };
+            if chosen_target.0.index() == bi || chosen_target.0 == block_id {
+                continue;
+            }
+            if chosen_target.0 == BlockId(site.from as u32) {
+                // Do not introduce a self-loop without audit.
+                continue;
+            }
+            if block_dominates(function, chosen_target.0.index(), site.from) {
+                let has_safepoint = function.blocks[site.from]
+                    .insts
+                    .iter()
+                    .any(|inst| matches!(inst.kind, InstKind::Safepoint | InstKind::SafepointWaived));
+                if !has_safepoint {
+                    continue;
+                }
+            }
+            let incoming_args = args.to_vec();
+            if !incoming_args
+                .iter()
+                .all(|&arg| util::operand_is_non_linear(function, arg))
+            {
+                continue;
+            }
+            let mut new_args = Vec::with_capacity(chosen_target.1.len());
+            for &arg in &chosen_target.1 {
+                match arg {
+                    Operand::Value(v) => {
+                        if let Some(index) = params.iter().position(|&p| p == v) {
+                            new_args.push(incoming_args[index]);
+                        } else {
+                            new_args.push(arg);
+                        }
+                    }
+                    Operand::Const(_) => new_args.push(arg),
+                }
+            }
+            let rewritten = match (&mut function.blocks[site.from].term, site.kind) {
+                (Terminator::Jump(next, args), EdgeKind::Jump) => {
+                    *next = chosen_target.0;
+                    *args = new_args;
+                    true
+                }
+                (
+                    Terminator::Branch {
+                        then_target: edge_target,
+                        ..
+                    },
+                    EdgeKind::BranchThen,
+                ) => {
+                    edge_target.0 = chosen_target.0;
+                    edge_target.1 = new_args;
+                    true
+                }
+                (
+                    Terminator::Branch {
+                        else_target: edge_target,
+                        ..
+                    },
+                    EdgeKind::BranchElse,
+                ) => {
+                    edge_target.0 = chosen_target.0;
+                    edge_target.1 = new_args;
+                    true
+                }
+                (Terminator::Switch { cases, .. }, EdgeKind::SwitchCase(index)) => {
+                    if let Some(case) = cases.get_mut(index) {
+                        case.target = chosen_target.0;
+                        case.args = new_args;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                (Terminator::Switch { default, .. }, EdgeKind::SwitchDefault) => {
+                    default.0 = chosen_target.0;
+                    default.1 = new_args;
+                    true
+                }
+                _ => false,
+            };
+            if rewritten {
+                threaded += 1;
+            }
+        }
+    }
+    threaded
+}
+
+fn value_use_count(function: &CFunction, value: ValueId) -> usize {
+    let mut uses = 0usize;
+    let target = Operand::Value(value);
+    for block in &function.blocks {
+        for inst in &block.insts {
+            util::visit_inst_operands(&inst.kind, |operand| {
+                if operand == target {
+                    uses += 1;
+                }
+            });
+            util::visit_inst_pattern_operands(&inst.kind, &function.patterns, |operand| {
+                if operand == target {
+                    uses += 1;
+                }
+            });
+        }
+        util::visit_terminator_operands(&block.term, |operand| {
+            if operand == target {
+                uses += 1;
+            }
+        });
+    }
+    uses
+}
+
+/// Remove unused scalar block parameters (non-entry, no implicit incoming
+/// edges) and their matching incoming arguments.
+fn remove_unused_scalar_block_params(function: &mut CFunction) -> usize {
+    let pattern_values = util::pattern_referenced_values(function);
+    let (error_incoming, await_resume) = exceptional_incoming(function);
+    let n = function.blocks.len();
+    let mut removed = 0usize;
+    'restart: loop {
+        let mut target_block = None;
+        let mut target_param = None;
+        let mut param_index = 0usize;
+        'search: for bi in 0..n {
+            if bi == function.entry.index() || error_incoming[bi] || await_resume[bi] {
+                continue;
+            }
+            for (pi, &param) in function.blocks[bi].params.iter().enumerate() {
+                if function.value_class(param) != Some(ValueClass::Scalar)
+                    || pattern_values.contains(&param)
+                {
+                    continue;
+                }
+                if value_use_count(function, param) == 0 {
+                    target_block = Some(bi);
+                    target_param = Some(param);
+                    param_index = pi;
+                    break 'search;
+                }
+            }
+        }
+        let (Some(bi), Some(_param)) = (target_block, target_param) else {
+            break;
+        };
+        function.blocks[bi].params.remove(param_index);
+        let target = BlockId(bi as u32);
+        for block in &mut function.blocks {
+            match &mut block.term {
+                Terminator::Jump(next, args) if *next == target => {
+                    if param_index < args.len() {
+                        args.remove(param_index);
+                    }
+                }
+                Terminator::Branch {
+                    then_target,
+                    else_target,
+                    ..
+                } => {
+                    if then_target.0 == target && param_index < then_target.1.len() {
+                        then_target.1.remove(param_index);
+                    }
+                    if else_target.0 == target && param_index < else_target.1.len() {
+                        else_target.1.remove(param_index);
+                    }
+                }
+                Terminator::Switch { cases, default, .. } => {
+                    for case in cases {
+                        if case.target == target && param_index < case.args.len() {
+                            case.args.remove(param_index);
+                        }
+                    }
+                    if default.0 == target && param_index < default.1.len() {
+                        default.1.remove(param_index);
+                    }
+                }
+                _ => {}
+            }
+        }
+        removed += 1;
+        continue 'restart;
+    }
+    removed
+}
+
+/// Retarget explicit terminator edges away from empty parameterless blocks
+/// whose terminator is an unconditional Jump. This removes redundant jump
+/// trampolines that cannot be merged because they have multiple predecessors.
+fn thread_empty_jump_blocks(function: &mut CFunction) -> usize {
+    let n = function.blocks.len();
+    let mut threaded = 0usize;
+    for bi in 0..n {
+        if bi == function.entry.index() {
+            continue;
+        }
+        if !function.blocks[bi].params.is_empty() || !function.blocks[bi].insts.is_empty() {
+            continue;
+        }
+        let Terminator::Jump(target, jump_args) = &function.blocks[bi].term else {
+            continue;
+        };
+        let target = *target;
+        let jump_args = jump_args.clone();
+        if target.index() == bi || target.index() >= n {
+            continue;
+        }
+        if function.blocks[bi].insts.iter().any(|i| i.error_edge.is_some()) {
+            continue;
+        }
+        let from = BlockId(bi as u32);
+        // If retargeting creates a new back-edge (target dominates a source
+        // block), the source must already carry the loop safepoint marker.
+        let mut sources: Vec<usize> = Vec::new();
+        for (source, block) in function.blocks.iter().enumerate() {
+            let mut targets_bi = false;
+            match &block.term {
+                Terminator::Jump(next, _) => targets_bi = *next == from,
+                Terminator::Branch {
+                    then_target,
+                    else_target,
+                    ..
+                } => {
+                    targets_bi = then_target.0 == from || else_target.0 == from;
+                }
+                Terminator::Switch { cases, default, .. } => {
+                    targets_bi = default.0 == from || cases.iter().any(|c| c.target == from);
+                }
+                _ => {}
+            }
+            if targets_bi {
+                sources.push(source);
+            }
+        }
+        if sources.is_empty() {
+            continue;
+        }
+        let mut safe = true;
+        for &source in &sources {
+            if block_dominates(function, target.index(), source) {
+                let has_safepoint = function.blocks[source]
+                    .insts
+                    .iter()
+                    .any(|inst| matches!(inst.kind, InstKind::Safepoint | InstKind::SafepointWaived));
+                if !has_safepoint {
+                    safe = false;
+                    break;
+                }
+            }
+        }
+        if !safe {
+            continue;
+        }
+        let mut retargeted = 0usize;
+        for block in &mut function.blocks {
+            match &mut block.term {
+                Terminator::Jump(next, args) if *next == from => {
+                    *next = target;
+                    *args = jump_args.clone();
+                    retargeted += 1;
+                }
+                Terminator::Branch {
+                    then_target,
+                    else_target,
+                    ..
+                } => {
+                    if then_target.0 == from {
+                        then_target.0 = target;
+                        then_target.1 = jump_args.clone();
+                        retargeted += 1;
+                    }
+                    if else_target.0 == from {
+                        else_target.0 = target;
+                        else_target.1 = jump_args.clone();
+                        retargeted += 1;
+                    }
+                }
+                Terminator::Switch { cases, default, .. } => {
+                    for case in cases {
+                        if case.target == from {
+                            case.target = target;
+                            case.args = jump_args.clone();
+                            retargeted += 1;
+                        }
+                    }
+                    if default.0 == from {
+                        default.0 = target;
+                        default.1 = jump_args.clone();
+                        retargeted += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if retargeted > 0 {
+            threaded += 1;
+        }
+    }
+    threaded
+}
+
+fn block_dominates(function: &CFunction, dominator: usize, target: usize) -> bool {
+    if dominator == target {
+        return true;
+    }
+    if dominator == function.entry.index() {
+        return true;
+    }
+    let n = function.blocks.len();
+    let mut seen = vec![false; n];
+    let mut stack = vec![function.entry.index()];
+    while let Some(bi) = stack.pop() {
+        if bi == target {
+            return false;
+        }
+        if bi >= n || bi == dominator || seen[bi] {
+            continue;
+        }
+        seen[bi] = true;
+        let block = &function.blocks[bi];
+        let mut push = |target: BlockId| {
+            if target.index() < n && !seen[target.index()] {
+                stack.push(target.index());
+            }
+        };
+        match &block.term {
+            Terminator::Jump(t, _) => push(*t),
+            Terminator::Branch {
+                then_target,
+                else_target,
+                ..
+            } => {
+                push(then_target.0);
+                push(else_target.0);
+            }
+            Terminator::Switch { cases, default, .. } => {
+                for case in cases {
+                    push(case.target);
+                }
+                push(default.0);
+            }
+            Terminator::Await {
+                resume, error_edge, ..
+            } => {
+                push(resume.0);
+                if let Some(t) = error_edge {
+                    push(*t);
+                }
+            }
+            _ => {}
+        }
+        for inst in &block.insts {
+            if let Some(t) = inst.error_edge {
+                push(t);
+            }
+        }
+    }
+    true
 }
 
 /// Merge an empty-parameter block B into predecessor P when P's only edge

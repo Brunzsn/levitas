@@ -9,11 +9,26 @@ use levitas_ir::passes::normalize_function;
 use levitas_ir::ssa::build_function_owned;
 use levitas_ir::ssa::opt::optimize_function_verified;
 use levitas_ir::ssa::CFunction;
-use levitas_ir::FunctionId;
+use levitas_ir::{CaptureSource, FunctionId, LocalId};
 use levitas_lir::{lower_function_owned_verified, verify_lir_function, LFunction, LirOperand};
 use levitas_core::error::{err_kind, IResult, RuntimeError};
 use levitas_syntax::ast::Stmt;
 use std::rc::Rc;
+
+fn parent_captured_locals(hir: &HirFunction) -> Vec<LocalId> {
+    let mut locals = Vec::new();
+    for child in &hir.children {
+        for source in &child.capture_sources {
+            if let CaptureSource::ParentLocal(local) = source {
+                if !locals.contains(local) {
+                    locals.push(*local);
+                }
+            }
+        }
+    }
+    locals.sort();
+    locals
+}
 
 fn core_compile_error(context: &str, detail: String) -> RuntimeError {
     err_kind(
@@ -31,6 +46,7 @@ fn compile_hir_tree(
     root_options: RootOptions,
 ) -> IResult<usize> {
     let name = hir.name.clone();
+    let captured_locals = parent_captured_locals(&hir);
     let children = std::mem::take(&mut hir.children);
     let mut child_ids = Vec::with_capacity(children.len());
     for child in children {
@@ -39,6 +55,7 @@ fn compile_hir_tree(
     }
     let mut cfn = build_function_owned(hir)
         .map_err(|e| core_compile_error("HIR -> SSA", format!("function '{name}': {e:?}")))?;
+    cfn.captured_locals = captured_locals;
     optimize_function_verified(&mut cfn)
         .map_err(|e| core_compile_error("SSA optimize", format!("function '{name}': {e:?}")))?;
     let mut lir: LFunction = lower_function_owned_verified(cfn)
@@ -125,12 +142,14 @@ pub enum CompiledStage {
 
 fn compile_ssa_tree(mut hir: HirFunction, out: &mut Vec<CFunction>) -> IResult<()> {
     let name = hir.name.clone();
+    let captured_locals = parent_captured_locals(&hir);
     let children = std::mem::take(&mut hir.children);
     for child in children {
         compile_ssa_tree(child, out)?;
     }
     let mut cfn = build_function_owned(hir)
         .map_err(|e| core_compile_error("HIR -> SSA", format!("function '{name}': {e:?}")))?;
+    cfn.captured_locals = captured_locals;
     optimize_function_verified(&mut cfn)
         .map_err(|e| core_compile_error("SSA optimize", format!("function '{name}': {e:?}")))?;
     out.push(cfn);
@@ -145,6 +164,7 @@ fn compile_lir_tree(
     root_options: RootOptions,
 ) -> IResult<usize> {
     let name = hir.name.clone();
+    let captured_locals = parent_captured_locals(&hir);
     let children = std::mem::take(&mut hir.children);
     let mut child_ids = Vec::with_capacity(children.len());
     for child in children {
@@ -153,6 +173,7 @@ fn compile_lir_tree(
     }
     let mut cfn = build_function_owned(hir)
         .map_err(|e| core_compile_error("HIR -> SSA", format!("function '{name}': {e:?}")))?;
+    cfn.captured_locals = captured_locals;
     optimize_function_verified(&mut cfn)
         .map_err(|e| core_compile_error("SSA optimize", format!("function '{name}': {e:?}")))?;
     let mut lir: LFunction = lower_function_owned_verified(cfn)

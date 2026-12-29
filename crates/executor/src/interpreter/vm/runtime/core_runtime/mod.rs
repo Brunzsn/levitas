@@ -47,6 +47,43 @@ use super::construct::{
     cannot_construct_record, enum_has_no_variant, enum_type_requires_variant,
     record_type_has_no_variants, variant_has_no_field,
 };
+/// True for values in the IR's `Scalar` ownership class. Scalar SSA values
+/// are freely copyable and may be shared by multiple operands, unlike linear
+/// `Owned`/`SharedHandle` temporaries that are consumed by move.
+#[inline]
+pub(in crate::interpreter) fn core_scalar_value(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::None
+            | Value::Bool(_)
+            | Value::Number(_)
+            | Value::Builtin(_)
+            | Value::BuiltinRef(_)
+            | Value::EnumType(_)
+            | Value::RecordType(_)
+    )
+}
+
+/// Consume a temporary-register operand slot. Linear values are moved out
+/// (`take`), while scalar values are cloned and left in the slot so shared
+/// scalar SSA operands remain readable by subsequent uses.
+#[inline]
+pub(in crate::interpreter) fn core_take_temp_slot(slot: &mut Option<Value>) -> Option<Value> {
+    match slot {
+        Some(value) if core_scalar_value(value) => Some(value.clone()),
+        _ => slot.take(),
+    }
+}
+
+/// Release a temporary-register slot after a borrowed read: linear values are
+/// taken/dropped, while shared scalar slots are preserved.
+#[inline]
+pub(in crate::interpreter) fn core_release_temp_slot(slot: &mut Option<Value>) {
+    if matches!(slot, Some(value) if !core_scalar_value(value)) {
+        *slot = None;
+    }
+}
+
 /// Unset-register diagnostic: local slots report the uninitialized-local
 /// error; temporaries report the internal register invariant error.
 #[cold]
@@ -190,7 +227,7 @@ impl Interpreter {
                     match self.vm_frames[fi]
                         .registers
                         .get_mut(*reg as usize)
-                        .and_then(|v| v.take())
+                        .and_then(core_take_temp_slot)
                     {
                         Some(v) => Ok(v),
                         None => Err(core_unset_reg_error(proto, *reg as u32, line)),

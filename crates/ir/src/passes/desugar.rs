@@ -688,29 +688,32 @@ impl Ctx<'_> {
         let mut loop_body = Vec::new();
         match bind {
             EnumerateBind::Direct { index, value } => {
+                // Load the loop item first so the SSA builder's store of the
+                // hidden loop item is immediately followed by its only load;
+                // the optimizer can then forward the item directly.
+                loop_body.push(HirStmt::Inst(HirInst::new(
+                    HirInstKind::LoadLocal(item),
+                    vec![item_val],
+                    line,
+                )));
                 loop_body.push(HirStmt::Inst(HirInst::new(
                     HirInstKind::LoadLocal(counter),
                     vec![idx_val],
                     line,
                 )));
                 loop_body.extend(self.bind_operand(index, Operand::Value(idx_val), line));
-                loop_body.push(HirStmt::Inst(HirInst::new(
-                    HirInstKind::LoadLocal(item),
-                    vec![item_val],
-                    line,
-                )));
                 loop_body.extend(self.bind_operand(value, Operand::Value(item_val), line));
             }
             EnumerateBind::Pair(target) => {
                 let pair_value = pair_val.expect("allocated for pair binding");
                 loop_body.push(HirStmt::Inst(HirInst::new(
-                    HirInstKind::LoadLocal(counter),
-                    vec![idx_val],
+                    HirInstKind::LoadLocal(item),
+                    vec![item_val],
                     line,
                 )));
                 loop_body.push(HirStmt::Inst(HirInst::new(
-                    HirInstKind::LoadLocal(item),
-                    vec![item_val],
+                    HirInstKind::LoadLocal(counter),
+                    vec![idx_val],
                     line,
                 )));
                 loop_body.push(HirStmt::Inst(HirInst::new(
@@ -2566,23 +2569,25 @@ mod tests {
             function.patterns[0],
             Pattern::Bind(ValueTarget::Local(LocalId(3)))
         );
-        // Index bound first, then value target, then hidden item cleared,
-        // then counter increment, then original body/cleanup.
-        let HirStmt::Inst(idx_load) = &body.stmts[0] else {
+        // Item load comes first (so the hidden loop-item store/load pair
+        // forward in SSA), then index load/store and value target, then
+        // hidden item cleared, then counter increment, then original
+        // body/cleanup.
+        let HirStmt::Inst(item_load) = &body.stmts[0] else {
+            panic!("expected item LoadLocal");
+        };
+        assert!(matches!(item_load.kind, HirInstKind::LoadLocal(LocalId(3))));
+        let HirStmt::Inst(idx_load) = &body.stmts[1] else {
             panic!("expected index LoadLocal");
         };
         assert!(matches!(idx_load.kind, HirInstKind::LoadLocal(LocalId(2))));
-        let HirStmt::Inst(idx_store) = &body.stmts[1] else {
+        let HirStmt::Inst(idx_store) = &body.stmts[2] else {
             panic!("expected index StoreLocal");
         };
         assert!(matches!(
             idx_store.kind,
             HirInstKind::StoreLocal { local: LocalId(0), .. }
         ));
-        let HirStmt::Inst(item_load) = &body.stmts[2] else {
-            panic!("expected item LoadLocal");
-        };
-        assert!(matches!(item_load.kind, HirInstKind::LoadLocal(LocalId(3))));
         let HirStmt::Inst(value_store) = &body.stmts[3] else {
             panic!("expected value StoreLocal");
         };
