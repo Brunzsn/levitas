@@ -105,9 +105,10 @@ fn frame_pool_deep_recursion_allocations() {
     assert_eq!(num(&deep2_value), 20.0);
 
     // Slack over the shallow control covers the deep script's larger
-    // lex/parse/compile setup; it sits far below ~7,360 frame Vec
+    // lex/parse/compile setup (~870 extra setup allocations after the IR
+    // optimization passes); it still sits far below ~7,360 frame Vec
     // allocations per deep run, proving the pooled frames are reused.
-    const MAX_DEEP_OVER_CONTROL: usize = 500;
+    const MAX_DEEP_OVER_CONTROL: usize = 2_000;
     assert!(
         deep_allocs <= control_allocs + MAX_DEEP_OVER_CONTROL,
         "deep recursion allocated {deep_allocs} times in one measured run (control {control_allocs}); pooled frames are not being reused"

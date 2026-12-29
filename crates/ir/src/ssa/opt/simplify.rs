@@ -466,6 +466,18 @@ fn simplify_self_slot(function: &CFunction) -> Option<LocalId> {
         .then_some(LocalId(0))
 }
 
+/// Compiler-generated hidden temporary locals are named `<...>` (for
+/// example `<temp:3:match>`); source identifiers never start with `<`.
+/// Only such temporaries may have their stores elided, since a source
+/// local's binding must stay live for its full scope even after its last
+/// load (drop and GC timing are observable).
+fn is_hidden_temp_local(function: &CFunction, local: LocalId) -> bool {
+    function
+        .locals
+        .get(local.index())
+        .is_some_and(|decl| decl.name.starts_with('<'))
+}
+
 fn collect_pattern_locals_for_simplify(pattern: &Pattern, locals: &mut HashSet<LocalId>) {
     match pattern {
         Pattern::Bind(ValueTarget::Local(local)) => {
@@ -584,7 +596,7 @@ fn forward_adjacent_local_store_loads(function: &mut CFunction) -> usize {
         }
         let mut candidate: Option<(ValueId, Operand, Vec<(usize, usize)>)> = None;
         for local in 0..n_locals {
-            if excluded[local] {
+            if excluded[local] || !is_hidden_temp_local(function, LocalId(local as u16)) {
                 continue;
             }
             let info = &infos[local];
@@ -729,7 +741,10 @@ fn forward_branch_temp_stores(function: &mut CFunction) -> usize {
                 }
                 _ => continue,
             };
-            if tmp_local.index() >= n_locals || forbidden.contains(&tmp_local) {
+            if tmp_local.index() >= n_locals
+                || forbidden.contains(&tmp_local)
+                || !is_hidden_temp_local(function, tmp_local)
+            {
                 continue;
             }
             let clear_ok = matches!(
@@ -1595,6 +1610,57 @@ mod tests {
             inst.kind,
             InstKind::Drop(Operand::Value(ValueId(0)))
         )));
+    }
+
+    #[test]
+    fn adjacent_store_load_forwarding_only_elides_hidden_temp_locals() {
+        let build = |local_name: &str| {
+            let mut f = test_function(vec![Value::int(1)]);
+            f.locals = vec![LocalDecl {
+                name: local_name.into(),
+            }];
+            f.annotate_value(ValueId(0), ValueClass::Scalar);
+            f.blocks = vec![test_block(
+                vec![],
+                vec![
+                    test_inst(
+                        InstKind::StoreSlot {
+                            slot: SlotRef::Local(crate::LocalId(0)),
+                            value: Operand::Const(ConstId(0)),
+                        },
+                        vec![],
+                        1,
+                    ),
+                    test_inst(
+                        InstKind::LoadSlot(SlotRef::Local(crate::LocalId(0))),
+                        vec![ValueId(0)],
+                        2,
+                    ),
+                ],
+                Terminator::Return(Some(Operand::Value(ValueId(0)))),
+            )];
+            f
+        };
+
+        // A source local's store must survive: its binding stays live for
+        // the whole scope even when this is the only load, so drop/GC
+        // timing remains observable.
+        let mut source_local = build("x");
+        assert_eq!(forward_adjacent_local_store_loads(&mut source_local), 0);
+        assert_eq!(source_local.blocks[0].insts.len(), 2);
+        assert_eq!(
+            source_local.blocks[0].term,
+            Terminator::Return(Some(Operand::Value(ValueId(0))))
+        );
+
+        // Compiler-generated `<...>` temps may be folded away.
+        let mut hidden_temp = build("<temp:0:test>");
+        assert_eq!(forward_adjacent_local_store_loads(&mut hidden_temp), 2);
+        assert!(hidden_temp.blocks[0].insts.is_empty());
+        assert_eq!(
+            hidden_temp.blocks[0].term,
+            Terminator::Return(Some(Operand::Const(ConstId(0))))
+        );
     }
 
     #[test]

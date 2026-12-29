@@ -59,12 +59,13 @@ fn num(value: &Value) -> f64 {
     }
 }
 
-// One-time per-run interpreter setup (compile + frame/globals) measured
-// on the pinned platform is in the low hundreds. Temporary binding Vecs
-// would add ~6 allocations per loop iteration (30,000 for 5,000); the
-// bound below sits above setup noise and far below that mechanism,
-// proving the per-arm temporary Vecs are absent.
-const MAX_PATTERN_ALLOCS: usize = 2_000;
+// One-time per-run interpreter setup (lex/parse/compile + frame/globals)
+// scales with source size; after the IR optimization passes it is ~0.4k
+// for the tiny control and ~2-3k for the larger match scripts. Temporary
+// binding Vecs would add ~6 allocations per loop iteration (30,000 for
+// 5,000); the bound below sits above setup noise and far below that
+// mechanism, proving the per-arm temporary Vecs are absent.
+const MAX_PATTERN_ALLOCS: usize = 5_000;
 
 #[test]
 fn pattern_match_binding_allocations() {
