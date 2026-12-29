@@ -2,6 +2,7 @@
 name = "levitas-std-util"
 version.workspace = true
 edition.workspace = true
+description = "Shared helpers for bundled std.* native modules"
 
 [lib]
 doctest = false

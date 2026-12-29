@@ -2,6 +2,7 @@
 name = "levitas-plugin-fixture"
 version.workspace = true
 edition.workspace = true
+description = "Test fixture plugin used by dynamic native plugin integration tests"
 publish = false
 
 [lib]

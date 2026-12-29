@@ -2,6 +2,7 @@
 name = "levitas-std-process"
 version.workspace = true
 edition.workspace = true
+description = "Bundled std.process native module for running and interacting with OS processes"
 
 [lib]
 doctest = false

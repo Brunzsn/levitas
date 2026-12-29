@@ -2,6 +2,7 @@
 name = "levitas-diagnostics"
 version.workspace = true
 edition.workspace = true
+description = "Shared tooling diagnostics: spans, source mapping, and diagnostic values"
 
 [lib]
 doctest = false

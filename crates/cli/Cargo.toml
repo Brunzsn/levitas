@@ -2,6 +2,7 @@
 name = "levitas-cli"
 version.workspace = true
 edition.workspace = true
+description = "Command-line interface (lv) for running, linting, formatting, testing, disassembling, and REPL sessions in Levitas"
 
 [[bin]]
 name = "lv"

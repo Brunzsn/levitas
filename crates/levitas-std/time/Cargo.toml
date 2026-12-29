@@ -2,6 +2,7 @@
 name = "levitas-std-time"
 version.workspace = true
 edition.workspace = true
+description = "Bundled std.time native module for wall-clock access and asynchronous sleep"
 
 [lib]
 doctest = false

@@ -2,6 +2,7 @@
 name = "levitas-std-task"
 version.workspace = true
 edition.workspace = true
+description = "Bundled std.task native module for cooperative async task spawning and control"
 
 [lib]
 doctest = false

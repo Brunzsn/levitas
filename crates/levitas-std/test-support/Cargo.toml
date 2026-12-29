@@ -2,6 +2,7 @@
 name = "levitas-std-test-support"
 version.workspace = true
 edition.workspace = true
+description = "Dev-only allocation-counting support shared by the stdlib and levitas-std integration tests"
 
 [lib]
 doctest = false

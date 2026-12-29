@@ -2,6 +2,7 @@
 name = "levitas-repl"
 version.workspace = true
 edition.workspace = true
+description = "Interactive read-eval-print loop for Levitas"
 
 [lib]
 doctest = false

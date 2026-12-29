@@ -2,6 +2,7 @@
 name = "levitas-fmt"
 version.workspace = true
 edition.workspace = true
+description = "Conservative semantics-preserving source formatter for Levitas"
 
 [lib]
 doctest = false

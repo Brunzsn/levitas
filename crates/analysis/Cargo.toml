@@ -2,6 +2,7 @@
 name = "levitas-analysis"
 version.workspace = true
 edition.workspace = true
+description = "Shared static analysis layer (bindings and undefined references) for Levitas tooling and the compiler"
 
 [lib]
 doctest = false

@@ -2,6 +2,7 @@
 name = "levitas-std-json"
 version.workspace = true
 edition.workspace = true
+description = "Bundled std.json native module for strict RFC 8259 JSON parsing and serialization"
 
 [lib]
 doctest = false

@@ -2,6 +2,7 @@
 name = "levitas-plugin-loader"
 version.workspace = true
 edition.workspace = true
+description = "Host-side loader and marshalling bridge for Levitas dynamic native plugins"
 
 [lib]
 doctest = false

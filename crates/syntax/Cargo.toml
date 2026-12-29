@@ -2,6 +2,7 @@
 name = "levitas-syntax"
 version.workspace = true
 edition.workspace = true
+description = "Levitas syntax front end: source text to a typed AST with trivia and spans"
 
 [lib]
 doctest = false

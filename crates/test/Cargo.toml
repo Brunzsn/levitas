@@ -2,6 +2,7 @@
 name = "levitas-test"
 version.workspace = true
 edition.workspace = true
+description = "Test runner for Levitas source files"
 
 [lib]
 doctest = false

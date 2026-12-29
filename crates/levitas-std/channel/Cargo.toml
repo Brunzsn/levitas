@@ -2,6 +2,7 @@
 name = "levitas-std-channel"
 version.workspace = true
 edition.workspace = true
+description = "Bundled std.channel native module for rendezvous and bounded channel operations"
 
 [lib]
 doctest = false

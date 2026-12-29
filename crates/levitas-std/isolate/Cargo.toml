@@ -2,6 +2,7 @@
 name = "levitas-std-isolate"
 version.workspace = true
 edition.workspace = true
+description = "Bundled std.isolate native module for spawning parallel isolates"
 
 [lib]
 doctest = false

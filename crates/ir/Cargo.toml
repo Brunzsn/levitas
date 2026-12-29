@@ -2,6 +2,7 @@
 name = "levitas-ir"
 version.workspace = true
 edition.workspace = true
+description = "Shared VM IR model, HIR lowering and normalization, and SSA construction, verification, and optimization"
 
 [lib]
 doctest = false

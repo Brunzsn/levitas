@@ -2,6 +2,7 @@
 name = "levitas-lir"
 version.workspace = true
 edition.workspace = true
+description = "LIR model, SSA-to-LIR lowering, verifier, core ISA schema, and deterministic IR dumps"
 
 [lib]
 doctest = false

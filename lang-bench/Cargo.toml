@@ -2,6 +2,7 @@
 name = "lang-bench"
 version.workspace = true
 edition.workspace = true
+description = "Cross-runtime cold-start, runtime, and peak-memory benchmark harness comparing Levitas with Python and Bun"
 
 [[bin]]
 name = "lang-bench"

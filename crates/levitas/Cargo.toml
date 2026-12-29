@@ -2,6 +2,7 @@
 name = "levitas"
 version.workspace = true
 edition.workspace = true
+description = "Public embedding API for the Levitas interpreter"
 
 [lib]
 doctest = false

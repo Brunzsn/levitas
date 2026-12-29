@@ -2,6 +2,7 @@
 name = "levitas-std-math"
 version.workspace = true
 edition.workspace = true
+description = "Bundled std.math native module for exact integer helpers and rounding functions"
 
 [lib]
 doctest = false

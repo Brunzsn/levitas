@@ -2,6 +2,7 @@
 name = "levitas-abi"
 version.workspace = true
 edition.workspace = true
+description = "Versioned C ABI contract for dynamically loaded Levitas native plugins"
 
 [lib]
 doctest = false

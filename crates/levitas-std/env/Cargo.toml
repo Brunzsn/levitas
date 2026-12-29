@@ -2,6 +2,7 @@
 name = "levitas-std-env"
 version.workspace = true
 edition.workspace = true
+description = "Bundled std.env native module for process environment access"
 
 [lib]
 doctest = false

@@ -2,6 +2,7 @@
 name = "levitas-executor"
 version.workspace = true
 edition.workspace = true
+description = "Levitas VM core runtime: scheduler, loader, host bridge, collectors, isolates, and transfer snapshots"
 
 [lib]
 doctest = false

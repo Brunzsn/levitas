@@ -2,6 +2,7 @@
 name = "levitas-bytecode"
 version.workspace = true
 edition.workspace = true
+description = "CoreProto bytecode objects, codec, verifier, disassembler, and compile driver for the Levitas VM"
 
 [lib]
 doctest = false

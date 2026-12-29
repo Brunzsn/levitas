@@ -2,6 +2,7 @@
 name = "levitas-lint"
 version.workspace = true
 edition.workspace = true
+description = "Static linter for Levitas source files"
 
 [lib]
 doctest = false

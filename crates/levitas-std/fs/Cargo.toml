@@ -2,6 +2,7 @@
 name = "levitas-std-fs"
 version.workspace = true
 edition.workspace = true
+description = "Bundled std.fs native module for filesystem and file handle operations"
 
 [lib]
 doctest = false

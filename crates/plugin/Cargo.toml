@@ -2,6 +2,7 @@
 name = "levitas-plugin"
 version.workspace = true
 edition.workspace = true
+description = "Safe Rust SDK for authoring dynamically loaded Levitas native plugins"
 
 [lib]
 doctest = false

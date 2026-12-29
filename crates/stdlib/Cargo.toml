@@ -2,6 +2,7 @@
 name = "levitas-stdlib"
 version.workspace = true
 edition.workspace = true
+description = "Levitas standard library: builtins, methods, and bundled std.* modules"
 
 [lib]
 doctest = false
