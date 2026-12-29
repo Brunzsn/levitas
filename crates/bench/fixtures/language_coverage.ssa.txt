@@ -1,0 +1,3947 @@
+ssa fn "fn_literals_and_operators" kind=function async=false entry=b0
+  params: [v103:owned, v104:owned]
+  param_decls:
+    p0 name="a" local=l1 has_default=false default=none
+    p1 name="b" local=l2 has_default=false default=none
+  locals:
+    l0 name="fn_literals_and_operators"
+    l1 name="a"
+    l2 name="b"
+    l3 name="bits"
+    l4 name="cmp"
+    l5 name="conv"
+    l6 name="enum_list"
+    l7 name="fmt"
+    l8 name="logic"
+    l9 name="ranges"
+    l10 name="truth"
+    l11 name="x"
+    l12 name="<temp:12:and>"
+    l13 name="<temp:13:or>"
+    l14 name="<temp:14:or>"
+  captures: (none)
+  constants:
+    k0 = 10
+    k1 = 20
+    k2 = 3
+    k3 = 4
+    k4 = 2
+    k5 = 5
+    k6 = 255
+    k7 = 1
+    k8 = 0
+    k9 = true
+    k10 = false
+    k11 = none
+    k12 = <builtin boolean>
+    k13 = ""
+    k14 = <builtin integer>
+    k15 = "42"
+    k16 = <builtin float>
+    k17 = "1.5"
+    k18 = <builtin string>
+    k19 = 42
+    k20 = <builtin bytes>
+    k21 = "hi"
+    k22 = <builtin type>
+    k23 = <builtin length>
+    k24 = "hello"
+    k25 = <builtin abs>
+    k26 = 7
+    k27 = <builtin min>
+    k28 = <builtin max>
+    k29 = <builtin range>
+    k30 = <builtin enumerate>
+    k31 = 30
+    k32 = 30
+    k33 = 12
+    k34 = 6
+    k35 = 25
+    k36 = 6
+    k37 = 24
+    k38 = [1, 2, 3]
+    k39 = []
+    k40 = false
+    k41 = -7
+    k42 = -2
+    k43 = [10, 20, 30]
+  names: (none)
+  patterns: (none)
+  cleanups: (none)
+  ownership:
+    v0 = scalar
+    v1 = scalar
+    v2 = scalar
+    v3 = scalar
+    v4 = scalar
+    v5 = scalar
+    v6 = unknown
+    v7 = scalar
+    v8 = unknown
+    v9 = scalar
+    v10 = unknown
+    v11 = scalar
+    v12 = scalar
+    v13 = unknown
+    v14 = scalar
+    v15 = scalar
+    v16 = scalar
+    v17 = unknown
+    v18 = unknown
+    v19 = scalar
+    v20 = unknown
+    v21 = unknown
+    v22 = scalar
+    v23 = unknown
+    v24 = unknown
+    v25 = scalar
+    v26 = unknown
+    v27 = unknown
+    v28 = scalar
+    v29 = unknown
+    v30 = unknown
+    v31 = scalar
+    v32 = unknown
+    v33 = unknown
+    v34 = scalar
+    v35 = unknown
+    v36 = owned
+    v37 = scalar
+    v38 = owned
+    v39 = unknown
+    v40 = scalar
+    v41 = unknown
+    v42 = scalar
+    v43 = scalar
+    v44 = scalar
+    v45 = scalar
+    v46 = unknown
+    v47 = scalar
+    v48 = unknown
+    v49 = scalar
+    v50 = scalar
+    v51 = scalar
+    v52 = scalar
+    v53 = scalar
+    v54 = unknown
+    v55 = unknown
+    v56 = owned
+    v57 = unknown
+    v58 = scalar
+    v59 = unknown
+    v60 = scalar
+    v61 = unknown
+    v62 = scalar
+    v63 = owned
+    v64 = unknown
+    v65 = unknown
+    v66 = unknown
+    v67 = unknown
+    v68 = unknown
+    v69 = unknown
+    v70 = unknown
+    v71 = scalar
+    v72 = unknown
+    v73 = unknown
+    v74 = unknown
+    v75 = unknown
+    v76 = unknown
+    v77 = unknown
+    v78 = unknown
+    v79 = owned
+    v80 = unknown
+    v81 = unknown
+    v82 = scalar
+    v83 = unknown
+    v84 = owned
+    v85 = owned
+    v86 = unknown
+    v87 = unknown
+    v88 = unknown
+    v89 = unknown
+    v90 = unknown
+    v91 = unknown
+    v92 = owned
+    v93 = unknown
+    v94 = unknown
+    v95 = unknown
+    v96 = unknown
+    v97 = unknown
+    v98 = unknown
+    v99 = unknown
+    v100 = unknown
+    v101 = unknown
+    v102 = owned
+    v103 = owned
+    v104 = owned
+  blocks:
+    block b0 (entry) params=[v103:owned, v104:owned]:
+      store_slot local(l1) = v103 ; line=internal effects=writes_env
+      store_slot local(l2) = v104 ; line=internal effects=writes_env
+      store_slot local(l11) = k37(24) ; line=46 effects=writes_env
+      v6:unknown = load_slot local(l1) ; line=47 effects=can_error|reads_env
+      v7:scalar = binary bitand v6, k6(255) ; line=47 effects=can_error
+      drop v6 ; line=internal effects=pure
+      v8:unknown = load_slot local(l2) ; line=47 effects=can_error|reads_env
+      v9:scalar = binary shl v8, k4(2) ; line=47 effects=can_error
+      drop v8 ; line=internal effects=pure
+      v10:unknown = load_slot local(l1) ; line=47 effects=can_error|reads_env
+      v11:scalar = binary shr v10, k7(1) ; line=47 effects=can_error
+      drop v10 ; line=internal effects=pure
+      v12:scalar = binary bitxor v9, v11 ; line=47 effects=can_error
+      v13:unknown = load_slot local(l2) ; line=47 effects=can_error|reads_env
+      v14:scalar = unary bitnot v13 ; line=47 effects=can_error
+      drop v13 ; line=internal effects=pure
+      v15:scalar = binary bitand v12, v14 ; line=47 effects=can_error
+      v16:scalar = binary bitor v7, v15 ; line=47 effects=can_error
+      store_slot local(l3) = v16 ; line=47 effects=writes_env
+      v17:unknown = load_slot local(l1) ; line=48 effects=can_error|reads_env
+      v18:unknown = load_slot local(l2) ; line=48 effects=can_error|reads_env
+      v19:scalar = binary eq v17, v18 ; line=48 effects=can_error
+      drop v18 ; line=internal effects=pure
+      drop v17 ; line=internal effects=pure
+      v20:unknown = load_slot local(l1) ; line=48 effects=can_error|reads_env
+      v21:unknown = load_slot local(l2) ; line=48 effects=can_error|reads_env
+      v22:scalar = binary not_eq v20, v21 ; line=48 effects=can_error
+      drop v21 ; line=internal effects=pure
+      drop v20 ; line=internal effects=pure
+      v23:unknown = load_slot local(l1) ; line=48 effects=can_error|reads_env
+      v24:unknown = load_slot local(l2) ; line=48 effects=can_error|reads_env
+      v25:scalar = binary lt v23, v24 ; line=48 effects=can_error
+      drop v24 ; line=internal effects=pure
+      drop v23 ; line=internal effects=pure
+      v26:unknown = load_slot local(l1) ; line=48 effects=can_error|reads_env
+      v27:unknown = load_slot local(l2) ; line=48 effects=can_error|reads_env
+      v28:scalar = binary lt_eq v26, v27 ; line=48 effects=can_error
+      drop v27 ; line=internal effects=pure
+      drop v26 ; line=internal effects=pure
+      v29:unknown = load_slot local(l1) ; line=48 effects=can_error|reads_env
+      v30:unknown = load_slot local(l2) ; line=48 effects=can_error|reads_env
+      v31:scalar = binary gt v29, v30 ; line=48 effects=can_error
+      drop v30 ; line=internal effects=pure
+      drop v29 ; line=internal effects=pure
+      v32:unknown = load_slot local(l1) ; line=48 effects=can_error|reads_env
+      v33:unknown = load_slot local(l2) ; line=48 effects=can_error|reads_env
+      v34:scalar = binary gt_eq v32, v33 ; line=48 effects=can_error
+      drop v33 ; line=internal effects=pure
+      drop v32 ; line=internal effects=pure
+      v35:unknown = load_slot local(l1) ; line=48 effects=can_error|reads_env
+      v36:owned = const k38([1, 2, 3]) ; line=48 effects=pure
+      v37:scalar = binary in v35, v36 ; line=48 effects=can_error
+      drop v36 ; line=internal effects=pure
+      drop v35 ; line=internal effects=pure
+      v38:owned = make_list [v19, v22, v25, v28, v31, v34, v37] ; line=48 effects=allocates
+      store_slot local(l4) = v38 ; line=48 effects=writes_env
+      v39:unknown = load_slot local(l1) ; line=49 effects=can_error|reads_env
+      v40:scalar = binary gt v39, k8(0) ; line=49 effects=can_error
+      drop v39 ; line=internal effects=pure
+      term: branch cond=v40 then=b1() else=b2()
+    block b1 params=[]:
+      v41:unknown = load_slot local(l2) ; line=49 effects=can_error|reads_env
+      v42:scalar = binary gt v41, k8(0) ; line=49 effects=can_error
+      drop v41 ; line=internal effects=pure
+      v43:scalar = unary not v42 ; line=49 effects=can_error
+      store_slot local(l12) = v43 ; line=49 effects=writes_env
+      term: jump b3()
+    block b2 params=[]:
+      store_slot local(l12) = k10(false) ; line=49 effects=writes_env
+      term: jump b3()
+    block b3 params=[]:
+      v45:scalar = load_slot local(l12) ; line=49 effects=can_error|reads_env
+      store_slot local(l12) = k11(none) ; line=49 effects=writes_env
+      term: branch cond=v45 then=b4() else=b5()
+    block b4 params=[]:
+      store_slot local(l13) = k9(true) ; line=49 effects=writes_env
+      term: jump b6()
+    block b5 params=[]:
+      v46:unknown = load_slot local(l1) ; line=49 effects=can_error|reads_env
+      v47:scalar = binary eq v46, k8(0) ; line=49 effects=can_error
+      drop v46 ; line=internal effects=pure
+      term: branch cond=v47 then=b7() else=b8()
+    block b6 params=[]:
+      v53:scalar = load_slot local(l13) ; line=49 effects=can_error|reads_env
+      store_slot local(l13) = k11(none) ; line=49 effects=writes_env
+      store_slot local(l8) = v53 ; line=49 effects=writes_env
+      v54:unknown = call callee=k12(<builtin boolean>) args=[k8(0)] kwargs=[] ; line=50 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      v55:unknown = call callee=k12(<builtin boolean>) args=[k13("")] kwargs=[] ; line=50 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      v56:owned = const k39([]) ; line=50 effects=pure
+      v57:unknown = call callee=k12(<builtin boolean>) args=[v56] kwargs=[] ; line=50 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      v59:unknown = load_slot local(l1) ; line=50 effects=can_error|reads_env
+      v60:scalar = unary neg v59 ; line=50 effects=can_error
+      drop v59 ; line=internal effects=pure
+      v61:unknown = load_slot local(l2) ; line=50 effects=can_error|reads_env
+      v62:scalar = unary bitnot v61 ; line=50 effects=can_error
+      drop v61 ; line=internal effects=pure
+      v63:owned = make_list [v54, v55, v57, k40(false), v60, v62] ; line=50 effects=allocates
+      store_slot local(l10) = v63 ; line=50 effects=writes_env
+      v64:unknown = call callee=k14(<builtin integer>) args=[k15("42")] kwargs=[] ; line=52 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      v65:unknown = call callee=k16(<builtin float>) args=[k17("1.5")] kwargs=[] ; line=53 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      v66:unknown = call callee=k18(<builtin string>) args=[k19(42)] kwargs=[] ; line=54 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      v67:unknown = call callee=k20(<builtin bytes>) args=[k21("hi")] kwargs=[] ; line=55 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      v68:unknown = load_slot local(l1) ; line=56 effects=can_error|reads_env
+      v69:unknown = call callee=k22(<builtin type>) args=[v68] kwargs=[] ; line=56 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      v70:unknown = call callee=k23(<builtin length>) args=[k24("hello")] kwargs=[] ; line=57 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      v72:unknown = call callee=k25(<builtin abs>) args=[k41(-7)] kwargs=[] ; line=58 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      v73:unknown = load_slot local(l1) ; line=59 effects=can_error|reads_env
+      v74:unknown = load_slot local(l2) ; line=59 effects=can_error|reads_env
+      v75:unknown = call callee=k27(<builtin min>) args=[v73, v74, k7(1)] kwargs=[] ; line=59 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      v76:unknown = load_slot local(l1) ; line=60 effects=can_error|reads_env
+      v77:unknown = load_slot local(l2) ; line=60 effects=can_error|reads_env
+      v78:unknown = call callee=k28(<builtin max>) args=[v76, v77, k4(2)] kwargs=[] ; line=60 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      v79:owned = make_list [v64, v65, v66, v67, v69, v70, v72, v75, v78] ; line=51 effects=allocates
+      store_slot local(l5) = v79 ; line=51 effects=writes_env
+      v80:unknown = call callee=k29(<builtin range>) args=[k2(3)] kwargs=[] ; line=62 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      v81:unknown = call callee=k29(<builtin range>) args=[k7(1), k3(4)] kwargs=[] ; line=62 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      v83:unknown = call callee=k29(<builtin range>) args=[k5(5), k8(0), k42(-2)] kwargs=[] ; line=62 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      v84:owned = make_list [v80, v81, v83] ; line=62 effects=allocates
+      store_slot local(l9) = v84 ; line=62 effects=writes_env
+      v85:owned = const k43([10, 20, 30]) ; line=63 effects=pure
+      v86:unknown = call callee=k30(<builtin enumerate>) args=[v85] kwargs=[] ; line=63 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l6) = v86 ; line=63 effects=writes_env
+      v87:unknown = load_slot local(l1) ; line=64 effects=can_error|reads_env
+      v88:unknown = load_slot local(l2) ; line=64 effects=can_error|reads_env
+      v89:unknown = load_slot local(l1) ; line=64 effects=can_error|reads_env
+      v90:unknown = load_slot local(l2) ; line=64 effects=can_error|reads_env
+      v91:unknown = binary add v89, v90 ; line=64 effects=can_error
+      drop v90 ; line=internal effects=pure
+      drop v89 ; line=internal effects=pure
+      v92:owned = format [value v87, text ":", value v88, text ":", value v91] ; line=64 effects=allocates
+      drop v91 ; line=internal effects=pure
+      drop v88 ; line=internal effects=pure
+      drop v87 ; line=internal effects=pure
+      store_slot local(l7) = v92 ; line=64 effects=writes_env
+      v93:unknown = load_slot local(l11) ; line=65 effects=can_error|reads_env
+      v94:unknown = load_slot local(l3) ; line=65 effects=can_error|reads_env
+      v95:unknown = load_slot local(l4) ; line=65 effects=can_error|reads_env
+      v96:unknown = load_slot local(l8) ; line=65 effects=can_error|reads_env
+      v97:unknown = load_slot local(l10) ; line=65 effects=can_error|reads_env
+      v98:unknown = load_slot local(l5) ; line=65 effects=can_error|reads_env
+      v99:unknown = load_slot local(l9) ; line=65 effects=can_error|reads_env
+      v100:unknown = load_slot local(l6) ; line=65 effects=can_error|reads_env
+      v101:unknown = load_slot local(l7) ; line=65 effects=can_error|reads_env
+      v102:owned = make_list [v93, v94, v95, v96, v97, v98, v99, v100, v101] ; line=65 effects=allocates
+      term: return v102
+    block b7 params=[]:
+      store_slot local(l14) = k9(true) ; line=49 effects=writes_env
+      term: jump b9()
+    block b8 params=[]:
+      v48:unknown = load_slot local(l2) ; line=49 effects=can_error|reads_env
+      v49:scalar = binary eq v48, k8(0) ; line=49 effects=can_error
+      drop v48 ; line=internal effects=pure
+      store_slot local(l14) = v49 ; line=49 effects=writes_env
+      term: jump b9()
+    block b9 params=[]:
+      v51:scalar = load_slot local(l14) ; line=49 effects=can_error|reads_env
+      store_slot local(l14) = k11(none) ; line=49 effects=writes_env
+      v52:scalar = truthy v51 ; line=49 effects=pure
+      store_slot local(l13) = v52 ; line=49 effects=writes_env
+      term: jump b6()
+
+ssa fn "fn_strings_bytes" kind=function async=false entry=b0
+  params: [v74:owned, v75:owned]
+  param_decls:
+    p0 name="s" local=l1 has_default=false default=none
+    p1 name="data" local=l2 has_default=false default=none
+  locals:
+    l0 name="fn_strings_bytes"
+    l1 name="s"
+    l2 name="data"
+    l3 name="b10"
+    l4 name="b11"
+    l5 name="b12"
+    l6 name="b13"
+    l7 name="b14"
+    l8 name="b2"
+    l9 name="b3"
+    l10 name="b4"
+    l11 name="b5"
+    l12 name="b6"
+    l13 name="b7"
+    l14 name="b8"
+    l15 name="b9"
+    l16 name="ends"
+    l17 name="found"
+    l18 name="idx"
+    l19 name="joined"
+    l20 name="ln"
+    l21 name="lower"
+    l22 name="parts_sep"
+    l23 name="parts_ws"
+    l24 name="replaced"
+    l25 name="rev"
+    l26 name="sl"
+    l27 name="starts"
+    l28 name="trimmed"
+    l29 name="upper"
+  captures: (none)
+  constants:
+    k0 = ","
+    k1 = "-"
+    k2 = "a"
+    k3 = "b"
+    k4 = "pre"
+    k5 = "suf"
+    k6 = 0
+    k7 = 1
+    k8 = 5
+    k9 = 2
+    k10 = b"tail"
+    k11 = 4
+    k12 = <builtin bytes>
+    k13 = 65
+    k14 = 66
+    k15 = 67
+    k16 = 68
+    k17 = b"EF"
+    k18 = b"abc"
+    k19 = 3
+    k20 = <builtin length>
+    k21 = -1
+    k22 = [65, 66, 67]
+    k23 = -1
+  names:
+    n0 = "lower"
+    n1 = "upper"
+    n2 = "strip"
+    n3 = "lstrip"
+    n4 = "rstrip"
+    n5 = "split"
+    n6 = "join"
+    n7 = "replace"
+    n8 = "find"
+    n9 = "starts_with"
+    n10 = "ends_with"
+    n11 = "length"
+    n12 = "copy"
+    n13 = "append"
+    n14 = "extend"
+    n15 = "pop"
+    n16 = "decode"
+    n17 = "hex"
+  patterns: (none)
+  cleanups: (none)
+  ownership:
+    v0 = unknown
+    v1 = unknown
+    v2 = unknown
+    v3 = unknown
+    v4 = unknown
+    v5 = unknown
+    v6 = unknown
+    v7 = unknown
+    v8 = unknown
+    v9 = unknown
+    v10 = unknown
+    v11 = unknown
+    v12 = unknown
+    v13 = unknown
+    v14 = unknown
+    v15 = unknown
+    v16 = owned
+    v17 = unknown
+    v18 = scalar
+    v19 = owned
+    v20 = unknown
+    v21 = unknown
+    v22 = unknown
+    v23 = unknown
+    v24 = owned
+    v25 = owned
+    v26 = unknown
+    v27 = unknown
+    v28 = unknown
+    v29 = unknown
+    v30 = unknown
+    v31 = unknown
+    v32 = unknown
+    v33 = unknown
+    v34 = unknown
+    v35 = unknown
+    v36 = scalar
+    v37 = unknown
+    v38 = scalar
+    v39 = unknown
+    v40 = owned
+    v41 = unknown
+    v42 = scalar
+    v43 = owned
+    v44 = unknown
+    v45 = unknown
+    v46 = unknown
+    v47 = unknown
+    v48 = unknown
+    v49 = unknown
+    v50 = unknown
+    v51 = unknown
+    v52 = unknown
+    v53 = unknown
+    v54 = unknown
+    v55 = unknown
+    v56 = unknown
+    v57 = unknown
+    v58 = unknown
+    v59 = unknown
+    v60 = unknown
+    v61 = unknown
+    v62 = unknown
+    v63 = unknown
+    v64 = unknown
+    v65 = unknown
+    v66 = unknown
+    v67 = unknown
+    v68 = unknown
+    v69 = unknown
+    v70 = unknown
+    v71 = unknown
+    v72 = unknown
+    v73 = owned
+    v74 = owned
+    v75 = owned
+  blocks:
+    block b0 (entry) params=[v74:owned, v75:owned]:
+      store_slot local(l1) = v74 ; line=internal effects=writes_env
+      store_slot local(l2) = v75 ; line=internal effects=writes_env
+      v0:unknown = method_call receiver=place(local(l1)) method=n0("lower") id=Lower flags=read_only args=[] kwargs=[] export=none ; line=70 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l21) = v0 ; line=70 effects=writes_env
+      v1:unknown = method_call receiver=place(local(l1)) method=n1("upper") id=Upper flags=read_only args=[] kwargs=[] export=none ; line=71 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l29) = v1 ; line=71 effects=writes_env
+      v2:unknown = method_call receiver=place(local(l1)) method=n2("strip") id=Strip flags=read_only args=[] kwargs=[] export=none ; line=72 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      v3:unknown = method_call receiver=value(v2) method=n3("lstrip") id=Lstrip flags=read_only args=[] kwargs=[] export=none ; line=72 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      v4:unknown = method_call receiver=value(v3) method=n4("rstrip") id=Rstrip flags=read_only args=[] kwargs=[] export=none ; line=72 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l28) = v4 ; line=72 effects=writes_env
+      v5:unknown = method_call receiver=place(local(l1)) method=n5("split") id=Split flags=read_only args=[] kwargs=[] export=none ; line=73 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l23) = v5 ; line=73 effects=writes_env
+      v6:unknown = method_call receiver=place(local(l1)) method=n5("split") id=Split flags=read_only args=[k0(",")] kwargs=[] export=none ; line=74 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l22) = v6 ; line=74 effects=writes_env
+      v7:unknown = load_slot local(l23) ; line=75 effects=can_error|reads_env
+      v8:unknown = method_call receiver=value(k1("-")) method=n6("join") id=Join flags=read_only args=[v7] kwargs=[] export=none ; line=75 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l19) = v8 ; line=75 effects=writes_env
+      v9:unknown = method_call receiver=place(local(l1)) method=n7("replace") id=Replace flags=read_only args=[k2("a"), k3("b")] kwargs=[] export=none ; line=76 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l24) = v9 ; line=76 effects=writes_env
+      v10:unknown = method_call receiver=place(local(l1)) method=n8("find") id=Find flags=read_only args=[k3("b")] kwargs=[] export=none ; line=77 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l17) = v10 ; line=77 effects=writes_env
+      v11:unknown = method_call receiver=place(local(l1)) method=n9("starts_with") id=StartsWith flags=read_only args=[k4("pre")] kwargs=[] export=none ; line=78 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l27) = v11 ; line=78 effects=writes_env
+      v12:unknown = method_call receiver=place(local(l1)) method=n10("ends_with") id=EndsWith flags=read_only args=[k5("suf")] kwargs=[] export=none ; line=79 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l16) = v12 ; line=79 effects=writes_env
+      v13:unknown = load_slot local(l1) ; line=80 effects=can_error|reads_env
+      v14:unknown = index base=v13 key=k6(0) ; line=80 effects=can_error
+      drop v13 ; line=internal effects=pure
+      store_slot local(l18) = v14 ; line=80 effects=writes_env
+      v15:unknown = load_slot local(l1) ; line=81 effects=can_error|reads_env
+      v16:owned = slice base=v15 start=k7(1) stop=k8(5) step=k9(2) ; line=81 effects=can_error|allocates
+      drop v15 ; line=internal effects=pure
+      store_slot local(l26) = v16 ; line=81 effects=writes_env
+      v17:unknown = load_slot local(l1) ; line=82 effects=can_error|reads_env
+      v19:owned = slice base=v17 start=none stop=none step=k21(-1) ; line=82 effects=can_error|allocates
+      drop v17 ; line=internal effects=pure
+      store_slot local(l25) = v19 ; line=82 effects=writes_env
+      v20:unknown = method_call receiver=place(local(l1)) method=n11("length") id=Length flags=read_only args=[] kwargs=[] export=none ; line=83 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l20) = v20 ; line=83 effects=writes_env
+      v21:unknown = load_slot local(l2) ; line=84 effects=can_error|reads_env
+      v22:unknown = binary add v21, k10(b"tail") ; line=84 effects=can_error
+      drop v21 ; line=internal effects=pure
+      store_slot local(l8) = v22 ; line=84 effects=writes_env
+      v23:unknown = load_slot local(l2) ; line=85 effects=can_error|reads_env
+      v24:owned = slice base=v23 start=k7(1) stop=k11(4) step=none ; line=85 effects=can_error|allocates
+      drop v23 ; line=internal effects=pure
+      store_slot local(l9) = v24 ; line=85 effects=writes_env
+      v25:owned = const k22([65, 66, 67]) ; line=86 effects=pure
+      v26:unknown = call callee=k12(<builtin bytes>) args=[v25] kwargs=[] ; line=86 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l10) = v26 ; line=86 effects=writes_env
+      v27:unknown = method_call receiver=place(local(l10)) method=n12("copy") id=Copy flags=copy|read_only args=[] kwargs=[] export=none ; line=87 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l11) = v27 ; line=87 effects=writes_env
+      v28:unknown = method_call receiver=place(local(l11)) method=n13("append") id=Append flags=mutating_name args=[k16(68)] kwargs=[] export=none ; line=88 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      drop v28 ; line=internal effects=pure
+      v29:unknown = method_call receiver=place(local(l11)) method=n14("extend") id=Extend flags=mutating_name args=[k17(b"EF")] kwargs=[] export=none ; line=89 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      drop v29 ; line=internal effects=pure
+      v30:unknown = method_call receiver=place(local(l11)) method=n15("pop") id=Pop flags=mutating_name args=[] kwargs=[] export=none ; line=90 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l12) = v30 ; line=90 effects=writes_env
+      v31:unknown = method_call receiver=place(local(l11)) method=n16("decode") id=Decode flags=read_only args=[] kwargs=[] export=none ; line=91 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l13) = v31 ; line=91 effects=writes_env
+      v32:unknown = method_call receiver=place(local(l11)) method=n17("hex") id=Hex flags=read_only args=[] kwargs=[] export=none ; line=92 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l14) = v32 ; line=92 effects=writes_env
+      v33:unknown = load_slot local(l11) ; line=93 effects=can_error|reads_env
+      v34:unknown = index base=v33 key=k6(0) ; line=93 effects=can_error
+      drop v33 ; line=internal effects=pure
+      store_slot local(l15) = v34 ; line=93 effects=writes_env
+      v35:unknown = load_slot local(l11) ; line=94 effects=can_error|reads_env
+      v36:scalar = binary in k14(66), v35 ; line=94 effects=can_error
+      drop v35 ; line=internal effects=pure
+      store_slot local(l3) = v36 ; line=94 effects=writes_env
+      v37:unknown = load_slot local(l11) ; line=95 effects=can_error|reads_env
+      v38:scalar = binary in k18(b"abc"), v37 ; line=95 effects=can_error
+      drop v37 ; line=internal effects=pure
+      store_slot local(l4) = v38 ; line=95 effects=writes_env
+      v39:unknown = load_slot local(l11) ; line=96 effects=can_error|reads_env
+      v40:owned = slice base=v39 start=none stop=k19(3) step=none ; line=96 effects=can_error|allocates
+      drop v39 ; line=internal effects=pure
+      store_slot local(l5) = v40 ; line=96 effects=writes_env
+      v41:unknown = load_slot local(l11) ; line=97 effects=can_error|reads_env
+      v43:owned = slice base=v41 start=none stop=none step=k23(-1) ; line=97 effects=can_error|allocates
+      drop v41 ; line=internal effects=pure
+      store_slot local(l6) = v43 ; line=97 effects=writes_env
+      v44:unknown = load_slot local(l11) ; line=98 effects=can_error|reads_env
+      v45:unknown = call callee=k20(<builtin length>) args=[v44] kwargs=[] ; line=98 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l7) = v45 ; line=98 effects=writes_env
+      v46:unknown = load_slot local(l21) ; line=100 effects=can_error|reads_env
+      v47:unknown = load_slot local(l29) ; line=100 effects=can_error|reads_env
+      v48:unknown = load_slot local(l28) ; line=100 effects=can_error|reads_env
+      v49:unknown = load_slot local(l23) ; line=100 effects=can_error|reads_env
+      v50:unknown = load_slot local(l22) ; line=100 effects=can_error|reads_env
+      v51:unknown = load_slot local(l19) ; line=100 effects=can_error|reads_env
+      v52:unknown = load_slot local(l24) ; line=100 effects=can_error|reads_env
+      v53:unknown = load_slot local(l17) ; line=100 effects=can_error|reads_env
+      v54:unknown = load_slot local(l27) ; line=101 effects=can_error|reads_env
+      v55:unknown = load_slot local(l16) ; line=101 effects=can_error|reads_env
+      v56:unknown = load_slot local(l18) ; line=101 effects=can_error|reads_env
+      v57:unknown = load_slot local(l26) ; line=101 effects=can_error|reads_env
+      v58:unknown = load_slot local(l25) ; line=101 effects=can_error|reads_env
+      v59:unknown = load_slot local(l20) ; line=101 effects=can_error|reads_env
+      v60:unknown = load_slot local(l8) ; line=101 effects=can_error|reads_env
+      v61:unknown = load_slot local(l9) ; line=101 effects=can_error|reads_env
+      v62:unknown = load_slot local(l10) ; line=101 effects=can_error|reads_env
+      v63:unknown = load_slot local(l11) ; line=101 effects=can_error|reads_env
+      v64:unknown = load_slot local(l12) ; line=101 effects=can_error|reads_env
+      v65:unknown = load_slot local(l13) ; line=101 effects=can_error|reads_env
+      v66:unknown = load_slot local(l14) ; line=101 effects=can_error|reads_env
+      v67:unknown = load_slot local(l15) ; line=101 effects=can_error|reads_env
+      v68:unknown = load_slot local(l3) ; line=101 effects=can_error|reads_env
+      v69:unknown = load_slot local(l4) ; line=102 effects=can_error|reads_env
+      v70:unknown = load_slot local(l5) ; line=102 effects=can_error|reads_env
+      v71:unknown = load_slot local(l6) ; line=102 effects=can_error|reads_env
+      v72:unknown = load_slot local(l7) ; line=102 effects=can_error|reads_env
+      v73:owned = make_list [v46, v47, v48, v49, v50, v51, v52, v53, v54, v55, v56, v57, v58, v59, v60, v61, v62, v63, v64, v65, v66, v67, v68, v69, v70, v71, v72] ; line=99 effects=allocates
+      term: return v73
+
+ssa fn "<function>" kind=function async=false entry=b0
+  params: [v2:owned]
+  param_decls:
+    p0 name="x" local=l0 has_default=false default=none
+  locals:
+    l0 name="x"
+  captures: (none)
+  constants: (none)
+  names: (none)
+  patterns: (none)
+  cleanups: (none)
+  ownership:
+    v0 = unknown
+    v1 = scalar
+    v2 = owned
+  blocks:
+    block b0 (entry) params=[v2:owned]:
+      store_slot local(l0) = v2 ; line=internal effects=writes_env
+      v0:unknown = load_slot local(l0) ; line=117 effects=can_error|reads_env
+      v1:scalar = unary neg v0 ; line=117 effects=can_error
+      drop v0 ; line=internal effects=pure
+      term: return v1
+
+ssa fn "fn_lists_maps" kind=function async=false entry=b0
+  params: [v47:owned, v48:owned]
+  param_decls:
+    p0 name="xs" local=l1 has_default=false default=none
+    p1 name="m" local=l2 has_default=false default=none
+  locals:
+    l0 name="fn_lists_maps"
+    l1 name="xs"
+    l2 name="m"
+    l3 name="count1"
+    l4 name="get0"
+    l5 name="got"
+    l6 name="has_a"
+    l7 name="has_b"
+    l8 name="index2"
+    l9 name="items"
+    l10 name="keys"
+    l11 name="mcopy"
+    l12 name="mlen"
+    l13 name="popped"
+    l14 name="popped0"
+    l15 name="removed"
+    l16 name="vals"
+    l17 name="ylen"
+    l18 name="ys"
+  captures: (none)
+  constants:
+    k0 = 10
+    k1 = 11
+    k2 = 12
+    k3 = 13
+    k4 = 0
+    k5 = 1
+    k6 = 99
+    k7 = 2
+    k8 = "a"
+    k9 = "b"
+    k10 = "z"
+    k11 = 9
+    k12 = none
+    k13 = [12, 13]
+  names:
+    n0 = "append"
+    n1 = "push"
+    n2 = "extend"
+    n3 = "pop"
+    n4 = "insert"
+    n5 = "remove"
+    n6 = "copy"
+    n7 = "sort"
+    n8 = "count"
+    n9 = "index"
+    n10 = "get"
+    n11 = "length"
+    n12 = "clear"
+    n13 = "contains"
+    n14 = "has"
+    n15 = "keys"
+    n16 = "values"
+    n17 = "items"
+    n18 = "set"
+  patterns: (none)
+  cleanups: (none)
+  ownership:
+    v0 = unknown
+    v1 = unknown
+    v2 = owned
+    v3 = unknown
+    v4 = unknown
+    v5 = unknown
+    v6 = unknown
+    v7 = unknown
+    v8 = unknown
+    v9 = unknown
+    v10 = owned
+    v11 = unknown
+    v12 = unknown
+    v13 = unknown
+    v14 = unknown
+    v15 = unknown
+    v16 = unknown
+    v17 = unknown
+    v18 = unknown
+    v19 = unknown
+    v20 = unknown
+    v21 = unknown
+    v22 = unknown
+    v23 = unknown
+    v24 = unknown
+    v25 = unknown
+    v26 = unknown
+    v27 = unknown
+    v28 = unknown
+    v29 = unknown
+    v30 = unknown
+    v31 = unknown
+    v32 = unknown
+    v33 = unknown
+    v34 = unknown
+    v35 = unknown
+    v36 = unknown
+    v37 = unknown
+    v38 = unknown
+    v39 = unknown
+    v40 = unknown
+    v41 = unknown
+    v42 = unknown
+    v43 = unknown
+    v44 = unknown
+    v45 = unknown
+    v46 = owned
+    v47 = owned
+    v48 = owned
+  blocks:
+    block b0 (entry) params=[v47:owned, v48:owned]:
+      store_slot local(l1) = v47 ; line=internal effects=writes_env
+      store_slot local(l2) = v48 ; line=internal effects=writes_env
+      v0:unknown = method_call receiver=place(local(l1)) method=n0("append") id=Append flags=mutating_name args=[k0(10)] kwargs=[] export=none ; line=108 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      drop v0 ; line=internal effects=pure
+      v1:unknown = method_call receiver=place(local(l1)) method=n1("push") id=Push flags=mutating_name args=[k1(11)] kwargs=[] export=none ; line=109 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      drop v1 ; line=internal effects=pure
+      v2:owned = const k13([12, 13]) ; line=110 effects=pure
+      v3:unknown = method_call receiver=place(local(l1)) method=n2("extend") id=Extend flags=mutating_name args=[v2] kwargs=[] export=none ; line=110 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      drop v3 ; line=internal effects=pure
+      v4:unknown = method_call receiver=place(local(l1)) method=n3("pop") id=Pop flags=mutating_name args=[] kwargs=[] export=none ; line=111 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l13) = v4 ; line=111 effects=writes_env
+      v5:unknown = method_call receiver=place(local(l1)) method=n3("pop") id=Pop flags=mutating_name args=[k4(0)] kwargs=[] export=none ; line=112 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l14) = v5 ; line=112 effects=writes_env
+      v6:unknown = method_call receiver=place(local(l1)) method=n4("insert") id=Insert flags=mutating_name args=[k5(1), k6(99)] kwargs=[] export=none ; line=113 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      drop v6 ; line=internal effects=pure
+      v7:unknown = method_call receiver=place(local(l1)) method=n5("remove") id=Remove flags=mutating_name args=[k6(99)] kwargs=[] export=none ; line=114 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      drop v7 ; line=internal effects=pure
+      v8:unknown = method_call receiver=place(local(l1)) method=n6("copy") id=Copy flags=copy|read_only args=[] kwargs=[] export=none ; line=115 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l18) = v8 ; line=115 effects=writes_env
+      v9:unknown = method_call receiver=place(local(l18)) method=n7("sort") id=Sort flags=sort|mutating_name args=[] kwargs=[] export=none ; line=116 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      drop v9 ; line=internal effects=pure
+      v10:owned = make_closure fn#0 ; line=117 effects=allocates
+      v11:unknown = method_call receiver=place(local(l18)) method=n7("sort") id=Sort flags=sort|mutating_name args=[v10] kwargs=[] export=none ; line=117 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      drop v11 ; line=internal effects=pure
+      v12:unknown = method_call receiver=place(local(l18)) method=n8("count") id=Count flags=read_only args=[k5(1)] kwargs=[] export=none ; line=118 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l3) = v12 ; line=118 effects=writes_env
+      v13:unknown = method_call receiver=place(local(l18)) method=n9("index") id=Index flags=read_only args=[k7(2)] kwargs=[] export=none ; line=119 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l8) = v13 ; line=119 effects=writes_env
+      v14:unknown = method_call receiver=place(local(l18)) method=n10("get") id=Get flags=read_only args=[k4(0)] kwargs=[] export=none ; line=120 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l4) = v14 ; line=120 effects=writes_env
+      v15:unknown = method_call receiver=place(local(l18)) method=n11("length") id=Length flags=read_only args=[] kwargs=[] export=none ; line=121 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l17) = v15 ; line=121 effects=writes_env
+      v16:unknown = method_call receiver=place(local(l18)) method=n12("clear") id=Clear flags=mutating_name args=[] kwargs=[] export=none ; line=122 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      drop v16 ; line=internal effects=pure
+      v17:unknown = method_call receiver=place(local(l2)) method=n13("contains") id=Contains flags=read_only args=[k8("a")] kwargs=[] export=none ; line=123 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l6) = v17 ; line=123 effects=writes_env
+      v18:unknown = method_call receiver=place(local(l2)) method=n14("has") id=Has flags=read_only args=[k9("b")] kwargs=[] export=none ; line=124 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l7) = v18 ; line=124 effects=writes_env
+      v19:unknown = method_call receiver=place(local(l2)) method=n15("keys") id=Keys flags=read_only args=[] kwargs=[] export=none ; line=125 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l10) = v19 ; line=125 effects=writes_env
+      v20:unknown = method_call receiver=place(local(l2)) method=n16("values") id=Values flags=read_only args=[] kwargs=[] export=none ; line=126 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l16) = v20 ; line=126 effects=writes_env
+      v21:unknown = method_call receiver=place(local(l2)) method=n17("items") id=Items flags=read_only args=[] kwargs=[] export=none ; line=127 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l9) = v21 ; line=127 effects=writes_env
+      v22:unknown = method_call receiver=place(local(l2)) method=n10("get") id=Get flags=read_only args=[k8("a"), k4(0)] kwargs=[] export=none ; line=128 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l5) = v22 ; line=128 effects=writes_env
+      v23:unknown = method_call receiver=place(local(l2)) method=n18("set") id=Set flags=mutating_name args=[k10("z"), k11(9)] kwargs=[] export=none ; line=129 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      drop v23 ; line=internal effects=pure
+      v24:unknown = method_call receiver=place(local(l2)) method=n3("pop") id=Pop flags=mutating_name args=[k10("z"), k12(none)] kwargs=[] export=none ; line=130 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l15) = v24 ; line=130 effects=writes_env
+      v25:unknown = method_call receiver=place(local(l2)) method=n5("remove") id=Remove flags=mutating_name args=[k8("a"), k12(none)] kwargs=[] export=none ; line=131 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      drop v25 ; line=internal effects=pure
+      v26:unknown = method_call receiver=place(local(l2)) method=n6("copy") id=Copy flags=copy|read_only args=[] kwargs=[] export=none ; line=132 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l11) = v26 ; line=132 effects=writes_env
+      v27:unknown = method_call receiver=place(local(l2)) method=n11("length") id=Length flags=read_only args=[] kwargs=[] export=none ; line=133 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l12) = v27 ; line=133 effects=writes_env
+      v28:unknown = method_call receiver=place(local(l2)) method=n12("clear") id=Clear flags=mutating_name args=[] kwargs=[] export=none ; line=134 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      drop v28 ; line=internal effects=pure
+      v29:unknown = load_slot local(l1) ; line=136 effects=can_error|reads_env
+      v30:unknown = load_slot local(l13) ; line=136 effects=can_error|reads_env
+      v31:unknown = load_slot local(l14) ; line=136 effects=can_error|reads_env
+      v32:unknown = load_slot local(l18) ; line=136 effects=can_error|reads_env
+      v33:unknown = load_slot local(l3) ; line=136 effects=can_error|reads_env
+      v34:unknown = load_slot local(l8) ; line=136 effects=can_error|reads_env
+      v35:unknown = load_slot local(l4) ; line=136 effects=can_error|reads_env
+      v36:unknown = load_slot local(l17) ; line=136 effects=can_error|reads_env
+      v37:unknown = load_slot local(l6) ; line=136 effects=can_error|reads_env
+      v38:unknown = load_slot local(l7) ; line=136 effects=can_error|reads_env
+      v39:unknown = load_slot local(l10) ; line=137 effects=can_error|reads_env
+      v40:unknown = load_slot local(l16) ; line=137 effects=can_error|reads_env
+      v41:unknown = load_slot local(l9) ; line=137 effects=can_error|reads_env
+      v42:unknown = load_slot local(l5) ; line=137 effects=can_error|reads_env
+      v43:unknown = load_slot local(l15) ; line=137 effects=can_error|reads_env
+      v44:unknown = load_slot local(l11) ; line=137 effects=can_error|reads_env
+      v45:unknown = load_slot local(l12) ; line=137 effects=can_error|reads_env
+      v46:owned = make_list [v29, v30, v31, v32, v33, v34, v35, v36, v37, v38, v39, v40, v41, v42, v43, v44, v45] ; line=135 effects=allocates
+      term: return v46
+
+ssa fn "fn_control_flow" kind=function async=false entry=b0
+  params: [v105:owned, v106:owned, v107:owned]
+  param_decls:
+    p0 name="n" local=l1 has_default=false default=none
+    p1 name="xs" local=l2 has_default=false default=none
+    p2 name="m" local=l3 has_default=false default=none
+  locals:
+    l0 name="fn_control_flow"
+    l1 name="n"
+    l2 name="xs"
+    l3 name="m"
+    l4 name="a"
+    l5 name="arr"
+    l6 name="b"
+    l7 name="byte"
+    l8 name="c"
+    l9 name="ch"
+    l10 name="i"
+    l11 name="idx"
+    l12 name="j"
+    l13 name="k"
+    l14 name="p"
+    l15 name="rect"
+    l16 name="total"
+    l17 name="v"
+    l18 name="val"
+    l19 name="x"
+    l20 name="<range state#20>"
+    l21 name="<range state#21>"
+    l22 name="<range state#22>"
+    l23 name="<enumerate index#23>"
+    l24 name="<enumerate item#24>"
+    l25 name="<iter-state:25>"
+    l26 name="<iter-state:26>"
+    l27 name="<iter-state:27>"
+    l28 name="<iter-state:28>"
+    l29 name="<iter-state:29>"
+    l30 name="<iter-state:30>"
+    l31 name="<iter-state:31>"
+  captures: (none)
+  constants:
+    k0 = 0
+    k1 = 1
+    k2 = 2
+    k3 = 10
+    k4 = true
+    k5 = "abc"
+    k6 = b"abc"
+    k7 = 3
+    k8 = 5
+    k9 = "k"
+    k10 = 4
+    k11 = 7
+    k12 = -1
+    k13 = -1
+    k14 = [2, 3]
+    k15 = [1, [2, 3]]
+    k16 = [[1, [2, 3]]]
+    k17 = -1
+    k18 = [3, 4]
+    k19 = [1, 2]
+    k20 = [3, 4]
+    k21 = [[1, 2], [3, 4]]
+    k22 = true
+    k23 = true
+    k24 = true
+    k25 = 0
+    k26 = 1
+    k27 = none
+  names:
+    n0 = "items"
+    n1 = "k2"
+    n2 = "x"
+    n3 = "y"
+    n4 = "origin"
+    n5 = "size"
+  patterns:
+    p0 = bind(local(l19))
+    p1 = bind(local(l9))
+    p2 = bind(local(l7))
+    p3 = bind(local(l13))
+    p4 = list[bind(local(l13)), bind(local(l17))]
+    p5 = list[bind(local(l4)), list[bind(local(l6)), bind(local(l8))]]
+    p6 = bind(local(l24))
+  cleanups: (none)
+  ownership:
+    v0 = unknown
+    v1 = scalar
+    v2 = scalar
+    v3 = unknown
+    v4 = scalar
+    v5 = unknown
+    v6 = unknown
+    v7 = unknown
+    v8 = scalar
+    v9 = unknown
+    v10 = scalar
+    v11 = scalar
+    v12 = unknown
+    v13 = scalar
+    v14 = unknown
+    v15 = unknown
+    v16 = unknown
+    v17 = unknown
+    v18 = unknown
+    v19 = unknown
+    v20 = scalar
+    v21 = unknown
+    v22 = unknown
+    v23 = unknown
+    v24 = unknown
+    v25 = unknown
+    v26 = unknown
+    v27 = unknown
+    v28 = unknown
+    v29 = unknown
+    v30 = unknown
+    v31 = owned
+    v32 = owned
+    v33 = owned
+    v34 = unknown
+    v35 = unknown
+    v36 = unknown
+    v37 = unknown
+    v38 = unknown
+    v39 = scalar
+    v40 = unknown
+    v41 = owned
+    v42 = unknown
+    v43 = unknown
+    v44 = owned
+    v45 = owned
+    v46 = owned
+    v47 = owned
+    v48 = owned
+    v49 = unknown
+    v50 = unknown
+    v51 = unknown
+    v52 = unknown
+    v53 = unknown
+    v54 = unknown
+    v55 = unknown
+    v56 = scalar
+    v57 = scalar
+    v58 = scalar
+    v59 = scalar
+    v60 = scalar
+    v61 = unknown
+    v62 = scalar
+    v63 = scalar
+    v64 = scalar
+    v65 = scalar
+    v66 = scalar
+    v67 = scalar
+    v68 = unknown
+    v69 = unknown
+    v70 = scalar
+    v71 = scalar
+    v72 = scalar
+    v73 = scalar
+    v74 = scalar
+    v75 = unknown
+    v76 = unknown
+    v77 = unknown
+    v78 = unknown
+    v79 = unknown
+    v80 = unknown
+    v81 = unknown
+    v82 = unknown
+    v83 = unknown
+    v84 = unknown
+    v85 = scalar
+    v86 = unknown
+    v87 = scalar
+    v88 = scalar
+    v89 = unknown
+    v90 = unknown
+    v91 = unknown
+    v92 = unknown
+    v93 = unknown
+    v94 = unknown
+    v95 = unknown
+    v96 = unknown
+    v97 = unknown
+    v98 = unknown
+    v99 = unknown
+    v100 = scalar
+    v101 = unknown
+    v102 = unknown
+    v103 = unknown
+    v104 = unknown
+    v105 = owned
+    v106 = owned
+    v107 = owned
+    v108 = scalar
+    v109 = scalar
+    v110 = scalar
+    v111 = scalar
+    v112 = unknown
+    v113 = scalar
+    v114 = unknown
+    v115 = scalar
+    v116 = unknown
+    v117 = scalar
+    v118 = unknown
+    v119 = scalar
+    v120 = unknown
+    v121 = scalar
+    v122 = unknown
+    v123 = scalar
+    v124 = unknown
+    v125 = scalar
+    v126 = owned
+    v127 = owned
+    v128 = owned
+    v129 = owned
+    v130 = owned
+    v131 = owned
+    v132 = owned
+    v133 = owned
+    v134 = unknown
+    v135 = unknown
+    v136 = unknown
+    v137 = unknown
+    v138 = unknown
+    v139 = unknown
+    v140 = unknown
+    v141 = unknown
+    v142 = unknown
+    v143 = unknown
+    v144 = unknown
+    v145 = unknown
+    v146 = unknown
+    v147 = unknown
+    v148 = unknown
+    v149 = owned
+    v150 = owned
+    v151 = unknown
+    v152 = owned
+    v153 = owned
+    v154 = unknown
+    v155 = owned
+    v156 = owned
+    v157 = owned
+    v158 = owned
+  blocks:
+    block b0 (entry) params=[v105:owned, v106:owned, v107:owned]:
+      store_slot local(l1) = v105 ; line=internal effects=writes_env
+      store_slot local(l2) = v106 ; line=internal effects=writes_env
+      store_slot local(l3) = v107 ; line=internal effects=writes_env
+      store_slot local(l16) = k0(0) ; line=143 effects=writes_env
+      v0:unknown = load_slot local(l1) ; line=144 effects=can_error|reads_env
+      v1:scalar = binary lt v0, k0(0) ; line=144 effects=can_error
+      drop v0 ; line=internal effects=pure
+      term: branch cond=v1 then=b1() else=b2()
+    block b1 params=[]:
+      store_slot local(l16) = k12(-1) ; line=145 effects=writes_env
+      term: jump b3()
+    block b2 params=[]:
+      v3:unknown = load_slot local(l1) ; line=146 effects=can_error|reads_env
+      v4:scalar = binary eq v3, k0(0) ; line=146 effects=can_error
+      drop v3 ; line=internal effects=pure
+      term: branch cond=v4 then=b4() else=b5()
+    block b3 params=[]:
+      store_slot local(l10) = k0(0) ; line=151 effects=writes_env
+      term: jump b7(k4(true))
+    block b4 params=[]:
+      store_slot local(l16) = k0(0) ; line=147 effects=writes_env
+      term: jump b6()
+    block b5 params=[]:
+      v5:unknown = load_slot local(l1) ; line=149 effects=can_error|reads_env
+      store_slot local(l16) = v5 ; line=149 effects=writes_env
+      term: jump b6()
+    block b6 params=[]:
+      term: jump b3()
+    block b7 params=[v108:scalar]:
+      term: branch cond=v108 then=b8() else=b9()
+    block b8 params=[]:
+      v6:unknown = load_slot local(l10) ; line=152 effects=can_error|reads_env
+      v7:unknown = load_slot local(l1) ; line=152 effects=can_error|reads_env
+      v8:scalar = binary lt v6, v7 ; line=152 effects=can_error
+      drop v7 ; line=internal effects=pure
+      drop v6 ; line=internal effects=pure
+      term: branch cond=v8 then=b10() else=b11()
+    block b9 params=[]:
+      v15:unknown = load_slot local(l1) ; line=158 effects=can_error|reads_env
+      v56:scalar = range_prepare start=k0(0) stop=v15 step=none ; line=158 effects=can_error
+      store_slot local(l20) = v56 ; line=158 effects=writes_env
+      term: jump b16(k22(true))
+    block b10 params=[]:
+      v50:unknown = load_slot local(l10) ; line=153 effects=can_error|reads_env
+      v51:unknown = binary add v50, k1(1) ; line=153 effects=can_error
+      drop v50 ; line=internal effects=pure
+      assign_place place=local(l10) value=v51 op=none ; line=153 effects=can_error|reads_env|writes_env|allocates
+      v9:unknown = load_slot local(l10) ; line=154 effects=can_error|reads_env
+      v10:scalar = binary rem v9, k2(2) ; line=154 effects=can_error
+      drop v9 ; line=internal effects=pure
+      v11:scalar = binary eq v10, k0(0) ; line=154 effects=can_error
+      term: branch cond=v11 then=b12() else=b13()
+    block b11 params=[]:
+      term: jump b9()
+    block b12 params=[]:
+      safepoint ; line=154 effects=can_error|safepoint
+      term: jump b7(v108)
+    block b13 params=[]:
+      v12:unknown = load_slot local(l10) ; line=155 effects=can_error|reads_env
+      v13:scalar = binary gt v12, k3(10) ; line=155 effects=can_error
+      drop v12 ; line=internal effects=pure
+      term: branch cond=v13 then=b14() else=b15()
+    block b14 params=[]:
+      term: jump b9()
+    block b15 params=[]:
+      v14:unknown = load_slot local(l10) ; line=156 effects=can_error|reads_env
+      v52:unknown = load_slot local(l16) ; line=156 effects=can_error|reads_env
+      v53:unknown = binary add v52, v14 ; line=156 effects=can_error
+      drop v52 ; line=internal effects=pure
+      drop v14 ; line=internal effects=pure
+      assign_place place=local(l16) value=v53 op=none ; line=156 effects=can_error|reads_env|writes_env|allocates
+      safepoint ; line=152 effects=can_error|safepoint
+      term: jump b7(v108)
+    block b16 params=[v109:scalar]:
+      term: branch cond=v109 then=b17() else=b18()
+    block b17 params=[]:
+      v57:scalar = load_slot local(l20) ; line=158 effects=can_error|reads_env
+      (v58:scalar, v59:scalar, v60:scalar) = range_next state=v57 ; line=158 effects=pure
+      term: branch cond=v59 then=b19() else=b20()
+    block b18 params=[]:
+      v17:unknown = load_slot local(l1) ; line=159 effects=can_error|reads_env
+      v63:scalar = range_prepare start=k1(1) stop=v17 step=k2(2) ; line=159 effects=can_error
+      store_slot local(l21) = v63 ; line=159 effects=writes_env
+      term: jump b21(k23(true))
+    block b19 params=[]:
+      store_slot local(l20) = v60 ; line=158 effects=writes_env
+      store_slot local(l12) = v58 ; line=158 effects=writes_env
+      v16:unknown = load_slot local(l12) ; line=158 effects=can_error|reads_env
+      v54:unknown = load_slot local(l16) ; line=158 effects=can_error|reads_env
+      v55:unknown = binary add v54, v16 ; line=158 effects=can_error
+      drop v54 ; line=internal effects=pure
+      drop v16 ; line=internal effects=pure
+      assign_place place=local(l16) value=v55 op=none ; line=158 effects=can_error|reads_env|writes_env|allocates
+      safepoint ; line=158 effects=can_error|safepoint
+      term: jump b16(v109)
+    block b20 params=[]:
+      term: jump b18()
+    block b21 params=[v110:scalar]:
+      term: branch cond=v110 then=b22() else=b23()
+    block b22 params=[]:
+      v64:scalar = load_slot local(l21) ; line=159 effects=can_error|reads_env
+      (v65:scalar, v66:scalar, v67:scalar) = range_next state=v64 ; line=159 effects=pure
+      term: branch cond=v66 then=b24() else=b25()
+    block b23 params=[]:
+      v19:unknown = load_slot local(l1) ; line=160 effects=can_error|reads_env
+      v70:scalar = range_prepare start=v19 stop=k0(0) step=k13(-1) ; line=160 effects=can_error
+      store_slot local(l22) = v70 ; line=160 effects=writes_env
+      term: jump b26(k24(true))
+    block b24 params=[]:
+      store_slot local(l21) = v67 ; line=159 effects=writes_env
+      store_slot local(l12) = v65 ; line=159 effects=writes_env
+      v18:unknown = load_slot local(l12) ; line=159 effects=can_error|reads_env
+      v61:unknown = load_slot local(l16) ; line=159 effects=can_error|reads_env
+      v62:scalar = binary sub v61, v18 ; line=159 effects=can_error
+      drop v61 ; line=internal effects=pure
+      drop v18 ; line=internal effects=pure
+      assign_place place=local(l16) value=v62 op=none ; line=159 effects=can_error|reads_env|writes_env|allocates
+      safepoint ; line=159 effects=can_error|safepoint
+      term: jump b21(v110)
+    block b25 params=[]:
+      term: jump b23()
+    block b26 params=[v111:scalar]:
+      term: branch cond=v111 then=b27() else=b28()
+    block b27 params=[]:
+      v71:scalar = load_slot local(l22) ; line=160 effects=can_error|reads_env
+      (v72:scalar, v73:scalar, v74:scalar) = range_next state=v71 ; line=160 effects=pure
+      term: branch cond=v73 then=b29() else=b30()
+    block b28 params=[]:
+      v21:unknown = load_slot local(l2) ; line=161 effects=can_error|reads_env
+      iter_prepare iter=v21 slot=l25 ; line=161 effects=can_error|allocates
+      term: jump b31()
+    block b29 params=[]:
+      store_slot local(l22) = v74 ; line=160 effects=writes_env
+      store_slot local(l12) = v72 ; line=160 effects=writes_env
+      v68:unknown = load_slot local(l16) ; line=160 effects=can_error|reads_env
+      v69:unknown = binary mul v68, k1(1) ; line=160 effects=can_error
+      drop v68 ; line=internal effects=pure
+      assign_place place=local(l16) value=v69 op=none ; line=160 effects=can_error|reads_env|writes_env|allocates
+      safepoint ; line=160 effects=can_error|safepoint
+      term: jump b26(v111)
+    block b30 params=[]:
+      term: jump b28()
+    block b31 params=[]:
+      (v112:unknown, v113:scalar) = iter_next slot=l25 ; line=161 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      term: branch cond=v113 then=b32() else=b33()
+    block b32 params=[]:
+      v134:unknown = clone v112 ; line=161 effects=pure
+      drop v112 ; line=internal effects=pure
+      bind_pattern p0 value=v134 ; line=161 effects=can_error|writes_env
+      v22:unknown = load_slot local(l19) ; line=161 effects=can_error|reads_env
+      v75:unknown = load_slot local(l16) ; line=161 effects=can_error|reads_env
+      v76:unknown = binary add v75, v22 ; line=161 effects=can_error
+      drop v75 ; line=internal effects=pure
+      drop v22 ; line=internal effects=pure
+      assign_place place=local(l16) value=v76 op=none ; line=161 effects=can_error|reads_env|writes_env|allocates
+      safepoint ; line=161 effects=can_error|safepoint
+      term: jump b31()
+    block b33 params=[]:
+      v135:unknown = clone v112 ; line=161 effects=pure
+      drop v112 ; line=internal effects=pure
+      drop v135 ; line=161 effects=pure
+      store_slot local(l25) = k27(none) ; line=161 effects=writes_env
+      iter_prepare iter=k5("abc") slot=l26 ; line=162 effects=can_error|allocates
+      term: jump b34()
+    block b34 params=[]:
+      (v114:unknown, v115:scalar) = iter_next slot=l26 ; line=162 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      term: branch cond=v115 then=b35() else=b36()
+    block b35 params=[]:
+      v136:unknown = clone v114 ; line=162 effects=pure
+      drop v114 ; line=internal effects=pure
+      bind_pattern p1 value=v136 ; line=162 effects=can_error|writes_env
+      v77:unknown = load_slot local(l16) ; line=162 effects=can_error|reads_env
+      v78:unknown = binary add v77, k1(1) ; line=162 effects=can_error
+      drop v77 ; line=internal effects=pure
+      assign_place place=local(l16) value=v78 op=none ; line=162 effects=can_error|reads_env|writes_env|allocates
+      safepoint ; line=162 effects=can_error|safepoint
+      term: jump b34()
+    block b36 params=[]:
+      v137:unknown = clone v114 ; line=162 effects=pure
+      drop v114 ; line=internal effects=pure
+      drop v137 ; line=162 effects=pure
+      store_slot local(l26) = k27(none) ; line=162 effects=writes_env
+      iter_prepare iter=k6(b"abc") slot=l27 ; line=163 effects=can_error|allocates
+      term: jump b37()
+    block b37 params=[]:
+      (v116:unknown, v117:scalar) = iter_next slot=l27 ; line=163 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      term: branch cond=v117 then=b38() else=b39()
+    block b38 params=[]:
+      v138:unknown = clone v116 ; line=163 effects=pure
+      drop v116 ; line=internal effects=pure
+      bind_pattern p2 value=v138 ; line=163 effects=can_error|writes_env
+      v23:unknown = load_slot local(l7) ; line=163 effects=can_error|reads_env
+      v79:unknown = load_slot local(l16) ; line=163 effects=can_error|reads_env
+      v80:unknown = binary add v79, v23 ; line=163 effects=can_error
+      drop v79 ; line=internal effects=pure
+      drop v23 ; line=internal effects=pure
+      assign_place place=local(l16) value=v80 op=none ; line=163 effects=can_error|reads_env|writes_env|allocates
+      safepoint ; line=163 effects=can_error|safepoint
+      term: jump b37()
+    block b39 params=[]:
+      v139:unknown = clone v116 ; line=163 effects=pure
+      drop v116 ; line=internal effects=pure
+      drop v139 ; line=163 effects=pure
+      store_slot local(l27) = k27(none) ; line=163 effects=writes_env
+      v24:unknown = load_slot local(l3) ; line=164 effects=can_error|reads_env
+      iter_prepare iter=v24 slot=l28 ; line=164 effects=can_error|allocates
+      term: jump b40()
+    block b40 params=[]:
+      (v118:unknown, v119:scalar) = iter_next slot=l28 ; line=164 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      term: branch cond=v119 then=b41() else=b42()
+    block b41 params=[]:
+      v140:unknown = clone v118 ; line=164 effects=pure
+      drop v118 ; line=internal effects=pure
+      bind_pattern p3 value=v140 ; line=164 effects=can_error|writes_env
+      v81:unknown = load_slot local(l16) ; line=164 effects=can_error|reads_env
+      v82:unknown = binary add v81, k1(1) ; line=164 effects=can_error
+      drop v81 ; line=internal effects=pure
+      assign_place place=local(l16) value=v82 op=none ; line=164 effects=can_error|reads_env|writes_env|allocates
+      safepoint ; line=164 effects=can_error|safepoint
+      term: jump b40()
+    block b42 params=[]:
+      v141:unknown = clone v118 ; line=164 effects=pure
+      drop v118 ; line=internal effects=pure
+      drop v141 ; line=164 effects=pure
+      store_slot local(l28) = k27(none) ; line=164 effects=writes_env
+      v25:unknown = load_slot local(l2) ; line=165 effects=can_error|reads_env
+      validate_enumerate v25 ; line=165 effects=can_error
+      store_slot local(l23) = k25(0) ; line=165 effects=writes_env
+      v142:unknown = clone v25 ; line=165 effects=pure
+      drop v25 ; line=internal effects=pure
+      iter_prepare iter=v142 slot=l29 ; line=165 effects=can_error|allocates
+      term: jump b43()
+    block b43 params=[]:
+      (v120:unknown, v121:scalar) = iter_next slot=l29 ; line=165 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      term: branch cond=v121 then=b44() else=b45()
+    block b44 params=[]:
+      v143:unknown = clone v120 ; line=165 effects=pure
+      drop v120 ; line=internal effects=pure
+      bind_pattern p6 value=v143 ; line=165 effects=can_error|writes_env
+      v85:scalar = load_slot local(l23) ; line=165 effects=can_error|reads_env
+      store_slot local(l11) = v85 ; line=165 effects=writes_env
+      v86:unknown = load_slot local(l24) ; line=165 effects=can_error|reads_env
+      store_slot local(l18) = v86 ; line=165 effects=writes_env
+      store_slot local(l24) = k27(none) ; line=165 effects=writes_env
+      v87:scalar = load_slot local(l23) ; line=165 effects=can_error|reads_env
+      v88:scalar = binary add v87, k26(1) ; line=165 effects=can_error
+      store_slot local(l23) = v88 ; line=165 effects=writes_env
+      v26:unknown = load_slot local(l11) ; line=165 effects=can_error|reads_env
+      v27:unknown = load_slot local(l18) ; line=165 effects=can_error|reads_env
+      v28:unknown = binary add v26, v27 ; line=165 effects=can_error
+      drop v27 ; line=internal effects=pure
+      drop v26 ; line=internal effects=pure
+      v83:unknown = load_slot local(l16) ; line=165 effects=can_error|reads_env
+      v84:unknown = binary add v83, v28 ; line=165 effects=can_error
+      drop v83 ; line=internal effects=pure
+      drop v28 ; line=internal effects=pure
+      assign_place place=local(l16) value=v84 op=none ; line=165 effects=can_error|reads_env|writes_env|allocates
+      safepoint ; line=165 effects=can_error|safepoint
+      term: jump b43()
+    block b45 params=[]:
+      v144:unknown = clone v120 ; line=165 effects=pure
+      drop v120 ; line=internal effects=pure
+      drop v144 ; line=165 effects=pure
+      store_slot local(l29) = k27(none) ; line=165 effects=writes_env
+      v29:unknown = method_call receiver=place(local(l3)) method=n0("items") id=Items flags=read_only args=[] kwargs=[] export=none ; line=166 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      iter_prepare iter=v29 slot=l30 ; line=166 effects=can_error|allocates
+      term: jump b46()
+    block b46 params=[]:
+      (v122:unknown, v123:scalar) = iter_next slot=l30 ; line=166 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      term: branch cond=v123 then=b47() else=b48()
+    block b47 params=[]:
+      v145:unknown = clone v122 ; line=166 effects=pure
+      drop v122 ; line=internal effects=pure
+      bind_pattern p4 value=v145 ; line=166 effects=can_error|writes_env
+      v30:unknown = load_slot local(l17) ; line=166 effects=can_error|reads_env
+      v89:unknown = load_slot local(l16) ; line=166 effects=can_error|reads_env
+      v90:unknown = binary add v89, v30 ; line=166 effects=can_error
+      drop v89 ; line=internal effects=pure
+      drop v30 ; line=internal effects=pure
+      assign_place place=local(l16) value=v90 op=none ; line=166 effects=can_error|reads_env|writes_env|allocates
+      safepoint ; line=166 effects=can_error|safepoint
+      term: jump b46()
+    block b48 params=[]:
+      v146:unknown = clone v122 ; line=166 effects=pure
+      drop v122 ; line=internal effects=pure
+      drop v146 ; line=166 effects=pure
+      store_slot local(l30) = k27(none) ; line=166 effects=writes_env
+      v31:owned = const k14([2, 3]) ; line=167 effects=pure
+      drop v31 ; line=internal effects=pure
+      v32:owned = const k15([1, [2, 3]]) ; line=167 effects=pure
+      drop v32 ; line=internal effects=pure
+      v33:owned = const k16([[1, [2, 3]]]) ; line=167 effects=pure
+      iter_prepare iter=v33 slot=l31 ; line=167 effects=can_error|allocates
+      term: jump b49()
+    block b49 params=[]:
+      (v124:unknown, v125:scalar) = iter_next slot=l31 ; line=167 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      term: branch cond=v125 then=b50() else=b51()
+    block b50 params=[]:
+      v147:unknown = clone v124 ; line=167 effects=pure
+      drop v124 ; line=internal effects=pure
+      bind_pattern p5 value=v147 ; line=167 effects=can_error|writes_env
+      v34:unknown = load_slot local(l4) ; line=167 effects=can_error|reads_env
+      v35:unknown = load_slot local(l6) ; line=167 effects=can_error|reads_env
+      v36:unknown = binary add v34, v35 ; line=167 effects=can_error
+      drop v35 ; line=internal effects=pure
+      drop v34 ; line=internal effects=pure
+      v37:unknown = load_slot local(l8) ; line=167 effects=can_error|reads_env
+      v38:unknown = binary add v36, v37 ; line=167 effects=can_error
+      drop v37 ; line=internal effects=pure
+      drop v36 ; line=internal effects=pure
+      v91:unknown = load_slot local(l16) ; line=167 effects=can_error|reads_env
+      v92:unknown = binary add v91, v38 ; line=167 effects=can_error
+      drop v91 ; line=internal effects=pure
+      drop v38 ; line=internal effects=pure
+      assign_place place=local(l16) value=v92 op=none ; line=167 effects=can_error|reads_env|writes_env|allocates
+      safepoint ; line=167 effects=can_error|safepoint
+      term: jump b49()
+    block b51 params=[]:
+      v148:unknown = clone v124 ; line=167 effects=pure
+      drop v124 ; line=internal effects=pure
+      drop v148 ; line=167 effects=pure
+      store_slot local(l31) = k27(none) ; line=167 effects=writes_env
+      assign_place place=local(l2)[k0(0)] value=k8(5) op=none ; line=169 effects=can_error|reads_env|writes_env|allocates
+      v126:owned = load_slot local(l2) ; line=170 effects=can_error|reads_env
+      v93:unknown = index base=v126 key=k17(-1) ; line=170 effects=can_error
+      v149:owned = clone v126 ; line=170 effects=pure
+      drop v126 ; line=internal effects=pure
+      drop v149 ; line=170 effects=pure
+      v94:unknown = binary add v93, k1(1) ; line=170 effects=can_error
+      drop v93 ; line=internal effects=pure
+      assign_place place=local(l2)[k17(-1)] value=v94 op=none ; line=170 effects=can_error|reads_env|writes_env|allocates
+      assign_place place=local(l3)[k9("k")] value=k1(1) op=none ; line=171 effects=can_error|reads_env|writes_env|allocates
+      assign_place place=local(l3).attr(n1("k2")) value=k2(2) op=none ; line=172 effects=can_error|reads_env|writes_env|allocates
+      v127:owned = load_slot local(l3) ; line=173 effects=can_error|reads_env
+      v95:unknown = index base=v127 key=k9("k") ; line=173 effects=can_error
+      v150:owned = clone v127 ; line=173 effects=pure
+      drop v127 ; line=internal effects=pure
+      drop v150 ; line=173 effects=pure
+      v96:unknown = binary add v95, k7(3) ; line=173 effects=can_error
+      drop v95 ; line=internal effects=pure
+      assign_place place=local(l3)[k9("k")] value=v96 op=none ; line=173 effects=can_error|reads_env|writes_env|allocates
+      v40:unknown = load_slot global(g1) ; line=174 effects=can_error|reads_env
+      check_construct_head v40 ; line=174 effects=can_error
+      v151:unknown = clone v40 ; line=174 effects=pure
+      drop v40 ; line=internal effects=pure
+      v41:owned = construct head=value(v151) fields=[n2("x"): k1(1), n3("y"): k2(2)] ; line=174 effects=can_error|allocates
+      store_slot local(l14) = v41 ; line=174 effects=writes_env
+      assign_place place=local(l14).attr(n2("x")) value=k3(10) op=none ; line=175 effects=can_error|reads_env|writes_env|allocates
+      v128:owned = load_slot local(l14) ; line=176 effects=can_error|reads_env
+      v97:unknown = get_attr base=v128 attr=n2("x") export=none ; line=176 effects=can_error
+      v152:owned = clone v128 ; line=176 effects=pure
+      drop v128 ; line=internal effects=pure
+      drop v152 ; line=176 effects=pure
+      v98:unknown = binary add v97, k8(5) ; line=176 effects=can_error
+      drop v97 ; line=internal effects=pure
+      assign_place place=local(l14).attr(n2("x")) value=v98 op=none ; line=176 effects=can_error|reads_env|writes_env|allocates
+      v129:owned = load_slot local(l14) ; line=177 effects=can_error|reads_env
+      v99:unknown = get_attr base=v129 attr=n3("y") export=none ; line=177 effects=can_error
+      v153:owned = clone v129 ; line=177 effects=pure
+      drop v129 ; line=internal effects=pure
+      drop v153 ; line=177 effects=pure
+      v100:scalar = binary sub v99, k1(1) ; line=177 effects=can_error
+      drop v99 ; line=internal effects=pure
+      assign_place place=local(l14).attr(n3("y")) value=v100 op=none ; line=177 effects=can_error|reads_env|writes_env|allocates
+      v42:unknown = load_slot global(g2) ; line=178 effects=can_error|reads_env
+      check_construct_head v42 ; line=178 effects=can_error
+      v43:unknown = load_slot local(l14) ; line=178 effects=can_error|reads_env
+      v44:owned = const k18([3, 4]) ; line=178 effects=pure
+      v154:unknown = clone v42 ; line=178 effects=pure
+      drop v42 ; line=internal effects=pure
+      v45:owned = construct head=value(v154) fields=[n4("origin"): v43, n5("size"): v44] ; line=178 effects=can_error|allocates
+      store_slot local(l15) = v45 ; line=178 effects=writes_env
+      v130:owned = load_slot local(l15) ; line=179 effects=can_error|reads_env
+      v131:owned = get_attr base=v130 attr=n4("origin") export=none ; line=179 effects=can_error
+      v155:owned = clone v130 ; line=179 effects=pure
+      drop v130 ; line=internal effects=pure
+      drop v155 ; line=179 effects=pure
+      v101:unknown = get_attr base=v131 attr=n2("x") export=none ; line=179 effects=can_error
+      v156:owned = clone v131 ; line=179 effects=pure
+      drop v131 ; line=internal effects=pure
+      drop v156 ; line=179 effects=pure
+      v102:unknown = binary mul v101, k2(2) ; line=179 effects=can_error
+      drop v101 ; line=internal effects=pure
+      assign_place place=local(l15).attr(n4("origin")).attr(n2("x")) value=v102 op=none ; line=179 effects=can_error|reads_env|writes_env|allocates
+      v46:owned = const k19([1, 2]) ; line=180 effects=pure
+      drop v46 ; line=internal effects=pure
+      v47:owned = const k20([3, 4]) ; line=180 effects=pure
+      drop v47 ; line=internal effects=pure
+      v48:owned = const k21([[1, 2], [3, 4]]) ; line=180 effects=pure
+      store_slot local(l5) = v48 ; line=180 effects=writes_env
+      assign_place place=local(l5)[k0(0)][k1(1)] value=k11(7) op=none ; line=181 effects=can_error|reads_env|writes_env|allocates
+      v132:owned = load_slot local(l5) ; line=182 effects=can_error|reads_env
+      v133:owned = index base=v132 key=k0(0) ; line=182 effects=can_error
+      v157:owned = clone v132 ; line=182 effects=pure
+      drop v132 ; line=internal effects=pure
+      drop v157 ; line=182 effects=pure
+      v103:unknown = index base=v133 key=k1(1) ; line=182 effects=can_error
+      v158:owned = clone v133 ; line=182 effects=pure
+      drop v133 ; line=internal effects=pure
+      drop v158 ; line=182 effects=pure
+      v104:unknown = binary add v103, k7(3) ; line=182 effects=can_error
+      drop v103 ; line=internal effects=pure
+      assign_place place=local(l5)[k0(0)][k1(1)] value=v104 op=none ; line=182 effects=can_error|reads_env|writes_env|allocates
+      v49:unknown = load_slot local(l16) ; line=183 effects=can_error|reads_env
+      term: return v49
+
+ssa fn "fn_destructuring_and_ops" kind=function async=false entry=b0
+  params: [v30:owned, v31:owned, v32:owned]
+  param_decls:
+    p0 name="a" local=l1 has_default=false default=none
+    p1 name="b" local=l2 has_default=false default=none
+    p2 name="c" local=l3 has_default=false default=none
+  locals:
+    l0 name="fn_destructuring_and_ops"
+    l1 name="a"
+    l2 name="b"
+    l3 name="c"
+  captures: (none)
+  constants:
+    k0 = 1
+    k1 = 2
+    k2 = 3
+    k3 = 5
+  names: (none)
+  patterns:
+    p0 = list[bind(local(l1)), list[bind(local(l2)), bind(local(l3))]]
+  cleanups: (none)
+  ownership:
+    v0 = unknown
+    v1 = unknown
+    v2 = unknown
+    v3 = unknown
+    v4 = unknown
+    v5 = unknown
+    v6 = owned
+    v7 = owned
+    v8 = unknown
+    v9 = unknown
+    v10 = unknown
+    v11 = unknown
+    v12 = unknown
+    v13 = owned
+    v14 = unknown
+    v15 = unknown
+    v16 = unknown
+    v17 = scalar
+    v18 = unknown
+    v19 = unknown
+    v20 = unknown
+    v21 = scalar
+    v22 = unknown
+    v23 = scalar
+    v24 = unknown
+    v25 = scalar
+    v26 = unknown
+    v27 = unknown
+    v28 = unknown
+    v29 = scalar
+    v30 = owned
+    v31 = owned
+    v32 = owned
+  blocks:
+    block b0 (entry) params=[v30:owned, v31:owned, v32:owned]:
+      store_slot local(l1) = v30 ; line=internal effects=writes_env
+      store_slot local(l2) = v31 ; line=internal effects=writes_env
+      store_slot local(l3) = v32 ; line=internal effects=writes_env
+      v0:unknown = load_slot local(l1) ; line=188 effects=can_error|reads_env
+      v1:unknown = binary add v0, k0(1) ; line=188 effects=can_error
+      drop v0 ; line=internal effects=pure
+      v2:unknown = load_slot local(l2) ; line=188 effects=can_error|reads_env
+      v3:unknown = binary add v2, k1(2) ; line=188 effects=can_error
+      drop v2 ; line=internal effects=pure
+      v4:unknown = load_slot local(l3) ; line=188 effects=can_error|reads_env
+      v5:unknown = binary add v4, k2(3) ; line=188 effects=can_error
+      drop v4 ; line=internal effects=pure
+      v6:owned = make_list [v3, v5] ; line=188 effects=allocates
+      v7:owned = make_list [v1, v6] ; line=188 effects=allocates
+      bind_pattern p0 value=v7 ; line=188 effects=can_error|writes_env
+      v14:unknown = load_slot local(l1) ; line=189 effects=can_error|reads_env
+      v15:unknown = binary add v14, k0(1) ; line=189 effects=can_error
+      drop v14 ; line=internal effects=pure
+      assign_place place=local(l1) value=v15 op=none ; line=189 effects=can_error|reads_env|writes_env|allocates
+      v16:unknown = load_slot local(l1) ; line=190 effects=can_error|reads_env
+      v17:scalar = binary sub v16, k0(1) ; line=190 effects=can_error
+      drop v16 ; line=internal effects=pure
+      assign_place place=local(l1) value=v17 op=none ; line=190 effects=can_error|reads_env|writes_env|allocates
+      v18:unknown = load_slot local(l1) ; line=191 effects=can_error|reads_env
+      v19:unknown = binary mul v18, k1(2) ; line=191 effects=can_error
+      drop v18 ; line=internal effects=pure
+      assign_place place=local(l1) value=v19 op=none ; line=191 effects=can_error|reads_env|writes_env|allocates
+      v20:unknown = load_slot local(l1) ; line=192 effects=can_error|reads_env
+      v21:scalar = binary div v20, k1(2) ; line=192 effects=can_error
+      drop v20 ; line=internal effects=pure
+      assign_place place=local(l1) value=v21 op=none ; line=192 effects=can_error|reads_env|writes_env|allocates
+      v22:unknown = load_slot local(l1) ; line=193 effects=can_error|reads_env
+      v23:scalar = binary rem v22, k3(5) ; line=193 effects=can_error
+      drop v22 ; line=internal effects=pure
+      assign_place place=local(l1) value=v23 op=none ; line=193 effects=can_error|reads_env|writes_env|allocates
+      v24:unknown = load_slot local(l1) ; line=194 effects=can_error|reads_env
+      v25:scalar = binary pow v24, k1(2) ; line=194 effects=can_error
+      drop v24 ; line=internal effects=pure
+      assign_place place=local(l1) value=v25 op=none ; line=194 effects=can_error|reads_env|writes_env|allocates
+      v8:unknown = load_slot local(l3) ; line=195 effects=can_error|reads_env
+      v26:unknown = load_slot local(l2) ; line=195 effects=can_error|reads_env
+      v27:unknown = binary add v26, v8 ; line=195 effects=can_error
+      drop v26 ; line=internal effects=pure
+      drop v8 ; line=internal effects=pure
+      assign_place place=local(l2) value=v27 op=none ; line=195 effects=can_error|reads_env|writes_env|allocates
+      v9:unknown = load_slot local(l1) ; line=196 effects=can_error|reads_env
+      v28:unknown = load_slot local(l3) ; line=196 effects=can_error|reads_env
+      v29:scalar = binary sub v28, v9 ; line=196 effects=can_error
+      drop v28 ; line=internal effects=pure
+      drop v9 ; line=internal effects=pure
+      assign_place place=local(l3) value=v29 op=none ; line=196 effects=can_error|reads_env|writes_env|allocates
+      v10:unknown = load_slot local(l1) ; line=197 effects=can_error|reads_env
+      v11:unknown = load_slot local(l2) ; line=197 effects=can_error|reads_env
+      v12:unknown = load_slot local(l3) ; line=197 effects=can_error|reads_env
+      v13:owned = make_list [v10, v11, v12] ; line=197 effects=allocates
+      term: return v13
+
+ssa fn "fn_with_defaults" kind=function async=false entry=b0
+  params: [v7:owned, v8:owned, v9:owned]
+  param_decls:
+    p0 name="a" local=l1 has_default=false default=none
+    p1 name="b" local=l2 has_default=true default=unlowered
+    p2 name="c" local=l3 has_default=true default=unlowered
+  locals:
+    l0 name="fn_with_defaults"
+    l1 name="a"
+    l2 name="b"
+    l3 name="c"
+  captures: (none)
+  constants:
+    k0 = 2
+    k1 = 3
+  names: (none)
+  patterns: (none)
+  cleanups: (none)
+  ownership:
+    v0 = unknown
+    v1 = unknown
+    v2 = unknown
+    v3 = unknown
+    v4 = unknown
+    v5 = scalar
+    v6 = scalar
+    v7 = owned
+    v8 = owned
+    v9 = owned
+  blocks:
+    block b0 (entry) params=[v7:owned, v8:owned, v9:owned]:
+      store_slot local(l1) = v7 ; line=internal effects=writes_env
+      store_slot local(l2) = v8 ; line=internal effects=writes_env
+      store_slot local(l3) = v9 ; line=internal effects=writes_env
+      v5:scalar = param_bound 1 ; line=201 effects=pure
+      term: branch cond=v5 then=b1() else=b2()
+    block b1 params=[]:
+      term: jump b3()
+    block b2 params=[]:
+      store_slot local(l2) = k0(2) ; line=201 effects=writes_env
+      term: jump b3()
+    block b3 params=[]:
+      v6:scalar = param_bound 2 ; line=201 effects=pure
+      term: branch cond=v6 then=b4() else=b5()
+    block b4 params=[]:
+      term: jump b6()
+    block b5 params=[]:
+      store_slot local(l3) = k1(3) ; line=201 effects=writes_env
+      term: jump b6()
+    block b6 params=[]:
+      v0:unknown = load_slot local(l1) ; line=202 effects=can_error|reads_env
+      v1:unknown = load_slot local(l2) ; line=202 effects=can_error|reads_env
+      v2:unknown = binary add v0, v1 ; line=202 effects=can_error
+      drop v1 ; line=internal effects=pure
+      drop v0 ; line=internal effects=pure
+      v3:unknown = load_slot local(l3) ; line=202 effects=can_error|reads_env
+      v4:unknown = binary add v2, v3 ; line=202 effects=can_error
+      drop v3 ; line=internal effects=pure
+      drop v2 ; line=internal effects=pure
+      term: return v4
+
+ssa fn "fn_keyword_call" kind=function async=false entry=b0
+  params: [v9:owned]
+  param_decls:
+    p0 name="x" local=l1 has_default=false default=none
+  locals:
+    l0 name="fn_keyword_call"
+    l1 name="x"
+  captures: (none)
+  constants:
+    k0 = 9
+    k1 = 1
+    k2 = 3
+    k3 = 2
+  names:
+    n0 = "c"
+    n1 = "a"
+  patterns: (none)
+  cleanups: (none)
+  ownership:
+    v0 = unknown
+    v1 = unknown
+    v2 = unknown
+    v3 = unknown
+    v4 = unknown
+    v5 = unknown
+    v6 = unknown
+    v7 = unknown
+    v8 = unknown
+    v9 = owned
+  blocks:
+    block b0 (entry) params=[v9:owned]:
+      store_slot local(l1) = v9 ; line=internal effects=writes_env
+      v0:unknown = load_slot global(g19) ; line=206 effects=can_error|reads_env
+      v1:unknown = load_slot local(l1) ; line=206 effects=can_error|reads_env
+      v2:unknown = call callee=v0 args=[] kwargs=[n0("c"): k0(9), n1("a"): v1] ; line=206 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      v3:unknown = load_slot global(g19) ; line=206 effects=can_error|reads_env
+      v4:unknown = call callee=v3 args=[k1(1)] kwargs=[n0("c"): k2(3)] ; line=206 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      v5:unknown = binary add v2, v4 ; line=206 effects=can_error
+      drop v4 ; line=internal effects=pure
+      drop v2 ; line=internal effects=pure
+      v6:unknown = load_slot global(g19) ; line=206 effects=can_error|reads_env
+      v7:unknown = call callee=v6 args=[k1(1), k3(2), k2(3)] kwargs=[] ; line=206 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      v8:unknown = binary add v5, v7 ; line=206 effects=can_error
+      drop v7 ; line=internal effects=pure
+      drop v5 ; line=internal effects=pure
+      term: return v8
+
+ssa fn "<function>" kind=function async=false entry=b0
+  params: [v7:owned]
+  param_decls:
+    p0 name="d" local=l0 has_default=false default=none
+  locals:
+    l0 name="d"
+  captures:
+    c0 name="a" source=parent.capture(c0)
+    c1 name="b" source=parent.capture(c1)
+    c2 name="c" source=parent.local(l0)
+  constants: (none)
+  names: (none)
+  patterns: (none)
+  cleanups: (none)
+  ownership:
+    v0 = unknown
+    v1 = unknown
+    v2 = unknown
+    v3 = unknown
+    v4 = unknown
+    v5 = unknown
+    v6 = unknown
+    v7 = owned
+  blocks:
+    block b0 (entry) params=[v7:owned]:
+      store_slot local(l0) = v7 ; line=internal effects=writes_env
+      v0:unknown = load_slot capture(c0) ; line=212 effects=can_error|reads_env
+      v1:unknown = load_slot capture(c1) ; line=212 effects=can_error|reads_env
+      v2:unknown = binary add v0, v1 ; line=212 effects=can_error
+      drop v1 ; line=internal effects=pure
+      drop v0 ; line=internal effects=pure
+      v3:unknown = load_slot capture(c2) ; line=212 effects=can_error|reads_env
+      v4:unknown = binary add v2, v3 ; line=212 effects=can_error
+      drop v3 ; line=internal effects=pure
+      drop v2 ; line=internal effects=pure
+      v5:unknown = load_slot local(l0) ; line=212 effects=can_error|reads_env
+      v6:unknown = binary add v4, v5 ; line=212 effects=can_error
+      drop v5 ; line=internal effects=pure
+      drop v4 ; line=internal effects=pure
+      term: return v6
+
+ssa fn "<function>" kind=function async=false entry=b0
+  params: [v1:owned]
+  param_decls:
+    p0 name="c" local=l0 has_default=false default=none
+  locals:
+    l0 name="c"
+  captures:
+    c0 name="a" source=parent.local(l1)
+    c1 name="b" source=parent.local(l2)
+  constants: (none)
+  names: (none)
+  patterns: (none)
+  cleanups: (none)
+  ownership:
+    v0 = owned
+    v1 = owned
+  blocks:
+    block b0 (entry) params=[v1:owned]:
+      store_slot local(l0) = v1 ; line=internal effects=writes_env
+      v0:owned = make_closure fn#0 ; line=211 effects=allocates
+      term: return v0
+
+ssa fn "<function>" kind=function async=false entry=b0
+  params: [v2:owned]
+  param_decls:
+    p0 name="x" local=l0 has_default=false default=none
+  locals:
+    l0 name="x"
+  captures: (none)
+  constants:
+    k0 = 2
+  names: (none)
+  patterns: (none)
+  cleanups: (none)
+  ownership:
+    v0 = unknown
+    v1 = unknown
+    v2 = owned
+  blocks:
+    block b0 (entry) params=[v2:owned]:
+      store_slot local(l0) = v2 ; line=internal effects=writes_env
+      v0:unknown = load_slot local(l0) ; line=215 effects=can_error|reads_env
+      v1:unknown = binary mul v0, k0(2) ; line=215 effects=can_error
+      drop v0 ; line=internal effects=pure
+      term: return v1
+
+ssa fn "<function>" kind=function async=false entry=b0
+  params: [v4:owned, v5:owned]
+  param_decls:
+    p0 name="x" local=l0 has_default=false default=none
+    p1 name="y" local=l1 has_default=true default=unlowered
+  locals:
+    l0 name="x"
+    l1 name="y"
+  captures: (none)
+  constants:
+    k0 = 1
+  names: (none)
+  patterns: (none)
+  cleanups: (none)
+  ownership:
+    v0 = unknown
+    v1 = unknown
+    v2 = unknown
+    v3 = scalar
+    v4 = owned
+    v5 = owned
+  blocks:
+    block b0 (entry) params=[v4:owned, v5:owned]:
+      store_slot local(l0) = v4 ; line=internal effects=writes_env
+      store_slot local(l1) = v5 ; line=internal effects=writes_env
+      v3:scalar = param_bound 1 ; line=216 effects=pure
+      term: branch cond=v3 then=b1() else=b2()
+    block b1 params=[]:
+      term: jump b3()
+    block b2 params=[]:
+      store_slot local(l1) = k0(1) ; line=216 effects=writes_env
+      term: jump b3()
+    block b3 params=[]:
+      v0:unknown = load_slot local(l0) ; line=216 effects=can_error|reads_env
+      v1:unknown = load_slot local(l1) ; line=216 effects=can_error|reads_env
+      v2:unknown = binary add v0, v1 ; line=216 effects=can_error
+      drop v1 ; line=internal effects=pure
+      drop v0 ; line=internal effects=pure
+      term: return v2
+
+ssa fn "fn_closures" kind=function async=false entry=b0
+  params: [v13:owned, v14:owned]
+  param_decls:
+    p0 name="a" local=l1 has_default=false default=none
+    p1 name="b" local=l2 has_default=false default=none
+  locals:
+    l0 name="fn_closures"
+    l1 name="a"
+    l2 name="b"
+    l3 name="arrow1"
+    l4 name="arrow2"
+    l5 name="f"
+    l6 name="inner"
+  captures: (none)
+  constants:
+    k0 = 3
+    k1 = 4
+    k2 = 5
+    k3 = 6
+    k4 = 7
+  names: (none)
+  patterns: (none)
+  cleanups: (none)
+  ownership:
+    v0 = owned
+    v1 = owned
+    v2 = owned
+    v3 = unknown
+    v4 = unknown
+    v5 = unknown
+    v6 = unknown
+    v7 = unknown
+    v8 = unknown
+    v9 = unknown
+    v10 = unknown
+    v11 = unknown
+    v12 = unknown
+    v13 = owned
+    v14 = owned
+  blocks:
+    block b0 (entry) params=[v13:owned, v14:owned]:
+      store_slot local(l1) = v13 ; line=internal effects=writes_env
+      store_slot local(l2) = v14 ; line=internal effects=writes_env
+      v0:owned = make_closure fn#0 ; line=210 effects=allocates
+      store_slot local(l6) = v0 ; line=210 effects=writes_env
+      v1:owned = make_closure fn#1 ; line=215 effects=allocates
+      store_slot local(l3) = v1 ; line=215 effects=writes_env
+      v2:owned = make_closure fn#2 ; line=216 effects=allocates
+      store_slot local(l4) = v2 ; line=216 effects=writes_env
+      v3:unknown = load_slot local(l6) ; line=217 effects=can_error|reads_env
+      v4:unknown = call callee=v3 args=[k0(3)] kwargs=[] ; line=217 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l5) = v4 ; line=217 effects=writes_env
+      v5:unknown = load_slot local(l5) ; line=218 effects=can_error|reads_env
+      v6:unknown = call callee=v5 args=[k1(4)] kwargs=[] ; line=218 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      v7:unknown = load_slot local(l3) ; line=218 effects=can_error|reads_env
+      v8:unknown = call callee=v7 args=[k2(5)] kwargs=[] ; line=218 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      v9:unknown = binary add v6, v8 ; line=218 effects=can_error
+      drop v8 ; line=internal effects=pure
+      drop v6 ; line=internal effects=pure
+      v10:unknown = load_slot local(l4) ; line=218 effects=can_error|reads_env
+      v11:unknown = call callee=v10 args=[k3(6), k4(7)] kwargs=[] ; line=218 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      v12:unknown = binary add v9, v11 ; line=218 effects=can_error
+      drop v11 ; line=internal effects=pure
+      drop v9 ; line=internal effects=pure
+      term: return v12
+
+ssa fn "fact" kind=function async=false entry=b0
+  params: [v8:owned]
+  param_decls:
+    p0 name="n" local=l1 has_default=false default=none
+  locals:
+    l0 name="fact"
+    l1 name="n"
+  captures: (none)
+  constants:
+    k0 = 1
+  names: (none)
+  patterns: (none)
+  cleanups: (none)
+  ownership:
+    v0 = unknown
+    v1 = scalar
+    v2 = unknown
+    v3 = unknown
+    v4 = unknown
+    v5 = scalar
+    v6 = unknown
+    v7 = unknown
+    v8 = owned
+  blocks:
+    block b0 (entry) params=[v8:owned]:
+      store_slot local(l1) = v8 ; line=internal effects=writes_env
+      v0:unknown = load_slot local(l1) ; line=222 effects=can_error|reads_env
+      v1:scalar = binary lt_eq v0, k0(1) ; line=222 effects=can_error
+      drop v0 ; line=internal effects=pure
+      term: branch cond=v1 then=b1() else=b2()
+    block b1 params=[]:
+      term: return k0(1)
+    block b2 params=[]:
+      v2:unknown = load_slot local(l1) ; line=223 effects=can_error|reads_env
+      v3:unknown = load_slot local(l0) ; line=223 effects=can_error|reads_env
+      v4:unknown = load_slot local(l1) ; line=223 effects=can_error|reads_env
+      v5:scalar = binary sub v4, k0(1) ; line=223 effects=can_error
+      drop v4 ; line=internal effects=pure
+      v6:unknown = call callee=v3 args=[v5] kwargs=[] ; line=223 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      v7:unknown = binary mul v2, v6 ; line=223 effects=can_error
+      drop v6 ; line=internal effects=pure
+      drop v2 ; line=internal effects=pure
+      term: return v7
+
+ssa fn "mutual_even" kind=function async=false entry=b0
+  params: [v6:owned]
+  param_decls:
+    p0 name="n" local=l1 has_default=false default=none
+  locals:
+    l0 name="mutual_even"
+    l1 name="n"
+  captures: (none)
+  constants:
+    k0 = 0
+    k1 = true
+    k2 = 1
+  names: (none)
+  patterns: (none)
+  cleanups: (none)
+  ownership:
+    v0 = unknown
+    v1 = scalar
+    v2 = unknown
+    v3 = unknown
+    v4 = scalar
+    v5 = unknown
+    v6 = owned
+  blocks:
+    block b0 (entry) params=[v6:owned]:
+      store_slot local(l1) = v6 ; line=internal effects=writes_env
+      v0:unknown = load_slot local(l1) ; line=227 effects=can_error|reads_env
+      v1:scalar = binary eq v0, k0(0) ; line=227 effects=can_error
+      drop v0 ; line=internal effects=pure
+      term: branch cond=v1 then=b1() else=b2()
+    block b1 params=[]:
+      term: return k1(true)
+    block b2 params=[]:
+      v2:unknown = load_slot global(g52) ; line=228 effects=can_error|reads_env
+      v3:unknown = load_slot local(l1) ; line=228 effects=can_error|reads_env
+      v4:scalar = binary sub v3, k2(1) ; line=228 effects=can_error
+      drop v3 ; line=internal effects=pure
+      v5:unknown = call callee=v2 args=[v4] kwargs=[] ; line=228 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      term: return v5
+
+ssa fn "mutual_odd" kind=function async=false entry=b0
+  params: [v6:owned]
+  param_decls:
+    p0 name="n" local=l1 has_default=false default=none
+  locals:
+    l0 name="mutual_odd"
+    l1 name="n"
+  captures: (none)
+  constants:
+    k0 = 0
+    k1 = false
+    k2 = 1
+  names: (none)
+  patterns: (none)
+  cleanups: (none)
+  ownership:
+    v0 = unknown
+    v1 = scalar
+    v2 = unknown
+    v3 = unknown
+    v4 = scalar
+    v5 = unknown
+    v6 = owned
+  blocks:
+    block b0 (entry) params=[v6:owned]:
+      store_slot local(l1) = v6 ; line=internal effects=writes_env
+      v0:unknown = load_slot local(l1) ; line=232 effects=can_error|reads_env
+      v1:scalar = binary eq v0, k0(0) ; line=232 effects=can_error
+      drop v0 ; line=internal effects=pure
+      term: branch cond=v1 then=b1() else=b2()
+    block b1 params=[]:
+      term: return k1(false)
+    block b2 params=[]:
+      v2:unknown = load_slot global(g51) ; line=233 effects=can_error|reads_env
+      v3:unknown = load_slot local(l1) ; line=233 effects=can_error|reads_env
+      v4:scalar = binary sub v3, k2(1) ; line=233 effects=can_error
+      drop v3 ; line=internal effects=pure
+      v5:unknown = call callee=v2 args=[v4] kwargs=[] ; line=233 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      term: return v5
+
+ssa fn "fn_records_enums" kind=function async=false entry=b0
+  params: [v112:owned, v113:owned, v114:owned]
+  param_decls:
+    p0 name="pt" local=l1 has_default=false default=none
+    p1 name="shape" local=l2 has_default=false default=none
+    p2 name="token" local=l3 has_default=false default=none
+  locals:
+    l0 name="fn_records_enums"
+    l1 name="pt"
+    l2 name="shape"
+    l3 name="token"
+    l4 name="color"
+    l5 name="color_map"
+    l6 name="eq"
+    l7 name="height"
+    l8 name="left"
+    l9 name="lit"
+    l10 name="n"
+    l11 name="p2"
+    l12 name="r"
+    l13 name="r2"
+    l14 name="radius"
+    l15 name="right"
+    l16 name="t"
+    l17 name="value"
+    l18 name="width"
+    l19 name="<temp:19:match>"
+    l20 name="<temp:20:match>"
+    l21 name="<temp:21:match>"
+    l22 name="<temp:22:if-expr>"
+    l23 name="<temp:23:if-expr>"
+    l24 name="<match matched#24>"
+    l25 name="<match matched#25>"
+    l26 name="<match matched#26>"
+  captures: (none)
+  constants:
+    k0 = <builtin type>
+    k1 = 3
+    k2 = 0
+    k3 = 1
+    k4 = none
+    k5 = "zero"
+    k6 = 100
+    k7 = "big"
+    k8 = 2
+    k9 = 5
+    k10 = "five"
+    k11 = 10
+    k12 = "other"
+    k13 = "Point"
+    k14 = "r"
+    k15 = "g"
+    k16 = "b"
+    k17 = -1
+    k18 = none
+    k19 = false
+    k20 = true
+    k21 = none
+    k22 = false
+    k23 = true
+    k24 = none
+    k25 = false
+    k26 = true
+  names:
+    n0 = "y"
+    n1 = "x"
+    n2 = "Shape"
+    n3 = "Circle"
+    n4 = "radius"
+    n5 = "Rect"
+    n6 = "width"
+    n7 = "height"
+    n8 = "Empty"
+    n9 = "Token"
+    n10 = "Num"
+    n11 = "value"
+    n12 = "Add"
+    n13 = "left"
+    n14 = "right"
+    n15 = "Neg"
+    n16 = "Red"
+    n17 = "Green"
+    n18 = "Blue"
+  patterns:
+    p0 = variant root=slot(global(g3)) head=[n2("Shape")] variant=n3("Circle") fields=[n4("radius"): bind(local(l14))] resolved_head=v61
+    p1 = variant root=slot(global(g3)) head=[n2("Shape")] variant=n5("Rect") fields=[n6("width"): bind(local(l18)), n7("height"): bind(local(l7))] resolved_head=v62
+    p2 = variant root=slot(global(g3)) head=[n2("Shape")] variant=n8("Empty") fields=[] resolved_head=v63
+    p3 = _
+    p4 = variant root=slot(global(g4)) head=[n9("Token")] variant=n10("Num") fields=[n11("value"): lit k2(0)] resolved_head=v75
+    p5 = variant root=slot(global(g4)) head=[n9("Token")] variant=n10("Num") fields=[n11("value"): bind(local(l17))] resolved_head=v76
+    p6 = variant root=slot(global(g4)) head=[n9("Token")] variant=n10("Num") fields=[n11("value"): bind(local(l17))] resolved_head=v77
+    p7 = variant root=slot(global(g4)) head=[n9("Token")] variant=n12("Add") fields=[n13("left"): variant root=slot(global(g4)) head=[n9("Token")] variant=n10("Num") fields=[n11("value"): lit k3(1)] resolved_head=v79, n14("right"): bind(local(l15))] resolved_head=v78
+    p8 = variant root=slot(global(g4)) head=[n9("Token")] variant=n12("Add") fields=[n13("left"): bind(local(l8)), n14("right"): bind(local(l15))] resolved_head=v80
+    p9 = variant root=slot(global(g4)) head=[n9("Token")] variant=n15("Neg") fields=[n11("value"): bind(local(l17))] resolved_head=v81
+    p10 = _
+    p11 = lit k2(0)
+    p12 = lit k9(5)
+    p13 = bind(local(l10))
+    p14 = _
+  cleanups: (none)
+  ownership:
+    v0 = unknown
+    v1 = unknown
+    v2 = unknown
+    v3 = unknown
+    v4 = unknown
+    v5 = owned
+    v6 = unknown
+    v7 = unknown
+    v8 = scalar
+    v9 = unknown
+    v10 = unknown
+    v11 = unknown
+    v12 = unknown
+    v13 = unknown
+    v14 = unknown
+    v15 = unknown
+    v16 = unknown
+    v17 = unknown
+    v18 = unknown
+    v19 = scalar
+    v20 = unknown
+    v21 = unknown
+    v22 = unknown
+    v23 = scalar
+    v24 = unknown
+    v25 = unknown
+    v26 = scalar
+    v27 = unknown
+    v28 = unknown
+    v29 = scalar
+    v30 = owned
+    v31 = unknown
+    v32 = unknown
+    v33 = unknown
+    v34 = scalar
+    v35 = unknown
+    v36 = unknown
+    v37 = unknown
+    v38 = scalar
+    v39 = unknown
+    v40 = unknown
+    v41 = unknown
+    v42 = unknown
+    v43 = unknown
+    v44 = unknown
+    v45 = unknown
+    v46 = unknown
+    v47 = unknown
+    v48 = unknown
+    v49 = unknown
+    v50 = unknown
+    v51 = owned
+    v52 = unknown
+    v53 = unknown
+    v54 = unknown
+    v55 = unknown
+    v56 = unknown
+    v57 = unknown
+    v58 = unknown
+    v59 = unknown
+    v60 = owned
+    v61 = unknown
+    v62 = unknown
+    v63 = unknown
+    v64 = scalar
+    v65 = scalar
+    v66 = scalar
+    v67 = scalar
+    v68 = scalar
+    v69 = scalar
+    v70 = scalar
+    v71 = scalar
+    v72 = scalar
+    v73 = scalar
+    v74 = scalar
+    v75 = unknown
+    v76 = unknown
+    v77 = unknown
+    v78 = unknown
+    v79 = unknown
+    v80 = unknown
+    v81 = unknown
+    v82 = scalar
+    v83 = scalar
+    v84 = scalar
+    v85 = scalar
+    v86 = scalar
+    v87 = scalar
+    v88 = scalar
+    v89 = scalar
+    v90 = scalar
+    v91 = scalar
+    v92 = scalar
+    v93 = scalar
+    v94 = scalar
+    v95 = scalar
+    v96 = scalar
+    v97 = scalar
+    v98 = scalar
+    v99 = scalar
+    v100 = scalar
+    v101 = scalar
+    v102 = scalar
+    v103 = scalar
+    v104 = scalar
+    v105 = scalar
+    v106 = scalar
+    v107 = scalar
+    v108 = scalar
+    v109 = scalar
+    v110 = scalar
+    v111 = scalar
+    v112 = owned
+    v113 = owned
+    v114 = owned
+    v115 = unknown
+    v116 = unknown
+    v117 = unknown
+    v118 = unknown
+    v119 = unknown
+    v120 = unknown
+    v121 = unknown
+    v122 = unknown
+    v123 = unknown
+    v124 = unknown
+    v125 = unknown
+    v126 = unknown
+    v127 = unknown
+  blocks:
+    block b0 (entry) params=[v112:owned, v113:owned, v114:owned]:
+      store_slot local(l1) = v112 ; line=internal effects=writes_env
+      store_slot local(l2) = v113 ; line=internal effects=writes_env
+      store_slot local(l3) = v114 ; line=internal effects=writes_env
+      v0:unknown = load_slot global(g1) ; line=238 effects=can_error|reads_env
+      check_construct_head v0 ; line=238 effects=can_error
+      v1:unknown = load_slot local(l1) ; line=238 effects=can_error|reads_env
+      v2:unknown = get_attr base=v1 attr=n0("y") export=none ; line=238 effects=can_error
+      drop v1 ; line=internal effects=pure
+      v3:unknown = load_slot local(l1) ; line=238 effects=can_error|reads_env
+      v4:unknown = get_attr base=v3 attr=n1("x") export=none ; line=238 effects=can_error
+      drop v3 ; line=internal effects=pure
+      v115:unknown = clone v0 ; line=238 effects=pure
+      drop v0 ; line=internal effects=pure
+      v5:owned = construct head=value(v115) fields=[n1("x"): v2, n0("y"): v4] ; line=238 effects=can_error|allocates
+      store_slot local(l11) = v5 ; line=238 effects=writes_env
+      v6:unknown = load_slot local(l11) ; line=239 effects=can_error|reads_env
+      v7:unknown = load_slot local(l1) ; line=239 effects=can_error|reads_env
+      v8:scalar = binary eq v6, v7 ; line=239 effects=can_error
+      drop v7 ; line=internal effects=pure
+      drop v6 ; line=internal effects=pure
+      store_slot local(l6) = v8 ; line=239 effects=writes_env
+      v9:unknown = load_slot local(l11) ; line=240 effects=can_error|reads_env
+      v10:unknown = call callee=k0(<builtin type>) args=[v9] kwargs=[] ; line=240 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l16) = v10 ; line=240 effects=writes_env
+      v11:unknown = load_slot local(l2) ; line=241 effects=can_error|reads_env
+      v61:unknown = load_slot global(g3) ; line=241 effects=can_error|reads_env
+      resolve_variant_head head=v61 variant=n3("Circle") fields=[n4("radius")] ; line=241 effects=can_error
+      v62:unknown = load_slot global(g3) ; line=241 effects=can_error|reads_env
+      resolve_variant_head head=v62 variant=n5("Rect") fields=[n6("width"), n7("height")] ; line=241 effects=can_error
+      v63:unknown = load_slot global(g3) ; line=241 effects=can_error|reads_env
+      resolve_variant_head head=v63 variant=n8("Empty") fields=[] ; line=241 effects=can_error
+      store_slot local(l24) = k19(false) ; line=241 effects=writes_env
+      v64:scalar = load_slot local(l24) ; line=241 effects=can_error|reads_env
+      v65:scalar = unary not v64 ; line=241 effects=can_error
+      term: branch cond=v65 then=b1() else=b73()
+    block b1 params=[]:
+      v66:scalar = test_pattern p0 value=v11 ; line=241 effects=pure
+      term: branch cond=v66 then=b3() else=b74()
+    block b2 params=[]:
+      v67:scalar = load_slot local(l24) ; line=241 effects=can_error|reads_env
+      v68:scalar = unary not v67 ; line=241 effects=can_error
+      term: branch cond=v68 then=b5() else=b75()
+    block b3 params=[]:
+      v116:unknown = clone v11 ; line=241 effects=pure
+      bind_pattern p0 value=v116 ; line=241 effects=can_error|writes_env
+      drop v61 ; line=internal effects=pure
+      store_slot local(l24) = k20(true) ; line=241 effects=writes_env
+      v12:unknown = load_slot local(l14) ; line=242 effects=can_error|reads_env
+      v13:unknown = load_slot local(l14) ; line=242 effects=can_error|reads_env
+      v14:unknown = binary mul v12, v13 ; line=242 effects=can_error
+      drop v13 ; line=internal effects=pure
+      drop v12 ; line=internal effects=pure
+      v15:unknown = binary mul v14, k1(3) ; line=242 effects=can_error
+      drop v14 ; line=internal effects=pure
+      store_slot local(l19) = v15 ; line=242 effects=writes_env
+      term: jump b4()
+    block b4 params=[]:
+      term: jump b2()
+    block b5 params=[]:
+      v69:scalar = test_pattern p1 value=v11 ; line=241 effects=pure
+      term: branch cond=v69 then=b7() else=b76()
+    block b6 params=[]:
+      v70:scalar = load_slot local(l24) ; line=241 effects=can_error|reads_env
+      v71:scalar = unary not v70 ; line=241 effects=can_error
+      term: branch cond=v71 then=b9() else=b77()
+    block b7 params=[]:
+      v117:unknown = clone v11 ; line=241 effects=pure
+      bind_pattern p1 value=v117 ; line=241 effects=can_error|writes_env
+      drop v62 ; line=internal effects=pure
+      store_slot local(l24) = k20(true) ; line=241 effects=writes_env
+      v16:unknown = load_slot local(l18) ; line=243 effects=can_error|reads_env
+      v17:unknown = load_slot local(l7) ; line=243 effects=can_error|reads_env
+      v18:unknown = binary mul v16, v17 ; line=243 effects=can_error
+      drop v17 ; line=internal effects=pure
+      drop v16 ; line=internal effects=pure
+      store_slot local(l19) = v18 ; line=243 effects=writes_env
+      term: jump b8()
+    block b8 params=[]:
+      term: jump b6()
+    block b9 params=[]:
+      v72:scalar = test_pattern p2 value=v11 ; line=241 effects=pure
+      term: branch cond=v72 then=b11() else=b78()
+    block b10 params=[]:
+      v73:scalar = load_slot local(l24) ; line=241 effects=can_error|reads_env
+      v74:scalar = unary not v73 ; line=241 effects=can_error
+      term: branch cond=v74 then=b13() else=b14()
+    block b11 params=[]:
+      v118:unknown = clone v11 ; line=241 effects=pure
+      drop v11 ; line=internal effects=pure
+      bind_pattern p2 value=v118 ; line=241 effects=can_error|writes_env
+      drop v63 ; line=internal effects=pure
+      store_slot local(l24) = k20(true) ; line=241 effects=writes_env
+      store_slot local(l19) = k2(0) ; line=244 effects=writes_env
+      term: jump b12()
+    block b12 params=[]:
+      term: jump b10()
+    block b13 params=[]:
+      store_slot local(l24) = k20(true) ; line=241 effects=writes_env
+      store_slot local(l19) = k17(-1) ; line=245 effects=writes_env
+      term: jump b15()
+    block b14 params=[]:
+      term: jump b15()
+    block b15 params=[]:
+      v20:unknown = load_slot local(l19) ; line=241 effects=can_error|reads_env
+      store_slot local(l19) = k4(none) ; line=241 effects=writes_env
+      store_slot local(l12) = v20 ; line=241 effects=writes_env
+      v21:unknown = load_slot local(l3) ; line=247 effects=can_error|reads_env
+      v75:unknown = load_slot global(g4) ; line=247 effects=can_error|reads_env
+      resolve_variant_head head=v75 variant=n10("Num") fields=[n11("value")] ; line=247 effects=can_error
+      v76:unknown = load_slot global(g4) ; line=247 effects=can_error|reads_env
+      resolve_variant_head head=v76 variant=n10("Num") fields=[n11("value")] ; line=247 effects=can_error
+      v77:unknown = load_slot global(g4) ; line=247 effects=can_error|reads_env
+      resolve_variant_head head=v77 variant=n10("Num") fields=[n11("value")] ; line=247 effects=can_error
+      v78:unknown = load_slot global(g4) ; line=247 effects=can_error|reads_env
+      resolve_variant_head head=v78 variant=n12("Add") fields=[n13("left"), n14("right")] ; line=247 effects=can_error
+      v79:unknown = load_slot global(g4) ; line=247 effects=can_error|reads_env
+      resolve_variant_head head=v79 variant=n10("Num") fields=[n11("value")] ; line=247 effects=can_error
+      v80:unknown = load_slot global(g4) ; line=247 effects=can_error|reads_env
+      resolve_variant_head head=v80 variant=n12("Add") fields=[n13("left"), n14("right")] ; line=247 effects=can_error
+      v81:unknown = load_slot global(g4) ; line=247 effects=can_error|reads_env
+      resolve_variant_head head=v81 variant=n15("Neg") fields=[n11("value")] ; line=247 effects=can_error
+      store_slot local(l25) = k22(false) ; line=247 effects=writes_env
+      v82:scalar = load_slot local(l25) ; line=247 effects=can_error|reads_env
+      v83:scalar = unary not v82 ; line=247 effects=can_error
+      term: branch cond=v83 then=b16() else=b79()
+    block b16 params=[]:
+      v84:scalar = test_pattern p4 value=v21 ; line=247 effects=pure
+      term: branch cond=v84 then=b18() else=b80()
+    block b17 params=[]:
+      v85:scalar = load_slot local(l25) ; line=247 effects=can_error|reads_env
+      v86:scalar = unary not v85 ; line=247 effects=can_error
+      term: branch cond=v86 then=b20() else=b81()
+    block b18 params=[]:
+      v119:unknown = clone v21 ; line=247 effects=pure
+      bind_pattern p4 value=v119 ; line=247 effects=can_error|writes_env
+      drop v75 ; line=internal effects=pure
+      store_slot local(l25) = k23(true) ; line=247 effects=writes_env
+      store_slot local(l20) = k5("zero") ; line=248 effects=writes_env
+      term: jump b19()
+    block b19 params=[]:
+      term: jump b17()
+    block b20 params=[]:
+      v87:scalar = test_pattern p5 value=v21 ; line=247 effects=pure
+      term: branch cond=v87 then=b22() else=b82()
+    block b21 params=[]:
+      v88:scalar = load_slot local(l25) ; line=247 effects=can_error|reads_env
+      v89:scalar = unary not v88 ; line=247 effects=can_error
+      term: branch cond=v89 then=b27() else=b83()
+    block b22 params=[]:
+      v120:unknown = clone v21 ; line=247 effects=pure
+      bind_pattern p5 value=v120 ; line=247 effects=can_error|writes_env
+      drop v76 ; line=internal effects=pure
+      v22:unknown = load_slot local(l17) ; line=249 effects=can_error|reads_env
+      v23:scalar = binary gt v22, k6(100) ; line=249 effects=can_error
+      drop v22 ; line=internal effects=pure
+      term: branch cond=v23 then=b24() else=b25()
+    block b23 params=[]:
+      term: jump b21()
+    block b24 params=[]:
+      store_slot local(l25) = k23(true) ; line=247 effects=writes_env
+      store_slot local(l20) = k7("big") ; line=249 effects=writes_env
+      term: jump b26()
+    block b25 params=[]:
+      term: jump b26()
+    block b26 params=[]:
+      term: jump b23()
+    block b27 params=[]:
+      v90:scalar = test_pattern p6 value=v21 ; line=247 effects=pure
+      term: branch cond=v90 then=b29() else=b84()
+    block b28 params=[]:
+      v91:scalar = load_slot local(l25) ; line=247 effects=can_error|reads_env
+      v92:scalar = unary not v91 ; line=247 effects=can_error
+      term: branch cond=v92 then=b31() else=b85()
+    block b29 params=[]:
+      v121:unknown = clone v21 ; line=247 effects=pure
+      bind_pattern p6 value=v121 ; line=247 effects=can_error|writes_env
+      drop v77 ; line=internal effects=pure
+      store_slot local(l25) = k23(true) ; line=247 effects=writes_env
+      v24:unknown = load_slot local(l17) ; line=250 effects=can_error|reads_env
+      store_slot local(l20) = v24 ; line=250 effects=writes_env
+      term: jump b30()
+    block b30 params=[]:
+      term: jump b28()
+    block b31 params=[]:
+      v93:scalar = test_pattern p7 value=v21 ; line=247 effects=pure
+      term: branch cond=v93 then=b33() else=b86()
+    block b32 params=[]:
+      v94:scalar = load_slot local(l25) ; line=247 effects=can_error|reads_env
+      v95:scalar = unary not v94 ; line=247 effects=can_error
+      term: branch cond=v95 then=b35() else=b87()
+    block b33 params=[]:
+      v122:unknown = clone v21 ; line=247 effects=pure
+      bind_pattern p7 value=v122 ; line=247 effects=can_error|writes_env
+      drop v79 ; line=internal effects=pure
+      drop v78 ; line=internal effects=pure
+      store_slot local(l25) = k23(true) ; line=247 effects=writes_env
+      store_slot local(l20) = k3(1) ; line=251 effects=writes_env
+      term: jump b34()
+    block b34 params=[]:
+      term: jump b32()
+    block b35 params=[]:
+      v96:scalar = test_pattern p8 value=v21 ; line=247 effects=pure
+      term: branch cond=v96 then=b37() else=b88()
+    block b36 params=[]:
+      v97:scalar = load_slot local(l25) ; line=247 effects=can_error|reads_env
+      v98:scalar = unary not v97 ; line=247 effects=can_error
+      term: branch cond=v98 then=b39() else=b89()
+    block b37 params=[]:
+      v123:unknown = clone v21 ; line=247 effects=pure
+      bind_pattern p8 value=v123 ; line=247 effects=can_error|writes_env
+      drop v80 ; line=internal effects=pure
+      store_slot local(l25) = k23(true) ; line=247 effects=writes_env
+      store_slot local(l20) = k8(2) ; line=252 effects=writes_env
+      term: jump b38()
+    block b38 params=[]:
+      term: jump b36()
+    block b39 params=[]:
+      v99:scalar = test_pattern p9 value=v21 ; line=247 effects=pure
+      term: branch cond=v99 then=b41() else=b90()
+    block b40 params=[]:
+      v100:scalar = load_slot local(l25) ; line=247 effects=can_error|reads_env
+      v101:scalar = unary not v100 ; line=247 effects=can_error
+      term: branch cond=v101 then=b43() else=b44()
+    block b41 params=[]:
+      v124:unknown = clone v21 ; line=247 effects=pure
+      drop v21 ; line=internal effects=pure
+      bind_pattern p9 value=v124 ; line=247 effects=can_error|writes_env
+      drop v81 ; line=internal effects=pure
+      store_slot local(l25) = k23(true) ; line=247 effects=writes_env
+      v25:unknown = load_slot local(l17) ; line=253 effects=can_error|reads_env
+      v26:scalar = unary neg v25 ; line=253 effects=can_error
+      drop v25 ; line=internal effects=pure
+      store_slot local(l20) = v26 ; line=253 effects=writes_env
+      term: jump b42()
+    block b42 params=[]:
+      term: jump b40()
+    block b43 params=[]:
+      store_slot local(l25) = k23(true) ; line=247 effects=writes_env
+      store_slot local(l20) = k4(none) ; line=254 effects=writes_env
+      term: jump b45()
+    block b44 params=[]:
+      term: jump b45()
+    block b45 params=[]:
+      v27:unknown = load_slot local(l20) ; line=247 effects=can_error|reads_env
+      store_slot local(l20) = k4(none) ; line=247 effects=writes_env
+      store_slot local(l13) = v27 ; line=247 effects=writes_env
+      store_slot local(l26) = k25(false) ; line=256 effects=writes_env
+      v102:scalar = load_slot local(l26) ; line=256 effects=can_error|reads_env
+      v103:scalar = unary not v102 ; line=256 effects=can_error
+      term: branch cond=v103 then=b46() else=b47()
+    block b46 params=[]:
+      v104:scalar = test_pattern p11 value=k9(5) ; line=256 effects=pure
+      term: branch cond=v104 then=b49() else=b50()
+    block b47 params=[]:
+      term: jump b48()
+    block b48 params=[]:
+      v105:scalar = load_slot local(l26) ; line=256 effects=can_error|reads_env
+      v106:scalar = unary not v105 ; line=256 effects=can_error
+      term: branch cond=v106 then=b52() else=b53()
+    block b49 params=[]:
+      bind_pattern p11 value=k9(5) ; line=256 effects=can_error|writes_env
+      store_slot local(l26) = k26(true) ; line=256 effects=writes_env
+      store_slot local(l21) = k5("zero") ; line=257 effects=writes_env
+      term: jump b51()
+    block b50 params=[]:
+      term: jump b51()
+    block b51 params=[]:
+      term: jump b48()
+    block b52 params=[]:
+      v107:scalar = test_pattern p12 value=k9(5) ; line=256 effects=pure
+      term: branch cond=v107 then=b55() else=b56()
+    block b53 params=[]:
+      term: jump b54()
+    block b54 params=[]:
+      v108:scalar = load_slot local(l26) ; line=256 effects=can_error|reads_env
+      v109:scalar = unary not v108 ; line=256 effects=can_error
+      term: branch cond=v109 then=b58() else=b59()
+    block b55 params=[]:
+      bind_pattern p12 value=k9(5) ; line=256 effects=can_error|writes_env
+      store_slot local(l26) = k26(true) ; line=256 effects=writes_env
+      store_slot local(l21) = k10("five") ; line=258 effects=writes_env
+      term: jump b57()
+    block b56 params=[]:
+      term: jump b57()
+    block b57 params=[]:
+      term: jump b54()
+    block b58 params=[]:
+      bind_pattern p13 value=k9(5) ; line=256 effects=can_error|writes_env
+      v28:unknown = load_slot local(l10) ; line=259 effects=can_error|reads_env
+      v29:scalar = binary gt v28, k11(10) ; line=259 effects=can_error
+      drop v28 ; line=internal effects=pure
+      term: branch cond=v29 then=b61() else=b62()
+    block b59 params=[]:
+      term: jump b60()
+    block b60 params=[]:
+      v110:scalar = load_slot local(l26) ; line=256 effects=can_error|reads_env
+      v111:scalar = unary not v110 ; line=256 effects=can_error
+      term: branch cond=v111 then=b64() else=b65()
+    block b61 params=[]:
+      store_slot local(l26) = k26(true) ; line=256 effects=writes_env
+      store_slot local(l21) = k7("big") ; line=259 effects=writes_env
+      term: jump b63()
+    block b62 params=[]:
+      term: jump b63()
+    block b63 params=[]:
+      term: jump b60()
+    block b64 params=[]:
+      store_slot local(l26) = k26(true) ; line=256 effects=writes_env
+      store_slot local(l21) = k12("other") ; line=260 effects=writes_env
+      term: jump b66()
+    block b65 params=[]:
+      term: jump b66()
+    block b66 params=[]:
+      v30:owned = load_slot local(l21) ; line=256 effects=can_error|reads_env
+      store_slot local(l21) = k4(none) ; line=256 effects=writes_env
+      store_slot local(l9) = v30 ; line=256 effects=writes_env
+      v31:unknown = load_slot local(l2) ; line=262 effects=can_error|reads_env
+      v32:unknown = load_slot global(g3) ; line=262 effects=can_error|reads_env
+      v33:unknown = get_attr base=v32 attr=n8("Empty") export=none ; line=262 effects=can_error
+      drop v32 ; line=internal effects=pure
+      v34:scalar = binary eq v31, v33 ; line=262 effects=can_error
+      drop v33 ; line=internal effects=pure
+      drop v31 ; line=internal effects=pure
+      term: branch cond=v34 then=b67() else=b68()
+    block b67 params=[]:
+      v35:unknown = load_slot global(g0) ; line=262 effects=can_error|reads_env
+      v36:unknown = get_attr base=v35 attr=n16("Red") export=none ; line=262 effects=can_error
+      drop v35 ; line=internal effects=pure
+      store_slot local(l22) = v36 ; line=262 effects=writes_env
+      term: jump b69()
+    block b68 params=[]:
+      v37:unknown = load_slot local(l16) ; line=262 effects=can_error|reads_env
+      v38:scalar = binary eq v37, k13("Point") ; line=262 effects=can_error
+      drop v37 ; line=internal effects=pure
+      term: branch cond=v38 then=b70() else=b71()
+    block b69 params=[]:
+      v44:unknown = load_slot local(l22) ; line=262 effects=can_error|reads_env
+      store_slot local(l22) = k4(none) ; line=262 effects=writes_env
+      store_slot local(l4) = v44 ; line=262 effects=writes_env
+      v45:unknown = load_slot global(g0) ; line=263 effects=can_error|reads_env
+      v46:unknown = get_attr base=v45 attr=n16("Red") export=none ; line=263 effects=can_error
+      drop v45 ; line=internal effects=pure
+      validate_map_key v46 ; line=263 effects=can_error
+      v47:unknown = load_slot global(g0) ; line=263 effects=can_error|reads_env
+      v48:unknown = get_attr base=v47 attr=n17("Green") export=none ; line=263 effects=can_error
+      drop v47 ; line=internal effects=pure
+      validate_map_key v48 ; line=263 effects=can_error
+      v49:unknown = load_slot global(g0) ; line=263 effects=can_error|reads_env
+      v50:unknown = get_attr base=v49 attr=n18("Blue") export=none ; line=263 effects=can_error
+      drop v49 ; line=internal effects=pure
+      validate_map_key v50 ; line=263 effects=can_error
+      v125:unknown = clone v46 ; line=263 effects=pure
+      drop v46 ; line=internal effects=pure
+      v126:unknown = clone v48 ; line=263 effects=pure
+      drop v48 ; line=internal effects=pure
+      v127:unknown = clone v50 ; line=263 effects=pure
+      drop v50 ; line=internal effects=pure
+      v51:owned = make_map {v125: k14("r"), v126: k15("g"), v127: k16("b")} ; line=263 effects=can_error|allocates
+      store_slot local(l5) = v51 ; line=263 effects=writes_env
+      v52:unknown = load_slot local(l11) ; line=264 effects=can_error|reads_env
+      v53:unknown = load_slot local(l6) ; line=264 effects=can_error|reads_env
+      v54:unknown = load_slot local(l16) ; line=264 effects=can_error|reads_env
+      v55:unknown = load_slot local(l12) ; line=264 effects=can_error|reads_env
+      v56:unknown = load_slot local(l13) ; line=264 effects=can_error|reads_env
+      v57:unknown = load_slot local(l9) ; line=264 effects=can_error|reads_env
+      v58:unknown = load_slot local(l4) ; line=264 effects=can_error|reads_env
+      v59:unknown = load_slot local(l5) ; line=264 effects=can_error|reads_env
+      v60:owned = make_list [v52, v53, v54, v55, v56, v57, v58, v59] ; line=264 effects=allocates
+      term: return v60
+    block b70 params=[]:
+      v39:unknown = load_slot global(g0) ; line=262 effects=can_error|reads_env
+      v40:unknown = get_attr base=v39 attr=n17("Green") export=none ; line=262 effects=can_error
+      drop v39 ; line=internal effects=pure
+      store_slot local(l23) = v40 ; line=262 effects=writes_env
+      term: jump b72()
+    block b71 params=[]:
+      v41:unknown = load_slot global(g0) ; line=262 effects=can_error|reads_env
+      v42:unknown = get_attr base=v41 attr=n18("Blue") export=none ; line=262 effects=can_error
+      drop v41 ; line=internal effects=pure
+      store_slot local(l23) = v42 ; line=262 effects=writes_env
+      term: jump b72()
+    block b72 params=[]:
+      v43:unknown = load_slot local(l23) ; line=262 effects=can_error|reads_env
+      store_slot local(l23) = k4(none) ; line=262 effects=writes_env
+      store_slot local(l22) = v43 ; line=262 effects=writes_env
+      term: jump b69()
+    block b73 params=[]:
+      drop v61 ; line=internal effects=pure
+      term: jump b2()
+    block b74 params=[]:
+      drop v61 ; line=internal effects=pure
+      term: jump b4()
+    block b75 params=[]:
+      drop v62 ; line=internal effects=pure
+      term: jump b6()
+    block b76 params=[]:
+      drop v62 ; line=internal effects=pure
+      term: jump b8()
+    block b77 params=[]:
+      drop v63 ; line=internal effects=pure
+      drop v11 ; line=internal effects=pure
+      term: jump b10()
+    block b78 params=[]:
+      drop v63 ; line=internal effects=pure
+      drop v11 ; line=internal effects=pure
+      term: jump b12()
+    block b79 params=[]:
+      drop v75 ; line=internal effects=pure
+      term: jump b17()
+    block b80 params=[]:
+      drop v75 ; line=internal effects=pure
+      term: jump b19()
+    block b81 params=[]:
+      drop v76 ; line=internal effects=pure
+      term: jump b21()
+    block b82 params=[]:
+      drop v76 ; line=internal effects=pure
+      term: jump b23()
+    block b83 params=[]:
+      drop v77 ; line=internal effects=pure
+      term: jump b28()
+    block b84 params=[]:
+      drop v77 ; line=internal effects=pure
+      term: jump b30()
+    block b85 params=[]:
+      drop v79 ; line=internal effects=pure
+      drop v78 ; line=internal effects=pure
+      term: jump b32()
+    block b86 params=[]:
+      drop v79 ; line=internal effects=pure
+      drop v78 ; line=internal effects=pure
+      term: jump b34()
+    block b87 params=[]:
+      drop v80 ; line=internal effects=pure
+      term: jump b36()
+    block b88 params=[]:
+      drop v80 ; line=internal effects=pure
+      term: jump b38()
+    block b89 params=[]:
+      drop v81 ; line=internal effects=pure
+      drop v21 ; line=internal effects=pure
+      term: jump b40()
+    block b90 params=[]:
+      drop v81 ; line=internal effects=pure
+      drop v21 ; line=internal effects=pure
+      term: jump b42()
+
+ssa fn "fn_exceptions" kind=function async=false entry=b0
+  params: [v48:owned]
+  param_decls:
+    p0 name="x" local=l1 has_default=false default=none
+  locals:
+    l0 name="fn_exceptions"
+    l1 name="x"
+    l2 name="e"
+    l3 name="e2"
+    l4 name="i"
+    l5 name="inner"
+    l6 name="out"
+    l7 name="outer"
+    l8 name="<range current#8>"
+    l9 name="<range remaining#9>"
+  captures: (none)
+  constants:
+    k0 = 0
+    k1 = "negative"
+    k2 = 1
+    k3 = <builtin length>
+    k4 = 10
+    k5 = "boom"
+    k6 = 4
+    k7 = 2
+    k8 = 100
+    k9 = 3
+    k10 = 0
+    k11 = 4
+    k12 = 1
+    k13 = 0
+    k14 = 1
+    k15 = true
+  names:
+    n0 = "message"
+    n1 = "kind"
+  patterns: (none)
+  cleanups: (none)
+  ownership:
+    v0 = unknown
+    v1 = scalar
+    v2 = unknown
+    v3 = unknown
+    v4 = unknown
+    v5 = unknown
+    v6 = unknown
+    v7 = unknown
+    v8 = unknown
+    v9 = scalar
+    v10 = unknown
+    v11 = unknown
+    v12 = unknown
+    v13 = unknown
+    v14 = unknown
+    v15 = scalar
+    v16 = unknown
+    v17 = scalar
+    v18 = unknown
+    v19 = unknown
+    v20 = unknown
+    v21 = unknown
+    v22 = unknown
+    v23 = unknown
+    v24 = unknown
+    v25 = unknown
+    v26 = unknown
+    v27 = unknown
+    v28 = unknown
+    v29 = unknown
+    v30 = unknown
+    v31 = unknown
+    v32 = unknown
+    v33 = unknown
+    v34 = scalar
+    v35 = scalar
+    v36 = scalar
+    v37 = scalar
+    v38 = scalar
+    v39 = scalar
+    v40 = scalar
+    v41 = scalar
+    v42 = unknown
+    v43 = unknown
+    v44 = unknown
+    v45 = unknown
+    v46 = unknown
+    v47 = unknown
+    v48 = owned
+    v49 = owned
+    v50 = owned
+    v51 = owned
+    v52 = unknown
+    v53 = unknown
+    v54 = owned
+    v55 = unknown
+    v56 = unknown
+    v57 = owned
+    v58 = owned
+    v59 = unknown
+    v60 = unknown
+    v61 = owned
+    v62 = owned
+    v63 = owned
+    v64 = scalar
+    v65 = owned
+    v66 = owned
+    v67 = unknown
+    v68 = unknown
+    v69 = owned
+    v70 = unknown
+    v71 = unknown
+    v72 = owned
+    v73 = unknown
+    v74 = unknown
+    v75 = owned
+    v76 = owned
+    v77 = unknown
+    v78 = unknown
+    v79 = owned
+    v80 = owned
+    v81 = owned
+    v82 = owned
+    v83 = unknown
+    v84 = unknown
+    v85 = owned
+    v86 = unknown
+    v87 = unknown
+    v88 = owned
+    v89 = owned
+    v90 = unknown
+    v91 = unknown
+    v92 = owned
+    v93 = owned
+    v94 = owned
+    v95 = owned
+  blocks:
+    block b0 (entry) params=[v48:owned]:
+      store_slot local(l1) = v48 ; line=internal effects=writes_env
+      store_slot local(l6) = k0(0) ; line=269 effects=writes_env
+      v0:unknown = load_slot local(l1) ; line=271 effects=can_error|reads_env error_edge=b3
+      v1:scalar = binary lt v0, k0(0) ; line=271 effects=can_error error_edge=b3
+      drop v0 ; line=internal effects=pure
+      term: branch cond=v1 then=b4() else=b5()
+    block b1 params=[]:
+      v8:unknown = load_slot local(l1) ; line=281 effects=can_error|reads_env error_edge=b14
+      v9:scalar = binary gt v8, k0(0) ; line=281 effects=can_error error_edge=b14
+      drop v8 ; line=internal effects=pure
+      term: branch cond=v9 then=b15() else=b16()
+    block b2 params=[v49:owned]:
+      term: jump b10(v49)
+    block b3 params=[v50:owned]:
+      store_slot local(l2) = v50 ; line=270 effects=writes_env
+      v2:unknown = load_slot local(l2) ; line=274 effects=can_error|reads_env error_edge=b2
+      v3:unknown = get_attr base=v2 attr=n0("message") export=none ; line=274 effects=can_error error_edge=b2
+      drop v2 ; line=internal effects=pure
+      v4:unknown = call callee=k3(<builtin length>) args=[v3] kwargs=[] ; line=274 effects=can_error|reads_env|writes_env|calls|allocates|safepoint error_edge=b2
+      v22:unknown = load_slot local(l6) ; line=274 effects=can_error|reads_env error_edge=b2
+      v23:unknown = binary add v22, v4 ; line=274 effects=can_error error_edge=b2
+      drop v22 ; line=internal effects=pure
+      drop v4 ; line=internal effects=pure
+      assign_place place=local(l6) value=v23 op=none ; line=274 effects=can_error|reads_env|writes_env|allocates error_edge=b2
+      v5:unknown = load_slot local(l2) ; line=275 effects=can_error|reads_env error_edge=b2
+      v6:unknown = get_attr base=v5 attr=n1("kind") export=none ; line=275 effects=can_error error_edge=b2
+      drop v5 ; line=internal effects=pure
+      v7:unknown = call callee=k3(<builtin length>) args=[v6] kwargs=[] ; line=275 effects=can_error|reads_env|writes_env|calls|allocates|safepoint error_edge=b2
+      v24:unknown = load_slot local(l6) ; line=275 effects=can_error|reads_env error_edge=b2
+      v25:unknown = binary add v24, v7 ; line=275 effects=can_error error_edge=b2
+      drop v24 ; line=internal effects=pure
+      drop v7 ; line=internal effects=pure
+      assign_place place=local(l6) value=v25 op=none ; line=275 effects=can_error|reads_env|writes_env|allocates error_edge=b2
+      term: jump b8()
+    block b4 params=[]:
+      throw k1("negative") ; line=271 effects=can_error error_edge=b3
+      term: unreachable
+    block b5 params=[]:
+      v20:unknown = load_slot local(l6) ; line=272 effects=can_error|reads_env error_edge=b3
+      v21:unknown = binary add v20, k2(1) ; line=272 effects=can_error error_edge=b3
+      drop v20 ; line=internal effects=pure
+      assign_place place=local(l6) value=v21 op=none ; line=272 effects=can_error|reads_env|writes_env|allocates error_edge=b3
+      term: jump b6()
+    block b6 params=[]:
+      v52:unknown = load_slot local(l6) ; line=277 effects=can_error|reads_env error_edge=b7
+      v53:unknown = binary add v52, k4(10) ; line=277 effects=can_error error_edge=b7
+      drop v52 ; line=internal effects=pure
+      assign_place place=local(l6) value=v53 op=none ; line=277 effects=can_error|reads_env|writes_env|allocates error_edge=b7
+      term: jump b1()
+    block b7 params=[v51:owned]:
+      term: throw v51 ; line=internal
+    block b8 params=[]:
+      v55:unknown = load_slot local(l6) ; line=277 effects=can_error|reads_env error_edge=b9
+      v56:unknown = binary add v55, k4(10) ; line=277 effects=can_error error_edge=b9
+      drop v55 ; line=internal effects=pure
+      assign_place place=local(l6) value=v56 op=none ; line=277 effects=can_error|reads_env|writes_env|allocates error_edge=b9
+      term: jump b1()
+    block b9 params=[v54:owned]:
+      term: throw v54 ; line=internal
+    block b10 params=[v57:owned]:
+      v59:unknown = load_slot local(l6) ; line=277 effects=can_error|reads_env error_edge=b11
+      v60:unknown = binary add v59, k4(10) ; line=277 effects=can_error error_edge=b11
+      drop v59 ; line=internal effects=pure
+      assign_place place=local(l6) value=v60 op=none ; line=277 effects=can_error|reads_env|writes_env|allocates error_edge=b11
+      v61:owned = clone v57 ; line=internal effects=pure
+      term: throw v61 ; line=internal
+    block b11 params=[v58:owned]:
+      v93:owned = clone v57 ; line=internal effects=pure
+      drop v57 ; line=internal effects=pure
+      drop v93 ; line=internal effects=pure
+      term: throw v58 ; line=internal
+    block b12 params=[]:
+      store_slot local(l8) = k10(0) ; line=288 effects=writes_env
+      store_slot local(l9) = k11(4) ; line=288 effects=writes_env
+      term: jump b17(k15(true))
+    block b13 params=[v62:owned]:
+      store_slot local(l7) = v62 ; line=279 effects=writes_env
+      v11:unknown = load_slot local(l7) ; line=286 effects=can_error|reads_env
+      v12:unknown = get_attr base=v11 attr=n0("message") export=none ; line=286 effects=can_error
+      drop v11 ; line=internal effects=pure
+      v13:unknown = call callee=k3(<builtin length>) args=[v12] kwargs=[] ; line=286 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      v28:unknown = load_slot local(l6) ; line=286 effects=can_error|reads_env
+      v29:unknown = binary add v28, v13 ; line=286 effects=can_error
+      drop v28 ; line=internal effects=pure
+      drop v13 ; line=internal effects=pure
+      assign_place place=local(l6) value=v29 op=none ; line=286 effects=can_error|reads_env|writes_env|allocates
+      term: jump b12()
+    block b14 params=[v63:owned]:
+      store_slot local(l5) = v63 ; line=280 effects=writes_env
+      v10:unknown = load_slot local(l5) ; line=283 effects=can_error|reads_env error_edge=b13
+      throw v10 ; line=283 effects=can_error error_edge=b13
+      term: unreachable
+    block b15 params=[]:
+      throw k5("boom") ; line=281 effects=can_error error_edge=b14
+      term: unreachable
+    block b16 params=[]:
+      term: jump b12()
+    block b17 params=[v64:scalar]:
+      term: branch cond=v64 then=b18() else=b19()
+    block b18 params=[]:
+      v34:scalar = load_slot local(l9) ; line=288 effects=can_error|reads_env
+      v35:scalar = binary gt v34, k13(0) ; line=288 effects=can_error
+      term: branch cond=v35 then=b20() else=b21()
+    block b19 params=[]:
+      v42:unknown = load_slot local(l6) ; line=298 effects=can_error|reads_env error_edge=b39
+      v43:unknown = binary add v42, k2(1) ; line=298 effects=can_error error_edge=b39
+      drop v42 ; line=internal effects=pure
+      assign_place place=local(l6) value=v43 op=none ; line=298 effects=can_error|reads_env|writes_env|allocates error_edge=b39
+      term: jump b40()
+    block b20 params=[]:
+      v36:scalar = load_slot local(l8) ; line=288 effects=can_error|reads_env
+      store_slot local(l4) = v36 ; line=288 effects=writes_env
+      v37:scalar = load_slot local(l9) ; line=288 effects=can_error|reads_env
+      v38:scalar = binary sub v37, k14(1) ; line=288 effects=can_error
+      store_slot local(l9) = v38 ; line=288 effects=writes_env
+      v39:scalar = binary gt v38, k13(0) ; line=288 effects=can_error
+      term: branch cond=v39 then=b22() else=b23()
+    block b21 params=[]:
+      term: jump b19()
+    block b22 params=[]:
+      v40:scalar = load_slot local(l8) ; line=288 effects=can_error|reads_env
+      v41:scalar = binary add v40, k12(1) ; line=288 effects=can_error
+      store_slot local(l8) = v41 ; line=288 effects=writes_env
+      term: jump b24()
+    block b23 params=[]:
+      term: jump b24()
+    block b24 params=[]:
+      v14:unknown = load_slot local(l4) ; line=290 effects=can_error|reads_env error_edge=b26
+      v15:scalar = binary eq v14, k2(1) ; line=290 effects=can_error error_edge=b26
+      drop v14 ; line=internal effects=pure
+      term: branch cond=v15 then=b27() else=b28()
+    block b25 params=[]:
+      safepoint ; line=288 effects=can_error|safepoint
+      term: jump b17(v64)
+    block b26 params=[v65:owned]:
+      term: jump b35(v65)
+    block b27 params=[]:
+      v67:unknown = load_slot local(l6) ; line=294 effects=can_error|reads_env error_edge=b29
+      v68:unknown = binary add v67, k8(100) ; line=294 effects=can_error error_edge=b29
+      drop v67 ; line=internal effects=pure
+      assign_place place=local(l6) value=v68 op=none ; line=294 effects=can_error|reads_env|writes_env|allocates error_edge=b29
+      safepoint ; line=290 effects=can_error|safepoint
+      term: jump b17(v64)
+    block b28 params=[]:
+      v16:unknown = load_slot local(l4) ; line=291 effects=can_error|reads_env error_edge=b26
+      v17:scalar = binary eq v16, k7(2) ; line=291 effects=can_error error_edge=b26
+      drop v16 ; line=internal effects=pure
+      term: branch cond=v17 then=b30() else=b31()
+    block b29 params=[v66:owned]:
+      term: throw v66 ; line=internal
+    block b30 params=[]:
+      v70:unknown = load_slot local(l6) ; line=294 effects=can_error|reads_env error_edge=b32
+      v71:unknown = binary add v70, k8(100) ; line=294 effects=can_error error_edge=b32
+      drop v70 ; line=internal effects=pure
+      assign_place place=local(l6) value=v71 op=none ; line=294 effects=can_error|reads_env|writes_env|allocates error_edge=b32
+      term: jump b19()
+    block b31 params=[]:
+      v18:unknown = load_slot local(l4) ; line=292 effects=can_error|reads_env error_edge=b26
+      v30:unknown = load_slot local(l6) ; line=292 effects=can_error|reads_env error_edge=b26
+      v31:unknown = binary add v30, v18 ; line=292 effects=can_error error_edge=b26
+      drop v30 ; line=internal effects=pure
+      drop v18 ; line=internal effects=pure
+      assign_place place=local(l6) value=v31 op=none ; line=292 effects=can_error|reads_env|writes_env|allocates error_edge=b26
+      term: jump b33()
+    block b32 params=[v69:owned]:
+      term: throw v69 ; line=internal
+    block b33 params=[]:
+      v73:unknown = load_slot local(l6) ; line=294 effects=can_error|reads_env error_edge=b34
+      v74:unknown = binary add v73, k8(100) ; line=294 effects=can_error error_edge=b34
+      drop v73 ; line=internal effects=pure
+      assign_place place=local(l6) value=v74 op=none ; line=294 effects=can_error|reads_env|writes_env|allocates error_edge=b34
+      term: jump b25()
+    block b34 params=[v72:owned]:
+      term: throw v72 ; line=internal
+    block b35 params=[v75:owned]:
+      v77:unknown = load_slot local(l6) ; line=294 effects=can_error|reads_env error_edge=b36
+      v78:unknown = binary add v77, k8(100) ; line=294 effects=can_error error_edge=b36
+      drop v77 ; line=internal effects=pure
+      assign_place place=local(l6) value=v78 op=none ; line=294 effects=can_error|reads_env|writes_env|allocates error_edge=b36
+      v79:owned = clone v75 ; line=internal effects=pure
+      term: throw v79 ; line=internal
+    block b36 params=[v76:owned]:
+      v94:owned = clone v75 ; line=internal effects=pure
+      drop v75 ; line=internal effects=pure
+      drop v94 ; line=internal effects=pure
+      term: throw v76 ; line=internal
+    block b37 params=[]:
+      v19:unknown = load_slot local(l6) ; line=304 effects=can_error|reads_env
+      term: return v19
+    block b38 params=[v80:owned]:
+      term: jump b44(v80)
+    block b39 params=[v81:owned]:
+      store_slot local(l3) = v81 ; line=297 effects=writes_env
+      v44:unknown = load_slot local(l6) ; line=300 effects=can_error|reads_env error_edge=b38
+      v45:unknown = binary add v44, k7(2) ; line=300 effects=can_error error_edge=b38
+      drop v44 ; line=internal effects=pure
+      assign_place place=local(l6) value=v45 op=none ; line=300 effects=can_error|reads_env|writes_env|allocates error_edge=b38
+      term: jump b42()
+    block b40 params=[]:
+      v83:unknown = load_slot local(l6) ; line=302 effects=can_error|reads_env error_edge=b41
+      v84:unknown = binary add v83, k9(3) ; line=302 effects=can_error error_edge=b41
+      drop v83 ; line=internal effects=pure
+      assign_place place=local(l6) value=v84 op=none ; line=302 effects=can_error|reads_env|writes_env|allocates error_edge=b41
+      term: jump b37()
+    block b41 params=[v82:owned]:
+      term: throw v82 ; line=internal
+    block b42 params=[]:
+      v86:unknown = load_slot local(l6) ; line=302 effects=can_error|reads_env error_edge=b43
+      v87:unknown = binary add v86, k9(3) ; line=302 effects=can_error error_edge=b43
+      drop v86 ; line=internal effects=pure
+      assign_place place=local(l6) value=v87 op=none ; line=302 effects=can_error|reads_env|writes_env|allocates error_edge=b43
+      term: jump b37()
+    block b43 params=[v85:owned]:
+      term: throw v85 ; line=internal
+    block b44 params=[v88:owned]:
+      v90:unknown = load_slot local(l6) ; line=302 effects=can_error|reads_env error_edge=b45
+      v91:unknown = binary add v90, k9(3) ; line=302 effects=can_error error_edge=b45
+      drop v90 ; line=internal effects=pure
+      assign_place place=local(l6) value=v91 op=none ; line=302 effects=can_error|reads_env|writes_env|allocates error_edge=b45
+      v92:owned = clone v88 ; line=internal effects=pure
+      term: throw v92 ; line=internal
+    block b45 params=[v89:owned]:
+      v95:owned = clone v88 ; line=internal effects=pure
+      drop v88 ; line=internal effects=pure
+      drop v95 ; line=internal effects=pure
+      term: throw v89 ; line=internal
+
+ssa fn "fn_return_through_finally" kind=function async=false entry=b0
+  params: [v6:owned]
+  param_decls:
+    p0 name="x" local=l1 has_default=false default=none
+  locals:
+    l0 name="fn_return_through_finally"
+    l1 name="x"
+    l2 name="e"
+  captures: (none)
+  constants:
+    k0 = 0
+    k1 = 1
+    k2 = -1
+  names: (none)
+  patterns: (none)
+  cleanups: (none)
+  ownership:
+    v0 = unknown
+    v1 = scalar
+    v2 = unknown
+    v3 = scalar
+    v4 = unknown
+    v5 = unknown
+    v6 = owned
+    v7 = owned
+    v8 = owned
+    v9 = unknown
+    v10 = owned
+    v11 = unknown
+    v12 = unknown
+    v13 = unknown
+    v14 = scalar
+    v15 = owned
+    v16 = unknown
+    v17 = unknown
+    v18 = scalar
+    v19 = owned
+    v20 = unknown
+    v21 = unknown
+    v22 = owned
+    v23 = owned
+    v24 = unknown
+    v25 = unknown
+    v26 = owned
+    v27 = unknown
+  blocks:
+    block b0 (entry) params=[v6:owned]:
+      store_slot local(l1) = v6 ; line=internal effects=writes_env
+      v0:unknown = load_slot local(l1) ; line=309 effects=can_error|reads_env error_edge=b1
+      v1:scalar = binary gt v0, k0(0) ; line=309 effects=can_error error_edge=b1
+      drop v0 ; line=internal effects=pure
+      term: branch cond=v1 then=b2() else=b3()
+    block b1 params=[v8:owned]:
+      store_slot local(l2) = v8 ; line=308 effects=writes_env
+      v20:unknown = load_slot local(l1) ; line=314 effects=can_error|reads_env error_edge=b7
+      v21:unknown = binary add v20, k1(1) ; line=314 effects=can_error error_edge=b7
+      drop v20 ; line=internal effects=pure
+      store_slot local(l1) = v21 ; line=314 effects=writes_env
+      term: return k2(-1)
+    block b2 params=[]:
+      v2:unknown = load_slot local(l1) ; line=309 effects=can_error|reads_env error_edge=b1
+      term: jump b4(v2)
+    block b3 params=[]:
+      v16:unknown = load_slot local(l1) ; line=314 effects=can_error|reads_env error_edge=b6
+      v17:unknown = binary add v16, k1(1) ; line=314 effects=can_error error_edge=b6
+      drop v16 ; line=internal effects=pure
+      store_slot local(l1) = v17 ; line=314 effects=writes_env
+      term: return k0(0)
+    block b4 params=[v9:unknown]:
+      v11:unknown = load_slot local(l1) ; line=314 effects=can_error|reads_env error_edge=b5
+      v12:unknown = binary add v11, k1(1) ; line=314 effects=can_error error_edge=b5
+      drop v11 ; line=internal effects=pure
+      store_slot local(l1) = v12 ; line=314 effects=writes_env
+      v13:unknown = clone v9 ; line=309 effects=pure
+      term: return v13
+    block b5 params=[v10:owned]:
+      v27:unknown = clone v9 ; line=internal effects=pure
+      drop v9 ; line=internal effects=pure
+      drop v27 ; line=internal effects=pure
+      term: throw v10 ; line=internal
+    block b6 params=[v15:owned]:
+      term: throw v15 ; line=internal
+    block b7 params=[v19:owned]:
+      term: throw v19 ; line=internal
+
+ssa fn "fn_worker" kind=function async=false entry=b0
+  params: [v3:owned, v4:owned]
+  param_decls:
+    p0 name="a" local=l1 has_default=false default=none
+    p1 name="b" local=l2 has_default=false default=none
+  locals:
+    l0 name="fn_worker"
+    l1 name="a"
+    l2 name="b"
+  captures: (none)
+  constants: (none)
+  names: (none)
+  patterns: (none)
+  cleanups: (none)
+  ownership:
+    v0 = unknown
+    v1 = unknown
+    v2 = unknown
+    v3 = owned
+    v4 = owned
+  blocks:
+    block b0 (entry) params=[v3:owned, v4:owned]:
+      store_slot local(l1) = v3 ; line=internal effects=writes_env
+      store_slot local(l2) = v4 ; line=internal effects=writes_env
+      v0:unknown = load_slot local(l1) ; line=320 effects=can_error|reads_env
+      v1:unknown = load_slot local(l2) ; line=320 effects=can_error|reads_env
+      v2:unknown = binary add v0, v1 ; line=320 effects=can_error
+      drop v1 ; line=internal effects=pure
+      drop v0 ; line=internal effects=pure
+      term: return v2
+
+ssa fn "async_chain" kind=function async=true entry=b0
+  params: [v2:owned]
+  param_decls:
+    p0 name="x" local=l1 has_default=false default=none
+  locals:
+    l0 name="async_chain"
+    l1 name="x"
+  captures: (none)
+  constants:
+    k0 = 1
+  names: (none)
+  patterns: (none)
+  cleanups: (none)
+  ownership:
+    v0 = unknown
+    v1 = unknown
+    v2 = owned
+  blocks:
+    block b0 (entry) params=[v2:owned]:
+      store_slot local(l1) = v2 ; line=internal effects=writes_env
+      v0:unknown = load_slot local(l1) ; line=324 effects=can_error|reads_env
+      v1:unknown = binary add v0, k0(1) ; line=324 effects=can_error
+      drop v0 ; line=internal effects=pure
+      term: return v1
+
+ssa fn "<function>" kind=function async=true entry=b0
+  params: [v4:owned, v5:owned]
+  param_decls:
+    p0 name="a" local=l0 has_default=false default=none
+    p1 name="b" local=l1 has_default=true default=unlowered
+  locals:
+    l0 name="a"
+    l1 name="b"
+  captures: (none)
+  constants:
+    k0 = 1
+  names: (none)
+  patterns: (none)
+  cleanups: (none)
+  ownership:
+    v0 = unknown
+    v1 = unknown
+    v2 = unknown
+    v3 = scalar
+    v4 = owned
+    v5 = owned
+  blocks:
+    block b0 (entry) params=[v4:owned, v5:owned]:
+      store_slot local(l0) = v4 ; line=internal effects=writes_env
+      store_slot local(l1) = v5 ; line=internal effects=writes_env
+      v3:scalar = param_bound 1 ; line=333 effects=pure
+      term: branch cond=v3 then=b1() else=b2()
+    block b1 params=[]:
+      term: jump b3()
+    block b2 params=[]:
+      store_slot local(l1) = k0(1) ; line=333 effects=writes_env
+      term: jump b3()
+    block b3 params=[]:
+      v0:unknown = load_slot local(l0) ; line=333 effects=can_error|reads_env
+      v1:unknown = load_slot local(l1) ; line=333 effects=can_error|reads_env
+      v2:unknown = binary add v0, v1 ; line=333 effects=can_error
+      drop v1 ; line=internal effects=pure
+      drop v0 ; line=internal effects=pure
+      term: return v2
+
+ssa fn "<function>" kind=function async=true entry=b0
+  params: [v2:owned]
+  param_decls:
+    p0 name="x" local=l0 has_default=false default=none
+  locals:
+    l0 name="x"
+  captures: (none)
+  constants:
+    k0 = 2
+  names: (none)
+  patterns: (none)
+  cleanups: (none)
+  ownership:
+    v0 = unknown
+    v1 = unknown
+    v2 = owned
+  blocks:
+    block b0 (entry) params=[v2:owned]:
+      store_slot local(l0) = v2 ; line=internal effects=writes_env
+      v0:unknown = load_slot local(l0) ; line=334 effects=can_error|reads_env
+      v1:unknown = binary mul v0, k0(2) ; line=334 effects=can_error
+      drop v0 ; line=internal effects=pure
+      term: return v1
+
+ssa fn "fn_async_await" kind=function async=true entry=b0
+  params: [v44:owned]
+  param_decls:
+    p0 name="n" local=l1 has_default=false default=none
+  locals:
+    l0 name="fn_async_await"
+    l1 name="n"
+    l2 name="add"
+    l3 name="ch"
+    l4 name="i"
+    l5 name="mul"
+    l6 name="pair"
+    l7 name="result"
+    l8 name="s"
+    l9 name="<range state#9>"
+  captures: (none)
+  constants:
+    k0 = 0
+    k1 = 4
+    k2 = 1
+    k3 = true
+  names:
+    n0 = "yield_now"
+    n1 = "channel"
+    n2 = "send"
+    n3 = "receive"
+    n4 = "spawn"
+  patterns: (none)
+  cleanups: (none)
+  ownership:
+    v0 = unknown
+    v1 = unknown
+    v2 = unknown
+    v3 = unknown
+    v4 = unknown
+    v5 = unknown
+    v6 = unknown
+    v7 = unknown
+    v8 = owned
+    v9 = owned
+    v10 = unknown
+    v11 = unknown
+    v12 = unknown
+    v13 = unknown
+    v14 = unknown
+    v15 = unknown
+    v16 = unknown
+    v17 = unknown
+    v18 = unknown
+    v19 = unknown
+    v20 = unknown
+    v21 = unknown
+    v22 = unknown
+    v23 = unknown
+    v24 = unknown
+    v25 = unknown
+    v26 = unknown
+    v27 = unknown
+    v28 = unknown
+    v29 = unknown
+    v30 = unknown
+    v31 = unknown
+    v32 = unknown
+    v33 = scalar
+    v34 = scalar
+    v35 = scalar
+    v36 = scalar
+    v37 = scalar
+    v38 = unknown
+    v39 = unknown
+    v40 = unknown
+    v41 = unknown
+    v42 = unknown
+    v43 = unknown
+    v44 = owned
+    v45 = scalar
+    v46 = unknown
+  blocks:
+    block b0 (entry) params=[v44:owned]:
+      store_slot local(l1) = v44 ; line=internal effects=writes_env
+      store_slot local(l8) = k0(0) ; line=328 effects=writes_env
+      v0:unknown = load_slot local(l1) ; line=329 effects=can_error|reads_env
+      v33:scalar = range_prepare start=k0(0) stop=v0 step=none ; line=329 effects=can_error
+      store_slot local(l9) = v33 ; line=329 effects=writes_env
+      term: jump b1(k3(true))
+    block b1 params=[v45:scalar]:
+      term: branch cond=v45 then=b2() else=b3()
+    block b2 params=[]:
+      v34:scalar = load_slot local(l9) ; line=329 effects=can_error|reads_env
+      (v35:scalar, v36:scalar, v37:scalar) = range_next state=v34 ; line=329 effects=pure
+      term: branch cond=v36 then=b4() else=b5()
+    block b3 params=[]:
+      v8:owned = make_closure fn#0 ; line=333 effects=allocates
+      store_slot local(l2) = v8 ; line=333 effects=writes_env
+      v9:owned = make_closure fn#1 ; line=334 effects=allocates
+      store_slot local(l5) = v9 ; line=334 effects=writes_env
+      v10:unknown = load_slot local(l5) ; line=335 effects=can_error|reads_env
+      v11:unknown = load_slot local(l2) ; line=335 effects=can_error|reads_env
+      v12:unknown = load_slot local(l8) ; line=335 effects=can_error|reads_env
+      v13:unknown = call callee=v11 args=[v12] kwargs=[] ; line=335 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      term: await task=v13 resume=b8(param=v14) error_edge=none ; line=335 effects=can_error|suspends
+    block b4 params=[]:
+      store_slot local(l9) = v37 ; line=329 effects=writes_env
+      store_slot local(l4) = v35 ; line=329 effects=writes_env
+      v1:unknown = load_slot global(g5) ; line=330 effects=can_error|reads_env
+      v2:unknown = load_slot local(l8) ; line=330 effects=can_error|reads_env
+      v3:unknown = call callee=v1 args=[v2] kwargs=[] ; line=330 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      term: await task=v3 resume=b6(param=v4) error_edge=none ; line=330 effects=can_error|suspends
+    block b5 params=[]:
+      term: jump b3()
+    block b6 params=[v4:unknown]:
+      drop v3 ; line=internal effects=pure
+      store_slot local(l8) = v4 ; line=330 effects=writes_env
+      v5:unknown = load_slot import(slot=11, name=n0("yield_now")) ; line=331 effects=can_error|reads_env
+      v6:unknown = call callee=v5 args=[] kwargs=[] ; line=331 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      term: await task=v6 resume=b7(param=v7) error_edge=none ; line=331 effects=can_error|suspends
+    block b7 params=[v7:unknown]:
+      drop v7 ; line=internal effects=pure
+      drop v6 ; line=internal effects=pure
+      safepoint ; line=329 effects=can_error|safepoint
+      term: jump b1(v45)
+    block b8 params=[v14:unknown]:
+      drop v13 ; line=internal effects=pure
+      v46:unknown = clone v10 ; line=335 effects=pure
+      drop v10 ; line=internal effects=pure
+      v15:unknown = call callee=v46 args=[v14] kwargs=[] ; line=335 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      term: await task=v15 resume=b9(param=v16) error_edge=none ; line=335 effects=can_error|suspends
+    block b9 params=[v16:unknown]:
+      drop v15 ; line=internal effects=pure
+      v38:unknown = load_slot local(l8) ; line=335 effects=can_error|reads_env
+      v39:unknown = binary add v38, v16 ; line=335 effects=can_error
+      drop v38 ; line=internal effects=pure
+      drop v16 ; line=internal effects=pure
+      assign_place place=local(l8) value=v39 op=none ; line=335 effects=can_error|reads_env|writes_env|allocates
+      v17:unknown = load_slot import(slot=3, name=n1("channel")) ; line=336 effects=can_error|reads_env
+      v18:unknown = call callee=v17 args=[k1(4)] kwargs=[] ; line=336 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l3) = v18 ; line=336 effects=writes_env
+      v19:unknown = load_slot local(l8) ; line=337 effects=can_error|reads_env
+      v20:unknown = method_call receiver=place(local(l3)) method=n2("send") id=Send flags=channel args=[v19] kwargs=[] export=none ; line=337 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      term: await task=v20 resume=b10(param=v21) error_edge=none ; line=337 effects=can_error|suspends
+    block b10 params=[v21:unknown]:
+      drop v21 ; line=internal effects=pure
+      drop v20 ; line=internal effects=pure
+      v22:unknown = method_call receiver=place(local(l3)) method=n3("receive") id=Receive flags=channel args=[] kwargs=[] export=none ; line=338 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      term: await task=v22 resume=b11(param=v23) error_edge=none ; line=338 effects=can_error|suspends
+    block b11 params=[v23:unknown]:
+      drop v22 ; line=internal effects=pure
+      store_slot local(l6) = v23 ; line=338 effects=writes_env
+      v24:unknown = load_slot local(l6) ; line=339 effects=can_error|reads_env
+      v25:unknown = index base=v24 key=k2(1) ; line=339 effects=can_error
+      drop v24 ; line=internal effects=pure
+      v40:unknown = load_slot local(l8) ; line=339 effects=can_error|reads_env
+      v41:unknown = binary add v40, v25 ; line=339 effects=can_error
+      drop v40 ; line=internal effects=pure
+      drop v25 ; line=internal effects=pure
+      assign_place place=local(l8) value=v41 op=none ; line=339 effects=can_error|reads_env|writes_env|allocates
+      v26:unknown = load_slot import(slot=9, name=n4("spawn")) ; line=340 effects=can_error|reads_env
+      v27:unknown = load_slot global(g20) ; line=340 effects=can_error|reads_env
+      v28:unknown = load_slot local(l8) ; line=340 effects=can_error|reads_env
+      v29:unknown = call callee=v26 args=[v27, v28, k2(1)] kwargs=[] ; line=340 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      term: await task=v29 resume=b12(param=v30) error_edge=none ; line=340 effects=can_error|suspends
+    block b12 params=[v30:unknown]:
+      drop v29 ; line=internal effects=pure
+      store_slot local(l7) = v30 ; line=340 effects=writes_env
+      v31:unknown = load_slot local(l7) ; line=341 effects=can_error|reads_env
+      v42:unknown = load_slot local(l8) ; line=341 effects=can_error|reads_env
+      v43:unknown = binary add v42, v31 ; line=341 effects=can_error
+      drop v42 ; line=internal effects=pure
+      drop v31 ; line=internal effects=pure
+      assign_place place=local(l8) value=v43 op=none ; line=341 effects=can_error|reads_env|writes_env|allocates
+      v32:unknown = load_slot local(l8) ; line=342 effects=can_error|reads_env
+      term: return v32
+
+ssa fn "fn_modules_and_std" kind=function async=false entry=b0
+  params: [v31:owned]
+  param_decls:
+    p0 name="text" local=l1 has_default=false default=none
+  locals:
+    l0 name="fn_modules_and_std"
+    l1 name="text"
+    l2 name="a"
+    l3 name="b"
+    l4 name="c"
+    l5 name="cell_value"
+    l6 name="content"
+    l7 name="d"
+    l8 name="e"
+    l9 name="f"
+    l10 name="t"
+  captures: (none)
+  constants:
+    k0 = 1.5
+    k1 = "n"
+    k2 = 1
+    k3 = "{\"a\": 1}"
+    k4 = 2.25
+    k5 = 3
+    k6 = 0
+    k7 = "missing.txt"
+    k8 = {"n": 1}
+    k9 = -3
+  names:
+    n0 = "math"
+    n1 = "std"
+    n2 = "floor"
+    n3 = "js"
+    n4 = "stringify"
+    n5 = "json_parse"
+    n6 = "floor2"
+    n7 = "ceil"
+    n8 = "abs2"
+    n9 = "cell"
+    n10 = "get"
+    n11 = "set"
+    n12 = "unix"
+    n13 = "read_text2"
+  patterns: (none)
+  cleanups: (none)
+  ownership:
+    v0 = unknown
+    v1 = owned
+    v2 = unknown
+    v3 = unknown
+    v4 = unknown
+    v5 = unknown
+    v6 = unknown
+    v7 = unknown
+    v8 = unknown
+    v9 = unknown
+    v10 = scalar
+    v11 = unknown
+    v12 = unknown
+    v13 = unknown
+    v14 = unknown
+    v15 = unknown
+    v16 = unknown
+    v17 = unknown
+    v18 = unknown
+    v19 = unknown
+    v20 = unknown
+    v21 = unknown
+    v22 = unknown
+    v23 = unknown
+    v24 = unknown
+    v25 = unknown
+    v26 = unknown
+    v27 = unknown
+    v28 = unknown
+    v29 = unknown
+    v30 = owned
+    v31 = owned
+  blocks:
+    block b0 (entry) params=[v31:owned]:
+      store_slot local(l1) = v31 ; line=internal effects=writes_env
+      v0:unknown = method_call receiver=place(name(n1("std")).attr(n0("math"))) method=n2("floor") id=Unknown flags=none args=[k0(1.5)] kwargs=[] export=none ; line=347 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l2) = v0 ; line=347 effects=writes_env
+      v1:owned = const k8({"n": 1}) ; line=348 effects=pure
+      v2:unknown = method_call receiver=place(import(slot=5, name=n3("js"))) method=n4("stringify") id=Unknown flags=none args=[v1] kwargs=[] export=none ; line=348 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l3) = v2 ; line=348 effects=writes_env
+      v3:unknown = load_slot import(slot=6, name=n5("json_parse")) ; line=349 effects=can_error|reads_env
+      v4:unknown = call callee=v3 args=[k3("{\"a\": 1}")] kwargs=[] ; line=349 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l4) = v4 ; line=349 effects=writes_env
+      v5:unknown = load_slot import(slot=4, name=n6("floor2")) ; line=350 effects=can_error|reads_env
+      v6:unknown = call callee=v5 args=[k4(2.25)] kwargs=[] ; line=350 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l7) = v6 ; line=350 effects=writes_env
+      v7:unknown = load_slot import(slot=1, name=n7("ceil")) ; line=351 effects=can_error|reads_env
+      v8:unknown = call callee=v7 args=[k4(2.25)] kwargs=[] ; line=351 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l8) = v8 ; line=351 effects=writes_env
+      v9:unknown = load_slot import(slot=0, name=n8("abs2")) ; line=352 effects=can_error|reads_env
+      v11:unknown = call callee=v9 args=[k9(-3)] kwargs=[] ; line=352 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l9) = v11 ; line=352 effects=writes_env
+      v12:unknown = load_slot import(slot=2, name=n9("cell")) ; line=353 effects=can_error|reads_env
+      v13:unknown = call callee=v12 args=[k6(0)] kwargs=[] ; line=353 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l5) = v13 ; line=353 effects=writes_env
+      v14:unknown = method_call receiver=place(local(l5)) method=n10("get") id=Get flags=read_only args=[] kwargs=[] export=none ; line=354 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      v15:unknown = binary add v14, k2(1) ; line=354 effects=can_error
+      drop v14 ; line=internal effects=pure
+      v16:unknown = method_call receiver=place(local(l5)) method=n11("set") id=Set flags=mutating_name args=[v15] kwargs=[] export=none ; line=354 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      drop v16 ; line=internal effects=pure
+      v17:unknown = load_slot import(slot=10, name=n12("unix")) ; line=355 effects=can_error|reads_env
+      v18:unknown = call callee=v17 args=[] kwargs=[] ; line=355 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l10) = v18 ; line=355 effects=writes_env
+      v19:unknown = load_slot import(slot=8, name=n13("read_text2")) ; line=356 effects=can_error|reads_env
+      v20:unknown = call callee=v19 args=[k7("missing.txt")] kwargs=[] ; line=356 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot local(l6) = v20 ; line=356 effects=writes_env
+      v21:unknown = load_slot local(l2) ; line=357 effects=can_error|reads_env
+      v22:unknown = load_slot local(l3) ; line=357 effects=can_error|reads_env
+      v23:unknown = load_slot local(l4) ; line=357 effects=can_error|reads_env
+      v24:unknown = load_slot local(l7) ; line=357 effects=can_error|reads_env
+      v25:unknown = load_slot local(l8) ; line=357 effects=can_error|reads_env
+      v26:unknown = load_slot local(l9) ; line=357 effects=can_error|reads_env
+      v27:unknown = method_call receiver=place(local(l5)) method=n10("get") id=Get flags=read_only args=[] kwargs=[] export=none ; line=357 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      v28:unknown = load_slot local(l10) ; line=357 effects=can_error|reads_env
+      v29:unknown = load_slot local(l6) ; line=357 effects=can_error|reads_env
+      v30:owned = make_list [v21, v22, v23, v24, v25, v26, v27, v28, v29] ; line=357 effects=allocates
+      term: return v30
+
+ssa fn "<module>" kind=module async=false entry=b0
+  params: (none)
+  param_decls: (none)
+  locals:
+    l0 name="<temp:0:and>"
+  captures: (none)
+  constants:
+    k0 = none
+    k1 = true
+    k2 = false
+    k3 = 42000
+    k4 = 9223372036854775807
+    k5 = 0
+    k6 = 3.141592
+    k7 = 0.5
+    k8 = 0.00125
+    k9 = "line\n\ttab \"quote\" \\ end"
+    k10 = "single quoted"
+    k11 = b"hello\x00world"
+    k12 = 1
+    k13 = 2
+    k14 = 3
+    k15 = "four"
+    k16 = "a"
+    k17 = "b"
+    k18 = 4
+    k19 = "num"
+    k20 = <record Point>
+    k21 = <record Rect>
+    k22 = <enum Shape>
+    k23 = <enum Token>
+    k24 = <enum Color>
+    k25 = "  Hello,World  "
+    k26 = b"abc"
+    k27 = 12
+    k28 = 5
+    k29 = "x"
+    k30 = <builtin print>
+    k31 = [1, 2, 3, "four", none, true]
+    k32 = [2, 3]
+    k33 = {"a": 1, "b": [2, 3], 4: "num"}
+    k34 = [3, 4]
+    k35 = [1, 2, 3]
+    k36 = {"a": 1, "b": 2}
+    k37 = [1, 2, 3]
+    k38 = {"a": 1}
+  names:
+    n0 = "x"
+    n1 = "y"
+    n2 = "origin"
+    n3 = "size"
+    n4 = "Circle"
+    n5 = "radius"
+    n6 = "Add"
+    n7 = "Num"
+    n8 = "value"
+    n9 = "left"
+    n10 = "Neg"
+    n11 = "right"
+    n12 = "Red"
+  patterns: (none)
+  cleanups: (none)
+  ownership:
+    v0 = owned
+    v1 = owned
+    v2 = owned
+    v3 = unknown
+    v4 = unknown
+    v5 = unknown
+    v6 = unknown
+    v7 = owned
+    v8 = scalar
+    v9 = scalar
+    v10 = scalar
+    v11 = scalar
+    v12 = scalar
+    v13 = owned
+    v14 = owned
+    v15 = owned
+    v16 = owned
+    v17 = owned
+    v18 = owned
+    v19 = owned
+    v20 = owned
+    v21 = owned
+    v22 = owned
+    v23 = owned
+    v24 = owned
+    v25 = owned
+    v26 = owned
+    v27 = owned
+    v28 = owned
+    v29 = owned
+    v30 = owned
+    v31 = unknown
+    v32 = owned
+    v33 = unknown
+    v34 = unknown
+    v35 = owned
+    v36 = owned
+    v37 = unknown
+    v38 = unknown
+    v39 = scalar
+    v40 = owned
+    v41 = unknown
+    v42 = unknown
+    v43 = scalar
+    v44 = unknown
+    v45 = unknown
+    v46 = scalar
+    v47 = owned
+    v48 = unknown
+    v49 = unknown
+    v50 = scalar
+    v51 = owned
+    v52 = owned
+    v53 = unknown
+    v54 = unknown
+    v55 = unknown
+    v56 = unknown
+    v57 = unknown
+    v58 = unknown
+    v59 = unknown
+    v60 = owned
+    v61 = owned
+    v62 = unknown
+    v63 = unknown
+    v64 = owned
+    v65 = owned
+    v66 = unknown
+    v67 = unknown
+    v68 = unknown
+    v69 = unknown
+    v70 = unknown
+    v71 = unknown
+    v72 = unknown
+    v73 = unknown
+    v74 = unknown
+    v75 = unknown
+    v76 = unknown
+    v77 = unknown
+    v78 = unknown
+    v79 = unknown
+    v80 = unknown
+    v81 = scalar
+    v82 = scalar
+    v83 = scalar
+    v84 = unknown
+    v85 = unknown
+    v86 = unknown
+    v87 = unknown
+    v88 = unknown
+    v89 = unknown
+    v90 = unknown
+    v91 = unknown
+    v92 = unknown
+    v93 = unknown
+    v94 = unknown
+    v95 = unknown
+    v96 = unknown
+    v97 = unknown
+    v98 = unknown
+    v99 = unknown
+    v100 = unknown
+    v101 = unknown
+    v102 = unknown
+    v103 = unknown
+    v104 = unknown
+    v105 = unknown
+    v106 = unknown
+    v107 = unknown
+    v108 = unknown
+    v109 = unknown
+    v110 = unknown
+    v111 = unknown
+    v112 = unknown
+    v113 = scalar
+    v114 = unknown
+    v115 = unknown
+  blocks:
+    block b0 (entry) params=[]:
+      store_slot global(g42) = k0(none) ; line=20 effects=writes_env
+      store_slot global(g21) = k1(true) ; line=21 effects=writes_env
+      store_slot global(g30) = k2(false) ; line=22 effects=writes_env
+      store_slot global(g34) = k3(42000) ; line=23 effects=writes_env
+      store_slot global(g35) = k4(9223372036854775807) ; line=24 effects=writes_env
+      store_slot global(g50) = k5(0) ; line=25 effects=writes_env
+      store_slot global(g31) = k6(3.141592) ; line=26 effects=writes_env
+      store_slot global(g36) = k7(0.5) ; line=27 effects=writes_env
+      store_slot global(g29) = k8(0.00125) ; line=28 effects=writes_env
+      store_slot global(g47) = k9("line\n\ttab \"quote\" \\ end") ; line=29 effects=writes_env
+      store_slot global(g46) = k10("single quoted") ; line=30 effects=writes_env
+      store_slot global(g23) = k11(b"hello\x00world") ; line=31 effects=writes_env
+      v0:owned = const k31([1, 2, 3, "four", none, true]) ; line=32 effects=pure
+      store_slot global(g37) = v0 ; line=32 effects=writes_env
+      v1:owned = const k32([2, 3]) ; line=33 effects=pure
+      drop v1 ; line=internal effects=pure
+      v2:owned = const k33({"a": 1, "b": [2, 3], 4: "num"}) ; line=33 effects=pure
+      store_slot global(g40) = v2 ; line=33 effects=writes_env
+      v3:unknown = load_slot global(g34) ; line=34 effects=can_error|reads_env
+      v4:unknown = load_slot global(g35) ; line=34 effects=can_error|reads_env
+      v5:unknown = load_slot global(g31) ; line=34 effects=can_error|reads_env
+      v6:unknown = load_slot global(g36) ; line=34 effects=can_error|reads_env
+      v7:owned = format [text "int=", value v3, text " large=", value v4, text " float=", value v5, text " dot=", value v6] ; line=34 effects=allocates
+      drop v6 ; line=internal effects=pure
+      drop v5 ; line=internal effects=pure
+      drop v4 ; line=internal effects=pure
+      drop v3 ; line=internal effects=pure
+      store_slot global(g33) = v7 ; line=34 effects=writes_env
+      v8:scalar = const k20(<record Point>) ; line=37 effects=pure
+      store_slot global(g1) = v8 ; line=37 effects=writes_env
+      v9:scalar = const k21(<record Rect>) ; line=38 effects=pure
+      store_slot global(g2) = v9 ; line=38 effects=writes_env
+      v10:scalar = const k22(<enum Shape>) ; line=40 effects=pure
+      store_slot global(g3) = v10 ; line=40 effects=writes_env
+      v11:scalar = const k23(<enum Token>) ; line=41 effects=pure
+      store_slot global(g4) = v11 ; line=41 effects=writes_env
+      v12:scalar = const k24(<enum Color>) ; line=42 effects=pure
+      store_slot global(g0) = v12 ; line=42 effects=writes_env
+      v13:owned = make_closure fn#0 ; line=45 effects=allocates
+      store_slot global(g14) = v13 ; line=45 effects=writes_env
+      v14:owned = make_closure fn#1 ; line=69 effects=allocates
+      store_slot global(g18) = v14 ; line=69 effects=writes_env
+      v15:owned = make_closure fn#2 ; line=107 effects=allocates
+      store_slot global(g13) = v15 ; line=107 effects=writes_env
+      v16:owned = make_closure fn#3 ; line=142 effects=allocates
+      store_slot global(g9) = v16 ; line=142 effects=writes_env
+      v17:owned = make_closure fn#4 ; line=187 effects=allocates
+      store_slot global(g10) = v17 ; line=187 effects=writes_env
+      v18:owned = make_closure fn#5 ; line=201 effects=allocates
+      store_slot global(g19) = v18 ; line=201 effects=writes_env
+      v19:owned = make_closure fn#6 ; line=205 effects=allocates
+      store_slot global(g12) = v19 ; line=205 effects=writes_env
+      v20:owned = make_closure fn#7 ; line=209 effects=allocates
+      store_slot global(g8) = v20 ; line=209 effects=writes_env
+      v21:owned = make_closure fn#8 ; line=221 effects=allocates
+      store_slot global(g6) = v21 ; line=221 effects=writes_env
+      v22:owned = make_closure fn#9 ; line=226 effects=allocates
+      store_slot global(g51) = v22 ; line=226 effects=writes_env
+      v23:owned = make_closure fn#10 ; line=231 effects=allocates
+      store_slot global(g52) = v23 ; line=231 effects=writes_env
+      v24:owned = make_closure fn#11 ; line=237 effects=allocates
+      store_slot global(g16) = v24 ; line=237 effects=writes_env
+      v25:owned = make_closure fn#12 ; line=268 effects=allocates
+      store_slot global(g11) = v25 ; line=268 effects=writes_env
+      v26:owned = make_closure fn#13 ; line=307 effects=allocates
+      store_slot global(g17) = v26 ; line=307 effects=writes_env
+      v27:owned = make_closure fn#14 ; line=319 effects=allocates
+      store_slot global(g20) = v27 ; line=319 effects=writes_env
+      v28:owned = make_closure fn#15 ; line=323 effects=allocates
+      store_slot global(g5) = v28 ; line=323 effects=writes_env
+      v29:owned = make_closure fn#16 ; line=327 effects=allocates
+      store_slot global(g7) = v29 ; line=327 effects=writes_env
+      v30:owned = make_closure fn#17 ; line=346 effects=allocates
+      store_slot global(g15) = v30 ; line=346 effects=writes_env
+      v31:unknown = load_slot global(g1) ; line=361 effects=can_error|reads_env
+      check_construct_head v31 ; line=361 effects=can_error
+      v114:unknown = clone v31 ; line=361 effects=pure
+      drop v31 ; line=internal effects=pure
+      v32:owned = construct head=value(v114) fields=[n0("x"): k12(1), n1("y"): k13(2)] ; line=361 effects=can_error|allocates
+      store_slot global(g43) = v32 ; line=361 effects=writes_env
+      v33:unknown = load_slot global(g2) ; line=362 effects=can_error|reads_env
+      check_construct_head v33 ; line=362 effects=can_error
+      v34:unknown = load_slot global(g43) ; line=362 effects=can_error|reads_env
+      v35:owned = const k34([3, 4]) ; line=362 effects=pure
+      v115:unknown = clone v33 ; line=362 effects=pure
+      drop v33 ; line=internal effects=pure
+      v36:owned = construct head=value(v115) fields=[n2("origin"): v34, n3("size"): v35] ; line=362 effects=can_error|allocates
+      store_slot global(g44) = v36 ; line=362 effects=writes_env
+      v37:unknown = load_slot global(g3) ; line=363 effects=can_error|reads_env
+      (v38:unknown, v39:scalar) = prepare_construct_head head=v37 name=n4("Circle") ; line=363 effects=can_error|reads_env|allocates
+      v40:owned = construct head=dotted(head=v38, variant_selected=v39, variant=n4("Circle")) fields=[n5("radius"): k14(3)] ; line=363 effects=can_error|allocates
+      store_slot global(g45) = v40 ; line=363 effects=writes_env
+      v41:unknown = load_slot global(g4) ; line=364 effects=can_error|reads_env
+      (v42:unknown, v43:scalar) = prepare_construct_head head=v41 name=n6("Add") ; line=364 effects=can_error|reads_env|allocates
+      v44:unknown = load_slot global(g4) ; line=364 effects=can_error|reads_env
+      (v45:unknown, v46:scalar) = prepare_construct_head head=v44 name=n7("Num") ; line=364 effects=can_error|reads_env|allocates
+      v47:owned = construct head=dotted(head=v45, variant_selected=v46, variant=n7("Num")) fields=[n8("value"): k12(1)] ; line=364 effects=can_error|allocates
+      v48:unknown = load_slot global(g4) ; line=364 effects=can_error|reads_env
+      (v49:unknown, v50:scalar) = prepare_construct_head head=v48 name=n10("Neg") ; line=364 effects=can_error|reads_env|allocates
+      v51:owned = construct head=dotted(head=v49, variant_selected=v50, variant=n10("Neg")) fields=[n8("value"): k13(2)] ; line=364 effects=can_error|allocates
+      v52:owned = construct head=dotted(head=v42, variant_selected=v43, variant=n6("Add")) fields=[n9("left"): v47, n11("right"): v51] ; line=364 effects=can_error|allocates
+      store_slot global(g49) = v52 ; line=364 effects=writes_env
+      v53:unknown = load_slot global(g0) ; line=365 effects=can_error|reads_env
+      v54:unknown = get_attr base=v53 attr=n12("Red") export=none ; line=365 effects=can_error
+      drop v53 ; line=internal effects=pure
+      store_slot global(g25) = v54 ; line=365 effects=writes_env
+      v55:unknown = load_slot global(g14) ; line=366 effects=can_error|reads_env
+      v56:unknown = call callee=v55 args=[k14(3), k18(4)] kwargs=[] ; line=366 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot global(g39) = v56 ; line=366 effects=writes_env
+      v57:unknown = load_slot global(g18) ; line=367 effects=can_error|reads_env
+      v58:unknown = call callee=v57 args=[k25("  Hello,World  "), k26(b"abc")] kwargs=[] ; line=367 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot global(g48) = v58 ; line=367 effects=writes_env
+      v59:unknown = load_slot global(g13) ; line=368 effects=can_error|reads_env
+      v60:owned = const k35([1, 2, 3]) ; line=368 effects=pure
+      v61:owned = const k36({"a": 1, "b": 2}) ; line=368 effects=pure
+      v62:unknown = call callee=v59 args=[v60, v61] kwargs=[] ; line=368 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot global(g38) = v62 ; line=368 effects=writes_env
+      v63:unknown = load_slot global(g9) ; line=369 effects=can_error|reads_env
+      v64:owned = const k37([1, 2, 3]) ; line=369 effects=pure
+      v65:owned = const k38({"a": 1}) ; line=369 effects=pure
+      v66:unknown = call callee=v63 args=[k27(12), v64, v65] kwargs=[] ; line=369 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot global(g32) = v66 ; line=369 effects=writes_env
+      v67:unknown = load_slot global(g10) ; line=370 effects=can_error|reads_env
+      v68:unknown = call callee=v67 args=[k12(1), k13(2), k14(3)] kwargs=[] ; line=370 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot global(g26) = v68 ; line=370 effects=writes_env
+      v69:unknown = load_slot global(g12) ; line=371 effects=can_error|reads_env
+      v70:unknown = call callee=v69 args=[k28(5)] kwargs=[] ; line=371 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      v71:unknown = load_slot global(g8) ; line=371 effects=can_error|reads_env
+      v72:unknown = call callee=v71 args=[k12(1), k13(2)] kwargs=[] ; line=371 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      v73:unknown = binary add v70, v72 ; line=371 effects=can_error
+      drop v72 ; line=internal effects=pure
+      drop v70 ; line=internal effects=pure
+      v74:unknown = load_slot global(g6) ; line=371 effects=can_error|reads_env
+      v75:unknown = call callee=v74 args=[k28(5)] kwargs=[] ; line=371 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      v76:unknown = binary add v73, v75 ; line=371 effects=can_error
+      drop v75 ; line=internal effects=pure
+      drop v73 ; line=internal effects=pure
+      store_slot global(g24) = v76 ; line=371 effects=writes_env
+      v77:unknown = load_slot global(g51) ; line=372 effects=can_error|reads_env
+      v78:unknown = call callee=v77 args=[k18(4)] kwargs=[] ; line=372 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      v113:scalar = truthy v78 ; line=internal effects=pure
+      drop v78 ; line=internal effects=pure
+      term: branch cond=v113 then=b1() else=b2()
+    block b1 params=[]:
+      v79:unknown = load_slot global(g52) ; line=372 effects=can_error|reads_env
+      v80:unknown = call callee=v79 args=[k18(4)] kwargs=[] ; line=372 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      v81:scalar = unary not v80 ; line=372 effects=can_error
+      drop v80 ; line=internal effects=pure
+      store_slot local(l0) = v81 ; line=372 effects=writes_env
+      term: jump b3()
+    block b2 params=[]:
+      store_slot local(l0) = k2(false) ; line=372 effects=writes_env
+      term: jump b3()
+    block b3 params=[]:
+      v83:scalar = load_slot local(l0) ; line=372 effects=can_error|reads_env
+      store_slot local(l0) = k0(none) ; line=372 effects=writes_env
+      store_slot global(g22) = v83 ; line=372 effects=writes_env
+      v84:unknown = load_slot global(g16) ; line=373 effects=can_error|reads_env
+      v85:unknown = load_slot global(g43) ; line=373 effects=can_error|reads_env
+      v86:unknown = load_slot global(g45) ; line=373 effects=can_error|reads_env
+      v87:unknown = load_slot global(g49) ; line=373 effects=can_error|reads_env
+      v88:unknown = call callee=v84 args=[v85, v86, v87] kwargs=[] ; line=373 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot global(g27) = v88 ; line=373 effects=writes_env
+      v89:unknown = load_slot global(g11) ; line=374 effects=can_error|reads_env
+      v90:unknown = call callee=v89 args=[k12(1)] kwargs=[] ; line=374 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      v91:unknown = load_slot global(g17) ; line=374 effects=can_error|reads_env
+      v92:unknown = call callee=v91 args=[k13(2)] kwargs=[] ; line=374 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      v93:unknown = binary add v90, v92 ; line=374 effects=can_error
+      drop v92 ; line=internal effects=pure
+      drop v90 ; line=internal effects=pure
+      store_slot global(g28) = v93 ; line=374 effects=writes_env
+      v94:unknown = load_slot global(g15) ; line=375 effects=can_error|reads_env
+      v95:unknown = call callee=v94 args=[k29("x")] kwargs=[] ; line=375 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      store_slot global(g41) = v95 ; line=375 effects=writes_env
+      v96:unknown = load_slot global(g7) ; line=376 effects=can_error|reads_env
+      v97:unknown = call callee=v96 args=[k14(3)] kwargs=[] ; line=376 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      term: await task=v97 resume=b4(param=v98) error_edge=none ; line=376 effects=can_error|suspends
+    block b4 params=[v98:unknown]:
+      drop v98 ; line=internal effects=pure
+      drop v97 ; line=internal effects=pure
+      v99:unknown = load_slot global(g33) ; line=377 effects=can_error|reads_env
+      v100:unknown = load_slot global(g39) ; line=377 effects=can_error|reads_env
+      v101:unknown = load_slot global(g48) ; line=377 effects=can_error|reads_env
+      v102:unknown = load_slot global(g38) ; line=377 effects=can_error|reads_env
+      v103:unknown = load_slot global(g32) ; line=377 effects=can_error|reads_env
+      v104:unknown = call callee=k30(<builtin print>) args=[v99, v100, v101, v102, v103] kwargs=[] ; line=377 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      drop v104 ; line=internal effects=pure
+      v105:unknown = load_slot global(g26) ; line=378 effects=can_error|reads_env
+      v106:unknown = load_slot global(g24) ; line=378 effects=can_error|reads_env
+      v107:unknown = load_slot global(g22) ; line=378 effects=can_error|reads_env
+      v108:unknown = load_slot global(g27) ; line=378 effects=can_error|reads_env
+      v109:unknown = call callee=k30(<builtin print>) args=[v105, v106, v107, v108] kwargs=[] ; line=378 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      drop v109 ; line=internal effects=pure
+      v110:unknown = load_slot global(g28) ; line=379 effects=can_error|reads_env
+      v111:unknown = load_slot global(g41) ; line=379 effects=can_error|reads_env
+      v112:unknown = call callee=k30(<builtin print>) args=[v110, v111] kwargs=[] ; line=379 effects=can_error|reads_env|writes_env|calls|allocates|safepoint
+      drop v112 ; line=internal effects=pure
+      term: return none
