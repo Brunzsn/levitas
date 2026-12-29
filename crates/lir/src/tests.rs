@@ -606,18 +606,22 @@ fn cleanup_point_and_clear_range_lower_to_clear_temps_and_inline_range() {
     let clears = insts_with_op(&lir, CoreOp::ClearTemps);
     assert_eq!(clears.len(), 2);
     for inst in &clears {
+        // No temporary register is referenced by this function, so the
+        // compaction pass maps the 1..4 watermark onto the empty 1..1 range.
         assert_eq!(inst.a, LirOperand::Register(1));
-        assert_eq!(inst.b, LirOperand::Register(4));
+        assert_eq!(inst.b, LirOperand::Register(1));
     }
     assert_eq!(clears[0].line, Line::new(7));
     assert_eq!(clears[1].line, Line::new(8));
-    assert!(lir.max_registers >= 4);
-    assert_eq!(lir.cleanups, function.cleanups);
+    assert!(lir.max_registers >= 1);
+    assert_eq!(lir.cleanups.len(), 1);
+    assert_eq!(lir.cleanups[0].base, 1);
+    assert_eq!(lir.cleanups[0].end, 1);
     assert_eq!(lir.inline_ranges.len(), 1);
     let range = lir.inline_ranges[0];
     assert!(range.start < range.end);
     assert_eq!(range.cleanup, Some(CleanupId(0)));
-    assert_eq!(range.clear, Watermark::new(1, 4));
+    assert_eq!(range.clear, Watermark::new(1, 1));
 }
 
 #[test]

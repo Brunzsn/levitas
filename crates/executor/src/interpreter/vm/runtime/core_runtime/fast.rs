@@ -141,6 +141,18 @@ fn fast_compact_rk_ref<'a>(
 }
 
 #[inline(always)]
+fn fast_operand_ref<'a>(
+    regs: &'a [Option<Value>],
+    proto: &'a CoreProto,
+    source: CoreValue,
+) -> Option<&'a Value> {
+    match source {
+        CoreValue::Const(idx) => proto.constants.get(idx as usize),
+        CoreValue::Register(reg) => regs.get(reg as usize).and_then(|v| v.as_ref()),
+    }
+}
+
+#[inline(always)]
 fn fast_length(v: &Value) -> Option<i64> {
     match v {
         Value::List(items) => Some(items.len() as i64),
@@ -186,7 +198,7 @@ fn fast_index_int(base: &Value, i: i64) -> Option<Value> {
 /// `core_value_take_operand` / `core_place_value_segment`: constants and
 /// lexical slots clone, temporary slots use the scalar-aware take helper.
 #[inline(always)]
-fn fast_take_operand(
+pub(in crate::interpreter) fn fast_take_operand(
     proto: &CoreProto,
     regs: &mut [Option<Value>],
     source: CoreValue,
@@ -354,6 +366,11 @@ pub(in crate::interpreter) fn try_core_fast_step(
 ) -> bool {
     let start_ip = *ip;
     let opcode = word_opcode(word);
+    // Frame transitions are handled by the dispatch loop's CALL/RETURN
+    // bypass; bail before table lookup and operand extraction.
+    if opcode == CoreOp::Return.opcode() || opcode == CoreOp::ReturnNone.opcode() {
+        return false;
+    }
     let Some(op) = CoreOp::from_opcode(opcode) else {
         return false;
     };
@@ -650,6 +667,84 @@ pub(in crate::interpreter) fn try_core_fast_step(
             }
             true
         }
+        CoreOp::ForPrepare => {
+            let Some(desc) = proto.for_descs.get(b as usize) else {
+                return false;
+            };
+            let base = a as usize;
+            if base.saturating_add(4) > regs.len() || base >= loop_states.len() {
+                return false;
+            }
+            match desc {
+                CoreForDesc::PrepareRange { start, stop, step } => {
+                    let Some(start_val) = fast_operand_ref(regs, proto, *start) else {
+                        return false;
+                    };
+                    let Some(stop_val) = fast_operand_ref(regs, proto, *stop) else {
+                        return false;
+                    };
+                    let (Value::Number(Number::Int(start_i)), Value::Number(Number::Int(stop_i))) =
+                        (start_val, stop_val)
+                    else {
+                        return false;
+                    };
+                    let start_i = *start_i;
+                    let stop_i = *stop_i;
+                    let step_i = match step {
+                        Some(source) => match fast_operand_ref(regs, proto, *source) {
+                            Some(Value::Number(Number::Int(step))) if *step != 0 => *step,
+                            _ => return false,
+                        },
+                        None => 1,
+                    };
+                    let remaining = if (step_i > 0 && start_i >= stop_i)
+                        || (step_i < 0 && start_i <= stop_i)
+                    {
+                        0usize
+                    } else {
+                        let diff = (stop_i as i128 - start_i as i128).unsigned_abs();
+                        let step_abs = (step_i as i128).unsigned_abs();
+                        let count = (diff + step_abs - 1) / step_abs;
+                        if count > 10_000_000 {
+                            return false;
+                        }
+                        count as usize
+                    };
+                    regs[base] = Some(Value::None);
+                    regs[base + 1] = Some(Value::None);
+                    regs[base + 2] = Some(Value::None);
+                    regs[base + 3] = Some(Value::None);
+                    loop_states[base] = Some(LoopState::Range {
+                        cur: start_i,
+                        step: step_i,
+                        remaining,
+                    });
+                    *ip = next;
+                    true
+                }
+                CoreForDesc::PrepareIter => {
+                    let Some(iter_val) = regs.get(base).and_then(|v| v.as_ref()) else {
+                        return false;
+                    };
+                    let kind = match iter_val {
+                        Value::List(_) => LoopIterKind::List,
+                        Value::Map(_) => LoopIterKind::Map,
+                        Value::Bytes(_) => LoopIterKind::Bytes,
+                        Value::Str(_) => LoopIterKind::Str,
+                        _ => return false,
+                    };
+                    let iter_val = iter_val.clone();
+                    regs[base] = Some(Value::None);
+                    regs[base + 1] = Some(iter_val);
+                    regs[base + 2] = Some(Value::None);
+                    regs[base + 3] = Some(Value::None);
+                    loop_states[base] = Some(LoopState::Iter { kind, idx: 0 });
+                    *ip = next;
+                    true
+                }
+                _ => false,
+            }
+        }
         CoreOp::ForNext => {
             let Some(next_ip) = fast_for_next_step(
                 proto,
@@ -776,70 +871,158 @@ pub(in crate::interpreter) fn try_core_fast_step(
                     let CoreMethodReceiver::Place(place) = &desc.receiver else {
                         return false;
                     };
-                    if !place.segments.is_empty() {
-                        return false;
-                    }
-                    let CoreSlotRef::Local(local) = place.root else {
-                        return false;
-                    };
-                    let local = local as usize;
                     let arg_source = desc.args[0];
-                    // Cloning the receiver local as the argument would make
-                    // it shared before the in-place mutation; delegate that
-                    // self-append case to COW-aware slow dispatch.
-                    if let CoreValue::Register(reg) = arg_source {
-                        if reg as usize == local {
-                            return false;
-                        }
-                    }
-                    let unique = matches!(
-                        regs.get(local),
-                        Some(Some(Value::List(rc)))
-                            if Rc::strong_count(rc) == 1 && Rc::weak_count(rc) == 0
-                    );
-                    if !unique {
-                        return false;
-                    }
-                    // Validate the argument exists before mutating.
-                    match arg_source {
-                        CoreValue::Const(idx) => {
-                            if proto.constants.get(idx as usize).is_none() {
+                    match place.segments.as_slice() {
+                        [] => {
+                            let CoreSlotRef::Local(local) = place.root else {
                                 return false;
-                            }
-                        }
-                        CoreValue::Register(reg) => {
-                            if regs.get(reg as usize).and_then(|v| v.as_ref()).is_none() {
-                                return false;
-                            }
-                        }
-                    }
-                    let arg = match arg_source {
-                        CoreValue::Const(idx) => {
-                            proto.constants[idx as usize].clone()
-                        }
-                        CoreValue::Register(reg) => {
-                            let reg = reg as usize;
-                            if reg >= proto.local_count as usize {
-                                let Some(value) = core_take_temp_slot(&mut regs[reg]) else {
+                            };
+                            let local = local as usize;
+                            // Cloning the receiver local as the argument would make
+                            // it shared before the in-place mutation; delegate that
+                            // self-append case to COW-aware slow dispatch.
+                            if let CoreValue::Register(reg) = arg_source {
+                                if reg as usize == local {
                                     return false;
-                                };
-                                value
+                                }
+                            }
+                            let unique = matches!(
+                                regs.get(local),
+                                Some(Some(Value::List(rc)))
+                                    if Rc::strong_count(rc) == 1 && Rc::weak_count(rc) == 0
+                            );
+                            if !unique {
+                                return false;
+                            }
+                            // Validate the argument exists before mutating.
+                            match arg_source {
+                                CoreValue::Const(idx) => {
+                                    if proto.constants.get(idx as usize).is_none() {
+                                        return false;
+                                    }
+                                }
+                                CoreValue::Register(reg) => {
+                                    if regs.get(reg as usize).and_then(|v| v.as_ref()).is_none() {
+                                        return false;
+                                    }
+                                }
+                            }
+                            let arg = match arg_source {
+                                CoreValue::Const(idx) => {
+                                    proto.constants[idx as usize].clone()
+                                }
+                                CoreValue::Register(reg) => {
+                                    let reg = reg as usize;
+                                    if reg >= proto.local_count as usize {
+                                        let Some(value) = core_take_temp_slot(&mut regs[reg]) else {
+                                            return false;
+                                        };
+                                        value
+                                    } else {
+                                        let Some(value) = regs[reg].clone() else {
+                                            return false;
+                                        };
+                                        value
+                                    }
+                                }
+                            };
+                            let Some(Value::List(rc)) = regs[local].as_mut() else {
+                                return false;
+                            };
+                            let items = Rc::get_mut(rc).expect("checked unique receiver");
+                            items.push(arg);
+                            regs[a_idx] = Some(Value::None);
+                            *ip = next;
+                            true
+                        }
+                        [CorePlaceSegment::Index(key_source)] => {
+                            // Nested list append/adjoining: adj[u].append(v).
+                            // Validate key, bounds, target-list shape, and the
+                            // argument before touching any storage.
+                            let CoreSlotRef::Local(local) = place.root else {
+                                return false;
+                            };
+                            let local = local as usize;
+                            if let CoreValue::Register(reg) = arg_source {
+                                if reg as usize == local {
+                                    return false;
+                                }
+                            }
+                            let key_ref = match key_source {
+                                CoreValue::Const(idx) => proto.constants.get(*idx as usize),
+                                CoreValue::Register(reg) => {
+                                    regs.get(*reg as usize).and_then(|v| v.as_ref())
+                                }
+                            };
+                            let Some(Value::Number(Number::Int(i))) = key_ref else {
+                                return false;
+                            };
+                            let Some(Some(Value::List(root_rc))) = regs.get(local) else {
+                                return false;
+                            };
+                            let len = root_rc.len() as i64;
+                            let idx = if *i < 0 {
+                                match i.checked_add(len) {
+                                    Some(idx) => idx,
+                                    None => return false,
+                                }
                             } else {
-                                let Some(value) = regs[reg].clone() else {
-                                    return false;
-                                };
-                                value
+                                *i
+                            };
+                            if idx < 0 || idx >= len {
+                                return false;
                             }
+                            if !matches!(root_rc.get(idx as usize), Some(Value::List(_))) {
+                                return false;
+                            }
+                            match arg_source {
+                                CoreValue::Const(idx) => {
+                                    if proto.constants.get(idx as usize).is_none() {
+                                        return false;
+                                    }
+                                }
+                                CoreValue::Register(reg) => {
+                                    if regs.get(reg as usize).and_then(|v| v.as_ref()).is_none() {
+                                        return false;
+                                    }
+                                }
+                            }
+                            let arg = match arg_source {
+                                CoreValue::Const(idx) => proto.constants[idx as usize].clone(),
+                                CoreValue::Register(reg) => {
+                                    let reg = reg as usize;
+                                    if reg >= proto.local_count as usize {
+                                        match core_take_temp_slot(&mut regs[reg]) {
+                                            Some(value) => value,
+                                            None => return false,
+                                        }
+                                    } else {
+                                        match regs[reg].clone() {
+                                            Some(value) => value,
+                                            None => return false,
+                                        }
+                                    }
+                                }
+                            };
+                            let Some(Some(root_value)) = regs.get_mut(local) else {
+                                return false;
+                            };
+                            let Ok(root_items) = root_value.make_list_mut() else {
+                                return false;
+                            };
+                            let Some(element) = root_items.get_mut(idx as usize) else {
+                                return false;
+                            };
+                            let Ok(sub_items) = element.make_list_mut_reserve(1) else {
+                                return false;
+                            };
+                            sub_items.push(arg);
+                            regs[a_idx] = Some(Value::None);
+                            *ip = next;
+                            true
                         }
-                    };
-                    let Some(Value::List(rc)) = regs[local].as_mut() else {
-                        return false;
-                    };
-                    let items = Rc::get_mut(rc).expect("checked unique receiver");
-                    items.push(arg);
-                    regs[a_idx] = Some(Value::None);
-                    *ip = next;
-                    true
+                        _ => false,
+                    }
                 }
                 MethodId::Pop => {
                     if desc.args.len() > 1 {
@@ -1247,12 +1430,15 @@ pub(in crate::interpreter) fn try_core_fast_step(
             let Some(desc) = proto.calls.get(b as usize) else {
                 return false;
             };
-            if !desc.kwargs.is_empty() || desc.args.len() != 1 {
-                return false;
-            }
+            // User-function calls have a dynamic/register callee and are
+            // handled by the dispatch loop's CALL bypass; only the static
+            // one-argument `length` builtin is fast-stepped here.
             let CoreValue::Const(callee_idx) = desc.callee else {
                 return false;
             };
+            if !desc.kwargs.is_empty() || desc.args.len() != 1 {
+                return false;
+            }
             let is_length_builtin = match proto.constants.get(callee_idx as usize) {
                 Some(Value::BuiltinRef(name)) => *name == "length",
                 Some(Value::Builtin(name)) => name == "length",

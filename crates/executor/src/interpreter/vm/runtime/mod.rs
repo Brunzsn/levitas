@@ -155,7 +155,7 @@ mod tests {
 
         // A frame whose register window alone exceeds the budgets is
         // dropped, never retained.
-        interp.vm_recycle_frame(pooled_frame(100_000, 1, 0));
+        interp.vm_recycle_frame(Box::new(pooled_frame(100_000, 1, 0)));
         assert!(interp.vm_frame_pool.is_empty());
         assert_eq!(interp.vm_frame_pool_register_slots, 0);
         assert_eq!(interp.vm_frame_pool_retained_bytes, 0);
@@ -164,7 +164,7 @@ mod tests {
         // 16 frames), and the maintained counters always match the
         // pooled capacities.
         for _ in 0..600 {
-            interp.vm_recycle_frame(pooled_frame(100, 4, 2));
+            interp.vm_recycle_frame(Box::new(pooled_frame(100, 4, 2)));
         }
         assert!(
             interp.vm_frame_pool.len() > 16,
@@ -185,7 +185,7 @@ mod tests {
         // Tiny frames: the frame-count ceiling is the binding bound.
         let mut interp = Interpreter::new();
         for _ in 0..600 {
-            interp.vm_recycle_frame(pooled_frame(2, 1, 0));
+            interp.vm_recycle_frame(Box::new(pooled_frame(2, 1, 0)));
         }
         assert_eq!(interp.vm_frame_pool.len(), VM_FRAME_POOL_MAX_FRAMES);
         assert_eq!(
@@ -201,7 +201,7 @@ mod tests {
     fn frame_pool_pop_restores_budget_accounting() {
         let mut interp = Interpreter::new();
         for _ in 0..3 {
-            interp.vm_recycle_frame(pooled_frame(10, 2, 1));
+            interp.vm_recycle_frame(Box::new(pooled_frame(10, 2, 1)));
         }
         assert_eq!(interp.vm_frame_pool.len(), 3);
 
@@ -248,7 +248,7 @@ mod tests {
         frame.bound_params[0] = true;
         frame.caught_error = Some(Value::Bool(true));
         frame.captures = Captures::One(Some(Value::Bool(true)));
-        interp.vm_recycle_frame(frame);
+        interp.vm_recycle_frame(Box::new(frame));
 
         let pooled = interp.vm_frame_pool.last().expect("frame pooled");
         assert!(pooled.registers.iter().all(Option::is_none));

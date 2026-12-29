@@ -58,7 +58,7 @@ pub(in crate::interpreter) fn vm_frame_pool_retained_bytes(frame: &Frame) -> usi
 }
 
 impl Interpreter {
-    pub(in crate::interpreter) fn vm_recycle_frame(&mut self, mut frame: Frame) {
+    pub(in crate::interpreter) fn vm_recycle_frame(&mut self, mut frame: Box<Frame>) {
         // Admission first: Vec capacities (hence both pooled
         // budgets) are identical before and after clearing, so a
         // frame that will be dropped pays no register-clear writes.
@@ -78,9 +78,7 @@ impl Interpreter {
         // later locals/temporaries release before earlier ones on unwinding
         // and frame exit (deterministic LIFO cleanup).
         for slot in frame.registers.iter_mut().rev() {
-            if slot.is_some() {
-                *slot = None;
-            }
+            *slot = None;
         }
         // Raw loop state holds no Values, so clearing is just
         // dropping the stale counters/kinds: a pooled frame must never
@@ -103,14 +101,14 @@ impl Interpreter {
     /// Take a frame out of the pool (or build a fresh one), settling
     /// the pool budget counters for the popped buffers so retained
     /// accounting only ever covers frames actually in the pool.
-    pub(in crate::interpreter) fn vm_take_pooled_frame(&mut self) -> Frame {
+    pub(in crate::interpreter) fn vm_take_pooled_frame(&mut self) -> Box<Frame> {
         match self.vm_frame_pool.pop() {
             Some(f) => {
                 self.vm_frame_pool_register_slots -= f.registers.capacity();
                 self.vm_frame_pool_retained_bytes -= vm_frame_pool_retained_bytes(&f);
                 f
             }
-            None => Frame {
+            None => Box::new(Frame {
                 proto_id: 0,
                 module_id: 0,
                 ip: 0,
@@ -124,7 +122,7 @@ impl Interpreter {
                 return_reg: None,
                 call_line: 0,
                 is_external_root: false,
-            },
+            }),
         }
     }
 
@@ -147,15 +145,16 @@ impl Interpreter {
         frame.ip = 0;
         frame.last_ip = 0;
         frame.registers.resize(reg_size, None);
-        frame.registers.truncate(reg_size);
-        for state in &mut frame.loop_states {
-            *state = None;
-        }
+        // Recycled and fresh frames always arrive with empty loop state,
+        // bound params, and try states: vm_recycle_frame clears them and a
+        // fresh Frame starts empty. Re-establish only the requested sizes.
         frame.captures = captures;
-        frame.bound_params.clear();
-        frame.bound_params.resize(bound_len, bound_fill);
-        frame.try_states.clear();
-        frame.try_states.resize_with(try_count, TryState::default);
+        if bound_len > 0 {
+            frame.bound_params.resize(bound_len, bound_fill);
+        }
+        if try_count > 0 {
+            frame.try_states.resize_with(try_count, TryState::default);
+        }
         frame.caught_error = None;
         frame.return_reg = return_reg;
         frame.call_line = call_line;
@@ -173,7 +172,7 @@ impl Interpreter {
         return_reg: Option<u16>,
         call_line: usize,
         external: bool,
-    ) -> Frame {
+    ) -> Box<Frame> {
         let mut frame = self.vm_take_pooled_frame();
         Self::vm_prepare_frame(
             &mut frame, proto_id, module_id, reg_size, bound_len, false, try_count, captures,

@@ -70,16 +70,6 @@ impl Interpreter {
     pub(in crate::interpreter) fn vm_dispatch_loop(&mut self, base_depth: usize) -> DispatchEnd {
         let mut core_dispatch = CoreDispatch::new(self);
         loop {
-            if !core_dispatch
-                .as_ref()
-                .map(|d| d.matches(self))
-                .unwrap_or(false)
-            {
-                match core_dispatch.as_mut() {
-                    Some(d) => d.refresh(self),
-                    None => core_dispatch = CoreDispatch::new(self),
-                }
-            }
             let Some(d) = core_dispatch.as_mut() else {
                 return DispatchEnd::Failed(err_kind(
                     0,
@@ -157,8 +147,8 @@ impl Interpreter {
                         let a = word_a(word) as usize;
                         match self.vm_frames[fi]
                             .registers
-                            .get(a)
-                            .and_then(|slot| slot.clone())
+                            .get_mut(a)
+                            .and_then(|slot| slot.take())
                         {
                             Some(value) => {
                                 d.ip = ip + 1;

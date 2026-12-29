@@ -64,7 +64,7 @@ impl Interpreter {
         line: usize,
         return_reg: Option<u16>,
         external: bool,
-    ) -> IResult<Frame> {
+    ) -> IResult<Box<Frame>> {
         let core_id = f.proto_id;
         let proto = self
             .vm_core_protos
@@ -180,7 +180,7 @@ impl Interpreter {
         &mut self,
         proto_id: usize,
         module_id: usize,
-    ) -> IResult<Frame> {
+    ) -> IResult<Box<Frame>> {
         let proto = self
             .vm_core_protos
             .get(proto_id)

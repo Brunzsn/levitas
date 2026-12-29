@@ -232,8 +232,8 @@ pub struct Interpreter {
     /// only when the compiled program table grows; child isolates
     /// still construct their local Proto wrappers/constants.
     shared_program_cache: Option<SharedProgramCache>,
-    vm_frames: Vec<vm::Frame>,
-    vm_frame_pool: Vec<vm::Frame>,
+    vm_frames: Vec<Box<vm::Frame>>,
+    vm_frame_pool: Vec<Box<vm::Frame>>,
     /// Sum of `registers.capacity()` over the frames currently in
     /// `vm_frame_pool`; maintained on every pool push/pop so retention
     /// decisions are O(1).

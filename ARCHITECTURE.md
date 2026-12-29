@@ -142,7 +142,10 @@ runtime adaptation state, if added later, is per isolate.
      frame slots are allocated for locals and temporaries, cleanup/drop
      regions become `CLEAR_TEMPS`/cleanup metadata, exception regions lower
      to exception tables and try-state records, `Await` records spill/resume
-     metadata, and symbolic labels become word offsets.
+     metadata, and symbolic labels become word offsets. After peepholes,
+     unreferenced temporary slots are compacted densely above the lexical
+     locals (remapping descriptors, loop blocks, and watermarks) so frame
+     windows and return cleanup stay proportional to live registers.
    - `encode_lir` encodes fixed-width 32-bit core words with compact operands,
      `WIDE` escape prefixes for widened operands or relaxed jump targets, a
      direct per-word line table, and descriptor side tables on `CoreProto`.
@@ -185,7 +188,8 @@ runtime adaptation state, if added later, is per isolate.
      `ModuleContext` from the module environment, invokes
      `ir::compile::compile_program_at`, appends the verified `CoreProto`s, and
      runs them through module-init/REPL/script entry points.
-   - Reusable, pool-bounded heap frames hold a register array (locals +
+   - Reusable, pool-bounded heap frames (boxed in both the active stack and
+     the pool, so push/pop moves only a handle) hold a register array (locals +
      temporaries), capture snapshot, loop state, bound parameters, try state,
      and completion state. The dispatch loop runs a tight non-`WIDE` fast path
      over the active frame registers for loads/stores/moves, numeric/unary and

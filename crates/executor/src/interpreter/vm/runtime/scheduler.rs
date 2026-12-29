@@ -28,7 +28,7 @@ pub(crate) enum TaskState {
 /// at the call site, while default expressions and the body (the proto
 /// prologue/code) run only once the frame starts executing.
 pub(crate) enum TaskKind {
-    VmFrame(Frame),
+    VmFrame(Box<Frame>),
     /// A `std.task.scope`/`std.task.shield` task (SPEC 6.7): when the
     /// task starts it invokes `callable(args...)` as its body in its own
     /// fresh structured scope. If the invocation returns a task value,
@@ -466,7 +466,7 @@ pub(crate) struct TaskRuntime {
     /// entry keeps the flag until that pop, and enqueue rejects
     /// completed tasks regardless.
     pub queued: bool,
-    pub frames: Vec<Frame>,
+    pub frames: Vec<Box<Frame>>,
     pub owner: Option<usize>,
     pub children: OwnedChildren,
     pub waiters: TaskWaiters,

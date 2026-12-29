@@ -90,64 +90,6 @@ impl Interpreter {
         })
     }
 
-    /// Fast synchronous callee frame build for the dominant case: no
-    /// keywords, no defaults, and all arguments supplied positionally. Values
-    /// are moved out of the stack-resident argument array instead of cloned.
-    fn try_build_fast_sync_frame(
-        &mut self,
-        f: &Rc<VmFunctionVal>,
-        proto: &CoreProto,
-        args: &mut CoreCallArgs,
-        line: usize,
-        return_reg: Option<u16>,
-    ) -> IResult<Option<Frame>> {
-        if !args.keywords.is_empty() || args.heap.is_some() {
-            return Ok(None);
-        }
-        let params = &proto.params;
-        if args.inline_len != params.len() || params.iter().any(|p| p.has_default) {
-            return Ok(None);
-        }
-        let reg_size = proto.max_registers.max(proto.local_count).max(1) as usize;
-        let try_count = if proto.try_states.is_empty() {
-            0
-        } else {
-            proto
-                .try_states
-                .iter()
-                .map(|s| s.id as usize + 1)
-                .max()
-                .unwrap_or(proto.try_states.len())
-                .max(proto.try_states.len())
-        };
-        let mut frame = self.vm_alloc_frame(
-            f.proto_id,
-            f.module_id,
-            reg_size,
-            0,
-            try_count,
-            f.captures.clone(),
-            return_reg,
-            line,
-            false,
-        );
-        if let Some(slot) = proto.self_slot {
-            let slot = slot as usize;
-            if slot < frame.registers.len() {
-                frame.registers[slot] = Some(Value::VmFunction(f.clone()));
-            }
-        }
-        for (i, param) in params.iter().enumerate() {
-            let slot = param.slot as usize;
-            if slot >= frame.registers.len() {
-                frame.registers.resize(slot + 1, None);
-            }
-            let value = std::mem::replace(&mut args.inline[i], Value::None);
-            frame.registers[slot] = Some(value);
-        }
-        Ok(Some(frame))
-    }
-
     pub(in crate::interpreter) fn vm_core_call(
         &mut self,
         fi: usize,
@@ -163,16 +105,124 @@ impl Interpreter {
             self.exec_counters.calls += 1;
         }
         let callee = self.core_value_take_operand(fi, proto, &desc.callee, line)?;
-        let mut args = self.core_collect_call_args(fi, proto, &desc.args, &desc.kwargs, line)?;
-        match &callee {
-            Value::VmFunction(f) => {
-                let f = f.clone();
-                let proto_rc = self.vm_core_protos.get(f.proto_id).cloned();
-                let is_async = proto_rc.as_ref().is_some_and(|proto| proto.is_async);
+        match callee {
+            Value::VmFunction(f_rc) => {
+                let proto_id = f_rc.proto_id;
+                // Direct recursion / self-calls keep the caller's immutable
+                // proto borrowed instead of taking a fresh Rc handle.
+                let same_proto = proto_id == self.vm_frames[fi].proto_id;
+                let proto_rc = if same_proto {
+                    None
+                } else {
+                    self.vm_core_protos.get(proto_id).cloned()
+                };
+                let callee_proto: Option<&CoreProto> = if same_proto {
+                    Some(proto)
+                } else {
+                    proto_rc.as_deref()
+                };
+                let is_async = callee_proto.is_some_and(|p| p.is_async);
+                // Hot recursive-call path: no keywords, no defaults, all
+                // parameters supplied positionally. Evaluate arguments
+                // straight from caller operands into the callee frame,
+                // skipping the intermediate CoreCallArgs buffer; the owned
+                // callee value moves into the callee's self slot instead of
+                // cloning an Rc handle.
+                if !is_async {
+                    if let Some(cp) = callee_proto {
+                        if desc.kwargs.is_empty()
+                            && desc.args.len() == cp.params.len()
+                            && !cp.params.iter().any(|p| p.has_default)
+                        {
+                            let reg_size = cp.max_registers.max(cp.local_count).max(1) as usize;
+                            let try_count = if cp.try_states.is_empty() {
+                                0
+                            } else {
+                                cp.try_states
+                                    .iter()
+                                    .map(|s| s.id as usize + 1)
+                                    .max()
+                                    .unwrap_or(cp.try_states.len())
+                                    .max(cp.try_states.len())
+                            };
+                            let module_id = f_rc.module_id;
+                            let self_slot = cp.self_slot;
+                            let mut frame = self.vm_alloc_frame(
+                                proto_id,
+                                module_id,
+                                reg_size,
+                                0,
+                                try_count,
+                                Captures::Empty,
+                                Some(dest as u16),
+                                line,
+                                false,
+                            );
+                            let fill = {
+                                let caller_regs = &mut self.vm_frames[fi].registers;
+                                let mut fill_err: Option<RuntimeError> = None;
+                                for (i, arg) in desc.args.iter().enumerate() {
+                                    let Some(value) =
+                                        fast_take_operand(proto, caller_regs, *arg)
+                                    else {
+                                        fill_err = Some(match arg {
+                                            CoreValue::Register(reg) => {
+                                                core_unset_reg_error(proto, *reg as u32, line)
+                                            }
+                                            CoreValue::Const(_) => err_kind(
+                                                line,
+                                                "value",
+                                                "internal error: missing constant",
+                                            ),
+                                        });
+                                        break;
+                                    };
+                                    let slot = cp.params[i].slot as usize;
+                                    if slot >= frame.registers.len() {
+                                        frame.registers.resize(slot + 1, None);
+                                    }
+                                    frame.registers[slot] = Some(value);
+                                }
+                                fill_err
+                            };
+                            if let Some(err) = fill {
+                                self.vm_recycle_frame(frame);
+                                return Err(err);
+                            }
+                            if self.safepoint_checks_active {
+                                if let Err(err) = self.vm_check_safepoint(line) {
+                                    self.vm_recycle_frame(frame);
+                                    return Err(err);
+                                }
+                            }
+                            if f_rc.interpreter_id != 0 && f_rc.interpreter_id != self.id {
+                                self.vm_recycle_frame(frame);
+                                return Err(err_kind(
+                                    line,
+                                    "host",
+                                    "cannot call function from a different interpreter",
+                                ));
+                            }
+                            frame.captures = f_rc.captures.clone();
+                            if let Some(slot) = self_slot {
+                                let slot = slot as usize;
+                                if slot < frame.registers.len() {
+                                    frame.registers[slot] = Some(Value::VmFunction(f_rc));
+                                }
+                            }
+                            self.vm_frames[fi].last_ip = start_ip;
+                            self.vm_frames[fi].ip = next_ip;
+                            self.vm_frames.push(frame);
+                            return Ok(());
+                        }
+                    }
+                }
+                let args =
+                    self.core_collect_call_args(fi, proto, &desc.args, &desc.kwargs, line)?;
                 if !is_async && self.safepoint_checks_active {
                     self.vm_check_safepoint(line)?;
                 }
-                if f.interpreter_id != 0 && f.interpreter_id != self.id {
+                if f_rc.interpreter_id != 0 && f_rc.interpreter_id != self.id {
                     return Err(err_kind(
                         line,
                         "host",
@@ -181,7 +231,7 @@ impl Interpreter {
                 }
                 if is_async {
                     let frame = self.vm_build_core_callee_frame(
-                        &f,
+                        &f_rc,
                         args.positional(),
                         args.keywords(),
                         line,
@@ -191,54 +241,48 @@ impl Interpreter {
                     let task = self.vm_make_task(TaskKind::VmFrame(frame), false);
                     self.reg_set(fi, dest, task);
                 } else {
-                    let fast_frame = match proto_rc.as_ref() {
-                        Some(proto_ref) => self.try_build_fast_sync_frame(
-                            &f,
-                            proto_ref,
-                            &mut args,
-                            line,
-                            Some(dest as u16),
-                        )?,
-                        None => None,
-                    };
-                    let frame = match fast_frame {
-                        Some(frame) => frame,
-                        None => self.vm_build_core_callee_frame(
-                            &f,
-                            args.positional(),
-                            args.keywords(),
-                            line,
-                            Some(dest as u16),
-                            false,
-                        )?,
-                    };
+                    let frame = self.vm_build_core_callee_frame(
+                        &f_rc,
+                        args.positional(),
+                        args.keywords(),
+                        line,
+                        Some(dest as u16),
+                        false,
+                    )?;
                     self.vm_frames[fi].last_ip = start_ip;
                     self.vm_frames[fi].ip = next_ip;
                     self.vm_frames.push(frame);
                 }
             }
-            Value::BuiltinRef(_) | Value::Builtin(_) if args.keywords().is_empty() => {
-                let name: &str = match &callee {
-                    Value::BuiltinRef(n) => n,
-                    Value::Builtin(n) => n.as_str(),
-                    _ => unreachable!(),
-                };
-                let result = call_builtin_on_stdio(
-                    &mut self.stdio,
-                    name,
-                    args.positional(),
-                    line,
-                    &self.script_args,
-                )?;
-                self.reg_set(fi, dest, result);
-            }
-            Value::NativeFunction(nf) if args.keywords().is_empty() => {
-                let result = self.call_native_function_slice(nf, args.positional(), line)?;
-                self.reg_set(fi, dest, result);
-            }
-            _ => {
-                let result = self.call_value_with_args(&callee, args.into_evaluated(), line)?;
-                self.reg_set(fi, dest, result);
+            other => {
+                let args =
+                    self.core_collect_call_args(fi, proto, &desc.args, &desc.kwargs, line)?;
+                match &other {
+                    Value::BuiltinRef(_) | Value::Builtin(_) if args.keywords().is_empty() => {
+                        let name: &str = match &other {
+                            Value::BuiltinRef(n) => n,
+                            Value::Builtin(n) => n.as_str(),
+                            _ => unreachable!(),
+                        };
+                        let result = call_builtin_on_stdio(
+                            &mut self.stdio,
+                            name,
+                            args.positional(),
+                            line,
+                            &self.script_args,
+                        )?;
+                        self.reg_set(fi, dest, result);
+                    }
+                    Value::NativeFunction(nf) if args.keywords().is_empty() => {
+                        let result = self.call_native_function_slice(nf, args.positional(), line)?;
+                        self.reg_set(fi, dest, result);
+                    }
+                    _ => {
+                        let result =
+                            self.call_value_with_args(&other, args.into_evaluated(), line)?;
+                        self.reg_set(fi, dest, result);
+                    }
+                }
             }
         }
         Ok(())

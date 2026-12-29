@@ -39,7 +39,7 @@ mod fast;
 mod frames;
 mod places;
 
-pub(in crate::interpreter) use fast::try_core_fast_step;
+pub(in crate::interpreter) use fast::{fast_take_operand, try_core_fast_step};
 
 use decode::{decode_core_instruction, CoreInst};
 pub(in crate::interpreter) use exec::CoreDispatch;
@@ -214,6 +214,7 @@ impl Interpreter {
     /// (`reg >= local_count`) is taken (ownership transfer), while a lexical
     /// local/parameter slot or constant is cloned, preserving the
     /// fallback-temp discipline.
+    #[inline]
     pub(in crate::interpreter) fn core_value_take_operand(
         &mut self,
         fi: usize,

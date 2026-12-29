@@ -4137,7 +4137,7 @@ mod tests {
         assert!(!descriptors.contains("#list"));
         assert!(!descriptors.contains("#call"));
         assert!(descriptors.contains("list#0: items=["));
-        assert!(descriptors.contains("map#0: entries={r56: r8}"));
+        assert!(descriptors.contains("map#0: entries={r33: r8}"));
         assert!(descriptors.contains("index#0: key=k0(0)"));
         assert!(descriptors.contains("slice#0: start=k4(1) stop=k6(3) step=none"));
         assert!(descriptors.contains("format#0: parts=[text \"r=\", value r6]"));
@@ -4148,12 +4148,12 @@ mod tests {
         ));
         assert!(descriptors.contains("assign#0: place=local(l8)[k0(0)] value=r2 op=none"));
         assert!(descriptors.contains(
-            "pattern#0: variant root=slot(global(g1)) head=[n0(\"Shape\")] variant=n1(\"Circle\") fields=[n2(\"r\"): bind(register(r6))] resolved_head=r43"
+            "pattern#0: variant root=slot(global(g1)) head=[n0(\"Shape\")] variant=n1(\"Circle\") fields=[n2(\"r\"): bind(register(r6))] resolved_head=r23"
         ));
         assert!(descriptors.contains("pattern#2: _"));
-        assert!(descriptors.contains("construct#0: check_head(head=r19)"));
+        assert!(descriptors.contains("construct#0: check_head(head=r17)"));
         assert!(descriptors.contains(
-            "construct#1: construct(head=value(r55), fields=[n4(\"x\"): r2, n5(\"y\"): k4(1)])"
+            "construct#1: construct(head=value(r32), fields=[n4(\"x\"): r2, n5(\"y\"): k4(1)])"
         ));
         assert!(descriptors.contains("variant_head#0: variant=n1(\"Circle\") fields=[n2(\"r\")]"));
         assert!(descriptors.contains("variant_head#1: variant=n3(\"Point\") fields=[]"));

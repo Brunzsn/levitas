@@ -35,13 +35,6 @@ impl CoreDispatch {
         })
     }
 
-    pub(in crate::interpreter) fn matches(&self, interp: &Interpreter) -> bool {
-        let Some(frame) = interp.vm_frames.last() else {
-            return false;
-        };
-        interp.vm_frames.len() == self.depth && frame.proto_id == self.proto_id
-    }
-
     /// Refresh after a frame push/pop/error-handler transition: the current
     /// frame's proto and saved ip become the dispatch state.
     pub(in crate::interpreter) fn refresh(&mut self, interp: &Interpreter) {
