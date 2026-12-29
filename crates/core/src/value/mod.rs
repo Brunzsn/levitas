@@ -272,7 +272,9 @@ fn cow_insert_at(
 }
 
 impl Value {
+    #[inline]
     pub fn int(n: i64) -> Value { Value::Number(Number::Int(n)) }
+    #[inline]
     pub fn float(n: f64) -> Value { Value::Number(Number::Float(n)) }
     /// String value from a borrowed slice: short slices (<= 16 bytes,
     /// the common case) cost exactly one allocation (the `Rc<StrVal>`
@@ -483,6 +485,7 @@ impl Value {
     /// does not immediately reallocate and copy the whole vector a
     /// second time. When the `Rc` is uniquely owned the existing
     /// buffer is returned as-is with its retained capacity.
+    #[inline]
     pub fn make_list_mut(&mut self) -> Result<&mut Vec<Value>, String> {
         self.make_list_mut_reserve(0)
     }
@@ -492,6 +495,7 @@ impl Value {
     /// (append/insert `extra = 1`, extend `extra = source.len()`) never
     /// reallocate on the immediately following growth. A uniquely owned
     /// list is returned untouched, as in `make_list_mut`.
+    #[inline]
     pub fn make_list_mut_reserve(&mut self, extra: usize) -> Result<&mut Vec<Value>, String> {
         match self {
             Value::List(rc) => Ok(cow_make_mut(rc, cow_spare_capacity(rc.len()).max(extra))),
@@ -669,11 +673,12 @@ impl Value {
 
     /// Maintained removal by key (the map pop/remove methods): removes
     /// the first equal entry and returns its value, COWing a shared
-    /// payload first. The side-index is discarded (later positions
-    /// shift). Ok(None) when the key is absent -- in which case no COW
-    /// clone is made.
+    /// payload first. An existing Ready side-index stays valid across
+    /// the removal (the removed bucket entry is dropped and later
+    /// positions shift down); Ok(None) when the key is absent -- in
+    /// which case no COW clone is made.
     pub fn map_remove(&mut self, key: &Value) -> Result<Option<Value>, String> {
-        // Removal discards the index, so never build one here.
+        // Never build an index just to remove; reuse one if present.
         let pos = self.map_position_for_mutation(key);
         let rc = self.map_rc_mut()?;
         match pos {
@@ -1777,13 +1782,13 @@ mod tests {
         m.map_insert(Value::int(1000), Value::str("newer")).unwrap();
         assert_eq!(ready_stats(&m).expect("ready").0, entries + 1);
         assert_eq!(m.map_get(&Value::int(1000)), Some(&Value::str("newer")));
-        // Remove returns the value, discards the index, and the
-        // next search rebuilds over the shifted positions.
+        // Remove returns the value and keeps the Ready index current
+        // as later positions shift down.
         assert_eq!(m.map_remove(&Value::int(0)).unwrap(), Some(Value::int(0)));
-        assert_eq!(ready_stats(&m), None);
+        assert_eq!(ready_stats(&m).expect("maintained").0, 64);
         assert_eq!(m.map_get(&Value::int(1)), Some(&Value::int(10)));
         assert_eq!(m.map_position(&Value::int(1)), Some(0), "shifted after removal");
-        assert_eq!(ready_stats(&m).expect("rebuilt").0, 64);
+        assert_eq!(ready_stats(&m).expect("still ready").0, 64);
         assert_eq!(m.map_remove(&Value::int(424242)).unwrap(), None);
         // Clear discards everything; the map stays usable.
         m.map_clear().unwrap();
@@ -1791,6 +1796,41 @@ mod tests {
         assert_eq!(ready_stats(&m), None);
         m.map_insert(Value::str("again"), Value::int(1)).unwrap();
         assert_eq!(m.map_get_str("again"), Some(&Value::int(1)));
+    }
+
+    #[test]
+    fn map_index_removal_maintains_collision_buckets() {
+        // Raw map above the threshold with two equal keys (int 1 and
+        // float 1.0 share one hash bucket), so removing the first entry
+        // must promote the colliding later entry and shift it down.
+        let mut pairs: Vec<(Value, Value)> = (0..20)
+            .map(|i| (Value::int(i + 2), Value::int(i)))
+            .collect();
+        pairs.push((Value::int(1), Value::str("first")));
+        pairs.push((Value::str("pad"), Value::int(0)));
+        pairs.push((Value::float(1.0), Value::str("second")));
+        let mut m = raw_map(pairs);
+        assert_eq!(m.map_get(&Value::int(1)), Some(&Value::str("first")));
+        let (entries, _, extra) = ready_stats(&m).expect("ready");
+        assert_eq!((entries, extra), (22, 1), "duplicate key shares its hash bucket");
+        assert_eq!(m.map_position(&Value::str("pad")), Some(21));
+        assert_eq!(m.map_pairs().unwrap()[22].1, Value::str("second"));
+        assert_eq!(m.map_remove(&Value::int(1)).unwrap(), Some(Value::str("first")));
+        let (entries, _, extra) = ready_stats(&m).expect("maintained");
+        assert_eq!((entries, extra), (22, 0), "promoted duplicate leaves extra bucket");
+        assert_eq!(m.map_get(&Value::int(1)), Some(&Value::str("second")));
+        assert_eq!(m.map_position(&Value::float(1.0)), Some(21));
+        assert_eq!(m.map_position(&Value::str("pad")), Some(20));
+        assert_eq!(m.map_position(&Value::int(20)), Some(18));
+        assert_eq!(m.map_remove(&Value::float(1.0)).unwrap(), Some(Value::str("second")));
+        assert_eq!(m.map_get(&Value::int(1)), None);
+        assert_eq!(ready_stats(&m).expect("maintained").0, 21);
+        assert_eq!(m.map_position(&Value::str("pad")), Some(20));
+        let linear = m.map_pairs().expect("map").clone();
+        for key in [Value::int(1), Value::int(2), Value::int(20), Value::str("pad"), Value::int(999)] {
+            assert_eq!(m.map_get(&key), map_get(&linear, &key), "lookup parity for {}", key.repr());
+            assert_eq!(m.map_position(&key), map_position(&linear, &key), "position parity for {}", key.repr());
+        }
     }
 
     #[test]
@@ -1895,7 +1935,7 @@ mod tests {
         assert!(ready_stats(&alias).is_some(), "read on the unique clone builds");
         assert_eq!(ready_stats(&base), None, "base still untouched");
         assert_eq!(alias.map_remove(&Value::int(999)).unwrap(), Some(Value::int(1)));
-        assert_eq!(ready_stats(&alias), None, "remove discards without rebuilding");
+        assert_eq!(ready_stats(&alias).expect("maintained").0, 64);
         assert_eq!(ready_stats(&base), None);
     }
 

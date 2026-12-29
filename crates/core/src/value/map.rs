@@ -65,9 +65,10 @@ pub(super) enum MapCandidates {
 ///   records Unsupported (O(1) retained) and stays linear.
 /// - Maintained mutations (Value::map_insert/map_insert_str/
 ///   map_remove/map_clear) keep a Ready index current on
-///   insert/replace and discard it on remove/clear (positions after
-///   a removal shift; the next indexed search rebuilds, which is
-///   the same O(N) the Vec::remove shift already paid).
+///   insert/replace and remove (the removed position is dropped from
+///   its hash bucket and later positions shift down with the pair
+///   Vec), and discard it on clear or when a removal shrinks the map
+///   to the linear-scan threshold or below.
 /// - The raw mutable-Vec escape hatch (make_map_mut*) discards the
 ///   index before handing out the slice, so direct push/remove/
 ///   clear/assignment through it can never leave a stale index.
@@ -244,11 +245,81 @@ impl MapVal {
         }
     }
 
-    /// Remove the entry at pos and discard the index (later
-    /// positions shift; the next indexed search rebuilds).
+    /// Remove the entry at pos, maintaining a Ready side-index by
+    /// dropping the removed bucket entry and shifting every later
+    /// position down by one (matching the pair Vec's O(N) shift).
+    /// The index is discarded when the map shrinks to the linear
+    /// threshold or below, or when no usable index exists.
     pub(super) fn remove_at(&mut self, pos: usize) -> Value {
+        let key_hash = match &*self.index.borrow() {
+            Some(MapIndexState::Ready(_)) => value_equality_hash(&self.pairs[pos].0),
+            _ => None,
+        };
         let (_, value) = self.pairs.remove(pos);
-        *self.index.get_mut() = None;
+        if self.pairs.len() <= MAP_INDEX_THRESHOLD {
+            *self.index.get_mut() = None;
+            return value;
+        }
+        let mut invalidate = false;
+        match self.index.get_mut() {
+            Some(MapIndexState::Ready(index)) => {
+                if let Some(hash) = key_hash {
+                    if let Some(&first) = index.first.get(&hash) {
+                        if first == pos {
+                            let promoted = match index.extra.get_mut(&hash) {
+                                Some(positions) if !positions.is_empty() => {
+                                    Some(positions.remove(0))
+                                }
+                                _ => None,
+                            };
+                            match promoted {
+                                Some(next) => {
+                                    index.first.insert(hash, next);
+                                    if index
+                                        .extra
+                                        .get(&hash)
+                                        .is_some_and(|positions| positions.is_empty())
+                                    {
+                                        index.extra.remove(&hash);
+                                    }
+                                }
+                                None => {
+                                    index.first.remove(&hash);
+                                    index.extra.remove(&hash);
+                                }
+                            }
+                        } else if let Some(positions) = index.extra.get_mut(&hash) {
+                            if let Some(i) = positions.iter().position(|&p| p == pos) {
+                                positions.remove(i);
+                            }
+                            if positions.is_empty() {
+                                index.extra.remove(&hash);
+                            }
+                        }
+                    }
+                    for p in index.first.values_mut() {
+                        if *p > pos {
+                            *p -= 1;
+                        }
+                    }
+                    for positions in index.extra.values_mut() {
+                        for p in positions.iter_mut() {
+                            if *p > pos {
+                                *p -= 1;
+                            }
+                        }
+                    }
+                } else {
+                    // Ready implies every stored key is indexable; fall
+                    // back to a lazy rebuild if that invariant ever fails.
+                    invalidate = true;
+                }
+            }
+            _ => invalidate = true,
+        }
+        if invalidate {
+            *self.index.get_mut() = None;
+        }
         value
     }
 

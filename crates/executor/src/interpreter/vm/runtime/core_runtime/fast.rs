@@ -9,7 +9,7 @@
 use super::*;
 use crate::interpreter::vm::bytecode::core::{
     sign_extend_16, sign_extend_24, word_a, word_b, word_c, word_opcode, CoreForDesc,
-    CoreMethodReceiver, CoreSlotRef, CoreValue,
+    CoreMethodReceiver, CorePlaceSegment, CoreSlotRef, CoreValue,
 };
 use crate::interpreter::vm::bytecode::core_isa::CoreOp;
 use levitas_core::ops::MethodId;
@@ -182,6 +182,28 @@ fn fast_index_int(base: &Value, i: i64) -> Option<Value> {
     }
 }
 
+/// Resolve a consumed descriptor/place operand exactly like
+/// `core_value_take_operand` / `core_place_value_segment`: constants and
+/// lexical slots clone, temporary slots use the scalar-aware take helper.
+#[inline(always)]
+fn fast_take_operand(
+    proto: &CoreProto,
+    regs: &mut [Option<Value>],
+    source: CoreValue,
+) -> Option<Value> {
+    match source {
+        CoreValue::Const(idx) => proto.constants.get(idx as usize).cloned(),
+        CoreValue::Register(reg) => {
+            let reg = reg as usize;
+            if reg >= proto.local_count as usize {
+                core_take_temp_slot(regs.get_mut(reg)?)
+            } else {
+                regs.get(reg).and_then(|value| value.clone())
+            }
+        }
+    }
+}
+
 #[inline(always)]
 pub(in crate::interpreter) fn fast_unary_value(op: CoreOp, v: &Value) -> Option<Value> {
     match op {
@@ -203,7 +225,120 @@ pub(in crate::interpreter) fn fast_unary_value(op: CoreOp, v: &Value) -> Option<
 /// Returns `true` only when it completed with the same state/ip changes as
 /// `vm_core_step`; on `false` nothing was mutated and the caller runs the
 /// generic step.
-#[inline]
+/// Execute one compact FOR_NEXT word (range or generic iteration) directly.
+/// Factored out so LOOP_JUMP back-edge fusion never recurses into the full
+/// dispatch match, allowing the fast step itself to inline into the VM loop.
+#[inline(always)]
+fn fast_for_next_step(
+    proto: &CoreProto,
+    word: u32,
+    regs: &mut [Option<Value>],
+    loop_states: &mut [Option<LoopState>],
+    safepoint_inactive: bool,
+    start_ip: usize,
+) -> Option<usize> {
+    let a = word_a(word);
+    let b = word_b(word);
+    let next = start_ip + 1;
+    let base = a as usize;
+    let desc = proto.for_descs.get(b as usize)?;
+    match desc {
+        CoreForDesc::RangeNext {
+            item,
+            next_state,
+            done,
+            backedge_safepoint,
+            clear,
+        } => {
+            if *backedge_safepoint && !safepoint_inactive {
+                return None;
+            }
+            if clear.is_some() {
+                return None;
+            }
+            let (item, next_state, done) =
+                (*item as usize, *next_state as usize, *done as usize);
+            if item >= regs.len()
+                || next_state >= regs.len()
+                || done > proto.code.len()
+                || base >= loop_states.len()
+            {
+                return None;
+            }
+            match loop_states[base] {
+                Some(LoopState::Range {
+                    cur,
+                    step,
+                    remaining,
+                }) if remaining > 0 => {
+                    regs[item] = Some(Value::int(cur));
+                    regs[next_state] = Some(Value::None);
+                    let next_remaining = remaining - 1;
+                    loop_states[base] = Some(LoopState::Range {
+                        cur: if next_remaining > 0 {
+                            cur.wrapping_add(step)
+                        } else {
+                            cur
+                        },
+                        step,
+                        remaining: next_remaining,
+                    });
+                    Some(next)
+                }
+                _ => {
+                    if item >= proto.local_count as usize {
+                        regs[item] = Some(Value::None);
+                    }
+                    Some(done)
+                }
+            }
+        }
+        CoreForDesc::IterNext {
+            item,
+            done,
+            backedge_safepoint,
+            clear,
+        } => {
+            if *backedge_safepoint && !safepoint_inactive {
+                return None;
+            }
+            if clear.is_some() {
+                return None;
+            }
+            let (item, done) = (*item as usize, *done as usize);
+            if item >= regs.len() || done > proto.code.len() || base >= loop_states.len() {
+                return None;
+            }
+            let Some(LoopState::Iter { kind, idx }) = loop_states[base] else {
+                if item >= proto.local_count as usize {
+                    regs[item] = Some(Value::None);
+                }
+                return Some(done);
+            };
+            if matches!(kind, LoopIterKind::Host) {
+                return None;
+            }
+            let snapshot = regs.get(base + 1).and_then(|v| v.as_ref());
+            let next_item = loop_snapshot_next(snapshot, kind, idx);
+            if let Some((value, next_idx)) = next_item {
+                regs[item] = Some(value);
+                loop_states[base] = Some(LoopState::Iter {
+                    kind,
+                    idx: next_idx,
+                });
+                Some(next)
+            } else {
+                if item >= proto.local_count as usize {
+                    regs[item] = Some(Value::None);
+                }
+                Some(done)
+            }
+        }
+        _ => None,
+    }
+}
+
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub(in crate::interpreter) fn try_core_fast_step(
     proto: &CoreProto,
@@ -461,21 +596,16 @@ pub(in crate::interpreter) fn try_core_fast_step(
             // same instruction stream, one fewer dispatch per iteration.
             if let Some(&target_word) = proto.code.get(target) {
                 if word_opcode(target_word) == CoreOp::ForNext.opcode() {
-                    let mut fused_ip = target;
-                    if !try_core_fast_step(
+                    let Some(fused_ip) = fast_for_next_step(
                         proto,
                         target_word,
                         regs,
                         loop_states,
-                        captures,
-                        bound_params,
-                        global_slots,
                         safepoint_inactive,
-                        sweep_armed,
-                        &mut fused_ip,
-                    ) {
+                        target,
+                    ) else {
                         return false;
-                    }
+                    };
                     *ip = fused_ip;
                     return true;
                 }
@@ -521,108 +651,18 @@ pub(in crate::interpreter) fn try_core_fast_step(
             true
         }
         CoreOp::ForNext => {
-            let base = a as usize;
-            let Some(desc) = proto.for_descs.get(b as usize) else {
+            let Some(next_ip) = fast_for_next_step(
+                proto,
+                word,
+                regs,
+                loop_states,
+                safepoint_inactive,
+                start_ip,
+            ) else {
                 return false;
             };
-            match desc {
-                CoreForDesc::RangeNext {
-                    item,
-                    next_state,
-                    done,
-                    backedge_safepoint,
-                    clear,
-                } => {
-                    if *backedge_safepoint && !safepoint_inactive {
-                        return false;
-                    }
-                    if clear.is_some() {
-                        return false;
-                    }
-                    let (item, next_state, done) =
-                        (*item as usize, *next_state as usize, *done as usize);
-                    if item >= regs.len()
-                        || next_state >= regs.len()
-                        || done > proto.code.len()
-                        || base >= loop_states.len()
-                    {
-                        return false;
-                    }
-                    match loop_states[base] {
-                        Some(LoopState::Range {
-                            cur,
-                            step,
-                            remaining,
-                        }) if remaining > 0 => {
-                            regs[item] = Some(Value::int(cur));
-                            regs[next_state] = Some(Value::None);
-                            let next_remaining = remaining - 1;
-                            loop_states[base] = Some(LoopState::Range {
-                                cur: if next_remaining > 0 {
-                                    cur.wrapping_add(step)
-                                } else {
-                                    cur
-                                },
-                                step,
-                                remaining: next_remaining,
-                            });
-                            *ip = next;
-                        }
-                        _ => {
-                            if item >= proto.local_count as usize {
-                                regs[item] = Some(Value::None);
-                            }
-                            *ip = done;
-                        }
-                    }
-                    true
-                }
-                CoreForDesc::IterNext {
-                    item,
-                    done,
-                    backedge_safepoint,
-                    clear,
-                } => {
-                    if *backedge_safepoint && !safepoint_inactive {
-                        return false;
-                    }
-                    if clear.is_some() {
-                        return false;
-                    }
-                    let (item, done) = (*item as usize, *done as usize);
-                    if item >= regs.len() || done > proto.code.len() || base >= loop_states.len()
-                    {
-                        return false;
-                    }
-                    let Some(LoopState::Iter { kind, idx }) = loop_states[base] else {
-                        if item >= proto.local_count as usize {
-                                regs[item] = Some(Value::None);
-                            }
-                        *ip = done;
-                        return true;
-                    };
-                    if matches!(kind, LoopIterKind::Host) {
-                        return false;
-                    }
-                    let snapshot = regs.get(base + 1).and_then(|v| v.as_ref());
-                    let next_item = loop_snapshot_next(snapshot, kind, idx);
-                    if let Some((value, next_idx)) = next_item {
-                        regs[item] = Some(value);
-                        loop_states[base] = Some(LoopState::Iter {
-                            kind,
-                            idx: next_idx,
-                        });
-                        *ip = next;
-                    } else {
-                        if item >= proto.local_count as usize {
-                                regs[item] = Some(Value::None);
-                            }
-                        *ip = done;
-                    }
-                    true
-                }
-                _ => false,
-            }
+            *ip = next_ip;
+            true
         }
         CoreOp::GetIndex => {
             let Some(desc) = proto.index_descs.get(c as usize) else {
@@ -636,11 +676,28 @@ pub(in crate::interpreter) fn try_core_fast_step(
                     regs.get(reg as usize).and_then(|v| v.as_ref())
                 }
             };
-            let Some(Value::Number(Number::Int(i))) = key_ref else {
+            let Some(key_ref) = key_ref else {
                 return false;
             };
-            let Some(out) = fast_index_int(base, *i) else {
-                return false;
+            let out = match base {
+                Value::Map(_) => {
+                    let Value::Number(Number::Int(_)) = key_ref else {
+                        return false;
+                    };
+                    let Some(found) = base.map_get(key_ref) else {
+                        return false;
+                    };
+                    found.clone()
+                }
+                _ => {
+                    let Value::Number(Number::Int(i)) = key_ref else {
+                        return false;
+                    };
+                    let Some(out) = fast_index_int(base, *i) else {
+                        return false;
+                    };
+                    out
+                }
             };
             let a_idx = a as usize;
             if a_idx >= regs.len() {
@@ -852,6 +909,109 @@ pub(in crate::interpreter) fn try_core_fast_step(
                     *ip = next;
                     true
                 }
+                MethodId::Contains | MethodId::Has => {
+                    if desc.args.len() != 1 {
+                        return false;
+                    }
+                    let CoreMethodReceiver::Place(place) = &desc.receiver else {
+                        return false;
+                    };
+                    if !place.segments.is_empty() {
+                        return false;
+                    }
+                    let CoreSlotRef::Local(local) = place.root else {
+                        return false;
+                    };
+                    let local = local as usize;
+                    if !matches!(
+                        regs.get(local),
+                        Some(Some(Value::Map(_)))
+                    ) {
+                        return false;
+                    }
+                    let arg_source = desc.args[0];
+                    let key_ref = match arg_source {
+                        CoreValue::Const(idx) => proto.constants.get(idx as usize),
+                        CoreValue::Register(reg) => {
+                            regs.get(reg as usize).and_then(|v| v.as_ref())
+                        }
+                    };
+                    let Some(key_ref) = key_ref else {
+                        return false;
+                    };
+                    if !matches!(key_ref, Value::Number(Number::Int(_)))
+                        && validate_map_key(key_ref, 0).is_err()
+                    {
+                        return false;
+                    }
+                    let Some(key) = fast_take_operand(proto, regs, arg_source) else {
+                        return false;
+                    };
+                    let found = match regs.get(local).and_then(|v| v.as_ref()) {
+                        Some(value @ Value::Map(_)) => value.map_get(&key).is_some(),
+                        _ => return false,
+                    };
+                    regs[a_idx] = Some(Value::Bool(found));
+                    *ip = next;
+                    true
+                }
+                MethodId::Remove => {
+                    if desc.args.len() != 1 {
+                        return false;
+                    }
+                    let CoreMethodReceiver::Place(place) = &desc.receiver else {
+                        return false;
+                    };
+                    if !place.segments.is_empty() {
+                        return false;
+                    }
+                    let CoreSlotRef::Local(local) = place.root else {
+                        return false;
+                    };
+                    let local = local as usize;
+                    if !matches!(
+                        regs.get(local),
+                        Some(Some(Value::Map(_)))
+                    ) {
+                        return false;
+                    }
+                    let arg_source = desc.args[0];
+                    let key_ref = match arg_source {
+                        CoreValue::Const(idx) => proto.constants.get(idx as usize),
+                        CoreValue::Register(reg) => {
+                            regs.get(reg as usize).and_then(|v| v.as_ref())
+                        }
+                    };
+                    // Restrict to integer keys: map_remove on these can never
+                    // disagree with the pre-check, and scalar temp consumption
+                    // is side-effect free if the call falls back.
+                    let Some(key_ref) = key_ref else {
+                        return false;
+                    };
+                    let Value::Number(Number::Int(_)) = key_ref else {
+                        return false;
+                    };
+                    let present = match regs.get(local).and_then(|v| v.as_ref()) {
+                        Some(value @ Value::Map(_)) => value.map_get(key_ref).is_some(),
+                        _ => false,
+                    };
+                    if !present {
+                        return false;
+                    }
+                    let Some(key) = fast_take_operand(proto, regs, arg_source) else {
+                        return false;
+                    };
+                    let removed = match regs.get_mut(local) {
+                        Some(Some(value)) => match value.map_remove(&key) {
+                            Ok(Some(removed)) => removed,
+                            _ => return false,
+                        },
+                        _ => return false,
+                    };
+                    regs[a_idx] = Some(removed);
+                    *ip = next;
+                    true
+                }
                 _ => false,
             }
         }
@@ -859,10 +1019,181 @@ pub(in crate::interpreter) fn try_core_fast_step(
             let Some(desc) = proto.assigns.get(a as usize) else {
                 return false;
             };
-            if desc.op.is_some() || !desc.place.segments.is_empty() {
+            if desc.op.is_some() {
                 return false;
             }
             let root = desc.place.root;
+            if desc.place.segments.len() == 1 {
+                let CorePlaceSegment::Index(key_source) = desc.place.segments[0] else {
+                    return false;
+                };
+                // Dominant list-element store shape: local root, integer
+                // index, plain assignment. Validate everything before
+                // consuming the RHS so fallback stays side-effect free.
+                if let CoreSlotRef::Local(slot) = root {
+                    let slot = slot as usize;
+                    if matches!(regs.get(slot), Some(Some(Value::List(_)))) {
+                        let key_ref = match key_source {
+                            CoreValue::Const(idx) => proto.constants.get(idx as usize),
+                            CoreValue::Register(reg) => {
+                                regs.get(reg as usize).and_then(|v| v.as_ref())
+                            }
+                        };
+                        let Some(key_ref) = key_ref else {
+                            return false;
+                        };
+                        let Value::Number(Number::Int(i)) = key_ref else {
+                            return false;
+                        };
+                        let Some(Value::List(items)) =
+                            regs.get(slot).and_then(|v| v.as_ref())
+                        else {
+                            return false;
+                        };
+                        let len = items.len() as i64;
+                        let idx = if *i < 0 {
+                            match i.checked_add(len) {
+                                Some(idx) => idx,
+                                None => return false,
+                            }
+                        } else {
+                            *i
+                        };
+                        if idx < 0 || idx >= len {
+                            return false;
+                        }
+                        let Some(rhs) = fast_take_operand(proto, regs, desc.value) else {
+                            return false;
+                        };
+                        let Some(Some(value)) = regs.get_mut(slot) else {
+                            return false;
+                        };
+                        let items = value.make_list_mut().expect("checked list root");
+                        items[idx as usize] = rhs;
+                        *ip = next;
+                        return true;
+                    }
+                }
+                // A consumed temporary cannot feed both the value and the
+                // index without the first take clearing it; leave that rare
+                // shape to the generic path.
+                if let (CoreValue::Register(rv), CoreValue::Register(rk)) =
+                    (desc.value, key_source)
+                {
+                    if rv == rk && rv as usize >= proto.local_count as usize {
+                        return false;
+                    }
+                }
+                #[derive(Clone, Copy)]
+                enum RootSlot {
+                    Local(usize),
+                    Global(usize),
+                }
+                let slot = match root {
+                    CoreSlotRef::Local(slot) => RootSlot::Local(slot as usize),
+                    CoreSlotRef::Global(slot) => RootSlot::Global(slot as usize),
+                    _ => return false,
+                };
+                let in_bounds = match slot {
+                    RootSlot::Local(slot) => slot < regs.len(),
+                    RootSlot::Global(slot) => slot < global_slots.len(),
+                };
+                if !in_bounds {
+                    return false;
+                }
+                let root_ref = match slot {
+                    RootSlot::Local(slot) => regs[slot].as_ref(),
+                    RootSlot::Global(slot) => global_slots[slot].as_ref(),
+                };
+                let Some(root_ref) = root_ref else {
+                    return false;
+                };
+                let is_list = match root_ref {
+                    Value::List(_) => true,
+                    Value::Map(_) => false,
+                    _ => return false,
+                };
+                let key_ref = match key_source {
+                    CoreValue::Const(idx) => proto.constants.get(idx as usize),
+                    CoreValue::Register(reg) => {
+                        regs.get(reg as usize).and_then(|v| v.as_ref())
+                    }
+                };
+                let Some(key_ref) = key_ref else {
+                    return false;
+                };
+                let list_pos = if is_list {
+                    let Value::Number(Number::Int(i)) = key_ref else {
+                        return false;
+                    };
+                    let Value::List(items) = root_ref else {
+                        unreachable!();
+                    };
+                    let len = items.len() as i64;
+                    let idx = if *i < 0 {
+                        match i.checked_add(len) {
+                            Some(idx) => idx,
+                            None => return false,
+                        }
+                    } else {
+                        *i
+                    };
+                    if idx < 0 || idx >= len {
+                        return false;
+                    }
+                    idx as usize
+                } else {
+                    if !matches!(key_ref, Value::Number(Number::Int(_)))
+                        && validate_map_key(key_ref, 0).is_err()
+                    {
+                        return false;
+                    }
+                    0
+                };
+                // Validate the RHS source before consuming either operand.
+                match desc.value {
+                    CoreValue::Const(idx) => {
+                        if proto.constants.get(idx as usize).is_none() {
+                            return false;
+                        }
+                    }
+                    CoreValue::Register(reg) => {
+                        if regs.get(reg as usize).and_then(|v| v.as_ref()).is_none() {
+                            return false;
+                        }
+                    }
+                }
+                let Some(rhs) = fast_take_operand(proto, regs, desc.value) else {
+                    return false;
+                };
+                let Some(key_value) = fast_take_operand(proto, regs, key_source) else {
+                    return false;
+                };
+                let value_ref = match slot {
+                    RootSlot::Local(slot) => regs[slot].as_mut(),
+                    RootSlot::Global(slot) => global_slots[slot].as_mut(),
+                };
+                let Some(value) = value_ref else {
+                    return false;
+                };
+                match value {
+                    Value::List(_) => {
+                        let items = value.make_list_mut().expect("checked list root");
+                        items[list_pos] = rhs;
+                    }
+                    Value::Map(_) => {
+                        value
+                            .map_insert(key_value, rhs)
+                            .expect("checked map root");
+                    }
+                    _ => return false,
+                }
+                *ip = next;
+                return true;
+            }
+            if !desc.place.segments.is_empty() {
+                return false;
+            }
             // Validate the destination root before consuming any RHS temp.
             match root {
                 CoreSlotRef::Local(slot) => {
@@ -909,6 +1240,57 @@ pub(in crate::interpreter) fn try_core_fast_step(
                 }
                 _ => unreachable!(),
             }
+            *ip = next;
+            true
+        }
+        CoreOp::Call => {
+            let Some(desc) = proto.calls.get(b as usize) else {
+                return false;
+            };
+            if !desc.kwargs.is_empty() || desc.args.len() != 1 {
+                return false;
+            }
+            let CoreValue::Const(callee_idx) = desc.callee else {
+                return false;
+            };
+            let is_length_builtin = match proto.constants.get(callee_idx as usize) {
+                Some(Value::BuiltinRef(name)) => *name == "length",
+                Some(Value::Builtin(name)) => name == "length",
+                _ => false,
+            };
+            if !is_length_builtin {
+                return false;
+            }
+            let arg_source = desc.args[0];
+            let len = match arg_source {
+                CoreValue::Const(idx) => {
+                    let Some(value) = proto.constants.get(idx as usize) else {
+                        return false;
+                    };
+                    match fast_length(value) {
+                        Some(len) => len,
+                        None => return false,
+                    }
+                }
+                CoreValue::Register(reg) => {
+                    let reg = reg as usize;
+                    let Some(Some(value)) = regs.get(reg) else {
+                        return false;
+                    };
+                    let Some(len) = fast_length(value) else {
+                        return false;
+                    };
+                    if reg >= proto.local_count as usize {
+                        core_release_temp_slot(&mut regs[reg]);
+                    }
+                    len
+                }
+            };
+            let a_idx = a as usize;
+            if a_idx >= regs.len() {
+                return false;
+            }
+            regs[a_idx] = Some(Value::int(len));
             *ip = next;
             true
         }

@@ -1736,6 +1736,7 @@ impl CoreOp {
     }
 
     /// Look up an operation by opcode byte; `None` for bytes outside 0..=72.
+    #[inline]
     pub const fn from_opcode(opcode: u8) -> Option<CoreOp> {
         if (opcode as usize) < CORE_OPCODE_COUNT {
             Some(CORE_OPS[opcode as usize].op)
