@@ -1,0 +1,15 @@
+[package]
+name = "levitas-lir"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+levitas-core.workspace = true
+levitas-ir.workspace = true
+
+[dev-dependencies]
+levitas-syntax.workspace = true
+levitas-analysis.workspace = true

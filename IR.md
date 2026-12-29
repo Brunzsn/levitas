@@ -637,32 +637,40 @@ The verifier runs in debug builds after every pass and at proto finalization:
 
 ## Implementation layout
 
-Modules inside `crates/executor/src/interpreter/vm/`:
+Compiler crates:
 
-- `ir/mod.rs` — arena ids, function/value/block structures, shared helpers.
-- `ir/context.rs` — `ModuleContext` and `RootOptions`.
-- `ir/compile.rs` — `compile_program` / `compile_program_at` driver from AST
-  to verified core protos.
-- `ir/hir/` — HIR statements/ops and AST lowering with name/capture
-  resolution.
-- `ir/passes/` — HIR normalization (`fold`, `desugar`).
-- `ir/ssa/` — CFG/SSA data model, block-parameter builder, verifier; `opt/`
-  holds the verifier-gated `simplify`, `cse`, and `cfg` passes.
-- `ir/lir/` — LIR data model, out-of-SSA/slot/exception/await lowering
-  (`lower.rs`), and LIR verifier (`verify.rs`).
-- `ir/dump.rs` — deterministic HIR/SSA/LIR diagnostic dumps.
-- `bytecode/core_isa.rs` — the 73-op core operation schema and the historical
-  legacy disposition table consumed by tests.
-- `bytecode/core/` — `CoreProto`/`SharedCoreProto`, descriptor side tables,
-  line/exception tables, encoder, decoder, verifier, and core disassembler.
-- `bytecode/mod.rs` — `SharedConstant`, `IMPORT_SLOT_NONE`, and method
-  id/flag exports.
+- `levitas-ir` (`crates/ir/src/`):
+  - `lib.rs` — arena ids, function/value/block structures, shared helpers.
+  - `context.rs` — `ModuleContext` and `RootOptions`.
+  - `hir/` — HIR statements/ops and AST lowering with name/capture
+    resolution.
+  - `passes/` — HIR normalization (`fold`, `desugar`).
+  - `ssa/` — CFG/SSA data model, block-parameter builder, verifier; `opt/`
+    holds the verifier-gated `simplify`, `cse`, and `cfg` passes.
+- `levitas-lir` (`crates/lir/src/`):
+  - `lib.rs` — LIR data model.
+  - `lower.rs` — out-of-SSA/slot/exception/await lowering.
+  - `verify.rs` — LIR verifier.
+  - `core_isa.rs` — the 73-op core operation schema and the historical
+    legacy disposition table consumed by tests.
+  - `dump.rs` — deterministic HIR/SSA/LIR diagnostic dumps.
+- `levitas-bytecode` (`crates/bytecode/src/`):
+  - `lib.rs` — `SharedConstant`, `IMPORT_SLOT_NONE`, and method id/flag
+    exports.
+  - `compile.rs` — `compile_program` / `compile_program_at` driver from AST
+    to verified core protos.
+  - `core/` — `CoreProto`/`SharedCoreProto`, descriptor side tables,
+    line/exception tables, encoder, decoder, verifier, and core disassembler.
+  - `disasm.rs` — `lv disasm` support: compiles through the core pipeline
+    and delegates to `core/disasm.rs`.
+
+Runtime modules inside `crates/executor/src/interpreter/vm/`:
+
+- `ir` / `bytecode` — public re-export facades over the compiler crates.
 - `runtime/core_runtime/` — `vm_core_step`, core compile driver, core
   frame/call/place/construct helpers, and runtime decoder.
 - `runtime/` — shared frame pooling, scheduler, channels/waits, host bridge,
   module initialization, places/values helpers, and the core dispatch loop.
-- `disasm.rs` — `lv disasm` support: compiles through the core pipeline and
-  delegates to `bytecode/core/disasm.rs`.
 
 `ir/dump.rs` prints HIR, SSA, and LIR diagnostic views; `lv disasm --stage
 hir|ssa|lir|bytecode` selects the diagnostic view (default bytecode). All

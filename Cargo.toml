@@ -4,13 +4,16 @@ members = [
     "crates/abi",
     "crates/analysis",
     "crates/bench",
+    "crates/bytecode",
     "crates/cli",
     "crates/core",
     "crates/diagnostics",
     "crates/executor",
     "crates/fmt",
+    "crates/ir",
     "crates/levitas",
     "crates/lint",
+    "crates/lir",
     "crates/plugin",
     "crates/plugin-fixture",
     "crates/plugin-loader",
@@ -51,6 +54,9 @@ levitas-std-task = { path = "crates/levitas-std/task" }
 levitas-std-util = { path = "crates/levitas-std/util" }
 levitas-std-test-support = { path = "crates/levitas-std/test-support" }
 levitas-executor = { path = "crates/executor" }
+levitas-ir = { path = "crates/ir" }
+levitas-lir = { path = "crates/lir" }
+levitas-bytecode = { path = "crates/bytecode" }
 levitas-analysis = { path = "crates/analysis" }
 levitas-lint = { path = "crates/lint" }
 levitas-fmt = { path = "crates/fmt" }

@@ -300,6 +300,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "levitas-bytecode"
+version = "0.1.0"
+dependencies = [
+ "levitas-analysis",
+ "levitas-core",
+ "levitas-ir",
+ "levitas-lir",
+ "levitas-syntax",
+]
+
+[[package]]
 name = "levitas-cli"
 version = "0.1.0"
 dependencies = [
@@ -329,7 +340,10 @@ name = "levitas-executor"
 version = "0.1.0"
 dependencies = [
  "levitas-analysis",
+ "levitas-bytecode",
  "levitas-core",
+ "levitas-ir",
+ "levitas-lir",
  "levitas-plugin-loader",
  "levitas-stdlib",
  "levitas-syntax",
@@ -344,6 +358,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "levitas-ir"
+version = "0.1.0"
+dependencies = [
+ "levitas-analysis",
+ "levitas-core",
+ "levitas-stdlib",
+ "levitas-syntax",
+]
+
+[[package]]
 name = "levitas-lint"
 version = "0.1.0"
 dependencies = [
@@ -351,6 +375,16 @@ dependencies = [
  "levitas-core",
  "levitas-diagnostics",
  "levitas-stdlib",
+ "levitas-syntax",
+]
+
+[[package]]
+name = "levitas-lir"
+version = "0.1.0"
+dependencies = [
+ "levitas-analysis",
+ "levitas-core",
+ "levitas-ir",
  "levitas-syntax",
 ]
 

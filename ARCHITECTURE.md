@@ -43,10 +43,15 @@ immutable core bytecode (`CoreProto`) -> core VM runtime (§13.4, §14.4).
                     │                 │ facts        │ facts
                     ▼                 ▼              ▼
         ┌─────────────────────────────────┐  ┌────────────────────────────┐
-        │ levitas-executor                │  │ levitas-lint               │
-        │  VM: HIR -> SSA -> LIR -> core  │  │ parse_tool + analysis facts│
-        │   73-op CoreProto (immutable)   │  │ span-based diagnostics     │
-        │   core runtime: frames·scheduler│  └────────────────────────────┘
+        │ levitas-ir -> levitas-lir ->    │  │ levitas-lint               │
+        │ levitas-bytecode                │  │ parse_tool + analysis facts│
+        │  HIR -> SSA -> LIR -> CoreProto │  │ span-based diagnostics     │
+        └───────────────┬─────────────────┘  └────────────────────────────┘
+                        │ immutable 73-op CoreProto
+                        ▼
+        ┌─────────────────────────────────┐
+        │ levitas-executor                │
+        │  VM runtime: frames·scheduler   │
         │   loader·host·isolates·transfer │
         │   collectors (scoped·channel)   │
         └──────┬─────────────┬────────────┘
@@ -79,8 +84,8 @@ optimization, then lowered to a compact orthogonal register bytecode ISA.
 Compiled program code (`CoreProto`) is immutable and shared across isolates;
 runtime adaptation state, if added later, is per isolate.
 
-1. **AST lowering and HIR** (`executor/src/interpreter/vm/ir/context.rs`,
-   `ir/hir/`).
+1. **AST lowering and HIR** (`crates/ir/src/context.rs`,
+   `crates/ir/src/hir/`).
    - `ModuleContext` supplies module-global slots, dense import slots,
      namespace imports, frozen module export slots, and REPL/mutable-global
      flags. AST lowering (`ir/hir/from_ast.rs`) resolves function-wide locals,
@@ -104,7 +109,7 @@ runtime adaptation state, if added later, is per isolate.
      the compact `Captures` enum (`Empty`, `One(Option<Value>)`, or
      `Many(Rc<[Option<Value>]>)`); `None` is the uninitialized-capture marker.
 2. **SSA CFG construction and optimization**
-   (`executor/src/interpreter/vm/ir/ssa/`, `ir/ssa/opt/`).
+   (`crates/ir/src/ssa/`, `crates/ir/src/ssa/opt/`).
    - Functions are explicit SSA CFG blocks with **block parameters** (not phi
      nodes, not Sea-of-Nodes). Terminators include `Jump`, `Branch`,
      `Switch`, `Return`, `Throw`, `Await`, and `Unreachable`.
@@ -131,7 +136,7 @@ runtime adaptation state, if added later, is per isolate.
      cleanup and single-edge scalar block-parameter forwarding). Every changed
      pass is re-verified.
 3. **LIR lowering and bytecode encoding**
-   (`executor/src/interpreter/vm/ir/lir/`, `bytecode/core/`).
+   (`crates/lir/src/`, `crates/bytecode/src/core/`).
    - `ir/lir/lower.rs` consumes a verified `CFunction`: block parameters are
      eliminated with parallel copies at predecessor edges (`MOVE_REG`),
      frame slots are allocated for locals and temporaries, cleanup/drop
@@ -290,15 +295,25 @@ runtime adaptation state, if added later, is per isolate.
   (+ stdlib for builtin names). It uses tool-mode parsing so comment/trivia
   data is available for future directives, and builds diagnostics against
   source spans.
+- `levitas-ir` depends on core, syntax, analysis, and stdlib (for static
+  builtin facts). It owns the shared IR model, HIR lowering/normalization, and
+  the block-parameter SSA CFG builder, verifier, and optimization passes.
+- `levitas-lir` depends on core and `levitas-ir`. It owns the lowered LIR
+  model, SSA-to-LIR lowering, LIR verifier, deterministic HIR/SSA/LIR dumps,
+  and the 73-op core-ISA schema.
+- `levitas-bytecode` depends on core, syntax, analysis, `levitas-ir`, and
+  `levitas-lir`. It owns `CoreProto`/`SharedCoreProto`, the bytecode
+  encoder/decoder/verifier/disassembler, the AST-to-`CoreProto` compile
+  driver, and the staged `lv disasm` helper.
 - `levitas-executor` depends on core, syntax, analysis, stdlib
-  (feature-gated bundled modules), and `levitas-plugin-loader`; it never
-  depends on tooling crates. The `vm::ir` pipeline, core bytecode codec/
-  verifier, and core execution engine are internal to the executor;
-  `vm::ir::{compile_program, ModuleContext, RootOptions}` and
-  `vm::disasm` expose the non-contractual compile/disassembly surface used by
-  benchmarks, tests, and the CLI. `levitas-repl`, `levitas-test`, and the
-  public `levitas` embedding crate use syntax directly; tooling crates are only
-  invoked by the CLI subcommands.
+  (feature-gated bundled modules), `levitas-ir`, `levitas-lir`,
+  `levitas-bytecode`, and `levitas-plugin-loader`; it never depends on
+  tooling crates. It owns the core runtime, frame pool, scheduler, loader,
+  host bridge, collectors, isolates, and transfer snapshots. The
+  `vm::ir`/`vm::bytecode` re-export facades preserve the non-contractual
+  compile/disassembly surface used by benchmarks, tests, and the CLI.
+  `levitas-repl`, `levitas-test`, and the public `levitas` embedding crate
+  use syntax directly; tooling crates are only invoked by the CLI subcommands.
 - `levitas-abi` has no dependencies. `levitas-plugin` depends on
   `levitas-abi`; `levitas-plugin-loader` depends on `levitas-abi` and
   `levitas-core`.

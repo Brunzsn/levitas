@@ -1,18 +1,32 @@
 //! Register-based bytecode VM (SPEC §13.4).
 //!
-//! The `ir` pipeline compiles AST through HIR, block-parameter SSA CFG, and
-//! LIR into immutable 73-op `CoreProto` code (`bytecode::core`). Runtime
+//! The `ir`/`lir`/`bytecode` crates compile AST through HIR,
+//! block-parameter SSA CFG, and LIR into immutable 73-op `CoreProto` code
+//! (`bytecode::core`) and are re-exported here for compatibility. Runtime
 //! execution and host integration live in `runtime`, sharing the
 //! interpreter's module loading, host-callback bridge, and Cell-rooted cycle
 //! collector.
 
-pub mod bytecode;
-pub mod disasm;
-pub mod ir;
+pub mod ir {
+    pub use levitas_bytecode::compile::{
+        CompileStage, CompiledStage, compile_program, compile_program_stage,
+    };
+    pub use levitas_ir::*;
+    pub use levitas_lir as lir;
+    pub use levitas_lir::dump;
+
+    pub mod compile {
+        pub use levitas_bytecode::compile::*;
+    }
+}
+
+pub use levitas_bytecode as bytecode;
+pub use levitas_bytecode::disasm;
+
 mod runtime;
 
-pub use bytecode::core::{CoreProto, SharedCoreProto};
-pub use ir::{ModuleContext, RootOptions};
+pub use levitas_bytecode::core::{CoreProto, SharedCoreProto};
+pub use levitas_ir::{ModuleContext, RootOptions};
 
 pub use runtime::frames::{Completion, Frame, LoopIterKind, LoopState, TryState};
 pub(crate) use runtime::construct::ConstructIndexCache;
