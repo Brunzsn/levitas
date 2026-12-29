@@ -106,7 +106,8 @@ fn native_function_value(dest_interpreter_id: u64, identity: &NativeFunctionIden
         NativeFnVal::new_async(module, name, identity.arity, f, dest_interpreter_id)
     } else {
         NativeFnVal::new_sync(module, name, identity.arity, identity.func, dest_interpreter_id)
-    };
+    }
+    .with_params(identity.params.clone());
     Value::NativeFunction(Rc::new(val))
 }
 
@@ -291,6 +292,7 @@ mod tests {
             module: "myapp.plugin".to_string(),
             name: "export".to_string(),
             arity: levitas_core::Arity::exact(0),
+            params: Vec::new(),
             func: dummy_sync,
             async_func: None,
             closure,

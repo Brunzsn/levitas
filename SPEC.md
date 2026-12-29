@@ -238,9 +238,11 @@ to meet first. Each is a consequence of the principles above, not an accident:
   evaluated at call time, left to right, only for omitted arguments, and may
   use earlier parameters. Callers may pass keyword arguments (`f(timeout=30)`)
   after positional arguments, matched by parameter name and allowed in any
-  order; built-in functions, built-in methods, host-value methods, and native
-  functions are positional-only. There is no `*args` / `**kwargs` or
-  keyword-only parameter syntax yet (§6.3).
+  order; built-in functions, built-in methods, and host-value methods are
+  positional-only, while native module functions accept keyword arguments
+  when their descriptor declares parameter names and are positional-only
+  otherwise. There is no `*args` / `**kwargs` or keyword-only parameter syntax
+  yet (§6.3).
 - **Failures are catchable.** `try { ... } catch e { ... } finally { ... }`
   and `throw` handle runtime errors as `error` values with `.message` and
   `.kind`; parse/load errors and `exit()` are not catchable (§3.2, §6.2).
@@ -1881,11 +1883,29 @@ lie in `0..255`; values outside that range raise
 - User-defined functions and lambdas (including functions exported from
   modules) accept **positional arguments** followed by optional **keyword
   arguments** matched by parameter name. Built-in functions, built-in
-  methods, host-value methods, and native module functions are positional-only:
-  passing any keyword argument to them raises
-  `NAME() does not accept keyword arguments` (kind `"arity"`), where `NAME` is
-  the built-in function or method name; native module functions raise
-  `native function MODULE.NAME() does not accept keyword arguments`.
+  methods, and host-value methods are positional-only: passing any keyword
+  argument raises `NAME() does not accept keyword arguments` (kind `"arity"`),
+  where `NAME` is the built-in function or method name.
+- Native module functions accept keyword arguments when their module
+  descriptor declares parameter names (§10.6, §10.8), and are otherwise
+  positional-only: passing any keyword argument to an unnamed native module
+  function raises `native function MODULE.NAME() does not accept keyword
+  arguments` (kind `"arity"`). A named native function's parameter list gives
+  its positional slots in declaration order and must be compatible with its
+  bounded arity (the arity maximum equals the parameter count; the arity
+  minimum is the required prefix). Calls bind positional arguments first,
+  then keyword arguments in source order matched by name: an unknown name
+  raises `native function MODULE.NAME() got an unexpected keyword argument
+  'K'`, a name already bound positionally or by an earlier keyword raises
+  `native function MODULE.NAME() got multiple values for argument 'K'`, and
+  any unbound required parameter raises `native function MODULE.NAME()
+  missing required argument(s): 'a', 'b'` in declaration order (all kind
+  `"arity"`). The bound values are passed to the native function as one
+  positional slice in declaration order: an omitted optional parameter before
+  a supplied later parameter arrives as `none`, and trailing omitted optional
+  parameters are absent from the slice. Native functions have no default
+  expressions; too many positional arguments use the native arity error
+  `NAME() expects ... argument(s), got N`.
 - For a call to a synchronous user-defined function or lambda, a new frame is
   pushed with the function's own name bound to the function value (if named)
   and its `captured` map cloned from the function's captured snapshot.
@@ -2637,7 +2657,8 @@ Additional rules:
 - Methods are positional-only: a keyword argument in a method call
   (`recv.method(x=1)`) raises `METHOD() does not accept keyword arguments`
   (kind `"arity"`), where `METHOD` is the method name. This applies to every
-  built-in and host-value method.
+  built-in and host-value method (keyword arguments for exported native
+  module functions are specified in §6.3).
 - Calling a method on a value of type `none`, `bool`, `number`, `error`, or
   `function` (other than `copy`) yields `TYPE has no method 'NAME'`. A record
   value accepts only `copy()`; any other method yields `Point has no method
@@ -2821,8 +2842,10 @@ integers).
 Built-in functions are **positional-only**: any keyword argument in a call
 raises `NAME() does not accept keyword arguments` (kind `"arity"`), where
 `NAME` is the built-in name, checked before the built-in's own arity check.
-The same applies to built-in methods (§7.1) and native module functions
-(§10.6, `native function MODULE.NAME() does not accept keyword arguments`).
+The same applies to built-in methods (§7.1). Native module functions accept
+keyword arguments when their descriptor declares parameter names (§6.3);
+unnamed native module functions raise `native function MODULE.NAME() does not
+accept keyword arguments` (§10.6).
 
 ---
 
@@ -3033,8 +3056,9 @@ A module namespace is a read-only first-class value:
   applies. Reading `ns.name` without calling yields the function value
   (functions remain first-class). `from`-imported functions are called as
   ordinary variable callees. Keyword arguments follow §6.3: an exported
-  user-defined function accepts them according to its parameters, while
-  built-in and native exports are positional-only.
+  user-defined function accepts them according to its parameters, a native
+  export accepts them when its descriptor declares parameter names, and
+  built-in exports are positional-only.
 - **No mutation of the namespace or COW exports:** assigning or
   compound-assigning an attribute (`ns.name = v`, `ns.name += v`) raises
   `module 'a.b' is read-only: cannot assign '.name'`. Place-chained mutation
@@ -3965,8 +3989,9 @@ contract; native code never constructs or touches engine state directly.
   handles, passed without deep copies (COW handles, §10.4). An async native
   callable is declared separately in the module/host-type descriptor (§10.7):
   calling it behaves like calling an `async function` (returns an unstarted
-  lazy `task`); when the task starts, the bridge validates arity and invokes
-  the native producer to create a host operation (`HostOp`) implementing
+  lazy `task`); arity and keyword binding are validated at the call site, and
+  when the task starts the bridge invokes the native producer to create a host
+  operation (`HostOp`) implementing
   `poll(context) -> Poll<NativeResult>` and `cancel()`. The operation runs
   on the calling isolate's thread; its waker is `Send + Sync` and may be
   triggered from any thread to append the owning task to the ready queue.
@@ -4002,15 +4027,20 @@ contract; native code never constructs or touches engine state directly.
   `Any`. Before invoking the native function, the bridge checks the argument
   count and emits the uniform messages of §7.1 and §8
   (`NAME() expects ARITY argument(s), got N`). Native code can assume the
-  declared count. Native functions and host-value methods are positional-only;
-  keyword arguments are supported only by user-defined functions and lambdas
-  (§6.3).
+  declared count. Module function descriptors may also declare parameter
+  names (§6.3); the bridge then binds positional arguments first, matches
+  keyword arguments by name, checks required parameters from the arity
+  minimum, and passes the bound values in declaration order to the same
+  `fn(&mut dyn HostContext, &[Value])` shape. Native functions without
+  declared parameter names, host-value methods, and built-in callables are
+  positional-only.
 - **`HostContext`** is the only window from native code back into the engine:
   - `call(callee, args)` invokes a Levitas callable with positional arguments
     only. If the callee is a user-defined function or lambda, omitted optional
     parameters receive their call-time defaults (§6.3); keyword arguments are
-    not part of the native call contract, and native functions, host-value
-    methods, and built-in callables are positional-only. A runtime error
+    not part of the Rust call contract, so named native functions are invoked
+    positionally through `call`, and host-value methods and built-in callables
+    are positional-only. A runtime error
     raised by the callee crosses back as `HostError` with the same kind and
     message; returning it unchanged re-raises an equal error value in the
     script. Calling an async function through `call` returns an unstarted task
@@ -4592,9 +4622,10 @@ for plugin authors.
   safe Rust wrappers over the same native-module concepts as §10.6.
 - The ABI preserves §10.6 semantics across the boundary: conversions are
   explicit and checked on both sides, handle use is validated, arity is
-  declared and enforced, errors carry their kind and message as catchable
-  errors, and panics never unwind across the boundary (they are caught and
-  converted to `"host"` errors). Plugin code remains compiled native code;
+  declared and enforced, declared parameter names travel in export descriptors
+  for keyword argument binding, errors carry their kind and message as
+  catchable errors, and panics never unwind across the boundary (they are
+  caught and converted to `"host"` errors). Plugin code remains compiled native code;
   dynamic loading adds boundary conversion overhead per call, not interpreted
   execution.
 - Static inspection never loads plugin libraries. `lint` and `fmt` do not open
@@ -4695,7 +4726,10 @@ for plugin authors.
 - `function 'NAME' got an unexpected keyword argument 'K'` (kind `"arity"`)
 - `function 'NAME' got multiple values for argument 'K'` (kind `"arity"`)
 - `NAME() does not accept keyword arguments` (kind `"arity"`; built-in functions and built-in/host methods)
-- `native function MODULE.NAME() does not accept keyword arguments` (kind `"arity"`; native module functions)
+- `native function MODULE.NAME() does not accept keyword arguments` (kind `"arity"`; native module functions without declared parameter names)
+- `native function MODULE.NAME() got an unexpected keyword argument 'K'` (kind `"arity"`; named native module functions)
+- `native function MODULE.NAME() got multiple values for argument 'K'` (kind `"arity"`; named native module functions)
+- `native function MODULE.NAME() missing required argument(s): 'a', 'b'` (kind `"arity"`; named native module functions)
 - `cannot call value of type ...` (builtin unknown builtin internal:
   `unknown builtin 'NAME'` — unreachable via normal lookup)
 - `'return' outside a function`
@@ -5389,8 +5423,8 @@ The following are not expected to change as Levitas grows:
 - Explicit formatting and call ergonomics: opt-in `f"..."` formatted strings
   with `{expr}` Display interpolation; `elif` as `else if` sugar; default
   parameter values evaluated at call time and keyword arguments for
-  user-defined functions, with positional-only built-in/method/native
-  callables (§2.6, §3.2, §6.3).
+  user-defined functions and named native module exports, with positional-only
+  built-in/method callables and unnamed native exports (§2.6, §3.2, §6.3).
 - Catchable runtime errors as structured `error` values with deterministic
   unwinding and `finally` execution on every exit path.
 - Single-binary, no-build-step execution with fast cold start and small peak

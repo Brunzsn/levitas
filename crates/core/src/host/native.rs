@@ -76,6 +76,9 @@ pub struct NativeFnVal {
     pub module: String,
     pub name: String,
     pub arity: Arity,
+    /// Declared parameter names in positional order (SPEC §6.3, §10.6).
+    /// Empty means the callable is positional-only.
+    pub params: Vec<String>,
     /// Synchronous static producer. For async values it is a stub and
     /// `start_async` uses `async_func`/`async_closure`; for closure-backed
     /// dynamic exports it is a stub and `call`/`start_async` use the closure.
@@ -105,12 +108,18 @@ impl NativeFnVal {
             module: module.into(),
             name: name.into(),
             arity,
+            params: Vec::new(),
             func,
             closure: None,
             async_func: None,
             async_closure: None,
             interpreter_id,
         }
+    }
+    /// Declare parameter names for keyword argument binding (SPEC §6.3).
+    pub fn with_params(mut self, params: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.params = params.into_iter().map(Into::into).collect();
+        self
     }
     /// Synchronous native function backed by an owned closure (SPEC
     /// 10.8 dynamic plugin exports).
@@ -125,6 +134,7 @@ impl NativeFnVal {
             module: module.into(),
             name: name.into(),
             arity,
+            params: Vec::new(),
             func: closure_not_available,
             closure: Some(closure),
             async_func: None,
@@ -151,6 +161,7 @@ impl NativeFnVal {
             module: module.into(),
             name: name.into(),
             arity,
+            params: Vec::new(),
             func: async_native_not_wired,
             closure: None,
             async_func: Some(func),
@@ -171,6 +182,7 @@ impl NativeFnVal {
             module: module.into(),
             name: name.into(),
             arity,
+            params: Vec::new(),
             func: async_native_not_wired,
             closure: None,
             async_func: None,
@@ -211,20 +223,51 @@ impl NativeFnVal {
 
 #[derive(Debug, Clone)]
 pub enum NativeExport {
-    Function { name: String, arity: Arity, func: NativeFn },
+    Function { name: String, arity: Arity, params: Vec<String>, func: NativeFn },
     /// Async native callable (SPEC 10.6): calling it returns an
     /// unstarted lazy task; `func` is its producer, invoked by the
     /// bridge at task start after arity validation.
-    AsyncFunction { name: String, arity: Arity, func: AsyncNativeFn },
+    AsyncFunction { name: String, arity: Arity, params: Vec<String>, func: AsyncNativeFn },
     Constant { name: String, value: Value },
 }
 
 impl NativeExport {
     pub fn function(name: impl Into<String>, arity: Arity, func: NativeFn) -> Self {
-        NativeExport::Function { name: name.into(), arity, func }
+        NativeExport::Function { name: name.into(), arity, params: Vec::new(), func }
+    }
+    /// Synchronous export declaring parameter names for keyword arguments
+    /// (SPEC §6.3); `arity` must be bounded with its maximum equal to the
+    /// number of declared parameters.
+    pub fn function_with_params(
+        name: impl Into<String>,
+        arity: Arity,
+        params: impl IntoIterator<Item = impl Into<String>>,
+        func: NativeFn,
+    ) -> Self {
+        NativeExport::Function {
+            name: name.into(),
+            arity,
+            params: params.into_iter().map(Into::into).collect(),
+            func,
+        }
     }
     pub fn async_function(name: impl Into<String>, arity: Arity, func: AsyncNativeFn) -> Self {
-        NativeExport::AsyncFunction { name: name.into(), arity, func }
+        NativeExport::AsyncFunction { name: name.into(), arity, params: Vec::new(), func }
+    }
+    /// Async export declaring parameter names for keyword arguments
+    /// (SPEC §6.3).
+    pub fn async_function_with_params(
+        name: impl Into<String>,
+        arity: Arity,
+        params: impl IntoIterator<Item = impl Into<String>>,
+        func: AsyncNativeFn,
+    ) -> Self {
+        NativeExport::AsyncFunction {
+            name: name.into(),
+            arity,
+            params: params.into_iter().map(Into::into).collect(),
+            func,
+        }
     }
     pub fn constant(name: impl Into<String>, value: Value) -> Self {
         NativeExport::Constant { name: name.into(), value }
@@ -251,6 +294,46 @@ impl NativeExport {
             NativeExport::Constant { .. } => None,
         }
     }
+    /// Declared parameter names for function exports; `None` for constants.
+    pub fn params(&self) -> Option<&[String]> {
+        match self {
+            NativeExport::Function { params, .. } => Some(params),
+            NativeExport::AsyncFunction { params, .. } => Some(params),
+            NativeExport::Constant { .. } => None,
+        }
+    }
+}
+
+/// Validate a native export's declared parameter list against its arity
+/// (SPEC §6.3): names must be distinct valid identifiers, and a non-empty
+/// list requires a bounded arity whose maximum equals the list length.
+pub fn validate_export_params(arity: Arity, params: &[String]) -> Result<(), String> {
+    if params.is_empty() {
+        return Ok(());
+    }
+    let mut seen: HashSet<&str> = HashSet::with_capacity(params.len());
+    for param in params {
+        if !is_valid_export_name(param) {
+            return Err(format!("invalid parameter name '{}'", param));
+        }
+        if !seen.insert(param.as_str()) {
+            return Err(format!("duplicate parameter '{}'", param));
+        }
+    }
+    let max = match arity {
+        Arity::Exact(n) => Some(n),
+        Arity::Range(_, Some(max)) => Some(max),
+        Arity::Range(_, None) | Arity::Any => None,
+    };
+    match max {
+        Some(max) if max == params.len() => Ok(()),
+        Some(max) => Err(format!(
+            "declares {} parameter(s) but arity allows at most {} argument(s)",
+            params.len(),
+            max
+        )),
+        None => Err("unbounded arity cannot declare parameter names".to_string()),
+    }
 }
 
 pub fn validate_exports(module_name: &str, exports: &[NativeExport]) -> Result<(), String> {
@@ -265,6 +348,9 @@ pub fn validate_exports(module_name: &str, exports: &[NativeExport]) -> Result<(
         }
         if let Some(arity) = export.arity() {
             arity.validate().map_err(|e| format!("invalid arity for export '{}' in native module '{}': {}", name, module_name, e.message()))?;
+            validate_export_params(arity, export.params().unwrap_or(&[])).map_err(|msg| {
+                format!("invalid parameters for export '{}' in native module '{}': {}", name, module_name, msg)
+            })?;
         }
     }
     Ok(())
@@ -295,12 +381,36 @@ impl NativeModule {
         self.exports.push(NativeExport::function(name, arity, func));
         self
     }
+    /// Declare a synchronous native function export with parameter names for
+    /// keyword arguments (SPEC §6.3).
+    pub fn function_with_params(
+        mut self,
+        name: impl Into<String>,
+        arity: Arity,
+        params: impl IntoIterator<Item = impl Into<String>>,
+        func: NativeFn,
+    ) -> Self {
+        self.exports.push(NativeExport::function_with_params(name, arity, params, func));
+        self
+    }
     /// Declare an async native function export (SPEC 10.6): the
     /// materialized value is an ordinary native function value;
     /// calling it (through the executor bridge) returns an
     /// unstarted lazy task whose start runs `func` as the producer.
     pub fn async_function(mut self, name: impl Into<String>, arity: Arity, func: AsyncNativeFn) -> Self {
         self.exports.push(NativeExport::async_function(name, arity, func));
+        self
+    }
+    /// Declare an async native function export with parameter names for
+    /// keyword arguments (SPEC §6.3).
+    pub fn async_function_with_params(
+        mut self,
+        name: impl Into<String>,
+        arity: Arity,
+        params: impl IntoIterator<Item = impl Into<String>>,
+        func: AsyncNativeFn,
+    ) -> Self {
+        self.exports.push(NativeExport::async_function_with_params(name, arity, params, func));
         self
     }
     pub fn constant(mut self, name: impl Into<String>, value: Value) -> Self {

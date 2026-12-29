@@ -13,8 +13,8 @@ use crate::interpreter::SharedProgramCache;
 /// are fn pointers, and constant exports travel as transfer
 /// snapshots (materialized fresh in the child).
 pub(crate) enum SharedNativeExport {
-    Function { name: String, arity: Arity, func: NativeFn },
-    AsyncFunction { name: String, arity: Arity, func: AsyncNativeFn },
+    Function { name: String, arity: Arity, params: Vec<String>, func: NativeFn },
+    AsyncFunction { name: String, arity: Arity, params: Vec<String>, func: AsyncNativeFn },
     Constant { name: String, snapshot: Result<TransferSnapshot, (String, String)> },
 }
 
@@ -31,14 +31,16 @@ impl SharedNativeDescriptor {
             .exports()
             .iter()
             .map(|export| match export {
-                NativeExport::Function { name, arity, func } => SharedNativeExport::Function {
+                NativeExport::Function { name, arity, params, func } => SharedNativeExport::Function {
                     name: name.clone(),
                     arity: *arity,
+                    params: params.clone(),
                     func: *func,
                 },
-                NativeExport::AsyncFunction { name, arity, func } => SharedNativeExport::AsyncFunction {
+                NativeExport::AsyncFunction { name, arity, params, func } => SharedNativeExport::AsyncFunction {
                     name: name.clone(),
                     arity: *arity,
+                    params: params.clone(),
                     func: *func,
                 },
                 NativeExport::Constant { name, value } => SharedNativeExport::Constant {
@@ -66,9 +68,11 @@ impl SharedNativeDescriptor {
         }
         for export in self.exports {
             module = match export {
-                SharedNativeExport::Function { name, arity, func } => module.function(name, arity, func),
-                SharedNativeExport::AsyncFunction { name, arity, func } => {
-                    module.async_function(name, arity, func)
+                SharedNativeExport::Function { name, arity, params, func } => {
+                    module.function_with_params(name, arity, params, func)
+                }
+                SharedNativeExport::AsyncFunction { name, arity, params, func } => {
+                    module.async_function_with_params(name, arity, params, func)
                 }
                 SharedNativeExport::Constant { name, snapshot } => {
                     let snapshot = snapshot.map_err(|(kind, message)| HostError::new(kind, message))?;

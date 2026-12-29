@@ -33,6 +33,14 @@ fn echo(_ctx: &mut Context, args: &[Value]) -> NativeResult {
     Ok(args[0].clone())
 }
 
+fn probe(_ctx: &mut Context, args: &[Value]) -> NativeResult {
+    let mut out = Vec::with_capacity(args.len());
+    for value in args {
+        out.push(Value::str(value.type_name()));
+    }
+    Ok(Value::list(out))
+}
+
 fn sum_list(_ctx: &mut Context, args: &[Value]) -> NativeResult {
     let items = args[0].as_list()?;
     let mut total: i64 = 0;
@@ -420,9 +428,10 @@ fn host_ref_counter(ctx: &mut Context, args: &[Value]) -> NativeResult {
 export_module! {
     name = "lvtestplugin",
     functions = {
-        "add" => arity::exact(2) => add,
-        "greet" => arity::range(0, Some(1)) => greet,
-        "echo" => arity::exact(1) => echo,
+        "add" => arity::exact(2) => add(a, b),
+        "greet" => arity::range(0, Some(1)) => greet(name),
+        "echo" => arity::exact(1) => echo(value),
+        "probe" => arity::range(1, Some(3)) => probe(a, b, c),
         "sum_list" => arity::exact(1) => sum_list,
         "make_pair" => arity::exact(1) => make_pair,
         "call_with_script" => arity::range(1, None) => call_with_script,
@@ -447,7 +456,7 @@ export_module! {
         "host_ref_counter" => arity::exact(1) => host_ref_counter,
     },
     async_functions = {
-        "async_double" => arity::exact(1) => async_double,
+        "async_double" => arity::exact(1) => async_double(x),
         "async_later" => arity::exact(1) => async_later,
         "async_invoke_later" => arity::exact(2) => async_invoke_later,
     },

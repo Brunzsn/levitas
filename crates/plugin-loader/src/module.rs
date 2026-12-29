@@ -63,11 +63,13 @@ pub enum PluginExport {
     Function {
         name: String,
         arity: Arity,
+        params: Vec<String>,
         closure: NativeClosure,
     },
     AsyncFunction {
         name: String,
         arity: Arity,
+        params: Vec<String>,
         closure: NativeAsyncClosure,
     },
     Constant {
@@ -86,6 +88,7 @@ pub(crate) enum PluginExportKind {
 pub(crate) struct PluginExportDef {
     pub(crate) name: String,
     pub(crate) arity: Arity,
+    pub(crate) params: Vec<String>,
     pub(crate) kind: PluginExportKind,
 }
 
@@ -216,6 +219,42 @@ fn arity_from_abi(
         LV_ARITY_ANY => Ok(Arity::Any),
         _ => Err(invalid()),
     }
+}
+
+fn read_export_params(
+    module_name: &str,
+    export_name: &str,
+    arity: Arity,
+    raw: &LvExportDesc,
+) -> Result<Vec<String>, PluginLoadError> {
+    if raw.params_len == 0 {
+        return Ok(Vec::new());
+    }
+    if raw.params_ptr.is_null() {
+        return Err(PluginLoadError::new(
+            "host",
+            format!("native module '{}' export '{}' has null parameter table", module_name, export_name),
+        ));
+    }
+    // SAFETY: plugin-static parameter array; validated entry-by-entry below.
+    let raw_params = unsafe { std::slice::from_raw_parts(raw.params_ptr, raw.params_len) };
+    let mut params = Vec::with_capacity(raw_params.len());
+    for param in raw_params {
+        let name = descriptor_text(param.name_ptr, param.name_len).map_err(|_| {
+            PluginLoadError::new(
+                "host",
+                format!("native module '{}' export '{}' has invalid parameter name bytes", module_name, export_name),
+            )
+        })?;
+        params.push(name);
+    }
+    levitas_core::host::validate_export_params(arity, &params).map_err(|msg| {
+        PluginLoadError::new(
+            "host",
+            format!("native module '{}' export '{}' has invalid parameters: {}", module_name, export_name, msg),
+        )
+    })?;
+    Ok(params)
 }
 
 fn read_host_type_def(
@@ -444,7 +483,7 @@ impl PluginModule {
             )
         })?;
         // SAFETY: the symbol is the plugin's documented entry point with
-        // signature LvEntryFn (SPEC 10.8 ABI v1).
+        // signature LvEntryFn (SPEC 10.8).
         let entry: LvEntryFn =
             unsafe { std::mem::transmute::<*mut core::ffi::c_void, LvEntryFn>(symbol) };
 
@@ -561,9 +600,11 @@ impl PluginModule {
                             ));
                         };
                         let arity = arity_from_abi(module_name, &export_name, export.arity)?;
+                        let params = read_export_params(module_name, &export_name, arity, export)?;
                         exports.push(PluginExportDef {
                             name: export_name,
                             arity,
+                            params,
                             kind: PluginExportKind::Function(func),
                         });
                     }
@@ -578,9 +619,11 @@ impl PluginModule {
                             ));
                         };
                         let arity = arity_from_abi(module_name, &export_name, export.arity)?;
+                        let params = read_export_params(module_name, &export_name, arity, export)?;
                         exports.push(PluginExportDef {
                             name: export_name,
                             arity,
+                            params,
                             kind: PluginExportKind::AsyncFunction(func),
                         });
                     }
@@ -597,6 +640,7 @@ impl PluginModule {
                         exports.push(PluginExportDef {
                             name: export_name,
                             arity: Arity::Any,
+                            params: Vec::new(),
                             kind: PluginExportKind::Constant(maker),
                         });
                     }
@@ -707,6 +751,7 @@ impl PluginModule {
                     out.push(PluginExport::Function {
                         name: export.name.clone(),
                         arity: export.arity,
+                        params: export.params.clone(),
                         closure,
                     });
                 }
@@ -725,6 +770,7 @@ impl PluginModule {
                     out.push(PluginExport::AsyncFunction {
                         name: export.name.clone(),
                         arity: export.arity,
+                        params: export.params.clone(),
                         closure,
                     });
                 }

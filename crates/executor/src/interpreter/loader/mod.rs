@@ -329,27 +329,21 @@ impl Interpreter {
             levitas_core::fast_hash::FastHashMap::default();
         for export in declared {
             match export {
-                NativeExport::Function { name, arity, func } => {
-                    let value = Value::NativeFunction(Rc::new(NativeFnVal::new_sync(
-                        dotted.to_string(),
-                        name.clone(),
-                        arity,
-                        func,
-                        self.id,
-                    )));
+                NativeExport::Function { name, arity, params, func } => {
+                    let value = Value::NativeFunction(Rc::new(
+                        NativeFnVal::new_sync(dotted.to_string(), name.clone(), arity, func, self.id)
+                            .with_params(params),
+                    ));
                     exports.insert(name, value);
                 }
                 // Async native values materialize as ordinary native function
                 // values (SPEC 10.6); calling them returns a lazy task via the
                 // executor bridge.
-                NativeExport::AsyncFunction { name, arity, func } => {
-                    let value = Value::NativeFunction(Rc::new(NativeFnVal::new_async(
-                        dotted.to_string(),
-                        name.clone(),
-                        arity,
-                        func,
-                        self.id,
-                    )));
+                NativeExport::AsyncFunction { name, arity, params, func } => {
+                    let value = Value::NativeFunction(Rc::new(
+                        NativeFnVal::new_async(dotted.to_string(), name.clone(), arity, func, self.id)
+                            .with_params(params),
+                    ));
                     exports.insert(name, value);
                 }
                 NativeExport::Constant { name, value } => {

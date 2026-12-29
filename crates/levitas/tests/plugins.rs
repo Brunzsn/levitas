@@ -99,6 +99,46 @@ fn embedder_plugin_errors_panics_callbacks_and_type_checks() {
 }
 
 #[test]
+fn embedder_plugin_named_exports_accept_keyword_arguments() {
+    let project = TempProject::new("pluginkw");
+    install_fixture(&project, "lvtestplugin");
+    let out = CaptureWriter::default();
+    let mut interp = Interpreter::builder()
+        .project_root(&project.dir)
+        .plugin_search_dir("src")
+        .output(out.clone())
+        .build()
+        .expect("build interpreter");
+    interp
+        .run_source(
+            r#"
+import lvtestplugin
+from lvtestplugin import add
+print(lvtestplugin.add(a = 2, b = 3))
+print(add(4, b = 5))
+print(lvtestplugin.greet(name = "Ada"))
+print(lvtestplugin.greet())
+print(lvtestplugin.probe(a = 1, c = 3))
+print(lvtestplugin.probe(a = 1))
+print(await lvtestplugin.async_double(x = 21))
+f = lvtestplugin.add
+print(f(b = 10, a = 1))
+seen = []
+try { lvtestplugin.add(1, b = 2, a = 3) } catch e { seen = seen + [e.kind + "|" + e.message] }
+try { lvtestplugin.add(1, z = 2) } catch e { seen = seen + [e.kind + "|" + e.message] }
+try { lvtestplugin.add(a = 1) } catch e { seen = seen + [e.kind + "|" + e.message] }
+try { lvtestplugin.probe(b = 2) } catch e { seen = seen + [e.kind + "|" + e.message] }
+print(seen)
+"#,
+        )
+        .expect("run keyword plugin script");
+    assert_eq!(
+        out.text(),
+        "5\n9\nhello, Ada\nhello, world\n[\"number\", \"none\", \"number\"]\n[\"number\"]\n42\n11\n[\"arity|native function lvtestplugin.add() got multiple values for argument 'a'\", \"arity|native function lvtestplugin.add() got an unexpected keyword argument 'z'\", \"arity|native function lvtestplugin.add() missing required argument(s): 'b'\", \"arity|native function lvtestplugin.probe() missing required argument(s): 'a'\"]\n"
+    );
+}
+
+#[test]
 fn embedder_source_module_shadows_plugin_of_same_name() {
     let project = TempProject::new("shadow");
     install_fixture(&project, "lvtestplugin");
@@ -154,14 +194,18 @@ fn embedder_plugin_functions_and_imports_transfer_to_child_isolates() {
              from std.isolate import spawn\n\
              async function by_import(x) { return [add(x, 1), lvtestplugin.VERSION] }\n\
              async function by_value(f, x) { return f(x, 2) }\n\
+             async function by_kwargs(f, x) { return f(b = x, a = 1) }\n\
              r1 = await spawn(by_import, 41)\n\
-             r2 = await spawn(by_value, add, 40)\n",
+             r2 = await spawn(by_value, add, 40)\n\
+             r3 = await spawn(by_kwargs, add, 40)\n",
         )
         .expect("run isolates with plugin");
     let r1 = interp.get_global("r1").expect("r1 bound");
     let r2 = interp.get_global("r2").expect("r2 bound");
+    let r3 = interp.get_global("r3").expect("r3 bound");
     assert_eq!(r1.repr(), "[42, \"1.2.3\"]");
     assert_eq!(r2.repr(), "42");
+    assert_eq!(r3.repr(), "41");
 }
 
 #[test]

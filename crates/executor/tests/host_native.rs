@@ -380,6 +380,9 @@ fn drop_count_fn(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
 fn count_args_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
     Ok(Value::int(args.len() as i64))
 }
+fn kw_probe_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
+    Ok(Value::list(args.to_vec()))
+}
 fn ping_fn(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
     Ok(Value::str("pong"))
 }
@@ -414,6 +417,8 @@ fn failing_init_hook(_ctx: &mut dyn HostContext) -> Result<Vec<NativeExport>, Ho
 fn test_module() -> NativeModule {
     NativeModule::new("myapp.test")
         .function("add", Arity::Exact(2), add_fn)
+        .function_with_params("kw_add", Arity::Exact(2), ["a", "b"], add_fn)
+        .function_with_params("kw_probe", Arity::Range(1, Some(3)), ["a", "b", "c"], kw_probe_fn)
         .function("make_counter", Arity::Range(0, Some(1)), make_counter_fn)
         .function("make_failing_close", Arity::Exact(0), make_failing_close_fn)
         .function("make_shared_counter_ev", Arity::Range(0, Some(1)), make_shared_counter_ev_fn)
@@ -953,6 +958,50 @@ try { add(1, 2, bogus = 3) } catch e { seen = seen + [e.kind, e.message] }
         v.repr(),
         "[\"function\", \"<native myapp.test.add>\", true, true, 5, [\"arity\", \"add() expects 2 argument(s), got 1\", \"arity\", \"native function myapp.test.add() does not accept keyword arguments\"]]"
     );
+}
+
+#[test]
+fn native_function_keyword_arguments_bind_by_declared_parameter_name() {
+    let (_p, mut interp) = repl_interp("nativekw");
+    let v = run_value(
+        &mut interp,
+        r#"
+import myapp.test as m
+from myapp.test import kw_add, kw_probe
+f = kw_add
+seen = []
+try { kw_add(1, 2, 3) } catch e { seen = seen + [e.kind, e.message] }
+try { kw_add(1, b = 2, a = 3) } catch e { seen = seen + [e.kind, e.message] }
+try { kw_add(1, x = 2) } catch e { seen = seen + [e.kind, e.message] }
+try { kw_add(a = 1) } catch e { seen = seen + [e.kind, e.message] }
+try { kw_probe(b = 2) } catch e { seen = seen + [e.kind, e.message] }
+[m.kw_add(b = 2, a = 1), kw_add(a = 4, b = 5), f(b = 9, a = 4), kw_probe(a = 1), kw_probe(c = 3, a = 1), kw_probe(a = 1, c = 3), seen]
+"#,
+    );
+    assert_eq!(
+        v.repr(),
+        "[3, 9, 13, [1], [1, none, 3], [1, none, 3], [\"arity\", \"kw_add() expects 2 argument(s), got 3\", \"arity\", \"native function myapp.test.kw_add() got multiple values for argument 'a'\", \"arity\", \"native function myapp.test.kw_add() got an unexpected keyword argument 'x'\", \"arity\", \"native function myapp.test.kw_add() missing required argument(s): 'b'\", \"arity\", \"native function myapp.test.kw_probe() missing required argument(s): 'a'\"]]"
+    );
+}
+
+#[test]
+fn native_function_parameter_declarations_are_validated() {
+    let err = NativeModule::new("myapp.bad")
+        .function_with_params("f", Arity::Exact(2), ["a"], add_fn)
+        .build()
+        .expect_err("arity/parameter mismatch");
+    assert!(err.contains("invalid parameters for export 'f' in native module 'myapp.bad'"), "{}", err);
+    assert!(err.contains("declares 1 parameter(s)"), "{}", err);
+    let err = NativeModule::new("myapp.bad")
+        .function_with_params("f", Arity::Exact(2), ["a", "a"], add_fn)
+        .build()
+        .expect_err("duplicate parameters");
+    assert!(err.contains("duplicate parameter 'a'"), "{}", err);
+    let err = NativeModule::new("myapp.bad")
+        .function_with_params("f", Arity::Range(0, None), ["a"], add_fn)
+        .build()
+        .expect_err("unbounded arity");
+    assert!(err.contains("unbounded arity"), "{}", err);
 }
 
 #[test]

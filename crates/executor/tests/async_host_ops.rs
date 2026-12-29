@@ -109,6 +109,14 @@ fn immediate_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> Result<AsyncNativ
     Ok(AsyncNativeStart::ready(Value::int(args[0].as_i64()? + 100)))
 }
 
+fn kw_async_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> Result<AsyncNativeStart, HostError> {
+    let mut total = args[0].as_i64()?;
+    if args.len() > 1 {
+        total += args[1].as_i64()?;
+    }
+    Ok(AsyncNativeStart::ready(Value::int(total)))
+}
+
 fn fail_now_fn(_ctx: &mut dyn HostContext, _args: &[Value]) -> Result<AsyncNativeStart, HostError> {
     Ok(AsyncNativeStart::Ready(Err(HostError::value("ready boom"))))
 }
@@ -302,6 +310,7 @@ fn hops_module() -> NativeModule {
         .async_function("reenter", Arity::Exact(2), reenter_fn)
         .async_function("invoke_in_poll", Arity::Exact(2), invoke_in_poll_fn)
         .async_function("maybe", Arity::Range(0, Some(1)), maybe_fn)
+        .async_function_with_params("kw_async", Arity::Range(1, Some(2)), ["a", "b"], kw_async_fn)
         .function("call1", Arity::Exact(2), call1_fn)
         .function("make_thing", Arity::Exact(0), make_thing)
 }
@@ -587,6 +596,24 @@ msgs
         "[\"arity|later() expects 1 argument(s), got 0\", \"arity|later() expects 1 argument(s), got 2\", \"arity|native function myapp.hops.later() does not accept keyword arguments\", \"arity|fetch() expects 1 argument(s), got 0\", \"arity|fetch() does not accept keyword arguments\"]"
     );
     assert_eq!(LATER_PROD.load(Ordering::SeqCst), 0, "no producer invoked for rejected calls");
+}
+
+#[test]
+fn named_async_native_binds_keywords_at_call_site() {
+    let _guard = SERIAL.lock().unwrap();
+    reset_statics();
+    let mut interp = interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from myapp.hops import kw_async
+t = kw_async(b = 5, a = 4)
+seen = []
+try { kw_async(b = 1) } catch e { seen.append(e.kind + "|" + e.message) }
+[type(t), await t, await kw_async(a = 7), seen]
+"#,
+    );
+    assert_eq!(v, "[\"task\", 9, 7, [\"arity|native function myapp.hops.kw_async() missing required argument(s): 'a'\"]]");
 }
 
 #[test]

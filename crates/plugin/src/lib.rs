@@ -21,12 +21,16 @@
 //!
 //! export_module! {
 //!     name = "mytest",
-//!     functions = { "add" => arity::exact(2) => add },
-//!     async_functions = { "later" => arity::exact(1) => later },
+//!     functions = { "add" => arity::exact(2) => add(a, b) },
+//!     async_functions = { "later" => arity::exact(1) => later(x) },
 //!     host_types = [counter_type],
 //! }
 //!
-//! The macro generates the single C ABI entry symbol lv_plugin_entry_v1
+//! Parameter names in parentheses declare the keyword argument names for an
+//! export, in positional order (`add(a, b)` accepts `add(a = 1, b = 2)`); an
+//! export without them stays positional-only.
+//!
+//! The macro generates the single C ABI entry symbol lv_plugin_entry_v2
 //! and per-export shims. Values are owned reference-counted handles; cloning
 //! retains, and returning transfers ownership to the host. Host types are
 //! built with HostType<T> and listed under host_types; their state lives in
@@ -1845,6 +1849,13 @@ pub struct __PluginExports(pub &'static [LvExportDesc]);
 unsafe impl Sync for __PluginExports {}
 unsafe impl Send for __PluginExports {}
 
+/// Hidden static parameter-name wrapper (same rationale as [`__PluginExports`]).
+#[doc(hidden)]
+pub struct __PluginParams(pub &'static [LvParamDesc]);
+// SAFETY: immutable static metadata; host copies/validates during entry.
+unsafe impl Sync for __PluginParams {}
+unsafe impl Send for __PluginParams {}
+
 /// Hidden ABI entry implementation used by export_module!.
 #[doc(hidden)]
 pub fn __plugin_entry(
@@ -1884,7 +1895,7 @@ pub fn __plugin_entry(
 }
 
 /// Declare a plugin module and its exports. Invoke once at module scope in a
-/// cdylib crate; generates the exported lv_plugin_entry_v1 symbol plus
+/// cdylib crate; generates the exported lv_plugin_entry_v2 symbol plus
 /// per-function C ABI shims.
 ///
 /// Syntax (sections after functions are optional and ordered):
@@ -1892,16 +1903,26 @@ pub fn __plugin_entry(
 /// export_module! {
 ///     name = "mytest",
 ///     functions = {
-///         "add" => arity::exact(2) => add,
+///         "add" => arity::exact(2) => add(a, b),
 ///     },
 ///     async_functions = {
-///         "later" => arity::exact(1) => later,
+///         "later" => arity::exact(1) => later(x),
 ///     },
 ///     constants = {
 ///         "VERSION" => version,
 ///     },
 ///     host_types = [counter_type],
 /// }
+///
+/// A function entry may declare its parameter names in parentheses after the
+/// function identifier, in positional order (`add(a, b)`). Callers may then
+/// pass those names as keyword arguments; the bridge binds positional
+/// arguments first, then keywords by name, and passes the bound values in
+/// positional order. Only the leading `arity` minimum parameters are
+/// required; omitted optional parameters before a supplied later parameter
+/// arrive as `none`. Without a parameter list the export stays
+/// positional-only. A declared parameter list requires a bounded arity whose
+/// maximum equals the number of names.
 ///
 /// Sync function exports have signature
 /// fn(&mut Context, &[Value]) -> NativeResult; async exports have signature
@@ -1912,8 +1933,8 @@ pub fn __plugin_entry(
 macro_rules! export_module {
     (
         name = $name:expr,
-        functions = { $($fname:literal => $arity:expr => $func:ident),* $(,)? }
-        $(, async_functions = { $($aname:literal => $aarity:expr => $afunc:ident),* $(,)? })?
+        functions = { $($fname:literal => $arity:expr => $func:ident $(($($fparam:ident),* $(,)?))?),* $(,)? }
+        $(, async_functions = { $($aname:literal => $aarity:expr => $afunc:ident $(($($aparam:ident),* $(,)?))?),* $(,)? })?
         $(, constants = { $($cname:literal => $cfn:ident),* $(,)? })?
         $(, host_types = [ $($ht:path),* $(,)? ])?
         $(,)?
@@ -1930,6 +1951,14 @@ macro_rules! export_module {
                     ) -> $crate::abi::LvStatus {
                         $crate::__shim_call(ctx, args, argc, out, super::$func)
                     }
+                    pub static __LV_PARAMS: $crate::__PluginParams = $crate::__PluginParams(&[
+                        $($(
+                            $crate::abi::LvParamDesc {
+                                name_ptr: ::core::stringify!($fparam).as_ptr(),
+                                name_len: ::core::stringify!($fparam).len(),
+                            },
+                        )*)?
+                    ]);
                 }
             )*
             $($(
@@ -1943,6 +1972,14 @@ macro_rules! export_module {
                     ) -> $crate::abi::LvStatus {
                         $crate::__shim_async_call(ctx, args, argc, out, super::$afunc)
                     }
+                    pub static __LV_PARAMS: $crate::__PluginParams = $crate::__PluginParams(&[
+                        $($(
+                            $crate::abi::LvParamDesc {
+                                name_ptr: ::core::stringify!($aparam).as_ptr(),
+                                name_len: ::core::stringify!($aparam).len(),
+                            },
+                        )*)?
+                    ]);
                 }
             )*)?
             $($(
@@ -1966,6 +2003,8 @@ macro_rules! export_module {
                         func: Some($func::__lv_export),
                         async_func: None,
                         make_constant: None,
+                        params_ptr: $func::__LV_PARAMS.0.as_ptr(),
+                        params_len: $func::__LV_PARAMS.0.len(),
                     },
                 )*
                 $($(
@@ -1977,6 +2016,8 @@ macro_rules! export_module {
                         func: None,
                         async_func: Some($afunc::__lv_export_async),
                         make_constant: None,
+                        params_ptr: $afunc::__LV_PARAMS.0.as_ptr(),
+                        params_len: $afunc::__LV_PARAMS.0.len(),
                     },
                 )*)?
                 $($(
@@ -1988,11 +2029,13 @@ macro_rules! export_module {
                         func: None,
                         async_func: None,
                         make_constant: Some($cfn::__lv_export_const),
+                        params_ptr: ::core::ptr::null(),
+                        params_len: 0,
                     },
                 )*)?
             ]);
             #[unsafe(no_mangle)]
-            pub extern "C" fn lv_plugin_entry_v1(
+            pub extern "C" fn lv_plugin_entry_v2(
                 host: *const $crate::abi::LvHostApi,
                 out: *mut $crate::abi::LvModuleDesc,
             ) -> $crate::abi::LvStatus {

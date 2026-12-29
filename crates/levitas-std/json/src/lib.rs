@@ -1448,6 +1448,7 @@ mod tests {
             module: "std.json".to_string(),
             name: "parse".to_string(),
             arity: Arity::exact(1),
+            params: Vec::new(),
             func: dummy_native,
             closure: None,
             async_func: None,

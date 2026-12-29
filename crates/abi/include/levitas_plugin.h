@@ -1,4 +1,4 @@
-/* Levitas dynamic native plugin C ABI, version 1 (SPEC 10.8).
+/* Levitas dynamic native plugin C ABI, version 2 (SPEC 10.8).
  *
  * Mirrors crates/abi/src/lib.rs. Host and plugin must agree on
  * LV_ABI_VERSION and struct sizes; incompatible tables are rejected at load
@@ -14,8 +14,8 @@
 extern "C" {
 #endif
 
-#define LV_ABI_VERSION 1u
-#define LV_PLUGIN_ENTRY_SYMBOL "lv_plugin_entry_v1"
+#define LV_ABI_VERSION 2u
+#define LV_PLUGIN_ENTRY_SYMBOL "lv_plugin_entry_v2"
 
 typedef uint32_t LvStatus;
 #define LV_OK 0u
@@ -162,6 +162,11 @@ typedef LvStatus (*LvHostTypeDispatchFn)(
     LvContext *ctx, uint32_t kind, uint64_t type_id, uint64_t op_id,
     void *state, void *state2, const LvHandle *args, size_t argc, void *out);
 
+typedef struct LvParamDesc {
+    const uint8_t *name_ptr;
+    size_t name_len;
+} LvParamDesc;
+
 typedef struct LvExportDesc {
     const uint8_t *name_ptr;
     size_t name_len;
@@ -170,6 +175,8 @@ typedef struct LvExportDesc {
     LvNativeFn func;            /* LV_EXPORT_FUNCTION */
     LvAsyncNativeFn async_func; /* LV_EXPORT_ASYNC_FUNCTION */
     LvConstFn make_constant;    /* LV_EXPORT_CONSTANT */
+    const LvParamDesc *params_ptr; /* declared parameter names, positional order */
+    size_t params_len;          /* 0 = positional-only */
 } LvExportDesc;
 
 typedef struct LvHostMethodDesc {
@@ -304,7 +311,7 @@ struct LvHostApi {
 
 /* Every plugin library exports this entry point:
  *
- *   LvStatus lv_plugin_entry_v1(const LvHostApi *host, LvModuleDesc *out);
+ *   LvStatus lv_plugin_entry_v2(const LvHostApi *host, LvModuleDesc *out);
  *
  * The plugin checks host->abi_version == LV_ABI_VERSION and
  * host->size >= sizeof(LvHostApi), stores host for later calls, and fills

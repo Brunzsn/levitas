@@ -19,7 +19,9 @@
 //!   explicit length (not NUL-terminated) and point to plugin-static or
 //!   host-owned memory that outlives the object being described.
 //! - A [`LvModuleDesc`] lists a static array of [`LvExportDesc`] entries
-//!   (synchronous functions, async producers, constants), plus optional
+//!   (synchronous functions, async producers, constants), including
+//!   optional [`LvParamDesc`] parameter-name arrays for keyword argument
+//!   binding, plus optional
 //!   [`LvHostTypeDesc`] plugin-defined host types with method/property/
 //!   iterator/close/display/equality/transfer metadata and one generic
 //!   [`LvHostTypeDispatchFn`] dispatcher. Constant factories run once per
@@ -48,10 +50,10 @@
 //!   before any script code runs.
 
 /// ABI layout/version number. Bumped on incompatible changes.
-pub const LV_ABI_VERSION: u32 = 1;
+pub const LV_ABI_VERSION: u32 = 2;
 
 /// NUL-terminated symbol name a dynamic plugin library exports.
-pub const LV_PLUGIN_ENTRY_SYMBOL: &[u8] = b"lv_plugin_entry_v1\0";
+pub const LV_PLUGIN_ENTRY_SYMBOL: &[u8] = b"lv_plugin_entry_v2\0";
 
 /// Status code returned by ABI entry points and host API helpers.
 pub type LvStatus = u32;
@@ -163,6 +165,15 @@ pub type LvConstFn = extern "C" fn(
     out: *mut LvHandle,
 ) -> LvStatus;
 
+/// One declared parameter name of an export (SPEC §6.3, §10.8): the host
+/// matches keyword arguments against these names in positional order.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LvParamDesc {
+    pub name_ptr: *const u8,
+    pub name_len: usize,
+}
+
 /// Static descriptor for one module export.
 #[repr(C)]
 pub struct LvExportDesc {
@@ -176,6 +187,12 @@ pub struct LvExportDesc {
     pub async_func: Option<LvAsyncNativeFn>,
     /// Present when `kind == LV_EXPORT_CONSTANT`.
     pub make_constant: Option<LvConstFn>,
+    /// Declared parameter names in positional order for function exports.
+    /// `params_len == 0` means positional-only. When non-empty, the export's
+    /// arity must be bounded with its maximum equal to `params_len`; the
+    /// first required count (from the arity minimum) parameters are required.
+    pub params_ptr: *const LvParamDesc,
+    pub params_len: usize,
 }
 
 /// Static description of a plugin module returned by the entry symbol.

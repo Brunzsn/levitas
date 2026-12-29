@@ -236,16 +236,32 @@ impl Interpreter {
                 let f = f.clone();
                 self.call_vm_function_with_args(f, &args.positional, &args.keywords, line)
             }
-            Value::NativeFunction(nf) => {
-                if !args.keywords.is_empty() {
-                    return Err(err_kind(line, "arity", format!("native function {}() does not accept keyword arguments", nf.qualified_name())));
-                }
-                self.call_native_function_slice(nf, &args.positional, line)
-            }
+            Value::NativeFunction(nf) => self.call_native_function_args(nf, &args.positional, &args.keywords, line),
             Value::Builtin(name) => self.call_builtin_value(name.as_str(), &args.positional, &args.keywords, line),
             Value::BuiltinRef(name) => self.call_builtin_value(name, &args.positional, &args.keywords, line),
             other => Err(err_kind(line, "type", format!("cannot call value of type {} ({})", other.type_name(), short(other)))),
         }
+    }
+
+    /// Native call with positional and keyword arguments (SPEC §6.3).
+    /// Positional-only natives reject keywords; natives that declare
+    /// parameter names bind keywords by name and receive the bound values
+    /// in positional order.
+    pub(crate) fn call_native_function_args(
+        &mut self,
+        nf: &Rc<levitas_core::host::NativeFnVal>,
+        positional: &[Value],
+        keywords: &[(String, Value)],
+        line: usize,
+    ) -> IResult<Value> {
+        if keywords.is_empty() {
+            return self.call_native_function_slice(nf, positional, line);
+        }
+        if nf.params.is_empty() {
+            return Err(err_kind(line, "arity", format!("native function {}() does not accept keyword arguments", nf.qualified_name())));
+        }
+        let bound = bind_native_arguments(nf, positional, keywords, line)?;
+        self.call_native_function_slice(nf, &bound, line)
     }
 
     /// Positional-only native call path used by OP_CALL's small-argument
@@ -404,4 +420,53 @@ impl Interpreter {
             other => Err(err_kind(0, "type", format!("{} is not a module", other.repr()))),
         }
     }
+}
+
+/// Bind positional and keyword arguments for a native function that declares
+/// parameter names (SPEC §6.3). Positional arguments fill leading parameters;
+/// keywords are processed in source order and matched by name; omitted
+/// optional parameters before a supplied later parameter become `none` and
+/// trailing omitted parameters are not passed. The returned values are in
+/// positional parameter order.
+fn bind_native_arguments(
+    nf: &levitas_core::host::NativeFnVal,
+    positional: &[Value],
+    keywords: &[(String, Value)],
+    line: usize,
+) -> IResult<Vec<Value>> {
+    let params = &nf.params;
+    if positional.len() > params.len() {
+        return Err(match nf.arity.check(&nf.name, positional.len()) {
+            Err(e) => host_err(line, &e),
+            Ok(()) => err_kind(line, "arity", format!("native function {}() expects at most {} argument(s), got {}", nf.qualified_name(), params.len(), positional.len())),
+        });
+    }
+    let qualified = nf.qualified_name();
+    let mut bound: Vec<Option<Value>> = vec![None; params.len()];
+    for (idx, value) in positional.iter().enumerate() {
+        bound[idx] = Some(value.clone());
+    }
+    for (keyword, value) in keywords {
+        let Some(idx) = params.iter().position(|param| param == keyword) else {
+            return Err(err_kind(line, "arity", format!("native function {qualified}() got an unexpected keyword argument '{keyword}'")));
+        };
+        if bound[idx].is_some() {
+            return Err(err_kind(line, "arity", format!("native function {qualified}() got multiple values for argument '{keyword}'")));
+        }
+        bound[idx] = Some(value.clone());
+    }
+    let required = match nf.arity {
+        levitas_core::host::Arity::Exact(n) => n,
+        levitas_core::host::Arity::Range(min, _) => min,
+        levitas_core::host::Arity::Any => 0,
+    };
+    let missing: Vec<String> = (0..params.len())
+        .filter(|&idx| idx < required && bound[idx].is_none())
+        .map(|idx| format!("'{}'", params[idx]))
+        .collect();
+    if !missing.is_empty() {
+        return Err(err_kind(line, "arity", format!("native function {qualified}() missing required argument(s): {}", missing.join(", "))));
+    }
+    let highest = bound.iter().rposition(|value| value.is_some()).map(|idx| idx + 1).unwrap_or(0);
+    Ok((0..highest).map(|idx| bound[idx].clone().unwrap_or(Value::None)).collect())
 }

@@ -60,24 +60,18 @@ impl Interpreter {
             levitas_core::fast_hash::FastHashMap::default();
         for export in instantiated {
             match export {
-                PluginExport::Function { name, arity, closure } => {
-                    let value = Value::NativeFunction(Rc::new(NativeFnVal::new_sync_closure(
-                        dotted.to_string(),
-                        name.clone(),
-                        arity,
-                        closure,
-                        self.id,
-                    )));
+                PluginExport::Function { name, arity, params, closure } => {
+                    let value = Value::NativeFunction(Rc::new(
+                        NativeFnVal::new_sync_closure(dotted.to_string(), name.clone(), arity, closure, self.id)
+                            .with_params(params),
+                    ));
                     exports.insert(name, value);
                 }
-                PluginExport::AsyncFunction { name, arity, closure } => {
-                    let value = Value::NativeFunction(Rc::new(NativeFnVal::new_async_closure(
-                        dotted.to_string(),
-                        name.clone(),
-                        arity,
-                        closure,
-                        self.id,
-                    )));
+                PluginExport::AsyncFunction { name, arity, params, closure } => {
+                    let value = Value::NativeFunction(Rc::new(
+                        NativeFnVal::new_async_closure(dotted.to_string(), name.clone(), arity, closure, self.id)
+                            .with_params(params),
+                    ));
                     exports.insert(name, value);
                 }
                 PluginExport::Constant { name, value } => {
