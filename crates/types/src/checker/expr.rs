@@ -10,7 +10,7 @@ use crate::ty::{
 use levitas_core::ops::{BinaryOp, UnaryOp};
 use levitas_core::Number;
 use levitas_syntax::ast::{
-    Expr, ExprKind, FormattedPart, MatchArm, MatchBody,
+    Expr, ExprKind, FormattedPart, MatchArm, MatchBody, Pattern as AstPattern,
 };
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -1264,7 +1264,7 @@ impl<'w> Checker<'w> {
         let result = self.get_attr_on_ty(&base_ty, field, site);
         if matches!(
             resolved_base,
-            Ty::Map(_, _) | Ty::Host(_) | Ty::Module { .. }
+            Ty::Map(_, _) | Ty::Host(_) | Ty::Module { boundary: true, .. }
         ) && !matches!(self.resolve(&result), Ty::Never)
         {
             self.record_throw_completion(flow_before);
@@ -2097,6 +2097,12 @@ impl<'w> Checker<'w> {
         let mut flow = base.clone();
         match &cond.kind {
             ExprKind::Paren(inner) => self.refine_condition(inner, truth, base),
+            ExprKind::BoolLit(value) => {
+                if *value != truth {
+                    flow.reachable = false;
+                }
+                flow
+            }
             ExprKind::Unary(UnaryOp::Not, inner) => self.refine_condition(inner, !truth, base),
             ExprKind::Binary(BinaryOp::And, l, r) => {
                 if truth {
@@ -2294,9 +2300,24 @@ fn op_symbol(op: BinaryOp) -> &'static str {
     }
 }
 
+fn pattern_contains_typed_binding(pattern: &AstPattern) -> bool {
+    match pattern {
+        AstPattern::TypedBinding { .. } => true,
+        AstPattern::Variant { fields, .. } => fields
+            .iter()
+            .any(|(_, sub)| pattern_contains_typed_binding(sub)),
+        _ => false,
+    }
+}
+
 fn expr_may_throw(expr: &Expr, result_ty: &Ty) -> bool {
     match &expr.kind {
+        ExprKind::Paren(inner) => expr_may_throw(inner, result_ty),
         ExprKind::Call(_, _) | ExprKind::Index(_, _) | ExprKind::Slice { .. } => true,
+        ExprKind::TypeTest { .. } => true,
+        ExprKind::Match { arms, .. } => arms
+            .iter()
+            .any(|arm| pattern_contains_typed_binding(&arm.pattern)),
         ExprKind::Unary(UnaryOp::Await, _) => true,
         ExprKind::Unary(UnaryOp::Neg, _) => matches!(result_ty, Ty::Int | Ty::Float),
         ExprKind::Binary(op, _, _) => match op {

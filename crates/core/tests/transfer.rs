@@ -4,8 +4,9 @@
 
 use levitas_core::Number;
 use levitas_core::value::{
-    map_get, CellVal, ChannelVal, EnumTypeVal, EnumVal, EnumVariantVal, MapVal, ModuleVal,
-    RecordTypeVal, RecordVal, Captures, VmFunctionVal, NAN_MAP_KEY_MESSAGE,
+    canonical_record_type_with_id, map_get, CellVal, ChannelVal, EnumTypeVal, EnumVal,
+    EnumVariantVal, MapVal, ModuleVal, RecordTypeVal, RecordVal, Captures, VmFunctionVal,
+    NAN_MAP_KEY_MESSAGE,
 };
 use levitas_core::{
     register_snapshot_internal_edges, release_snapshot_internal_edges, Arity, AsyncNativeStart,
@@ -1026,4 +1027,17 @@ fn cleared_cell_snapshots_as_cell_holding_none() {
     let dest = roundtrip(&cell);
     assert_eq!(cell_rc(&dest).get(), Value::None);
     assert!(!Rc::ptr_eq(&cell_rc(&dest), &cell_rc(&cell)));
+}
+
+#[test]
+fn canonical_type_cache_validates_decl_id_against_schema() {
+    let a = canonical_record_type_with_id("dup", "A", &["x".to_string()]);
+    let b = canonical_record_type_with_id("dup", "B", &["y".to_string()]);
+    assert!(!Rc::ptr_eq(&a, &b));
+    assert_eq!(a.name(), "A");
+    assert_eq!(b.name(), "B");
+    assert_eq!(a.decl_id(), "dup");
+    assert_eq!(b.decl_id(), "dup");
+    let b2 = canonical_record_type_with_id("dup", "B", &["y".to_string()]);
+    assert!(Rc::ptr_eq(&b, &b2));
 }

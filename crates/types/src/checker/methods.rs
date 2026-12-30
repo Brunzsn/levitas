@@ -82,7 +82,7 @@ impl<'w> Checker<'w> {
             Ty::Channel(inner) => self.channel_method(inner, method, args, line),
             Ty::Iterator(inner) => self.iterator_method(inner, method, args, line),
             Ty::Host(kind) => {
-                if let Some(result) = self.host_method(receiver, kind.clone(), method, args, line) {
+                if let Some(result) = self.host_method(kind.clone(), method, args, line) {
                     result
                 } else {
                     self.error_at(site, format!("{} has no method '{}'", kind.name(), method));
@@ -129,15 +129,6 @@ impl<'w> Checker<'w> {
             }
             Ty::Any => Ty::Never,
         }
-    }
-
-    /// Mutating host methods are shared-handle operations (SPEC §7.1): they
-    /// mutate the resource behind the handle and are allowed on locals,
-    /// globals, captured/imported/read-only bindings, module namespaces, and
-    /// temporaries. This helper deliberately does not apply COW place
-    /// mutation restrictions for host receivers.
-    fn check_shared_handle_mutation(&mut self, receiver: &Expr, line: usize) {
-        let _ = (receiver, line);
     }
 
     fn only_copy_error(&mut self, recv: &Ty, method: &str, args: &[CallArg], site: Site) -> Ty {
@@ -1008,7 +999,6 @@ impl<'w> Checker<'w> {
 
     fn host_method(
         &mut self,
-        receiver: &Expr,
         kind: HostKind,
         method: &str,
         args: &[CallArg],
@@ -1147,9 +1137,9 @@ impl<'w> Checker<'w> {
                 for arg in args {
                     self.check_arg(arg, &Ty::Any);
                 }
-                if decl_method.is_mutating {
-                    self.check_shared_handle_mutation(receiver, line);
-                }
+                // Mutating plugin host methods act through the shared handle
+                // (SPEC §7.1): allowed on locals, globals, captured/imported
+                // bindings, module namespaces, and temporaries alike.
                 Some(if decl_method.is_async {
                     Ty::task(Ty::Any)
                 } else {

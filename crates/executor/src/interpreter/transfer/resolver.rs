@@ -5,24 +5,67 @@ use super::*;
 use levitas_core::transfer::{EnumTypeKey, RecordTypeKey};
 use levitas_core::value::{EnumTypeVal, RecordTypeVal};
 
-/// Resolve a snapshot record type through `types` (declaration identity
-/// key), falling back to a fresh destination declaration carrying the same
-/// declaration identity when the destination has no matching entry.
-pub(crate) fn resolve_record_type_in(
-    types: &HashMap<RecordTypeKey, Rc<RecordTypeVal>>,
-    key: &RecordTypeKey,
-) -> Rc<RecordTypeVal> {
-    types.get(key).cloned().unwrap_or_else(|| key.to_type())
+/// Persistent per-interpreter nominal declaration registry. Every transfer
+/// resolver for one isolate shares this registry so an unseen transferred
+/// declaration materializes to one stable Rc for all repeated snapshots
+/// (channel receives, isolate returns, copied modules) instead of a fresh
+/// allocation per materialization.
+#[derive(Default)]
+pub(crate) struct NominalTypeRegistry {
+    records: HashMap<RecordTypeKey, Rc<RecordTypeVal>>,
+    enums: HashMap<EnumTypeKey, Rc<EnumTypeVal>>,
 }
 
-/// Resolve a snapshot enum type through `types` (declaration identity key),
-/// falling back to a fresh destination declaration carrying the same
-/// declaration identity when the destination has no matching entry.
-pub(crate) fn resolve_enum_type_in(
-    types: &HashMap<EnumTypeKey, Rc<EnumTypeVal>>,
-    key: &EnumTypeKey,
-) -> Rc<EnumTypeVal> {
-    types.get(key).cloned().unwrap_or_else(|| key.to_type())
+impl NominalTypeRegistry {
+    pub(crate) fn resolve_record(&mut self, key: &RecordTypeKey) -> Rc<RecordTypeVal> {
+        if let Some(existing) = self.records.get(key) {
+            return existing.clone();
+        }
+        let typ = key.to_type();
+        self.records.insert(key.clone(), typ.clone());
+        typ
+    }
+
+    pub(crate) fn resolve_enum(&mut self, key: &EnumTypeKey) -> Rc<EnumTypeVal> {
+        if let Some(existing) = self.enums.get(key) {
+            return existing.clone();
+        }
+        let typ = key.to_type();
+        self.enums.insert(key.clone(), typ.clone());
+        typ
+    }
+
+    pub(crate) fn canonical_or_insert_record(
+        &mut self,
+        typ: Rc<RecordTypeVal>,
+    ) -> Rc<RecordTypeVal> {
+        let key = RecordTypeKey::from_type(&typ);
+        if let Some(existing) = self.records.get(&key) {
+            return existing.clone();
+        }
+        self.records.insert(key, typ.clone());
+        typ
+    }
+
+    pub(crate) fn canonical_or_insert_enum(
+        &mut self,
+        typ: Rc<EnumTypeVal>,
+    ) -> Rc<EnumTypeVal> {
+        let key = EnumTypeKey::from_type(&typ);
+        if let Some(existing) = self.enums.get(&key) {
+            return existing.clone();
+        }
+        self.enums.insert(key, typ.clone());
+        typ
+    }
+
+    pub(crate) fn seed_record(&mut self, key: RecordTypeKey, typ: Rc<RecordTypeVal>) {
+        self.records.entry(key).or_insert(typ);
+    }
+
+    pub(crate) fn seed_enum(&mut self, key: EnumTypeKey, typ: Rc<EnumTypeVal>) {
+        self.enums.entry(key).or_insert(typ);
+    }
 }
 
 /// Construct a destination-bound VmFunctionVal from a snapshot identity.
@@ -139,8 +182,7 @@ pub(crate) struct ChannelTransferResolver {
     /// received handle is identical to the destination's own binding.
     pub(crate) env_bound: HashMap<(usize, String, usize), Value>,
     pub(crate) native_exports: HashMap<String, HashMap<String, Value>>,
-    pub(crate) record_types: HashMap<RecordTypeKey, Rc<RecordTypeVal>>,
-    pub(crate) enum_types: HashMap<EnumTypeKey, Rc<EnumTypeVal>>,
+    pub(crate) nominal_types: Rc<RefCell<NominalTypeRegistry>>,
 }
 
 impl ChannelTransferResolver {
@@ -150,19 +192,18 @@ impl ChannelTransferResolver {
             identity_modules: HashMap::new(),
             env_bound: HashMap::new(),
             native_exports: HashMap::new(),
-            record_types: HashMap::new(),
-            enum_types: HashMap::new(),
+            nominal_types: Rc::new(RefCell::new(NominalTypeRegistry::default())),
         }
     }
 }
 
 impl TransferResolver for ChannelTransferResolver {
     fn resolve_record_type(&self, key: &RecordTypeKey) -> Result<Rc<RecordTypeVal>, HostError> {
-        Ok(resolve_record_type_in(&self.record_types, key))
+        Ok(self.nominal_types.borrow_mut().resolve_record(key))
     }
 
     fn resolve_enum_type(&self, key: &EnumTypeKey) -> Result<Rc<EnumTypeVal>, HostError> {
-        Ok(resolve_enum_type_in(&self.enum_types, key))
+        Ok(self.nominal_types.borrow_mut().resolve_enum(key))
     }
 
     fn resolve_named_module_function(
@@ -220,8 +261,7 @@ pub(crate) struct DestResolver<'a> {
     pub(crate) env_bound: &'a HashSet<(usize, String, usize)>,
     pub(crate) native_exports: HashMap<String, HashMap<String, Value>>,
     pub(crate) canonical: RefCell<HashMap<(usize, String, usize), Value>>,
-    pub(crate) record_types: HashMap<RecordTypeKey, Rc<RecordTypeVal>>,
-    pub(crate) enum_types: HashMap<EnumTypeKey, Rc<EnumTypeVal>>,
+    pub(crate) nominal_types: Rc<RefCell<NominalTypeRegistry>>,
 }
 
 impl TransferResolver for DestResolver<'_> {
@@ -271,11 +311,11 @@ impl TransferResolver for DestResolver<'_> {
     }
 
     fn resolve_record_type(&self, key: &RecordTypeKey) -> Result<Rc<RecordTypeVal>, HostError> {
-        Ok(resolve_record_type_in(&self.record_types, key))
+        Ok(self.nominal_types.borrow_mut().resolve_record(key))
     }
 
     fn resolve_enum_type(&self, key: &EnumTypeKey) -> Result<Rc<EnumTypeVal>, HostError> {
-        Ok(resolve_enum_type_in(&self.enum_types, key))
+        Ok(self.nominal_types.borrow_mut().resolve_enum(key))
     }
 }
 

@@ -1145,3 +1145,24 @@ await main()
     );
     assert_eq!(v, "[true, true, true, true]");
 }
+
+
+#[test]
+fn channel_transfer_repeated_receives_of_unseen_declaration_share_identity() {
+    let _serial = serial_lock();
+    let (_project, interp) = run_project(
+        "later-decl",
+        &[
+            (
+                "child.lv",
+                "async function recv_eq(ch) {\n p1 = await ch.receive(); a = p1[1]\n p2 = await ch.receive(); b = p2[1]\n p3 = await ch.receive(); c = p3[1]\n return [a == b, b == c, a.x, b.x, c.x]\n}\n",
+            ),
+            (
+                "main.lv",
+                "from std.channel import channel\nfrom std.isolate import spawn\nimport child\nrecord Later { x }\nasync function main() {\n ch = channel(4)\n t = spawn(child.recv_eq, ch)\n await ch.send(Later { x: 1 })\n await ch.send(Later { x: 1 })\n await ch.send(Later { x: 1 })\n return await t\n}\nresult = await main()\n",
+            ),
+        ],
+    );
+    let result = interp.get_global("result").expect("result global");
+    assert_eq!(result.repr(), "[true, true, 1, 1, 1]");
+}

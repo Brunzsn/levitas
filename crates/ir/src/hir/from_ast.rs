@@ -131,6 +131,7 @@ pub fn lower_program(
 ) -> LowerResult<HirFunction> {
     let mut analysis = ScopeAnalysis::new();
     analysis.analyze_root(stmts);
+    let inherited = HashSet::new();
     lower_function_impl(
         module,
         &analysis,
@@ -143,6 +144,7 @@ pub fn lower_program(
         options.repl_result,
         false,
         &[],
+        &inherited,
     )
 }
 
@@ -167,6 +169,7 @@ pub fn lower_function(
     let mut analysis = ScopeAnalysis::new();
     let scope_id = analysis.analyze_top_function(name, params, body);
     let display_name = name.unwrap_or("<function>");
+    let inherited = HashSet::new();
     lower_function_impl(
         module,
         &analysis,
@@ -179,6 +182,7 @@ pub fn lower_function(
         false,
         true,
         &[],
+        &inherited,
     )
 }
 
@@ -221,6 +225,7 @@ fn lower_function_impl(
     repl_result: bool,
     is_function: bool,
     type_params: &[TypeParam],
+    inherited_type_params: &HashSet<String>,
 ) -> LowerResult<HirFunction> {
     let scope = &analysis.scopes[scope_id];
     let local_decls: Vec<LocalDecl> = scope
@@ -264,7 +269,11 @@ fn lower_function_impl(
         module,
         analysis,
         scope_id,
-        active_type_params: type_params.iter().map(|p| p.name.clone()).collect(),
+        active_type_params: inherited_type_params
+            .iter()
+            .cloned()
+            .chain(type_params.iter().map(|p| p.name.clone()))
+            .collect(),
         function,
         next_value: 0,
         const_index: HashMap::new(),
@@ -1122,6 +1131,7 @@ impl<'a> FunctionLowerer<'a> {
             false,
             true,
             type_params,
+            &self.active_type_params,
         )?;
         let id = FunctionId(self.function.children.len() as u32);
         self.function.children.push(child);

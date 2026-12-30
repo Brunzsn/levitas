@@ -1063,8 +1063,6 @@ fn plugin_module_interface(
                     arity,
                     is_async: method.kind
                         == levitas_plugin_loader::PluginHostMethodKind::Async,
-                    is_mutating: method.kind
-                        == levitas_plugin_loader::PluginHostMethodKind::Mutating,
                 }
             })
             .collect();

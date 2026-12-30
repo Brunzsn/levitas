@@ -72,7 +72,8 @@ impl PreparedModuleTransfer {
         }
 
         let dest_interpreter_id = dest.id;
-        let (record_types, enum_types) = dest.parent_type_registry();
+        dest.sync_nominal_types();
+        let nominal_types = dest.nominal_types.clone();
         let values = {
             let resolver = DestResolver {
                 dest_interpreter_id,
@@ -80,8 +81,7 @@ impl PreparedModuleTransfer {
                 env_bound: &self.env_bound,
                 native_exports,
                 canonical: RefCell::new(HashMap::new()),
-                record_types,
-                enum_types,
+                nominal_types,
             };
             self.snapshot.materialize_roots(&resolver)?
         };

@@ -458,7 +458,6 @@ impl<'w> Checker<'w> {
             None
         };
         let ann = existing_ann.unwrap_or_else(|| self.resolve_type(ty, super::types::TypeMode::Annotation));
-        let flow_before = self.current_flow();
         let value_ty = self.check_expr(value, Some(&ann));
         let value_is_never = matches!(self.resolve(&value_ty), Ty::Never);
         if self.in_function() {
@@ -533,7 +532,6 @@ impl<'w> Checker<'w> {
                 );
             }
             if value_is_never {
-                self.record_never_completion_flow(flow_before);
                 self.mark_flow_unreachable();
             } else {
                 self.flow_mark_assigned(name);
@@ -544,13 +542,17 @@ impl<'w> Checker<'w> {
     fn check_assign(&mut self, target: &Expr, op: AssignOp, value: &Expr, line: usize) {
         let site = Site::line(line);
         if matches!(target.kind, ExprKind::List(_)) && op == AssignOp::Set {
-            let flow_before = self.current_flow();
             let rhs_ty = self.check_expr(value, None);
             if matches!(self.resolve(&rhs_ty), Ty::Never) {
                 self.mark_flow_unreachable();
                 return;
             }
-            let mut flow = self.current_flow();
+            // Destructuring itself can fail (shape/type/length mismatch)
+            // after earlier assignments in the try body; record the flow
+            // entering the binding operation.
+            let before_binding = self.current_flow();
+            self.record_throw_completion(before_binding.clone());
+            let mut flow = before_binding;
             self.bind_expr_pattern(target, &rhs_ty, &mut flow, site, BindingOrigin::Destructure);
             self.set_current_flow(flow);
             return;
@@ -625,12 +627,19 @@ impl<'w> Checker<'w> {
             _ => {
                 let binop = op.binary().expect("compound assign has binary op");
                 let mut compound_never = false;
+                let op_flow = self.current_flow();
                 if let Some(place_ty) = &info.ty {
                     if matches!(self.resolve(place_ty), Ty::Never) {
                         let rhs = self.check_expr(value, None);
                         compound_never = matches!(self.resolve(&rhs), Ty::Never);
                     } else {
+                        let place_resolved = self.resolve(place_ty);
                         let rhs_ty = self.check_expr(value, None);
+                        if matches!(place_resolved, Ty::Int | Ty::Float) {
+                            // Compound arithmetic can fail (zero divisor,
+                            // overflow, shift/range errors) at this point.
+                            self.record_throw_completion(op_flow.clone());
+                        }
                         let result = self.binary_arith(binop, place_ty, &rhs_ty, site, Some(place_ty));
                         if matches!(self.resolve(&result), Ty::Never) {
                             compound_never = true;

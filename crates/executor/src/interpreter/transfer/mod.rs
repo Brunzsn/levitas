@@ -63,8 +63,8 @@ mod resolver;
 mod walk;
 
 pub(crate) use resolver::{
-    named_module_binding, native_export_or_missing, resolve_enum_type_in,
-    resolve_record_type_in, vm_function_value, ChannelTransferResolver,
+    named_module_binding, native_export_or_missing, vm_function_value,
+    ChannelTransferResolver, NominalTypeRegistry,
 };
 
 /// One symbolic import binding of an included module, rebuilt in the

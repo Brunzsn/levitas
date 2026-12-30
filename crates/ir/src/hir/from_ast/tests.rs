@@ -1358,6 +1358,8 @@ fn runtime_type_tests_reject_generic_parameters_inside_structured_types() {
         "function f<T>(x) { return x is (a: T) -> none }\n",
         "function f<T>(x) { return match x { v: list<T> => v } }\n",
         "record Box<T> { value: T }\nx = 1\ny = x is Box<T>\n",
+        "record T { x }\nfunction outer<T>() { return function(v) { return v is T } }\n",
+        "record T { x }\nfunction outer<T>() { function inner(v) { return v is T }\n return inner }\n",
     ];
     for source in cases {
         let err = try_lower_source(source).expect_err("generic runtime type test must be rejected");

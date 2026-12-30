@@ -424,6 +424,10 @@ fn run_rejects_structured_generic_type_tests() {
             "pattern.lv",
             "function f<T>(x) { return match x { v: list<T> => v } }\n",
         ),
+        (
+            "nested.lv",
+            "record T { x }\nfunction outer<T>() { return function(v) { return v is T } }\n",
+        ),
     ];
     for (name, source) in cases {
         let file = project.write(name, source);

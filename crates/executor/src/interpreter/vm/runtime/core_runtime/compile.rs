@@ -28,6 +28,14 @@ impl Interpreter {
                 }
             }
         }
+        let base_identity = self.loader.modules[module_id].identity.to_string();
+        let module_identity = if dynamic {
+            let serial = self.next_dynamic_compile_serial;
+            self.next_dynamic_compile_serial += 1;
+            format!("{}#dyn:{}:{}", base_identity, self.id, serial)
+        } else {
+            base_identity
+        };
         let ctx = {
             let env = &self.loader.modules[module_id];
             let import_slots: HashMap<String, u16> = env
@@ -55,7 +63,7 @@ impl Interpreter {
                 }
             }
             ModuleContext {
-                module_identity: env.identity.to_string(),
+                module_identity,
                 globals: env
                     .global_index
                     .iter()
@@ -74,9 +82,38 @@ impl Interpreter {
             repl_result,
         };
         let proto_base = self.vm_core_protos.len();
-        let (compiled, root_id) = crate::interpreter::vm::ir::compile::compile_program_at(
+        let (mut compiled, root_id) = crate::interpreter::vm::ir::compile::compile_program_at(
             stmts, &ctx, options, proto_base,
         )?;
+        {
+            let mut registry = self.nominal_types.borrow_mut();
+            for proto in &mut compiled {
+                if !proto
+                    .constants
+                    .iter()
+                    .any(|value| matches!(value, Value::RecordType(_) | Value::EnumType(_)))
+                {
+                    continue;
+                }
+                let mut next = (**proto).clone();
+                for constant in &mut next.constants {
+                    match constant {
+                        Value::RecordType(typ) => {
+                            *constant = Value::RecordType(
+                                registry.canonical_or_insert_record(typ.clone()),
+                            );
+                        }
+                        Value::EnumType(typ) => {
+                            *constant = Value::EnumType(
+                                registry.canonical_or_insert_enum(typ.clone()),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                *proto = Rc::new(next);
+            }
+        }
         self.vm_core_protos.extend(compiled);
         Ok(root_id)
     }

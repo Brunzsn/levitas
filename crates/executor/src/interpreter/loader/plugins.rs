@@ -87,13 +87,12 @@ impl Interpreter {
             if host.name.starts_with('_') {
                 continue;
             }
-            exports.insert(
-                host.name.clone(),
+            exports.entry(host.name.clone()).or_insert_with(|| {
                 Value::HostType(Rc::new(levitas_core::value::HostTypeVal::new(
                     dotted.to_string(),
                     host.name,
-                ))),
-            );
+                )))
+            });
         }
         let identity = format!("native:{}", dotted);
         Ok(self.install_native_module_env(dotted, identity, exports))

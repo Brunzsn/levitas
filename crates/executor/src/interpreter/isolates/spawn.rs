@@ -187,6 +187,20 @@ impl Interpreter {
         (records, enums)
     }
 
+    /// Seed the interpreter's persistent nominal registry from all currently
+    /// known modules/protos (existing registry entries win, so a fallback
+    /// declaration materialized earlier stays canonical).
+    pub(crate) fn sync_nominal_types(&self) {
+        let (records, enums) = self.parent_type_registry();
+        let mut registry = self.nominal_types.borrow_mut();
+        for (key, typ) in records {
+            registry.seed_record(key, typ);
+        }
+        for (key, typ) in enums {
+            registry.seed_enum(key, typ);
+        }
+    }
+
     pub(crate) fn materialize_isolate_result(
         &mut self,
         snapshot: &TransferSnapshot,
@@ -196,14 +210,13 @@ impl Interpreter {
             reverse_modules.get(&identity.module_id).copied()
         });
         let native_exports = self.snapshot_native_exports(snapshot)?;
-        let (record_types, enum_types) = self.parent_type_registry();
+        self.sync_nominal_types();
         let resolver = ReturnResolver {
             dest_interpreter_id: self.id,
             reverse_modules: reverse_modules.clone(),
             env_bound,
             native_exports,
-            record_types,
-            enum_types,
+            nominal_types: self.nominal_types.clone(),
         };
         snapshot.materialize(&resolver)
     }

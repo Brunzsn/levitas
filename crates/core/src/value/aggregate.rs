@@ -688,15 +688,16 @@ fn catalog_record_schema(name: &str) -> Option<(&'static str, &'static [&'static
 }
 
 thread_local! {
-    /// Canonical compiler-known record declarations shared by every proto and
-    /// transfer materialization on this thread (prelude records and bundled
-    /// catalog record types), keyed by their stable declaration identity.
-    /// User declarations never pass through this registry, so a user record
-    /// named ProcessResult cannot collide with std.process.ProcessResult.
-    static CANONICAL_RECORD_TYPES: RefCell<FastHashMap<String, Rc<RecordTypeVal>>> =
-        RefCell::new(FastHashMap::default());
-    static CANONICAL_ENUM_TYPES: RefCell<FastHashMap<String, Rc<EnumTypeVal>>> =
-        RefCell::new(FastHashMap::default());
+    /// Canonical compiler-known record/enum declarations shared by every
+    /// proto and transfer materialization on this thread. Cache entries are
+    /// keyed by (declaration id, schema), so a stale/reused id with a
+    /// different schema can never return the first declaration's Rc.
+    static CANONICAL_RECORD_TYPES: RefCell<
+        FastHashMap<(String, String, Vec<String>), Rc<RecordTypeVal>>,
+    > = RefCell::new(FastHashMap::default());
+    static CANONICAL_ENUM_TYPES: RefCell<
+        FastHashMap<(String, String, Vec<(String, Vec<String>)>), Rc<EnumTypeVal>>,
+    > = RefCell::new(FastHashMap::default());
 }
 
 /// Return the canonical record declaration for an explicit stable identity.
@@ -705,13 +706,14 @@ pub fn canonical_record_type_with_id(
     name: &str,
     fields: &[String],
 ) -> Rc<RecordTypeVal> {
+    let cache_key = (id.to_string(), name.to_string(), fields.to_vec());
     CANONICAL_RECORD_TYPES.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if let Some(existing) = cache.get(id) {
+        if let Some(existing) = cache.get(&cache_key) {
             return existing.clone();
         }
         let ty = Rc::new(RecordTypeVal::with_decl_id(id.to_string(), name, fields.to_vec()));
-        cache.insert(id.to_string(), ty.clone());
+        cache.insert(cache_key, ty.clone());
         ty
     })
 }
@@ -722,13 +724,18 @@ pub fn canonical_enum_type_with_id(
     name: &str,
     variants: &[EnumVariantVal],
 ) -> Rc<EnumTypeVal> {
+    let schema: Vec<(String, Vec<String>)> = variants
+        .iter()
+        .map(|v| (v.name().to_string(), v.fields().to_vec()))
+        .collect();
+    let cache_key = (id.to_string(), name.to_string(), schema);
     CANONICAL_ENUM_TYPES.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if let Some(existing) = cache.get(id) {
+        if let Some(existing) = cache.get(&cache_key) {
             return existing.clone();
         }
         let ty = Rc::new(EnumTypeVal::with_decl_id(id.to_string(), name, variants.to_vec()));
-        cache.insert(id.to_string(), ty.clone());
+        cache.insert(cache_key, ty.clone());
         ty
     })
 }

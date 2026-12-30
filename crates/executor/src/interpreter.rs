@@ -240,6 +240,12 @@ pub struct Interpreter {
     // rebinding needs no per-spawn interpreter-id alias registry.
     next_channel_id: u64,
     channel_wakes: OnceLock<Arc<vm::ChannelWakeQueue>>,
+    /// Persistent per-interpreter canonical record/enum declarations used by
+    /// all transfer resolvers so repeated materializations share one Rc.
+    pub(crate) nominal_types: Rc<RefCell<transfer::NominalTypeRegistry>>,
+    /// Unique scope serial for declarations compiled by dynamic REPL/source
+    /// units so same-line declarations in later batches never reuse IDs.
+    pub(crate) next_dynamic_compile_serial: u64,
     /// Immutable encoded core bytecode protos (73-op core ISA). Functions
     /// executing these protos store their index in `VmFunctionVal::proto_id`.
     vm_core_protos: Vec<Rc<vm::bytecode::core::CoreProto>>,
@@ -355,6 +361,8 @@ impl Interpreter {
             collector: collector::Collector::new(),
             next_channel_id: 1,
             channel_wakes: OnceLock::new(),
+            nominal_types: Rc::new(RefCell::new(transfer::NominalTypeRegistry::default())),
+            next_dynamic_compile_serial: 0,
             vm_core_protos: Vec::new(),
             core_leaf_inline: Vec::new(),
             leaf_regs: [const { None }; 16],
@@ -550,13 +558,12 @@ impl Interpreter {
             }
         });
         let native_exports = self.snapshot_native_exports(snapshot)?;
-        let (record_types, enum_types) = self.parent_type_registry();
+        self.sync_nominal_types();
         Ok(ChannelTransferResolver {
             dest_interpreter_id: self.id,
             identity_modules,
             native_exports,
-            record_types,
-            enum_types,
+            nominal_types: self.nominal_types.clone(),
             env_bound,
         })
     }

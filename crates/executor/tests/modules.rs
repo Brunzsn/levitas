@@ -1185,3 +1185,20 @@ result = [length(msgs), msgs[0].contains("missing"), msgs[1].contains("_hidden")
     );
     assert_eq!(value.repr(), "[3, true, true, true]");
 }
+
+
+#[test]
+fn same_line_repl_record_redefinitions_have_distinct_nominal_identity() {
+    let mut interp = Interpreter::new();
+    interp.register_bundled_modules().expect("bundled modules");
+    interp
+        .run_repl(&parse("record Foo { x }\nf = Foo { x: 1 }\n"))
+        .expect("first batch");
+    let v = interp
+        .run_repl(&parse(
+            "from std.channel import channel\nrecord Foo { x }\ng = Foo { x: 2 }\nch = channel(1)\nawait ch.send(f)\nreceived = (await ch.receive())[1]\n[received is Foo, g is Foo, received == g]\n",
+        ))
+        .expect("second batch")
+        .expect("trailing value");
+    assert_eq!(v.repr(), "[false, true, false]");
+}

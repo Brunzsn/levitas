@@ -238,6 +238,29 @@ fn descriptor_text(ptr: *const u8, len: usize) -> Result<String, ()> {
     std::str::from_utf8(bytes).map(str::to_string).map_err(|_| ())
 }
 
+fn validate_plugin_type_namespaces<'a>(
+    module_name: &str,
+    export_names: impl Iterator<Item = &'a str>,
+    host_type_names: impl Iterator<Item = &'a str>,
+) -> Result<(), PluginLoadError> {
+    let mut values: HashSet<&str> = HashSet::new();
+    for name in export_names {
+        values.insert(name);
+    }
+    for host in host_type_names {
+        if values.contains(host) {
+            return Err(PluginLoadError::new(
+                "host",
+                format!(
+                    "native module '{}' declares host type '{}' with the same name as a value export",
+                    module_name, host
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn arity_from_abi(
     module_name: &str,
     export_name: &str,
@@ -314,6 +337,15 @@ fn read_host_type_def(
         return Err(PluginLoadError::new(
             "host",
             format!("native module '{}' declares a host type with an empty name", module_name),
+        ));
+    }
+    if !is_valid_export_name(&type_name) {
+        return Err(PluginLoadError::new(
+            "host",
+            format!(
+                "native module '{}' has invalid host type name '{}'",
+                module_name, type_name
+            ),
         ));
     }
     match raw.policy {
@@ -736,6 +768,11 @@ impl PluginModule {
                 host_type_defs.push(def);
             }
         }
+        validate_plugin_type_namespaces(
+            module_name,
+            exports.iter().map(|export| export.name.as_str()),
+            host_type_defs.iter().map(|def| def.name.as_str()),
+        )?;
 
         let inner = Arc::new(PluginModuleInner {
             module_id: next_module_id(),
@@ -887,5 +924,30 @@ impl PluginModule {
             }
         }
         Ok(out)
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_type_and_value_export_names_must_not_collide() {
+        let err = validate_plugin_type_namespaces(
+            "plug",
+            ["make", "counter"].into_iter(),
+            ["counter"].into_iter(),
+        )
+        .expect_err("colliding names must be rejected");
+        assert_eq!(err.kind(), "host");
+        assert!(err.message().contains("host type 'counter'"), "{}", err.message());
+        assert!(err.message().contains("same name as a value export"), "{}", err.message());
+        validate_plugin_type_namespaces(
+            "plug",
+            ["make"].into_iter(),
+            ["counter"].into_iter(),
+        )
+        .expect("distinct names are valid");
     }
 }

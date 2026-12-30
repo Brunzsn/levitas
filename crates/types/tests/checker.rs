@@ -673,7 +673,8 @@ function opt(c: bool) -> int? {
 function main() -> none { print(a(true), b(false), infinite(), exits(), throws(), opt(false)) }
 "#,
     );
-    err_contains("function f() -> int { if true { return 1 } }", "missing return");
+    err_contains("function f(c: bool) -> int { if c { return 1 } }", "missing return");
+    check_ok("function f() -> int { if true { return 1 } }");
     err_contains("function f(c: bool) -> string { if c { return \"a\" }\n return 2 }", "type mismatch");
     err_contains("function f() -> int { return }", "type mismatch");
     err_contains("function f() -> none { return 1 }", "type mismatch");
@@ -2214,6 +2215,79 @@ function e() -> int { try { x = 1; may() } catch err { return x }
     );
     err_contains(
         "function _die() -> never { throw \"x\" }\nfunction f() -> int { try { if _die() { x = 1 } } catch e { return x } }",
+        "used before assignment",
+    );
+}
+
+
+#[test]
+fn paren_compound_destructuring_dead_branch_and_type_test_flow_edges() {
+    check_ok(
+        r#"
+import std.json
+function may() -> int { return 1 }
+function paren_call() -> int {
+    try { x = 1; (may()) } catch e { return x }
+    return 0
+}
+function paren_div() -> int {
+    try { x = 1; (1 / 0) } catch e { return x }
+    return 0
+}
+function paren_index(xs: list<int>) -> int {
+    try { x = 1; (xs[99]) } catch e { return x }
+    return 0
+}
+async function paren_await(t: task<int>) -> int {
+    try { x = 1; (await t) } catch e { return x }
+    return 0
+}
+function compound_div() -> int {
+    try { x = 1; y = 1.0; y /= 0.0 } catch e { return x }
+    return 0
+}
+function compound_rem() -> int {
+    try { x = 1; y = 1; y %= 0 } catch e { return x }
+    return 0
+}
+function compound_overflow() -> int {
+    try { x = 1; y = 9223372036854775807; y += 1 } catch e { return x }
+    return 0
+}
+function destructure_fail() -> int {
+    try { x = 1; [a, b] = [1, 2] } catch e { return x }
+    return 0
+}
+function type_test_throw() -> int {
+    try { x = 1; (1 is int) } catch e { return x }
+    return 0
+}
+function typed_pattern_throw() -> int {
+    raw = json.parse("1")
+    try { x = 1; match raw { v: int => x
+        _ => 0 } } catch e { return x }
+    return 0
+}
+function module_read_before_assignment() -> int {
+    try {
+        read = json.parse
+        x = 1
+        may()
+    } catch e { return x }
+    return 0
+}
+"#,
+    );
+    err_contains(
+        "function f() -> int { try { y = 1; y /= 0; x = 1 } catch e { return x }\n return 0 }",
+        "used before assignment",
+    );
+    err_contains(
+        "function may() -> int { return 1 }\nfunction f() -> int { try { if false { x = 1; print(1) }\n (1 is int) } catch e { return x }\n return 0 }",
+        "used before assignment",
+    );
+    err_contains(
+        "function may() -> int { return 1 }\nfunction f() -> int { try { while false { x = 1; print(1) }\n (1 is int) } catch e { return x }\n return 0 }",
         "used before assignment",
     );
 }

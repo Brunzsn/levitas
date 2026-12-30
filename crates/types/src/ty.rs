@@ -316,15 +316,16 @@ impl HostMethodArity {
 }
 
 /// One method signature of a plugin-declared host type. The plugin ABI
-/// carries arity and read-only/mutating/async classification; parameter and
-/// return values cross the native boundary as boundary values, so they are
-/// typed as any at the static boundary.
+/// carries arity and async classification; host methods act through the
+/// shared handle (SPEC §7.1), so mutating host methods need no place-mutation
+/// distinction in the static type. Parameter and return values cross the
+/// native boundary as boundary values, so they are typed as any at the static
+/// boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostMethodDecl {
     pub name: String,
     pub arity: HostMethodArity,
     pub is_async: bool,
-    pub is_mutating: bool,
 }
 
 /// Static descriptor for one plugin-declared host type.

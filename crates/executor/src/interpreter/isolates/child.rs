@@ -2,9 +2,9 @@
 //! and return-result materialization.
 
 use super::*;
+use std::cell::RefCell;
 use crate::interpreter::transfer::{
-    named_module_binding, native_export_or_missing, resolve_enum_type_in, resolve_record_type_in,
-    vm_function_value,
+    named_module_binding, native_export_or_missing, vm_function_value, NominalTypeRegistry,
 };
 use crate::interpreter::SharedProgramCache;
 
@@ -359,17 +359,16 @@ pub(crate) struct ReturnResolver {
     /// parent's own binding.
     pub(crate) env_bound: HashMap<(usize, String, usize), Value>,
     pub(crate) native_exports: HashMap<String, HashMap<String, Value>>,
-    pub(crate) record_types: HashMap<RecordTypeKey, Rc<RecordTypeVal>>,
-    pub(crate) enum_types: HashMap<EnumTypeKey, Rc<EnumTypeVal>>,
+    pub(crate) nominal_types: Rc<RefCell<NominalTypeRegistry>>,
 }
 
 impl TransferResolver for ReturnResolver {
     fn resolve_record_type(&self, key: &RecordTypeKey) -> Result<Rc<RecordTypeVal>, HostError> {
-        Ok(resolve_record_type_in(&self.record_types, key))
+        Ok(self.nominal_types.borrow_mut().resolve_record(key))
     }
 
     fn resolve_enum_type(&self, key: &EnumTypeKey) -> Result<Rc<EnumTypeVal>, HostError> {
-        Ok(resolve_enum_type_in(&self.enum_types, key))
+        Ok(self.nominal_types.borrow_mut().resolve_enum(key))
     }
 
     fn resolve_named_module_function(
