@@ -12,10 +12,11 @@ impl Peephole<'_> {
         // Multiple uses are forwarded only for proven scalar values in
         // the same straight-line region so the lexical local stays
         // unmodified until every use.
+        let index = self.build_use_index();
         for i in 0..self.len {
             if !self.keep[i]
                 || self.function.insts[i].op != CoreOp::LoadLocal
-                || !self.forwardable_loads.contains(&i)
+                || !self.forwardable_loads.get(i).copied().unwrap_or(false)
             {
                 continue;
             }
@@ -31,7 +32,8 @@ impl Peephole<'_> {
             let mut use_sites: Vec<(usize, bool)> = Vec::new();
             let mut max_use = i;
             let mut has_early_use = false;
-            for j in 0..self.len {
+            for site in index.reads(dst) {
+                let j = site.index;
                 if !self.keep[j] || j == i {
                     continue;
                 }
@@ -57,7 +59,7 @@ impl Peephole<'_> {
             if total_uses == 0 {
                 self.scalar_regs.remove(&dst);
                 self.keep[i] = false;
-                for k in 0..self.len {
+                for k in index.clears(dst) {
                     if self.keep[k]
                         && self.function.insts[k].op == CoreOp::LoadNone
                         && self.function.insts[k].a == LirOperand::Register(dst)
@@ -224,7 +226,7 @@ impl Peephole<'_> {
             }
             self.scalar_regs.remove(&dst);
             self.keep[i] = false;
-            for k in 0..self.len {
+            for k in index.clears(dst) {
                 if self.keep[k]
                     && self.function.insts[k].op == CoreOp::LoadNone
                     && self.function.insts[k].a == LirOperand::Register(dst)
@@ -251,6 +253,7 @@ impl Peephole<'_> {
         // Rule 2: fold an operation result directly into the local slot
         // of its STORE_LOCAL. For scalar results, later straight-line
         // uses in the same block can read the local register directly.
+        let index = self.build_use_index();
         for i in 0..self.len {
             if !self.keep[i] || !is_local_foldable_producer(self.function.insts[i].op) {
                 continue;
@@ -264,7 +267,8 @@ impl Peephole<'_> {
             let mut use_sites: Vec<(usize, bool, bool)> = Vec::new();
             let mut store_site: Option<(usize, LocalId)> = None;
             let mut ok = true;
-            for j in 0..self.len {
+            for site in index.reads(dst) {
+                let j = site.index;
                 if !self.keep[j] || j == i {
                     continue;
                 }
@@ -405,7 +409,7 @@ impl Peephole<'_> {
             self.scalar_regs.remove(&dst);
             self.function.insts[i].a = LirOperand::Register(local.0);
             self.keep[store_index] = false;
-            for k in 0..self.len {
+            for k in index.clears(dst) {
                 if self.keep[k]
                     && self.function.insts[k].op == CoreOp::LoadNone
                     && self.function.insts[k].a == LirOperand::Register(dst)
@@ -486,7 +490,7 @@ impl Peephole<'_> {
                 let inst = &self.function.insts[k];
                 let is_safe_load = inst.op == CoreOp::LoadConst
                     || (inst.op == CoreOp::LoadLocal
-                        && self.forwardable_loads.contains(&k)
+                        && self.forwardable_loads.get(k).copied().unwrap_or(false)
                         && inst.b != LirOperand::Local(local)
                         && matches!(inst.a, LirOperand::Register(dst) if dst != local.0));
                 if !is_safe_load

@@ -976,13 +976,7 @@ fn forward_scalar_local_loads(function: &mut CFunction, active: &[bool]) -> Forw
                         Avail::Top | Avail::None => None,
                     };
                     if let Some(value) = known {
-                        // Only fold stored constants through remaining slots:
-                        // forwarding arbitrary SSA values would raise their
-                        // use count and defeat LIR's local-register
-                        // forwarding/folding peepholes.
-                        if matches!(value, Operand::Const(_))
-                            && !pattern_values.contains(&result)
-                        {
+                        if !pattern_values.contains(&result) {
                             replacements.insert(result, value);
                             removed_loads.insert(result);
                         }
@@ -1300,7 +1294,7 @@ fn promote_local(function: &mut CFunction, local: LocalId) -> Option<Promotion> 
                     let ti = target.index();
                     if ti < n {
                         let state_before = in_def[bi]
-                            || stores[bi].iter().any(|(idx, _)| *idx < ii);
+                            || stores[bi].first().is_some_and(|&(idx, _)| idx < ii);
                         new_in[ti] &= state_before;
                     }
                 }
@@ -1314,7 +1308,7 @@ fn promote_local(function: &mut CFunction, local: LocalId) -> Option<Promotion> 
 
     for (bi, block_loads) in loads.iter().enumerate() {
         for &(ii, _) in block_loads {
-            let defined = in_def[bi] || stores[bi].iter().any(|(idx, _)| *idx < ii);
+            let defined = in_def[bi] || stores[bi].first().is_some_and(|&(idx, _)| idx < ii);
             if !defined {
                 return None;
             }
@@ -1367,14 +1361,25 @@ fn promote_local(function: &mut CFunction, local: LocalId) -> Option<Promotion> 
                     live |= target_live;
                 }
             });
+            let block_stores = &stores[bi];
+            let block_loads = &loads[bi];
+            let mut store_cursor = block_stores.len();
+            let mut load_cursor = block_loads.len();
             for ii in (0..block.insts.len()).rev() {
                 let inst = &block.insts[ii];
                 let error_live = inst
                     .error_edge
                     .and_then(|target| live_in.get(target.index()).copied())
                     .unwrap_or(false);
-                let is_store = stores[bi].iter().any(|(idx, _)| *idx == ii);
-                let is_load = loads[bi].iter().any(|(idx, _)| *idx == ii);
+                let is_store =
+                    store_cursor > 0 && block_stores[store_cursor - 1].0 == ii;
+                if is_store {
+                    store_cursor -= 1;
+                }
+                let is_load = load_cursor > 0 && block_loads[load_cursor - 1].0 == ii;
+                if is_load {
+                    load_cursor -= 1;
+                }
                 if is_store {
                     live = error_live;
                 } else if is_load {

@@ -179,7 +179,9 @@ impl Peephole<'_> {
                 if src_scalar {
                     self.scalar_regs.insert(dst);
                 }
-                self.forwardable_loads.push(i);
+                if let Some(slot) = self.forwardable_loads.get_mut(i) {
+                    *slot = true;
+                }
                 self.keep[i + 1] = false;
                 self.keep[i + 2] = false;
                 self.changed = true;
@@ -264,6 +266,7 @@ impl Peephole<'_> {
         // Rule 0g: coalesce a LOAD_LOCAL whose only consuming use is a
         // MOVE_REG into writing the final destination directly and
         // retargeting any earlier descriptor/direct uses.
+        let index = self.build_use_index();
         for i in 0..self.len {
             if !self.keep[i]
                 || !is_simple_register_producer(self.function.insts[i].op)
@@ -280,8 +283,8 @@ impl Peephole<'_> {
             let mut move_pos: Option<(usize, Register)> = None;
             let mut uses: Vec<(usize, bool, bool)> = Vec::new();
             let mut ok = true;
-            for j in 0..self.len {
-                if !self.keep[j] || j == i {
+            for j in index.writes(tmp) {
+                if j == i || !self.keep[j] {
                     continue;
                 }
                 let inst = &self.function.insts[j];
@@ -292,29 +295,45 @@ impl Peephole<'_> {
                     ok = false;
                     break;
                 }
-                let direct = inst_direct_read_count(inst, tmp);
-                let desc = self.inst_descriptor_use_count(inst, tmp);
-                if direct + desc == 0 {
-                    continue;
-                }
-                if inst.op == CoreOp::MoveReg
-                    && inst.b == LirOperand::Register(tmp)
-                    && matches!(inst.a, LirOperand::Register(d) if d >= self.function.local_count)
-                {
-                    let LirOperand::Register(dst) = inst.a else {
-                        unreachable!()
-                    };
-                    if move_pos.is_some() || direct != 1 || desc != 0 {
+            }
+            if ok {
+                for site in index.reads(tmp) {
+                    let j = site.index;
+                    if !self.keep[j] || j == i {
+                        continue;
+                    }
+                    let inst = &self.function.insts[j];
+                    if inst.op == CoreOp::LoadNone && inst.a == LirOperand::Register(tmp) {
+                        continue;
+                    }
+                    if self.inst_writes_reg(inst, tmp) {
                         ok = false;
                         break;
                     }
-                    move_pos = Some((j, dst));
-                } else {
-                    if matches!(inst.op, CoreOp::MoveReg | CoreOp::StoreGlobal) {
-                        ok = false;
-                        break;
+                    let direct = inst_direct_read_count(inst, tmp);
+                    let desc = self.inst_descriptor_use_count(inst, tmp);
+                    if direct + desc == 0 {
+                        continue;
                     }
-                    uses.push((j, desc > 0, direct > 0));
+                    if inst.op == CoreOp::MoveReg
+                        && inst.b == LirOperand::Register(tmp)
+                        && matches!(inst.a, LirOperand::Register(d) if d >= self.function.local_count)
+                    {
+                        let LirOperand::Register(dst) = inst.a else {
+                            unreachable!()
+                        };
+                        if move_pos.is_some() || direct != 1 || desc != 0 {
+                            ok = false;
+                            break;
+                        }
+                        move_pos = Some((j, dst));
+                    } else {
+                        if matches!(inst.op, CoreOp::MoveReg | CoreOp::StoreGlobal) {
+                            ok = false;
+                            break;
+                        }
+                        uses.push((j, desc > 0, direct > 0));
+                    }
                 }
             }
             let Some((move_index, dst)) = move_pos else {
@@ -376,7 +395,7 @@ impl Peephole<'_> {
                 self.scalar_regs.insert(dst);
             }
             self.keep[move_index] = false;
-            for k in 0..self.len {
+            for k in index.clears(tmp) {
                 if self.keep[k]
                     && self.function.insts[k].op == CoreOp::LoadNone
                     && self.function.insts[k].a == LirOperand::Register(tmp)
@@ -631,6 +650,7 @@ impl Peephole<'_> {
     pub(super) fn rule_m2(&mut self) {
         // Rule M2: retarget a single-use producer temp directly into a
         // local-register destination consumed by MOVE_REG.
+        let index = self.build_use_index();
         for i in 0..self.len {
             if !self.keep[i]
                 || !is_simple_register_producer(self.function.insts[i].op)
@@ -647,7 +667,8 @@ impl Peephole<'_> {
             let mut total_uses = 0usize;
             let mut move_pos: Option<(usize, Register)> = None;
             let mut ok = true;
-            for j in 0..self.len {
+            for site in index.reads(dst) {
+                let j = site.index;
                 if !self.keep[j] || j == i {
                     continue;
                 }
@@ -717,7 +738,7 @@ impl Peephole<'_> {
             self.scalar_regs.remove(&dst);
             self.function.insts[i].a = LirOperand::Register(local);
             self.keep[move_index] = false;
-            for k in 0..self.len {
+            for k in index.clears(dst) {
                 if self.keep[k]
                     && self.function.insts[k].op == CoreOp::LoadNone
                     && self.function.insts[k].a == LirOperand::Register(dst)

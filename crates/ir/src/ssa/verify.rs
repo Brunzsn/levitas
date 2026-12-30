@@ -1392,6 +1392,18 @@ fn check_linear_ownership(
     let mut sink = Vec::new();
     let mut in_states = vec![LinearState::default(); n];
     let mut out_states = vec![LinearState::default(); n];
+    let block_has_successor: Vec<bool> = function
+        .blocks
+        .iter()
+        .map(|block| {
+            let mut has_successor = false;
+            visit_terminator_targets(&block.term, |_| has_successor = true);
+            if !has_successor {
+                has_successor = block.insts.iter().any(|inst| inst.error_edge.is_some());
+            }
+            has_successor
+        })
+        .collect();
     for (index, site) in defs.iter().enumerate() {
         if site.is_none() {
             continue;
@@ -1477,16 +1489,7 @@ fn check_linear_ownership(
                     errors,
                 )
             };
-            let block = &function.blocks[b];
-            let mut has_successor = false;
-            visit_terminator_targets(&block.term, |_| has_successor = true);
-            for inst in &block.insts {
-                if inst.error_edge.is_some() {
-                    has_successor = true;
-                    break;
-                }
-            }
-            if !has_successor && out.live {
+            if !block_has_successor[b] && out.live {
                 push_error(
                     errors,
                     VerifyError::LinearValueUnconsumed {

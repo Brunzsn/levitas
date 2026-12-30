@@ -26,6 +26,44 @@ pub(crate) struct PeepholeFacts {
     pub forwardable_loads: Vec<usize>,
 }
 
+/// One instruction's read of a register, indexed for per-rule queries.
+#[derive(Clone, Copy)]
+struct UseSite {
+    index: usize,
+    direct: usize,
+    descriptor: usize,
+}
+
+/// Pre-indexed register uses/writes/clears for one instruction stream state.
+/// Rules that need to look up all uses of a candidate's temporary register
+/// build this once per rule invocation instead of rescanning the whole
+/// instruction stream per candidate.
+struct UseIndex {
+    reads: Vec<(Register, UseSite)>,
+    writes: Vec<(Register, usize)>,
+    clears: Vec<(Register, usize)>,
+}
+
+impl UseIndex {
+    fn reads(&self, reg: Register) -> impl Iterator<Item = UseSite> + '_ {
+        let start = self.reads.partition_point(|&(r, _)| r < reg);
+        let end = self.reads.partition_point(|&(r, _)| r <= reg);
+        self.reads[start..end].iter().map(|&(_, site)| site)
+    }
+
+    fn writes(&self, reg: Register) -> impl Iterator<Item = usize> + '_ {
+        let start = self.writes.partition_point(|&(r, _)| r < reg);
+        let end = self.writes.partition_point(|&(r, _)| r <= reg);
+        self.writes[start..end].iter().map(|&(_, index)| index)
+    }
+
+    fn clears(&self, reg: Register) -> impl Iterator<Item = usize> + '_ {
+        let start = self.clears.partition_point(|&(r, _)| r < reg);
+        let end = self.clears.partition_point(|&(r, _)| r <= reg);
+        self.clears[start..end].iter().map(|&(_, index)| index)
+    }
+}
+
 /// Optimize an assembled function in place. Labels, block spans, inline
 /// ranges, and exception ranges are remapped to the compacted instruction
 /// stream.
@@ -35,7 +73,12 @@ pub(crate) fn optimize(function: &mut LFunction, facts: &PeepholeFacts) {
         .iter()
         .map(|label| Some(label.target))
         .collect();
-    let forwardable_loads = facts.forwardable_loads.clone();
+    let mut forwardable_loads = vec![false; function.insts.len()];
+    for &index in &facts.forwardable_loads {
+        if let Some(slot) = forwardable_loads.get_mut(index) {
+            *slot = true;
+        }
+    }
     let mut pass = Peephole {
         function,
         facts,
@@ -59,7 +102,7 @@ struct Peephole<'a> {
     function: &'a mut LFunction,
     facts: &'a PeepholeFacts,
     labels: Vec<Option<u32>>,
-    forwardable_loads: Vec<usize>,
+    forwardable_loads: Vec<bool>,
     len: usize,
     keep: Vec<bool>,
     referenced_labels: HashSet<LabelId>,
@@ -192,6 +235,273 @@ impl<'a> Peephole<'a> {
             _ => {}
         }
         count
+    }
+
+    fn visit_inst_direct_read_regs(
+        &self,
+        inst: &LirInst,
+        visit: &mut impl FnMut(Register),
+    ) {
+        for desc in inst.op.meta().operands {
+            if !matches!(desc.role, OperandRole::Read | OperandRole::ReadWrite) {
+                continue;
+            }
+            let operand = match desc.slot {
+                OperandSlot::A => inst.a,
+                OperandSlot::B => inst.b,
+                OperandSlot::C => inst.c,
+                OperandSlot::Extra => continue,
+            };
+            if let LirOperand::Register(reg) = operand {
+                visit(reg);
+            }
+        }
+    }
+
+    fn visit_inst_descriptor_read_regs(
+        &self,
+        inst: &LirInst,
+        visit: &mut impl FnMut(Register),
+    ) {
+        match inst.op {
+            CoreOp::Call => {
+                if let LirOperand::CallDesc(idx) = inst.b {
+                    if let Some(desc) = self.function.calls.get(idx as usize) {
+                        visit_lir_value_read_reg(desc.callee, visit);
+                        for arg in &desc.args {
+                            visit_lir_value_read_reg(*arg, visit);
+                        }
+                        for (_, value) in &desc.kwargs {
+                            visit_lir_value_read_reg(*value, visit);
+                        }
+                    }
+                }
+            }
+            CoreOp::MethodCall => {
+                if let LirOperand::MethodDesc(idx) = inst.b {
+                    if let Some(desc) = self.function.methods.get(idx as usize) {
+                        match &desc.receiver {
+                            MethodReceiverDesc::Value(v) => visit_lir_value_read_reg(*v, visit),
+                            MethodReceiverDesc::Place(place) => {
+                                visit_place_read_regs(place, visit)
+                            }
+                        }
+                        for arg in &desc.args {
+                            visit_lir_value_read_reg(*arg, visit);
+                        }
+                        for (_, value) in &desc.kwargs {
+                            visit_lir_value_read_reg(*value, visit);
+                        }
+                    }
+                }
+            }
+            CoreOp::GetIndex => {
+                if let LirOperand::IndexDesc(idx) = inst.c {
+                    if let Some(desc) = self.function.index_descs.get(idx as usize) {
+                        visit_lir_value_read_reg(desc.key, visit);
+                    }
+                }
+            }
+            CoreOp::Slice => {
+                if let LirOperand::SliceDesc(idx) = inst.c {
+                    if let Some(desc) = self.function.slice_descs.get(idx as usize) {
+                        for value in [desc.start, desc.stop, desc.step].into_iter().flatten() {
+                            visit_lir_value_read_reg(value, visit);
+                        }
+                    }
+                }
+            }
+            CoreOp::Format => {
+                if let LirOperand::FormatDesc(idx) = inst.b {
+                    if let Some(desc) = self.function.format_descs.get(idx as usize) {
+                        for part in &desc.parts {
+                            if let FormatPartDesc::Value(value) = part {
+                                visit_lir_value_read_reg(*value, visit);
+                            }
+                        }
+                    }
+                }
+            }
+            CoreOp::MakeList => {
+                if let LirOperand::ListDesc(idx) = inst.b {
+                    if let Some(desc) = self.function.list_descs.get(idx as usize) {
+                        for item in &desc.items {
+                            visit_lir_value_read_reg(*item, visit);
+                        }
+                    }
+                }
+            }
+            CoreOp::MakeMap => {
+                if let LirOperand::MapDesc(idx) = inst.b {
+                    if let Some(desc) = self.function.map_descs.get(idx as usize) {
+                        for (key, value) in &desc.entries {
+                            visit_lir_value_read_reg(*key, visit);
+                            visit_lir_value_read_reg(*value, visit);
+                        }
+                    }
+                }
+            }
+            CoreOp::Construct => {
+                if let LirOperand::ConstructDesc(idx) = inst.b {
+                    if let Some(desc) = self.function.constructs.get(idx as usize) {
+                        visit_construct_read_regs(desc, visit);
+                    }
+                }
+            }
+            CoreOp::AssignPlace => {
+                if let LirOperand::AssignDesc(idx) = inst.a {
+                    if let Some(desc) = self.function.assigns.get(idx as usize) {
+                        visit_lir_value_read_reg(desc.value, visit);
+                        visit_place_read_regs(&desc.place, visit);
+                    }
+                }
+            }
+            CoreOp::ForPrepare => {
+                if let LirOperand::ForDesc(idx) = inst.b {
+                    if let Some(desc) = self.function.for_descs.get(idx as usize) {
+                        match desc {
+                            ForDesc::PrepareRange { start, stop, step } => {
+                                visit_lir_value_read_reg(*start, visit);
+                                visit_lir_value_read_reg(*stop, visit);
+                                if let Some(step) = step {
+                                    visit_lir_value_read_reg(*step, visit);
+                                }
+                            }
+                            ForDesc::ValidateEnumerate { source } => {
+                                visit_lir_value_read_reg(*source, visit);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            CoreOp::TestPattern | CoreOp::BindPattern => {
+                if let LirOperand::PatternDesc(idx) = inst.a {
+                    if let Some(pattern) = self.function.patterns.get(idx as usize) {
+                        visit_pattern_read_regs(pattern, visit);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn visit_inst_write_regs(&self, inst: &LirInst, visit: &mut impl FnMut(Register)) {
+        for desc in inst.op.meta().operands {
+            if !matches!(desc.role, OperandRole::Write | OperandRole::ReadWrite) {
+                continue;
+            }
+            if !matches!(desc.kind, OperandKind::Register | OperandKind::RegisterOrConst) {
+                continue;
+            }
+            let operand = match desc.slot {
+                OperandSlot::A => inst.a,
+                OperandSlot::B => inst.b,
+                OperandSlot::C => inst.c,
+                OperandSlot::Extra => continue,
+            };
+            if let LirOperand::Register(reg) = operand {
+                visit(reg);
+            }
+        }
+        match inst.op {
+            CoreOp::BindCaught => {
+                if let LirOperand::BindingTargetDesc(idx) = inst.a {
+                    if let Some(LirBindingTarget::Register(target)) =
+                        self.function.binding_targets.get(idx as usize)
+                    {
+                        visit(*target);
+                    }
+                }
+            }
+            CoreOp::Construct => {
+                if let LirOperand::ConstructDesc(idx) = inst.b {
+                    if let Some(ConstructDesc::PrepareHead {
+                        variant_selected, ..
+                    }) = self.function.constructs.get(idx as usize)
+                    {
+                        visit(*variant_selected);
+                    }
+                }
+            }
+            CoreOp::ForNext => {
+                if let LirOperand::ForDesc(idx) = inst.b {
+                    match self.function.for_descs.get(idx as usize) {
+                        Some(ForDesc::IterNext { item, .. }) => visit(*item),
+                        Some(ForDesc::RangeNext {
+                            item, next_state, ..
+                        }) => {
+                            visit(*item);
+                            visit(*next_state);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn build_use_index(&self) -> UseIndex {
+        let mut index = UseIndex {
+            reads: Vec::new(),
+            writes: Vec::new(),
+            clears: Vec::new(),
+        };
+        for i in 0..self.len {
+            if !self.keep[i] {
+                continue;
+            }
+            let inst = &self.function.insts[i];
+            if inst.op == CoreOp::LoadNone {
+                if let LirOperand::Register(reg) = inst.a {
+                    index.clears.push((reg, i));
+                }
+            }
+            let mut writes = Vec::new();
+            self.visit_inst_write_regs(inst, &mut |reg| writes.push(reg));
+            writes.sort_unstable();
+            writes.dedup();
+            for reg in writes {
+                index.writes.push((reg, i));
+            }
+            let mut uses: Vec<(Register, usize, usize)> = Vec::new();
+            let mut record = |reg: Register, descriptor: bool| {
+                if let Some(entry) = uses.iter_mut().find(|(r, _, _)| *r == reg) {
+                    if descriptor {
+                        entry.2 += 1;
+                    } else {
+                        entry.1 += 1;
+                    }
+                } else if descriptor {
+                    uses.push((reg, 0, 1));
+                } else {
+                    uses.push((reg, 1, 0));
+                }
+            };
+            self.visit_inst_direct_read_regs(inst, &mut |reg| record(reg, false));
+            self.visit_inst_descriptor_read_regs(inst, &mut |reg| record(reg, true));
+            for (reg, direct, descriptor) in uses {
+                index.reads.push((
+                    reg,
+                    UseSite {
+                        index: i,
+                        direct,
+                        descriptor,
+                    },
+                ));
+            }
+        }
+        index
+            .reads
+            .sort_unstable_by_key(|&(reg, site)| (reg, site.index));
+        index
+            .writes
+            .sort_unstable_by_key(|&(reg, index)| (reg, index));
+        index
+            .clears
+            .sort_unstable_by_key(|&(reg, index)| (reg, index));
+        index
     }
 
     fn rewrite_inst_descriptor_uses(
@@ -900,6 +1210,66 @@ fn rewrite_construct_desc(desc: &mut ConstructDesc, from: Register, to: Register
                 changed += rewrite_lir_value(value, from, to);
             }
             changed
+        }
+    }
+}
+
+fn visit_lir_value_read_reg(value: LirValue, visit: &mut impl FnMut(Register)) {
+    if let LirValue::Reg(reg) = value {
+        visit(reg);
+    }
+}
+
+fn visit_place_read_regs(place: &PlaceDesc, visit: &mut impl FnMut(Register)) {
+    for segment in &place.segments {
+        if let PlaceSegmentDesc::Index(value) = segment {
+            visit_lir_value_read_reg(*value, visit);
+        }
+    }
+}
+
+fn visit_pattern_read_regs(pattern: &PatternDesc, visit: &mut impl FnMut(Register)) {
+    match pattern {
+        PatternDesc::Wildcard | PatternDesc::Bind(_) | PatternDesc::Literal(_) => {}
+        PatternDesc::List(items) => {
+            for item in items {
+                visit_pattern_read_regs(item, visit);
+            }
+        }
+        PatternDesc::Variant {
+            fields,
+            resolved_head,
+            ..
+        } => {
+            if let Some(value) = resolved_head {
+                visit_lir_value_read_reg(*value, visit);
+            }
+            for (_, sub) in fields {
+                visit_pattern_read_regs(sub, visit);
+            }
+        }
+    }
+}
+
+fn visit_construct_read_regs(desc: &ConstructDesc, visit: &mut impl FnMut(Register)) {
+    match desc {
+        ConstructDesc::CheckHead { head } => visit_lir_value_read_reg(*head, visit),
+        ConstructDesc::PrepareHead { head, .. } => visit_lir_value_read_reg(*head, visit),
+        ConstructDesc::Construct { head, fields } => {
+            match head {
+                ConstructHeadDesc::Value(value) => visit_lir_value_read_reg(*value, visit),
+                ConstructHeadDesc::Dotted {
+                    head,
+                    variant_selected,
+                    ..
+                } => {
+                    visit_lir_value_read_reg(*head, visit);
+                    visit_lir_value_read_reg(*variant_selected, visit);
+                }
+            }
+            for (_, value) in fields {
+                visit_lir_value_read_reg(*value, visit);
+            }
         }
     }
 }

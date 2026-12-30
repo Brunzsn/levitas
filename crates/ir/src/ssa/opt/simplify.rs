@@ -1703,21 +1703,24 @@ fn eliminate_dead_pure_insts(function: &mut CFunction) -> usize {
     loop {
         let uses = compute_use_counts(function);
         let mut removed_any = false;
-        let mut bi = 0;
-        while bi < function.blocks.len() {
-            let mut ii = 0;
-            while ii < function.blocks[bi].insts.len() {
-                let removable =
-                    is_dead_removable(function, &function.blocks[bi].insts[ii], &uses);
-                if removable {
-                    function.blocks[bi].insts.remove(ii);
-                    removed_any = true;
-                    removed_total += 1;
-                } else {
-                    ii += 1;
-                }
+        for bi in 0..function.blocks.len() {
+            let removable: Vec<bool> = function.blocks[bi]
+                .insts
+                .iter()
+                .map(|inst| is_dead_removable(function, inst, &uses))
+                .collect();
+            let removed = removable.iter().filter(|&&flag| flag).count();
+            if removed == 0 {
+                continue;
             }
-            bi += 1;
+            let mut index = 0usize;
+            function.blocks[bi].insts.retain(|_| {
+                let drop = removable[index];
+                index += 1;
+                !drop
+            });
+            removed_any = true;
+            removed_total += removed;
         }
         if !removed_any {
             break;
