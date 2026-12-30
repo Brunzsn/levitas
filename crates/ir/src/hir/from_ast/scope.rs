@@ -187,6 +187,7 @@ impl ScopeAnalysis {
                 }
                 self.analyze_expr(scope, value);
             }
+            StmtKind::TypedBinding { value, .. } => self.analyze_expr(scope, value),
             StmtKind::If {
                 cond,
                 then_body,
@@ -330,6 +331,7 @@ impl ScopeAnalysis {
                     self.analyze_expr(scope, value);
                 }
             }
+            ExprKind::TypeTest { value, .. } => self.analyze_expr(scope, value),
             ExprKind::Match { scrutinee, arms } => {
                 self.analyze_expr(scope, scrutinee);
                 for arm in arms {

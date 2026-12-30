@@ -893,7 +893,7 @@ fn async_arrow_forms() {
         let stmts = parse_ok(src);
         assert_eq!(stmts.len(), 1, "{src}");
         match &assign_parts(&stmts[0]).2.kind {
-            ExprKind::Function { name, params, body, is_async } => {
+            ExprKind::Function { name, params, body, is_async, .. } => {
                 assert!(is_async, "{src}");
                 assert_eq!(name, &None, "{src}");
                 assert_eq!(params.len(), expected_params, "{src}");
@@ -1152,8 +1152,8 @@ fn large_duplicate_scans_parse_all_items() {
             "record fields" => match &stmts[0].kind {
                 StmtKind::RecordDecl { fields, .. } => {
                     assert_eq!(fields.len(), large_n);
-                    assert_eq!(fields[0], "f0");
-                    assert_eq!(fields[last], format!("f{last}"));
+                    assert_eq!(fields[0].name, "f0");
+                    assert_eq!(fields[last].name, format!("f{last}"));
                 }
                 other => panic!("expected record decl, got {:?}", std::mem::discriminant(other)),
             },
@@ -1169,8 +1169,8 @@ fn large_duplicate_scans_parse_all_items() {
                 StmtKind::EnumDecl { variants, .. } => {
                     assert_eq!(variants.len(), 1);
                     assert_eq!(variants[0].fields.len(), large_n);
-                    assert_eq!(variants[0].fields[0], "f0");
-                    assert_eq!(variants[0].fields[last], format!("f{last}"));
+                    assert_eq!(variants[0].fields[0].name, "f0");
+                    assert_eq!(variants[0].fields[last].name, format!("f{last}"));
                 }
                 other => panic!("expected enum decl, got {:?}", std::mem::discriminant(other)),
             },
@@ -1461,4 +1461,518 @@ fn deeply_nested_parens_parse_to_matching_depth() {
     let src = format!("f = {}a{} => a\n", "(".repeat(depth), ")".repeat(depth));
     let err = parse_err(&src);
     assert!(err.msg.contains("expected parameter name, found '('"), "{err}");
+}
+
+#[test]
+fn typed_bindings_preserve_annotations_and_spans() {
+    let source = "x: list<map<string, int?>>? = []\nfunction f() {\n  y: Point? = none\n  return y\n}\n";
+    let stmts = parse_source(source).expect("parse");
+    let StmtKind::TypedBinding { name, ty, value } = &stmts[0].kind else {
+        panic!("expected typed binding");
+    };
+    assert_eq!(name, "x");
+    assert_eq!(ty.line, 1);
+    assert_eq!(&source[ty.span.start..ty.span.end], "list<map<string, int?>>?");
+    assert!(matches!(value.kind, ExprKind::List(_)));
+    let TypeKind::Optional(list_ty) = &ty.kind else { panic!("expected outer optional") };
+    let TypeKind::Named { path, args } = &list_ty.kind else { panic!("expected list type") };
+    assert_eq!(path.join("."), "list");
+    assert_eq!(args.len(), 1);
+    let TypeKind::Named { path: map_path, args: map_args } = &args[0].kind else {
+        panic!("expected map type");
+    };
+    assert_eq!(map_path.join("."), "map");
+    assert_eq!(map_args.len(), 2);
+    assert!(matches!(&map_args[0].kind, TypeKind::Named { path, args } if path.join(".") == "string" && args.is_empty()));
+    let TypeKind::Optional(int_ty) = &map_args[1].kind else { panic!("expected optional int") };
+    assert!(matches!(&int_ty.kind, TypeKind::Named { path, args } if path.join(".") == "int" && args.is_empty()));
+    assert_eq!(&source[int_ty.span.start..int_ty.span.end], "int");
+
+    let StmtKind::FnDef { body, .. } = &stmts[1].kind else { panic!("expected function") };
+    let StmtKind::TypedBinding { name, ty, value } = &body[0].kind else {
+        panic!("expected local typed binding");
+    };
+    assert_eq!(name, "y");
+    assert_eq!(ty.line, 3);
+    assert_eq!(&source[ty.span.start..ty.span.end], "Point?");
+    assert!(matches!(value.kind, ExprKind::NoneLit));
+}
+
+#[test]
+fn types_parse_builtins_qualified_names_any_never_and_function_types() {
+    let named = [
+        ("int", "int"),
+        ("float", "float"),
+        ("bool", "bool"),
+        ("string", "string"),
+        ("bytes", "bytes"),
+        ("none", "none"),
+        ("error", "error"),
+        ("shapes.Point?", "shapes.Point"),
+        ("never", "never"),
+        ("any", "any"),
+        ("list<T>", "list"),
+        ("map<string, int>", "map"),
+        ("cell<T>", "cell"),
+        ("task<string>", "task"),
+        ("channel<int>", "channel"),
+        ("iterator<Point?>", "iterator"),
+        ("list<none>", "list"),
+    ];
+    for (written, expected_path) in named {
+        let source = format!("x: {written} = value\n");
+        let stmts = parse_source(&source).unwrap_or_else(|e| panic!("parse {written}: {e}"));
+        let StmtKind::TypedBinding { ty, .. } = &stmts[0].kind else { panic!("expected binding") };
+        let inner = match &ty.kind {
+            TypeKind::Optional(inner) => inner,
+            _ => ty,
+        };
+        let TypeKind::Named { path, .. } = &inner.kind else { panic!("expected named for {written}") };
+        assert_eq!(path.join("."), expected_path, "{written}");
+    }
+
+    let source = "cb: (x: int, y: string = ..., z: list<Point?>) -> map<string, any> = f\nasync_cb: async (x: int) -> task<string> = g\n";
+    let stmts = parse_source(source).expect("parse");
+    let StmtKind::TypedBinding { ty, .. } = &stmts[0].kind else { panic!("expected binding") };
+    let TypeKind::Function { params, ret, is_async } = &ty.kind else { panic!("expected fn type") };
+    assert!(!*is_async);
+    assert_eq!(params.len(), 3);
+    assert_eq!(params[0].name, "x");
+    assert!(!params[0].optional);
+    assert!(matches!(&params[0].ty.kind, TypeKind::Named { path, .. } if path.join(".") == "int"));
+    assert_eq!(params[1].name, "y");
+    assert!(params[1].optional);
+    assert!(matches!(&params[1].ty.kind, TypeKind::Named { path, .. } if path.join(".") == "string"));
+    assert_eq!(params[2].name, "z");
+    assert!(!params[2].optional);
+    let TypeKind::Named { path, args } = &params[2].ty.kind else { panic!("expected list") };
+    assert_eq!(path.join("."), "list");
+    assert!(matches!(&args[0].kind, TypeKind::Optional(inner) if matches!(&inner.kind, TypeKind::Named { path, .. } if path.join(".") == "Point")));
+    let TypeKind::Named { path, args } = &ret.kind else { panic!("expected map") };
+    assert_eq!(path.join("."), "map");
+    assert_eq!(args.len(), 2);
+    assert!(matches!(&args[0].kind, TypeKind::Named { path, .. } if path.join(".") == "string"));
+    assert!(matches!(&args[1].kind, TypeKind::Named { path, .. } if path.join(".") == "any"));
+    assert_eq!(params[0].ty.line, 1);
+
+    let StmtKind::TypedBinding { ty, .. } = &stmts[1].kind else { panic!("expected binding") };
+    let TypeKind::Function { params, ret, is_async } = &ty.kind else { panic!("expected async fn type") };
+    assert!(*is_async);
+    assert_eq!(params.len(), 1);
+    let TypeKind::Named { path, args } = &ret.kind else { panic!("expected task") };
+    assert_eq!(path.join("."), "task");
+    assert!(matches!(&args[0].kind, TypeKind::Named { path, .. } if path.join(".") == "string"));
+}
+
+#[test]
+fn generic_params_constraints_and_typed_record_enum_fields_are_preserved() {
+    let source = "function f<T: Eq + Ord, U>(x: T, y: U) -> U { return y }\nrecord Pair<K: Key, V> { first: K, second: V }\nenum Tree<T: Eq, U> { Leaf { value: T }, Node { items: list<T>, meta: U? }, Empty }\nasync function fetch<T>(url: string) -> task<T> { return t }\n";
+    let stmts = parse_source(source).expect("parse");
+    let StmtKind::FnDef { type_params, params, return_type, is_async, .. } = &stmts[0].kind else {
+        panic!("expected fn def");
+    };
+    assert!(!*is_async);
+    assert_eq!(type_params.len(), 2);
+    assert_eq!(type_params[0].name, "T");
+    assert_eq!(type_params[0].constraints.iter().map(String::as_str).collect::<Vec<_>>(), vec!["Eq", "Ord"]);
+    assert_eq!(&source[type_params[0].span.start..type_params[0].span.end], "T: Eq + Ord");
+    assert_eq!(type_params[1].name, "U");
+    assert!(type_params[1].constraints.is_empty());
+    assert_eq!(params.len(), 2);
+    assert_eq!(params[0].line, 1);
+    assert!(matches!(params[0].ty.as_ref().map(|t| &t.kind), Some(TypeKind::Named { path, .. }) if path.join(".") == "T"));
+    assert!(matches!(return_type.as_ref().map(|t| &t.kind), Some(TypeKind::Named { path, .. }) if path.join(".") == "U"));
+
+    let StmtKind::RecordDecl { name, type_params, fields, .. } = &stmts[1].kind else {
+        panic!("expected record");
+    };
+    assert_eq!(name, "Pair");
+    assert_eq!(type_params.len(), 2);
+    assert_eq!(type_params[0].constraints.iter().map(String::as_str).collect::<Vec<_>>(), vec!["Key"]);
+    assert_eq!(fields.len(), 2);
+    assert_eq!(fields[0].name, "first");
+    assert_eq!(fields[0].line, 2);
+    assert!(matches!(fields[0].ty.as_ref().map(|t| &t.kind), Some(TypeKind::Named { path, .. }) if path.join(".") == "K"));
+    assert_eq!(fields[1].name, "second");
+    assert!(matches!(fields[1].ty.as_ref().map(|t| &t.kind), Some(TypeKind::Named { path, .. }) if path.join(".") == "V"));
+
+    let StmtKind::EnumDecl { name, type_params, variants, .. } = &stmts[2].kind else {
+        panic!("expected enum");
+    };
+    assert_eq!(name, "Tree");
+    assert_eq!(type_params.len(), 2);
+    assert_eq!(variants.len(), 3);
+    assert_eq!(variants[0].name, "Leaf");
+    assert_eq!(variants[0].fields[0].name, "value");
+    assert!(matches!(variants[0].fields[0].ty.as_ref().map(|t| &t.kind), Some(TypeKind::Named { path, .. }) if path.join(".") == "T"));
+    assert_eq!(variants[1].name, "Node");
+    assert_eq!(variants[1].fields.len(), 2);
+    assert_eq!(variants[1].fields[0].name, "items");
+    assert!(matches!(variants[1].fields[0].ty.as_ref().map(|t| &t.kind), Some(TypeKind::Named { path, args }) if path.join(".") == "list" && args.len() == 1));
+    assert_eq!(variants[1].fields[1].name, "meta");
+    assert!(matches!(variants[1].fields[1].ty.as_ref().map(|t| &t.kind), Some(TypeKind::Optional(_))));
+    assert_eq!(variants[2].name, "Empty");
+    assert!(variants[2].fields.is_empty());
+
+    let StmtKind::FnDef { type_params, is_async, return_type, .. } = &stmts[3].kind else {
+        panic!("expected async fn def");
+    };
+    assert!(*is_async);
+    assert_eq!(type_params[0].name, "T");
+    assert!(matches!(return_type.as_ref().map(|t| &t.kind), Some(TypeKind::Named { path, args }) if path.join(".") == "task" && args.len() == 1));
+
+    let expr_source = "f = function<T: Ord>(x: T) -> T { return x }\ng = function named<U>(x: U) -> list<U> { return [x] }\n";
+    let stmts = parse_source(expr_source).expect("parse function expressions");
+    for (stmt, expected_name) in [(&stmts[0], None), (&stmts[1], Some("named"))] {
+        let StmtKind::Assign { value, .. } = &stmt.kind else { panic!("expected assignment") };
+        let ExprKind::Function { name, type_params, params, return_type, .. } = &value.kind else {
+            panic!("expected function expression");
+        };
+        assert_eq!(name.as_deref(), expected_name);
+        assert_eq!(type_params.len(), 1);
+        assert_eq!(type_params[0].line, if expected_name.is_some() { 2 } else { 1 });
+        assert!(params[0].ty.is_some());
+        assert!(return_type.is_some());
+    }
+}
+
+#[test]
+fn function_and_lambda_parameter_types_defaults_and_returns_parse() {
+    let source = "function f(a: int, b: string = \"x\", cb: (x: int, y: int = ...) -> bool = cb) -> list<Point?> {\n  return []\n}\ng = (x: int, y: Point? = none) => x\nh = async (x: int) => await t\nsingle = x => x\n";
+    let stmts = parse_source(source).expect("parse");
+    let StmtKind::FnDef { params, return_type, .. } = &stmts[0].kind else { panic!("expected fn") };
+    assert_eq!(params.len(), 3);
+    assert_eq!(params[0].line, 1);
+    assert!(matches!(params[0].ty.as_ref().map(|t| &t.kind), Some(TypeKind::Named { path, .. }) if path.join(".") == "int"));
+    assert!(params[0].default.is_none());
+    assert!(matches!(params[1].ty.as_ref().map(|t| &t.kind), Some(TypeKind::Named { path, .. }) if path.join(".") == "string"));
+    assert!(matches!(&params[1].default.as_ref().expect("default").kind, ExprKind::StrLit(s) if s == "x"));
+    let Some(cb_ty) = &params[2].ty else { panic!("cb type") };
+    let TypeKind::Function { params: cb_params, ret, is_async } = &cb_ty.kind else { panic!("fn type") };
+    assert!(!*is_async);
+    assert_eq!(cb_params.len(), 2);
+    assert_eq!(cb_params[0].name, "x");
+    assert!(!cb_params[0].optional);
+    assert_eq!(cb_params[1].name, "y");
+    assert!(cb_params[1].optional);
+    assert!(matches!(&ret.kind, TypeKind::Named { path, .. } if path.join(".") == "bool"));
+    assert!(matches!(&params[2].default.as_ref().expect("default").kind, ExprKind::Var(v) if v == "cb"));
+    let Some(ret_ty) = return_type else { panic!("return") };
+    assert!(matches!(&ret_ty.kind, TypeKind::Named { path, args } if path.join(".") == "list" && args.len() == 1 && matches!(&args[0].kind, TypeKind::Optional(inner) if matches!(&inner.kind, TypeKind::Named { path, .. } if path.join(".") == "Point"))));
+
+    let StmtKind::Assign { value, .. } = &stmts[1].kind else { panic!("expected assign") };
+    let ExprKind::Function { params, return_type, is_async, type_params, .. } = &value.kind else { panic!("lambda") };
+    assert!(!*is_async);
+    assert!(type_params.is_empty());
+    assert!(return_type.is_none());
+    assert_eq!(params.len(), 2);
+    assert!(matches!(params[0].ty.as_ref().map(|t| &t.kind), Some(TypeKind::Named { path, .. }) if path.join(".") == "int"));
+    assert!(params[0].default.is_none());
+    assert!(matches!(params[1].ty.as_ref().map(|t| &t.kind), Some(TypeKind::Optional(_))));
+    assert!(params[1].default.is_some());
+
+    let StmtKind::Assign { value, .. } = &stmts[2].kind else { panic!("expected assign") };
+    let ExprKind::Function { is_async, params, .. } = &value.kind else { panic!("lambda") };
+    assert!(*is_async);
+    assert!(matches!(params[0].ty.as_ref().map(|t| &t.kind), Some(TypeKind::Named { path, .. }) if path.join(".") == "int"));
+
+    let StmtKind::Assign { value, .. } = &stmts[3].kind else { panic!("expected assign") };
+    let ExprKind::Function { params, .. } = &value.kind else { panic!("lambda") };
+    assert!(params[0].ty.is_none());
+    assert!(params[0].default.is_none());
+}
+
+#[test]
+fn typed_bindings_without_spaces_and_multiline_generics_parse() {
+    let source = "a:list<int>=[]\nx: map<\n    string,\n    int\n> = {}\n";
+    let stmts = parse_source(source).expect("parse");
+    let StmtKind::TypedBinding { name, ty, .. } = &stmts[0].kind else { panic!("expected typed binding") };
+    assert_eq!(name, "a");
+    assert!(matches!(&ty.kind, TypeKind::Named { path, args } if path.join(".") == "list" && args.len() == 1));
+    let StmtKind::TypedBinding { name, ty, .. } = &stmts[1].kind else { panic!("expected typed binding") };
+    assert_eq!(name, "x");
+    assert_eq!(ty.line, 2);
+    assert!(matches!(&ty.kind, TypeKind::Named { path, args } if path.join(".") == "map" && args.len() == 2));
+}
+
+#[test]
+fn typed_match_patterns_parse_with_nested_typed_bindings() {
+    let source = "f = match v {\n  n: int => n\n  s: string? => s\n  p: list<Point?> => p\n  E.V { a: x: int, b } => x\n  _: bool => none\n}\n";
+    let stmts = parse_source(source).expect("parse");
+    let StmtKind::Assign { value, .. } = &stmts[0].kind else { panic!("expected assignment") };
+    let ExprKind::Match { arms, .. } = &value.kind else { panic!("expected match") };
+    assert_eq!(arms.len(), 5);
+    let Pattern::TypedBinding { name, ty } = &arms[0].pattern else { panic!("expected typed binding") };
+    assert_eq!(name, "n");
+    assert!(matches!(&ty.kind, TypeKind::Named { path, .. } if path.join(".") == "int"));
+    let Pattern::TypedBinding { name, ty } = &arms[1].pattern else { panic!("expected typed binding") };
+    assert_eq!(name, "s");
+    assert!(matches!(&ty.kind, TypeKind::Optional(_)));
+    let Pattern::TypedBinding { name, ty } = &arms[2].pattern else { panic!("expected typed binding") };
+    assert_eq!(name, "p");
+    assert_eq!(&source[ty.span.start..ty.span.end], "list<Point?>");
+    assert_eq!(ty.line, 4);
+    let Pattern::Variant { fields, .. } = &arms[3].pattern else { panic!("expected variant pattern") };
+    assert_eq!(fields.len(), 2);
+    assert_eq!(fields[0].0, "a");
+    let Pattern::TypedBinding { name, ty } = &fields[0].1 else { panic!("expected typed nested binding") };
+    assert_eq!(name, "x");
+    assert!(matches!(&ty.kind, TypeKind::Named { path, .. } if path.join(".") == "int"));
+    assert!(matches!(fields[1].1, Pattern::Binding(ref name) if name == "b"));
+    let Pattern::TypedBinding { name, ty } = &arms[4].pattern else { panic!("expected typed wildcard binding") };
+    assert_eq!(name, "_");
+    assert!(matches!(&ty.kind, TypeKind::Named { path, .. } if path.join(".") == "bool"));
+}
+
+#[test]
+fn type_test_precedence_shapes_and_non_associativity() {
+    let expr = parse_first_expr("x is int\n");
+    let ExprKind::TypeTest { value, ty } = &expr.kind else { panic!("expected type test") };
+    assert!(matches!(value.kind, ExprKind::Var(ref name) if name == "x"));
+    assert!(matches!(&ty.kind, TypeKind::Named { path, .. } if path.join(".") == "int"));
+    assert_eq!(expr.line, 1);
+    assert_eq!(ty.line, 1);
+
+    let expr = parse_first_expr("x is list<map<string, int?>>? and y is Point\n");
+    let (op, left, right) = as_binary(&expr);
+    assert_eq!(op, BinaryOp::And);
+    assert!(matches!(&left.kind, ExprKind::TypeTest { ty, .. } if matches!(&ty.kind, TypeKind::Optional(_))));
+    let ExprKind::TypeTest { ty, .. } = &right.kind else { panic!("expected type test rhs") };
+    assert!(matches!(&ty.kind, TypeKind::Named { path, .. } if path.join(".") == "Point"));
+
+    let expr = parse_first_expr("not x is int\n");
+    let inner = as_not(&expr);
+    assert!(matches!(inner.kind, ExprKind::TypeTest { .. }));
+
+    let expr = parse_first_expr("(x is int) == true\n");
+    let (op, left, right) = as_binary(&expr);
+    assert_eq!(op, BinaryOp::Eq);
+    assert!(matches!(&left.kind, ExprKind::Paren(inner) if matches!(inner.kind, ExprKind::TypeTest { .. })));
+    assert!(matches!(right.kind, ExprKind::BoolLit(true)));
+
+    let expr = parse_first_expr("x is async (a: int) -> task<int>\n");
+    let ExprKind::TypeTest { ty, .. } = &expr.kind else { panic!("expected type test") };
+    assert!(matches!(&ty.kind, TypeKind::Function { is_async: true, .. }));
+
+    let stmts = parse_source("if x is int { print(1) }\nif y is list<int> { print(2) }\n").expect("parse if headers");
+    for stmt in &stmts {
+        let StmtKind::If { cond, .. } = &stmt.kind else { panic!("expected if") };
+        assert!(matches!(cond.kind, ExprKind::TypeTest { .. }));
+    }
+    let stmts = parse_source("r = match x { v: int if v is int => v }\n").expect("match guard type test");
+    let StmtKind::Assign { value, .. } = &stmts[0].kind else { panic!("expected assign") };
+    let ExprKind::Match { arms, .. } = &value.kind else { panic!("expected match") };
+    assert!(matches!(arms[0].guard.as_ref().map(|g| &g.kind), Some(ExprKind::TypeTest { .. })));
+
+    for source in ["x is int is float", "x is int == true", "true == x is int", "x is int in ys", "x is int < 2"] {
+        let err = parse_err(source);
+        assert!(err.msg.contains("cannot be chained"), "{source}: {err}");
+    }
+}
+
+#[test]
+fn generic_trailing_commas_and_arrow_vs_return_type_ambiguity_parse() {
+    let source = "function f<T: Eq + Ord,>(x: list<map<string, int,>,>) -> (a: int, b: string = ...,) -> bool { return g }\ng = (x: int,) => x\nfunction h() -> async (x: int) -> int { return g }\n";
+    let stmts = parse_source(source).expect("parse");
+    let StmtKind::FnDef { type_params, params, return_type, .. } = &stmts[0].kind else {
+        panic!("expected fn def");
+    };
+    assert_eq!(type_params.len(), 1);
+    assert_eq!(params.len(), 1);
+    let Some(ret) = return_type else { panic!("expected return type") };
+    let TypeKind::Function { params: ret_params, ret: ret_ret, is_async } = &ret.kind else {
+        panic!("expected function return type");
+    };
+    assert!(!*is_async);
+    assert_eq!(ret_params.len(), 2);
+    assert_eq!(ret_params[0].name, "a");
+    assert_eq!(ret_params[1].name, "b");
+    assert!(ret_params[1].optional);
+    assert!(matches!(&ret_ret.kind, TypeKind::Named { path, .. } if path.join(".") == "bool"));
+
+    let StmtKind::Assign { value, .. } = &stmts[1].kind else { panic!("expected arrow assign") };
+    let ExprKind::Function { params, return_type, type_params, .. } = &value.kind else {
+        panic!("expected arrow lambda");
+    };
+    assert_eq!(params.len(), 1);
+    assert!(params[0].ty.is_some());
+    assert!(return_type.is_none());
+    assert!(type_params.is_empty());
+
+    let StmtKind::FnDef { return_type, .. } = &stmts[2].kind else { panic!("expected fn def") };
+    let Some(ret) = return_type else { panic!("expected async fn return type") };
+    let TypeKind::Function { is_async: ret_async, .. } = &ret.kind else { panic!("expected async fn type") };
+    assert!(*ret_async);
+}
+
+#[test]
+fn type_syntax_rejections_report_parse_errors() {
+    let cases: &[(&str, &str)] = &[
+        ("x: list<> = []", "expected type argument"),
+        ("x: never<int> = f()", "does not take type arguments"),
+        ("x: any<int> = f()", "does not take type arguments"),
+        ("x: none<int> = f()", "does not take type arguments"),
+        ("x: int?? = 1", "expected '='"),
+        ("x: int", "expected '='"),
+        ("x: int =", "expected expression"),
+        ("x: int += 1", "expected '='"),
+        ("function f<T:>() { return 1 }", "expected constraint name"),
+        ("function f<>() { return 1 }", "expected type parameter name"),
+        ("function f<T: Eq +>() { return 1 }", "expected constraint name"),
+        ("record R<> { x: int }", "expected type parameter name"),
+        ("function f(a: ) { return 1 }", "expected type"),
+        ("function f(a: int) -> { return 1 }", "expected type"),
+        ("cb: (x: int) = f", "expected '->' in function type"),
+        ("cb: (x: int = ) -> int = f", "expected '...'"),
+        ("x = (a: int) -> int", "expected ')'"),
+        ("x = 1 -> 2", "expected"),
+        ("x is", "expected type"),
+        ("x is not int", "expected type"),
+        ("x is list<>", "expected type argument"),
+        ("x ? y", "expected expression"),
+        ("x = ?", "expected expression"),
+        ("match v { E.V { a: x: int, b: x: string } => 0 }", "duplicate binding 'x'"),
+        ("enum E { V { x: int, x: string } }", "duplicate field 'x'"),
+        ("record R { x: int, x: string }", "duplicate field 'x'"),
+    ];
+    for (source, expected) in cases {
+        let err = parse_err(source);
+        assert!(
+            err.msg.contains(expected),
+            "source {source:?}: expected {expected:?}, got {:?}",
+            err.msg
+        );
+    }
+}
+
+#[test]
+fn legacy_untyped_programs_still_parse_with_empty_annotations() {
+    let source = "record Point { x, y }\nenum Box { Wrap { v }, Empty }\nfunction add(a, b = 2) { return a + b }\nf = (x, y = 1) => x + y\nmatch p { Box.Wrap { v } => v }\n";
+    let stmts = parse_source(source).expect("legacy parse");
+    let StmtKind::RecordDecl { name, type_params, fields, .. } = &stmts[0].kind else {
+        panic!("expected record");
+    };
+    assert_eq!(name, "Point");
+    assert!(type_params.is_empty());
+    assert_eq!(fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), vec!["x", "y"]);
+    assert!(fields.iter().all(|f| f.ty.is_none()));
+    let StmtKind::EnumDecl { name, type_params, variants, .. } = &stmts[1].kind else {
+        panic!("expected enum");
+    };
+    assert_eq!(name, "Box");
+    assert!(type_params.is_empty());
+    assert_eq!(variants[0].name, "Wrap");
+    assert_eq!(variants[0].fields[0].name, "v");
+    assert!(variants[0].fields[0].ty.is_none());
+    assert!(variants[1].fields.is_empty());
+    let StmtKind::FnDef { type_params, params, return_type, .. } = &stmts[2].kind else {
+        panic!("expected fn def");
+    };
+    assert!(type_params.is_empty());
+    assert!(return_type.is_none());
+    assert!(params[0].ty.is_none());
+    assert!(params[1].ty.is_none());
+    assert!(params[1].default.is_some());
+    let StmtKind::Assign { value, .. } = &stmts[3].kind else { panic!("expected assign") };
+    let ExprKind::Function { type_params, params, return_type, .. } = &value.kind else {
+        panic!("expected lambda");
+    };
+    assert!(type_params.is_empty());
+    assert!(return_type.is_none());
+    assert!(params.iter().all(|p| p.ty.is_none()));
+    let StmtKind::Expr(expr) = &stmts[4].kind else { panic!("expected match expr") };
+    let ExprKind::Match { arms, .. } = &expr.kind else { panic!("expected match") };
+    let Pattern::Variant { fields, .. } = &arms[0].pattern else { panic!("expected variant pattern") };
+    assert!(matches!(fields[0].1, Pattern::Binding(ref name) if name == "v"));
+}
+
+#[test]
+fn multiline_type_syntax_and_named_function_expression_generics_parse() {
+    let source = "x: list\n<int> = []\nx: int\n? = none\nx: shapes\n.Point = p\nf = function g\n<T: Eq>(x: T) -> T { return x }\n";
+    let stmts = parse_source(source).expect("parse multiline type syntax");
+    assert_eq!(stmts.len(), 4);
+
+    let StmtKind::TypedBinding { name, ty, .. } = &stmts[0].kind else {
+        panic!("expected multiline generic typed binding");
+    };
+    assert_eq!(name, "x");
+    assert_eq!(ty.line, 1);
+    let TypeKind::Named { path, args } = &ty.kind else { panic!("expected list type") };
+    assert_eq!(path.join("."), "list");
+    assert_eq!(args.len(), 1);
+    assert!(matches!(&args[0].kind, TypeKind::Named { path, .. } if path.join(".") == "int"));
+
+    let StmtKind::TypedBinding { name, ty, value } = &stmts[1].kind else {
+        panic!("expected multiline optional typed binding");
+    };
+    assert_eq!(name, "x");
+    assert_eq!(ty.line, 3);
+    assert!(matches!(&ty.kind, TypeKind::Optional(inner) if matches!(&inner.kind, TypeKind::Named { path, .. } if path.join(".") == "int")));
+    assert!(matches!(value.kind, ExprKind::NoneLit));
+
+    let StmtKind::TypedBinding { name, ty, .. } = &stmts[2].kind else {
+        panic!("expected multiline qualified typed binding");
+    };
+    assert_eq!(name, "x");
+    let TypeKind::Named { path, args } = &ty.kind else { panic!("expected qualified type") };
+    assert_eq!(path.join("."), "shapes.Point");
+    assert!(args.is_empty());
+
+    let StmtKind::Assign { value, .. } = &stmts[3].kind else { panic!("expected assignment") };
+    let ExprKind::Function { name, type_params, params, return_type, .. } = &value.kind else {
+        panic!("expected named function expression");
+    };
+    assert_eq!(name.as_deref(), Some("g"));
+    assert_eq!(type_params.len(), 1);
+    assert_eq!(type_params[0].name, "T");
+    assert_eq!(params[0].name, "x");
+    assert!(matches!(params[0].ty.as_ref().map(|t| &t.kind), Some(TypeKind::Named { path, .. }) if path.join(".") == "T"));
+    assert!(matches!(return_type.as_ref().map(|t| &t.kind), Some(TypeKind::Named { path, .. }) if path.join(".") == "T"));
+}
+
+#[test]
+fn qualified_generic_types_preserve_paths_and_arguments() {
+    let source = "x: mod.Box<list<mod.Point<int>>> = v\n";
+    let stmts = parse_source(source).expect("parse qualified generic type");
+    let StmtKind::TypedBinding { ty, .. } = &stmts[0].kind else { panic!("expected binding") };
+    let TypeKind::Named { path, args } = &ty.kind else { panic!("expected named type") };
+    assert_eq!(path.join("."), "mod.Box");
+    assert_eq!(args.len(), 1);
+    let TypeKind::Named { path: list_path, args: list_args } = &args[0].kind else {
+        panic!("expected list argument");
+    };
+    assert_eq!(list_path.join("."), "list");
+    assert_eq!(list_args.len(), 1);
+    let TypeKind::Named { path: point_path, args: point_args } = &list_args[0].kind else {
+        panic!("expected qualified Point argument");
+    };
+    assert_eq!(point_path.join("."), "mod.Point");
+    assert_eq!(point_args.len(), 1);
+    assert!(matches!(&point_args[0].kind, TypeKind::Named { path, .. } if path.join(".") == "int"));
+}
+
+#[test]
+fn block_header_rejects_unparenthesized_typed_and_is_construction_literals() {
+    let record = "record Point { x: int }\n";
+    let cases: &[(&str, &str)] = &[
+        ("if Point { x: 1 } { print(1) }", "expected expression"),
+        ("while Point { x: 1 } { print(1) }", "expected expression"),
+        ("for v in Point { x: 1 } { print(v) }", "expected expression"),
+        ("y = if Point { x: 1 } { 1 } else { 2 }", "expected '}'"),
+        ("if x is Point { x: 1 } { print(1) }", "expected expression"),
+        ("while x is Point { x: 1 } { print(1) }", "expected expression"),
+        ("match x is Point { x: 1 }", "expected '=>'"),
+        ("match Point { x: 1 } { _ => 1 }", "expected '=>'"),
+    ];
+    for (body, expected) in cases {
+        let source = format!("{record}{body}");
+        let err = parse_err(&source);
+        assert!(
+            err.msg.contains(expected),
+            "source {source:?}: expected {expected:?}, got {:?}",
+            err.msg
+        );
+    }
+    parse_source("record Point { x: int }\nif (Point { x: 1 }).x > 0 { print(1) }\nmatch (Point { x: 1 }) { _ => 1 }\n")
+        .expect("parenthesized construction literals remain valid in headers");
 }

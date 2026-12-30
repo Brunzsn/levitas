@@ -53,6 +53,10 @@ fn lint_block(stmts: &[Stmt], map: &SourceMap<'_>, out: &mut Vec<Diagnostic>) {
                 lint_expr(target, map, out);
                 lint_expr(value, map, out);
             }
+            StmtKind::TypedBinding { name, value, .. } => {
+                check_binding_name(name, stmt.line, map, out);
+                lint_expr(value, map, out);
+            }
             StmtKind::If { cond, then_body, else_body } => {
                 lint_expr(cond, map, out);
                 if then_body.is_empty() {
@@ -175,6 +179,7 @@ fn lint_expr(expr: &Expr, map: &SourceMap<'_>, out: &mut Vec<Diagnostic>) {
                 lint_expr(value, map, out);
             }
         }
+        ExprKind::TypeTest { value, .. } => lint_expr(value, map, out),
         ExprKind::Function { name, params, body, .. } => {
             if let Some(name) = name {
                 check_binding_name(name, expr.line, map, out);
@@ -260,6 +265,9 @@ fn check_stmt_control_flow(stmt: &Stmt, function_depth: usize, loop_depth: usize
         StmtKind::Expr(expr) => check_expr_control_flow(expr, function_depth, loop_depth, map, out),
         StmtKind::Assign { target, value, .. } => {
             check_expr_control_flow(target, function_depth, loop_depth, map, out);
+            check_expr_control_flow(value, function_depth, loop_depth, map, out);
+        }
+        StmtKind::TypedBinding { value, .. } => {
             check_expr_control_flow(value, function_depth, loop_depth, map, out);
         }
         StmtKind::If { cond, then_body, else_body } => {
@@ -376,6 +384,9 @@ fn check_expr_control_flow(expr: &Expr, function_depth: usize, loop_depth: usize
                 check_expr_control_flow(value, function_depth, loop_depth, map, out);
             }
         }
+        ExprKind::TypeTest { value, .. } => {
+            check_expr_control_flow(value, function_depth, loop_depth, map, out);
+        }
         ExprKind::Function { params, body, .. } => {
             for param in params {
                 if let Some(default) = &param.default {
@@ -465,5 +476,20 @@ mod tests {
     fn lints_interpolation_expressions() {
         let diagnostics = lint_source("x = 1.5\nprint(f\"{x == 1.5}\")");
         assert!(diagnostics.iter().any(|d| d.code == Some("float-equality")), "{:?}", diagnostics);
+    }
+
+    #[test]
+    fn accepts_typed_syntax_and_checks_only_value_expressions() {
+        let source = "record Point { x: int, y: int }\nenum Shape { Circle { radius: float }, Empty }\nfunction area(shape: Shape) -> float {\n  size: int = 1\n  return match shape {\n    Shape.Circle { radius } => radius\n    Shape.Empty => 0.0\n  }\n}\np: Point? = Point { x: 1, y: 2 }\nprint(area(Shape.Circle { radius: 2.0 }), p is Point)\n";
+        let diagnostics = lint_source(source);
+        assert!(diagnostics.is_empty(), "{:?}", diagnostics);
+
+        let diagnostics = lint_source("x: int = missing\nprint(x is UnknownType)");
+        let undefined: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| d.code == Some("undefined-variable"))
+            .map(|d| d.message.as_str())
+            .collect();
+        assert_eq!(undefined, vec!["undefined variable 'missing'"], "{:?}", diagnostics);
     }
 }

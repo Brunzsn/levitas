@@ -1280,3 +1280,29 @@ fn resolves_dynamic_and_undefined_names_and_import_assignment() {
         other => panic!("expected import AssignPlace, got {other:?}"),
     }
 }
+
+#[test]
+fn explicit_type_test_lowering_is_an_error() {
+    let err = try_lower_source("x = 1 is int\n").expect_err("type-test lowering must error");
+    assert!(
+        err.message.contains("type-test expressions ('is') are not supported at runtime yet"),
+        "{err}"
+    );
+    assert_eq!(err.line, 1);
+}
+
+#[test]
+fn typed_match_patterns_lowering_is_an_error_not_an_unconditional_bind() {
+    let sources = [
+        "match 42 { v: string => v }\n",
+        "enum E { V { x } }\ne = E.V { x: 42 }\nmatch e { E.V { x: s: string } => s }\n",
+        "match 42 { _: string => 1 }\n",
+    ];
+    for source in sources {
+        let err = try_lower_source(source).expect_err("typed pattern lowering must error");
+        assert!(
+            err.message.contains("typed match patterns are not supported at runtime yet"),
+            "source {source:?}: {err}"
+        );
+    }
+}

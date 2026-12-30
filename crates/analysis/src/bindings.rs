@@ -77,6 +77,10 @@ fn collect_block_bindings_into<'a, S: BindingSink<'a>>(stmts: &'a [Stmt], bound:
                 collect_match_bindings_in_expr_into(iter, bound);
                 collect_block_bindings_into(body, bound);
             }
+            StmtKind::TypedBinding { name, value, .. } => {
+                bound.insert_bound(name);
+                collect_match_bindings_in_expr_into(value, bound);
+            }
             StmtKind::FnDef { name, .. } => {
                 bound.insert_bound(name);
             }
@@ -162,6 +166,7 @@ fn collect_match_bindings_in_expr_into<'a, S: BindingSink<'a>>(expr: &'a Expr, b
         ExprKind::Construct { fields, .. } => {
             for (_, value) in fields { collect_match_bindings_in_expr_into(value, bound); }
         }
+        ExprKind::TypeTest { value, .. } => collect_match_bindings_in_expr_into(value, bound),
         ExprKind::FormattedString(parts) => {
             for part in parts {
                 if let FormattedPart::Expr(e) = part {
@@ -182,6 +187,11 @@ pub fn collect_match_bindings_in_expr(expr: &Expr, bound: &mut HashSet<String>) 
 fn collect_match_pattern_bindings_into<'a, S: BindingSink<'a>>(pattern: &'a Pattern, bound: &mut S) {
     match pattern {
         Pattern::Binding(name) => { bound.insert_bound(name); }
+        Pattern::TypedBinding { name, .. } => {
+            if name != "_" {
+                bound.insert_bound(name);
+            }
+        }
         Pattern::Variant { fields, .. } => {
             for (_, sub) in fields { collect_match_pattern_bindings_into(sub, bound); }
         }

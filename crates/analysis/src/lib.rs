@@ -175,6 +175,7 @@ fn walk_stmt<'a>(
             }
             walk_expr(value, globals, walk, is_builtin);
         }
+        StmtKind::TypedBinding { value, .. } => walk_expr(value, globals, walk, is_builtin),
         StmtKind::If { cond, then_body, else_body } => {
             walk_expr(cond, globals, walk, is_builtin);
             walk_block(then_body, globals, walk, is_builtin);
@@ -266,6 +267,7 @@ fn walk_expr<'a>(
                 walk_expr(value, globals, walk, is_builtin);
             }
         }
+        ExprKind::TypeTest { value, .. } => walk_expr(value, globals, walk, is_builtin),
         ExprKind::Function { name, params, body, .. } => {
             walk_function(name.as_deref(), params, body, globals, walk, is_builtin);
         }
@@ -449,5 +451,11 @@ mod tests {
                 UndefinedVar { name: format!("x{}", DEPTH - 1), line: 3 * DEPTH + 2 },
             ]
         );
+    }
+
+    #[test]
+    fn typed_annotations_are_ignored_and_typed_bindings_are_collected() {
+        let source = "record Point { x: int, y: int }\nfunction f(p: Point, v: int) -> Point {\n  q: Point = p\n  r = match v { n: int => n }\n  return q\n}\nt: int = 1\nprint(f(Point { x: t, y: t }, t) is Point)\n";
+        assert!(analyze(source).is_empty(), "{:?}", analyze(source));
     }
 }
