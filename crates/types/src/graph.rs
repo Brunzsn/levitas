@@ -423,9 +423,11 @@ impl Loader {
                                         let mut export_names: Vec<String> = interface
                                             .exports
                                             .keys()
+                                            .chain(interface.types.keys())
                                             .cloned()
                                             .collect();
                                         export_names.sort();
+                                        export_names.dedup();
                                         let namespace_id = self.world.alloc_module_id();
                                         self.world
                                             .register_interface(namespace_id, interface.clone());
@@ -1040,6 +1042,9 @@ fn plugin_module_interface(
     }
     let mut types = std::collections::BTreeMap::new();
     for host in plugin.host_types() {
+        if host.name.starts_with('_') {
+            continue;
+        }
         let methods = host
             .methods
             .iter()

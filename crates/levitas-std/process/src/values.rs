@@ -8,7 +8,11 @@ pub(crate) fn process_result_type() -> Rc<RecordTypeVal> {
         .iter()
         .map(|name| (*name).to_string())
         .collect();
-    levitas_core::value::canonical_record_type("ProcessResult", &fields)
+    levitas_core::value::canonical_record_type_with_id(
+        "std.process:ProcessResult",
+        "ProcessResult",
+        &fields,
+    )
 }
 
 pub(crate) fn process_status_type() -> Rc<RecordTypeVal> {
@@ -16,7 +20,11 @@ pub(crate) fn process_status_type() -> Rc<RecordTypeVal> {
         .iter()
         .map(|name| (*name).to_string())
         .collect();
-    levitas_core::value::canonical_record_type("ProcessStatus", &fields)
+    levitas_core::value::canonical_record_type_with_id(
+        "std.process:ProcessStatus",
+        "ProcessStatus",
+        &fields,
+    )
 }
 
 #[derive(Clone)]

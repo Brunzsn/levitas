@@ -49,7 +49,8 @@ pub(crate) fn build_host_type_template(
 ) -> Result<HostTypeRuntime, HostError> {
     let module = ModuleRef::new(inner);
     let dispatch = def.dispatch;
-    let mut builder: HostType<PluginHostState> = HostType::new(def.name.clone());
+    let mut builder: HostType<PluginHostState> =
+        HostType::new(def.name.clone()).module_name(inner.name.clone());
 
     if def.display_op != LV_OP_NONE {
         let type_id = def.type_id;

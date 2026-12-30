@@ -12,6 +12,7 @@ impl fmt::Display for Value {
             Value::Bytes(data) => write_bytes_repr(data, f),
             Value::List(_) | Value::Map(_) | Value::Record(_) => write_repr(self, f),
             Value::RecordType(typ) => write!(f, "<record {}>", typ.name),
+            Value::HostType(typ) => write!(f, "<host type {}.{}>", typ.module, typ.name),
             Value::VmFunction(func) => match &func.name {
                 Some(name) => write!(f, "<fn {}>", name),
                 None => write!(f, "<function>"),

@@ -105,16 +105,17 @@ impl Interpreter {
     pub(crate) fn parent_type_registry(
         &self,
     ) -> (HashMap<RecordTypeKey, Rc<RecordTypeVal>>, HashMap<EnumTypeKey, Rc<EnumTypeVal>>) {
-        // Hash-indexed by the canonical nominal keys (RecordTypeKey
-        // equality; EnumTypeKey name + variants/fields equality).
-        // entry().or_insert keeps the FIRST destination type
-        // encountered in the traversal below for a duplicate key,
-        // the first matching allocation,
-        // so duplicate aliases from several modules still dedupe to
-        // one destination type identity.
+        // Hash-indexed by declaration identity (RecordTypeKey/EnumTypeKey
+        // include the stable declaration ID). Distinct same-shape declarations
+        // have distinct keys and are preserved; aliases of the same Rc share a
+        // key and rebind to that one destination identity.
         let mut records: HashMap<RecordTypeKey, Rc<RecordTypeVal>> = HashMap::new();
         let mut enums: HashMap<EnumTypeKey, Rc<EnumTypeVal>> = HashMap::new();
-        let visit = |value: &Value, records: &mut HashMap<RecordTypeKey, Rc<RecordTypeVal>>, enums: &mut HashMap<EnumTypeKey, Rc<EnumTypeVal>>| {
+        fn visit(
+            value: &Value,
+            records: &mut HashMap<RecordTypeKey, Rc<RecordTypeVal>>,
+            enums: &mut HashMap<EnumTypeKey, Rc<EnumTypeVal>>,
+        ) {
             match value {
                 Value::RecordType(t) => {
                     records
@@ -126,9 +127,30 @@ impl Interpreter {
                         .entry(EnumTypeKey::from_type(t))
                         .or_insert_with(|| t.clone());
                 }
+                Value::List(items) => {
+                    for item in items.iter() {
+                        visit(item, records, enums);
+                    }
+                }
+                Value::Map(map) => {
+                    for (k, v) in map.pairs().iter() {
+                        visit(k, records, enums);
+                        visit(v, records, enums);
+                    }
+                }
+                Value::Record(rec) => {
+                    for field in &rec.fields {
+                        visit(field, records, enums);
+                    }
+                }
+                Value::EnumValue(ev) => {
+                    for (_, field) in ev.iter_fields() {
+                        visit(field, records, enums);
+                    }
+                }
                 _ => {}
             }
-        };
+        }
         for env in &self.loader.modules {
             for slot in env.global_slots.iter().flatten() {
                 visit(slot, &mut records, &mut enums);
@@ -140,11 +162,23 @@ impl Interpreter {
                 visit(value, &mut records, &mut enums);
             }
         }
-        // Prelude record descriptors may never appear in module globals
-        // (they are compiler constants), but transferred records still need
-        // to rebind to this isolate's canonical prelude declaration.
+        for proto in &self.vm_core_protos {
+            for constant in &proto.constants {
+                visit(constant, &mut records, &mut enums);
+            }
+        }
+        // Compiler-known prelude/catalog record declarations may not appear in
+        // module globals, but transferred values still need this isolate's
+        // canonical declaration by stable identity.
         for name in ["Pair", "IteratorStep", "RecvResult"] {
             if let Some(typ) = levitas_core::value::prelude_record_type(name) {
+                records
+                    .entry(RecordTypeKey::from_type(&typ))
+                    .or_insert(typ);
+            }
+        }
+        for name in ["ProcessResult", "ProcessStatus"] {
+            if let Some(typ) = levitas_core::value::catalog_record_type(name) {
                 records
                     .entry(RecordTypeKey::from_type(&typ))
                     .or_insert(typ);

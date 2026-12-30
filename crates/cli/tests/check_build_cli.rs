@@ -401,3 +401,57 @@ main()
     assert!(out.status.success(), "stderr={}", stderr(&out));
     assert_eq!(stdout(&out), "3 2 1\n");
 }
+
+
+#[test]
+fn run_rejects_structured_generic_type_tests() {
+    let project = TempProject::new("generic_structured_is");
+    project.write("levitas.toml", "");
+    let cases = [
+        (
+            "box.lv",
+            "record Box<T> { value: T }\nfunction f<T>(x) { return x is Box<T> }\n",
+        ),
+        (
+            "maybe.lv",
+            "record Maybe<T> { value: T }\nfunction f<T>(x) { return x is Maybe<T>? }\n",
+        ),
+        (
+            "fnty.lv",
+            "function f<T>(x) { return x is (a: T) -> none }\n",
+        ),
+        (
+            "pattern.lv",
+            "function f<T>(x) { return match x { v: list<T> => v } }\n",
+        ),
+    ];
+    for (name, source) in cases {
+        let file = project.write(name, source);
+        let out = run_cli(&["run", file.to_str().unwrap()], None);
+        assert_eq!(out.status.code(), Some(1), "{name}: stderr={}", stderr(&out));
+        let err = stderr(&out);
+        assert!(
+            err.contains("type-test") || err.contains("generic"),
+            "{name}: runtime lowering must reject generic type tests: {err}"
+        );
+    }
+}
+
+#[test]
+fn user_record_named_process_result_stays_distinct_from_catalog_type() {
+    let project = TempProject::new("user_process_result");
+    project.write("levitas.toml", "");
+    let file = project.write(
+        "main.lv",
+        r#"
+import std.process as proc
+record ProcessResult { exit_code: int?, signal: int?, success: bool, timed_out: bool, stdout: bytes, stderr: bytes }
+u = ProcessResult { exit_code: 1, signal: none, success: false, timed_out: false, stdout: b"", stderr: b"" }
+s: proc.ProcessResult = proc.ProcessResult { exit_code: 1, signal: none, success: false, timed_out: false, stdout: b"", stderr: b"" }
+print(u is ProcessResult, u is proc.ProcessResult, s is proc.ProcessResult, s is ProcessResult, u == s)
+"#,
+    );
+    let out = run_cli(&["run", file.to_str().unwrap()], None);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(stdout(&out), "true false true false false\n");
+}

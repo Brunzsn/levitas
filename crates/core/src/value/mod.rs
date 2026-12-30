@@ -28,6 +28,21 @@ pub use repr::*;
 pub use string::*;
 
 
+/// Runtime nominal descriptor exported for a plugin-declared host type.
+/// Runtime type tests match host values by defining module and type name,
+/// never by a tail-only name comparison.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct HostTypeVal {
+    pub module: String,
+    pub name: String,
+}
+
+impl HostTypeVal {
+    pub fn new(module: impl Into<String>, name: impl Into<String>) -> Self {
+        Self { module: module.into(), name: name.into() }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Value {
     None,
@@ -51,6 +66,7 @@ pub enum Value {
     EnumValue(Rc<EnumVal>),
     Module(Rc<ModuleVal>),
     RecordType(Rc<RecordTypeVal>),
+    HostType(Rc<HostTypeVal>),
     Record(Rc<RecordVal>),
     Error(Rc<ErrorVal>),
     /// std.cell shared box (SPEC 10.5): copies share the same cell.
@@ -415,7 +431,9 @@ impl Value {
             Value::Channel(_) => TypeName::Static("channel"),
             Value::Module(_) => TypeName::Static("module"),
             Value::Error(_) => TypeName::Static("error"),
-            Value::EnumType(_) | Value::RecordType(_) => TypeName::Static("type"),
+            Value::EnumType(_) | Value::RecordType(_) | Value::HostType(_) => {
+                TypeName::Static("type")
+            }
             Value::EnumValue(v) => TypeName::Dynamic(v.enum_type().name()),
             Value::Record(rec) => TypeName::Dynamic(rec.typ.name()),
         }
@@ -975,6 +993,12 @@ fn value_equality_hash(value: &Value) -> Option<u64> {
             eq_hash_add(&mut seed, Rc::as_ptr(typ) as usize as u64);
             Some(eq_hash_finish(seed))
         }
+        Value::HostType(typ) => {
+            let mut seed = TAG_RECORD_TYPE;
+            eq_hash_add(&mut seed, eq_hash_bytes(typ.module.as_bytes()));
+            eq_hash_add(&mut seed, eq_hash_bytes(typ.name.as_bytes()));
+            Some(eq_hash_finish(seed))
+        }
         Value::Record(record) => {
             let mut seed = TAG_RECORD;
             eq_hash_add(&mut seed, Rc::as_ptr(&record.typ) as usize as u64);
@@ -1110,6 +1134,7 @@ impl PartialEq for Value {
                 a.interpreter_id == b.interpreter_id && a.identity == b.identity
             }
             (Value::RecordType(a), Value::RecordType(b)) => Rc::ptr_eq(a, b),
+            (Value::HostType(a), Value::HostType(b)) => a.module == b.module && a.name == b.name,
             (Value::Record(a), Value::Record(b)) => {
                 Rc::ptr_eq(&a.typ, &b.typ)
                     && a.fields.len() == b.fields.len()

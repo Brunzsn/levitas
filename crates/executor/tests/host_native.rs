@@ -1419,3 +1419,49 @@ from myapp.test import add
         "err:arity:native function myapp.test.add() does not accept keyword arguments:2"
     );
 }
+
+#[test]
+fn plugin_host_type_nominal_tests_include_defining_module_and_errors_propagate() {
+    struct MarkerA;
+    struct MarkerB;
+    fn make_a(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
+        HostType::new("counter").module_name("mod_a").wrap(MarkerA)
+    }
+    fn make_b(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
+        HostType::new("counter").module_name("mod_b").wrap(MarkerB)
+    }
+    let desc_a = HostType::<MarkerA>::new("counter")
+        .module_name("mod_a")
+        .build()
+        .expect("descriptor a");
+    let desc_b = HostType::<MarkerB>::new("counter")
+        .module_name("mod_b")
+        .build()
+        .expect("descriptor b");
+    let mod_a = NativeModule::new("mod_a")
+        .host_type(desc_a)
+        .function("make", Arity::Exact(0), make_a);
+    let mod_b = NativeModule::new("mod_b")
+        .host_type(desc_b)
+        .function("make", Arity::Exact(0), make_b);
+    let (_p, mut interp) = repl_interp("host-type-module-identity");
+    interp.register_native_module(mod_a).expect("register mod_a");
+    interp.register_native_module(mod_b).expect("register mod_b");
+    let v = run_value(
+        &mut interp,
+        r#"
+import mod_a
+import mod_b
+x = mod_a.make()
+y = mod_b.make()
+msgs = []
+try { z = 1 is mod_a.missing } catch e { msgs.append("missing") }
+try { z = 1 is mod_a._hidden } catch e { msgs.append("private") }
+[x is mod_a.counter, x is mod_b.counter, y is mod_b.counter, y is mod_a.counter, x is mod_a.counter, msgs]
+"#,
+    );
+    assert_eq!(
+        v.repr(),
+        "[true, false, true, false, true, [\"missing\", \"private\"]]"
+    );
+}

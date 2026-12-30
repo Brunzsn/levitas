@@ -32,8 +32,8 @@ pub enum SharedConstant {
     Map(Vec<(SharedConstant, SharedConstant)>),
     BuiltinRef(&'static str),
     Builtin(String),
-    RecordType { name: String, fields: Vec<String> },
-    EnumType { name: String, variants: Vec<levitas_core::value::EnumVariantVal> },
+    RecordType { decl_id: String, name: String, fields: Vec<String> },
+    EnumType { decl_id: String, name: String, variants: Vec<levitas_core::value::EnumVariantVal> },
 }
 
 impl SharedConstant {
@@ -57,10 +57,12 @@ impl SharedConstant {
             Value::BuiltinRef(s) => SharedConstant::BuiltinRef(s),
             Value::Builtin(s) => SharedConstant::Builtin(s.clone()),
             Value::RecordType(t) => SharedConstant::RecordType {
+                decl_id: t.decl_id().to_string(),
                 name: t.name().to_string(),
                 fields: t.fields().to_vec(),
             },
             Value::EnumType(t) => SharedConstant::EnumType {
+                decl_id: t.decl_id().to_string(),
                 name: t.name().to_string(),
                 variants: t
                     .variants()
@@ -73,7 +75,7 @@ impl SharedConstant {
     }
 
     pub fn to_value(&self) -> levitas_core::value::Value {
-        use levitas_core::value::{EnumTypeVal, EnumVariantVal, MapVal, Value};
+        use levitas_core::value::{EnumVariantVal, MapVal, Value};
         use std::rc::Rc;
         match self {
             SharedConstant::None => Value::None,
@@ -90,18 +92,19 @@ impl SharedConstant {
             ))),
             SharedConstant::BuiltinRef(s) => Value::BuiltinRef(s),
             SharedConstant::Builtin(s) => Value::Builtin(s.clone()),
-            SharedConstant::RecordType { name, fields } => Value::RecordType(
-                levitas_core::value::canonical_record_type(name, fields),
+            SharedConstant::RecordType { decl_id, name, fields } => Value::RecordType(
+                levitas_core::value::canonical_record_type_with_id(decl_id, name, fields),
             ),
-            SharedConstant::EnumType { name, variants } => Value::EnumType(Rc::new(
-                EnumTypeVal::new(
-                    name.clone(),
-                    variants
+            SharedConstant::EnumType { decl_id, name, variants } => Value::EnumType(
+                levitas_core::value::canonical_enum_type_with_id(
+                    decl_id,
+                    name,
+                    &variants
                         .iter()
                         .map(|v| EnumVariantVal::new(v.name(), v.fields().to_vec()))
-                        .collect(),
+                        .collect::<Vec<_>>(),
                 ),
-            )),
+            ),
         }
     }
 }

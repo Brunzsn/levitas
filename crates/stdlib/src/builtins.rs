@@ -626,6 +626,7 @@ fn display_capacity_estimate_at(value: &Value, depth: usize) -> usize {
             },
         ),
         Value::RecordType(typ) => typ.name().len().saturating_add(10),
+        Value::HostType(typ) => typ.module.len().saturating_add(typ.name.len()).saturating_add(12),
         Value::EnumType(typ) => typ.name().len().saturating_add(8),
         Value::VmFunction(func) => match &func.name {
             Some(name) => name.len().saturating_add(6),

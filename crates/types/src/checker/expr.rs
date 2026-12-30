@@ -31,6 +31,7 @@ pub(crate) struct ArmCheck {
 
 impl<'w> Checker<'w> {
     pub(crate) fn check_expr(&mut self, expr: &Expr, expected: Option<&Ty>) -> Ty {
+        let flow_before = self.current_flow();
         let ty = self.check_expr_inner(expr, expected);
         let site = Site::line(expr.line);
         if let Some(exp) = expected {
@@ -41,6 +42,14 @@ impl<'w> Checker<'w> {
         let resolved = self.resolve(&ty);
         if matches!(resolved, Ty::Never) {
             self.never_results += 1;
+            // Every never-valued expression site may terminate by throwing;
+            // record the pre-expression flow as a catchable entry point.
+            self.record_never_completion_flow(flow_before);
+        } else if expr_may_throw(expr, &resolved) {
+            // Fallible operations/calls snapshot the flow at the point they
+            // execute, so definite assignment in a catch body sees every
+            // assignment completed before the throw site.
+            self.record_throw_completion(flow_before);
         }
         resolved
     }
@@ -471,20 +480,6 @@ impl<'w> Checker<'w> {
                     return Ty::Never;
                 }
                 let left_never = matches!(lr, Ty::Never);
-                let saved = self.current_flow();
-                let rhs_flow = if op == BinaryOp::And {
-                    self.refine_condition(left, true, &saved)
-                } else {
-                    self.refine_condition(left, false, &saved)
-                };
-                self.set_current_flow(rhs_flow);
-                let rty = self.check_expr(right, Some(&Ty::Bool));
-                self.set_current_flow(saved);
-                let rr = self.resolve(&rty);
-                self.never_results = never_before;
-                if rr == Ty::Any {
-                    return Ty::Never;
-                }
                 let lhs_const = {
                     let mut e = left;
                     while let ExprKind::Paren(inner) = &e.kind {
@@ -500,7 +495,28 @@ impl<'w> Checker<'w> {
                     BinaryOp::Or => lhs_const != Some(true),
                     _ => true,
                 };
-                if left_never || (rhs_runs && matches!(rr, Ty::Never)) {
+                let rhs_reachable = !left_never && rhs_runs;
+                let saved = self.current_flow();
+                let rhs_flow = if op == BinaryOp::And {
+                    self.refine_condition(left, true, &saved)
+                } else {
+                    self.refine_condition(left, false, &saved)
+                };
+                self.set_current_flow(rhs_flow);
+                if !rhs_reachable {
+                    self.suppress_completions_begin();
+                }
+                let rty = self.check_expr(right, Some(&Ty::Bool));
+                if !rhs_reachable {
+                    self.suppress_completions_end();
+                }
+                self.set_current_flow(saved);
+                let rr = self.resolve(&rty);
+                self.never_results = never_before;
+                if rr == Ty::Any {
+                    return Ty::Never;
+                }
+                if left_never || (rhs_reachable && matches!(rr, Ty::Never)) {
                     return Ty::Never;
                 }
                 Ty::Bool
@@ -1238,12 +1254,22 @@ impl<'w> Checker<'w> {
 
     pub(crate) fn check_get(&mut self, base: &Expr, field: &str, line: usize) -> Ty {
         let site = Site::line(line);
+        let flow_before = self.current_flow();
         // Enum variant path: `Color.Red` or `ns.Color.Red`.
         if let Some(export) = self.try_expr_as_type_export(base, false) {
             return self.enum_path_value(export, field, site);
         }
         let base_ty = self.check_expr(base, None);
-        self.get_attr_on_ty(&base_ty, field, site)
+        let resolved_base = self.resolve(&base_ty);
+        let result = self.get_attr_on_ty(&base_ty, field, site);
+        if matches!(
+            resolved_base,
+            Ty::Map(_, _) | Ty::Host(_) | Ty::Module { .. }
+        ) && !matches!(self.resolve(&result), Ty::Never)
+        {
+            self.record_throw_completion(flow_before);
+        }
+        result
     }
 
     pub(crate) fn get_attr_on_ty(&mut self, base_ty: &Ty, field: &str, site: Site) -> Ty {
@@ -1683,8 +1709,10 @@ impl<'w> Checker<'w> {
         let cond_ty = self.check_expr(cond, None);
         self.require_bool_condition(&cond_ty, Site::line(cond.line), "if condition");
         if matches!(self.resolve(&cond_ty), Ty::Never) {
+            self.suppress_completions_begin();
             let _ = self.check_expr(then_expr, None);
             let _ = self.check_expr(else_expr, None);
+            self.suppress_completions_end();
             self.never_results = never_before;
             return Ty::Never;
         }
@@ -1744,8 +1772,12 @@ impl<'w> Checker<'w> {
         for arm in arms {
             let arm_line = match_body_line(&arm.body).unwrap_or(line);
             let arm_site = Site::line(arm_line);
+            let unreachable_arm = scrutinee_never || total_covered;
             if total_covered {
                 self.warning_at(arm_site, "unreachable match arm");
+            }
+            if unreachable_arm {
+                self.suppress_completions_begin();
             }
             let arm_flow_in = base_flow.clone();
             let mut flow = arm_flow_in;
@@ -1783,6 +1815,9 @@ impl<'w> Checker<'w> {
             } else if !guarded && summary.is_irrefutable {
                 total_covered = true;
             }
+            if unreachable_arm {
+                self.suppress_completions_end();
+            }
             let arm_type_resolved = self.resolve(&arm_ty);
             results.push(arm_type_resolved);
             arm_checks.push(ArmCheck { summary, guarded, arm_line, arm_ty });
@@ -1799,7 +1834,6 @@ impl<'w> Checker<'w> {
             result = self.join(&result, t, Site::line(arm_checks[i].arm_line));
         }
         if scrutinee_never {
-            self.record_never_completion_flow(base_flow);
             let mut flow = self.current_flow();
             flow.reachable = false;
             self.set_current_flow(flow);
@@ -2124,7 +2158,7 @@ impl<'w> Checker<'w> {
                     return flow;
                 };
                 let eff = self.resolve(&eff);
-                let always_true = type_always_matches(&eff, &target);
+                let always_true = self.type_always_matches(&eff, &target);
                 if truth {
                     if always_true {
                         flow.refined.insert(var, eff);
@@ -2160,6 +2194,61 @@ impl<'w> Checker<'w> {
         }
     }
 
+    fn type_always_matches(&self, s: &Ty, t: &Ty) -> bool {
+        if matches!(t, Ty::Any) {
+            return true;
+        }
+        if matches!(s, Ty::Never) {
+            return true;
+        }
+        if let Ty::Optional(ti) = t {
+            return match s {
+                Ty::None => true,
+                Ty::Optional(si) => self.type_always_matches(si, ti),
+                _ => self.type_always_matches(s, ti),
+            };
+        }
+        if let Ty::Host(HostKind::Plugin { module, name }) = s {
+            if matches!(t, Ty::Iterator(_))
+                && self
+                    .world
+                    .host_type(module, name)
+                    .is_some_and(|decl| decl.is_iterator)
+            {
+                return true;
+            }
+        }
+        if let Ty::Host(HostKind::Plugin { module: m1, name: n1 }) = s {
+            if let Ty::Host(HostKind::Plugin { module: m2, name: n2 }) = t {
+                return m1 == m2 && n1 == n2;
+            }
+        }
+        match (s, t) {
+            (Ty::None, Ty::None)
+            | (Ty::Bool, Ty::Bool)
+            | (Ty::Int, Ty::Int)
+            | (Ty::Float, Ty::Float)
+            | (Ty::String, Ty::String)
+            | (Ty::Bytes, Ty::Bytes)
+            | (Ty::Error, Ty::Error)
+            | (Ty::Function(_), Ty::Function(_)) => true,
+            (Ty::List(si), Ty::List(ti)) => self.type_always_matches(si, ti),
+            (Ty::Map(sk, sv), Ty::Map(tk, tv)) => {
+                self.type_always_matches(sk, tk) && self.type_always_matches(sv, tv)
+            }
+            (Ty::Task(si), Ty::Task(ti))
+            | (Ty::Channel(si), Ty::Channel(ti))
+            | (Ty::Cell(si), Ty::Cell(ti))
+            | (Ty::Iterator(si), Ty::Iterator(ti)) => self.type_always_matches(si, ti),
+            (Ty::Record(i1, _, _), Ty::Record(i2, _, _)) => i1 == i2,
+            (Ty::Enum(i1, _, _), Ty::Enum(i2, _, _)) => i1 == i2,
+            (Ty::Host(h1), Ty::Host(h2)) => h1 == h2,
+            (Ty::GenericParam { id: i1, .. }, Ty::GenericParam { id: i2, .. }) => i1 == i2,
+            (Ty::Optional(_), _) => false,
+            _ => false,
+        }
+    }
+
     fn types_compatible_public(&mut self, a: &Ty, b: &Ty) -> bool {
         let a = self.resolve(a);
         let b = self.resolve(b);
@@ -2171,45 +2260,6 @@ impl<'w> Checker<'w> {
     }
 }
 
-fn type_always_matches(s: &Ty, t: &Ty) -> bool {
-    if matches!(t, Ty::Any) {
-        return true;
-    }
-    if matches!(s, Ty::Never) {
-        return true;
-    }
-    if let Ty::Optional(ti) = t {
-        return match s {
-            Ty::None => true,
-            Ty::Optional(si) => type_always_matches(si, ti),
-            _ => type_always_matches(s, ti),
-        };
-    }
-    match (s, t) {
-        (Ty::None, Ty::None)
-        | (Ty::Bool, Ty::Bool)
-        | (Ty::Int, Ty::Int)
-        | (Ty::Float, Ty::Float)
-        | (Ty::String, Ty::String)
-        | (Ty::Bytes, Ty::Bytes)
-        | (Ty::Error, Ty::Error)
-        | (Ty::Function(_), Ty::Function(_)) => true,
-        (Ty::List(si), Ty::List(ti)) => type_always_matches(si, ti),
-        (Ty::Map(sk, sv), Ty::Map(tk, tv)) => {
-            type_always_matches(sk, tk) && type_always_matches(sv, tv)
-        }
-        (Ty::Task(si), Ty::Task(ti))
-        | (Ty::Channel(si), Ty::Channel(ti))
-        | (Ty::Cell(si), Ty::Cell(ti))
-        | (Ty::Iterator(si), Ty::Iterator(ti)) => type_always_matches(si, ti),
-        (Ty::Record(i1, _, _), Ty::Record(i2, _, _)) => i1 == i2,
-        (Ty::Enum(i1, _, _), Ty::Enum(i2, _, _)) => i1 == i2,
-        (Ty::Host(h1), Ty::Host(h2)) => h1 == h2,
-        (Ty::GenericParam { id: i1, .. }, Ty::GenericParam { id: i2, .. }) => i1 == i2,
-        (Ty::Optional(_), _) => false,
-        _ => false,
-    }
-}
 
 fn is_numeric_pair(a: &Ty, b: &Ty) -> bool {
     matches!((a, b), (Ty::Int, Ty::Float) | (Ty::Float, Ty::Int))
@@ -2241,6 +2291,32 @@ fn op_symbol(op: BinaryOp) -> &'static str {
         BinaryOp::In => "in",
         BinaryOp::And => "and",
         BinaryOp::Or => "or",
+    }
+}
+
+fn expr_may_throw(expr: &Expr, result_ty: &Ty) -> bool {
+    match &expr.kind {
+        ExprKind::Call(_, _) | ExprKind::Index(_, _) | ExprKind::Slice { .. } => true,
+        ExprKind::Unary(UnaryOp::Await, _) => true,
+        ExprKind::Unary(UnaryOp::Neg, _) => matches!(result_ty, Ty::Int | Ty::Float),
+        ExprKind::Binary(op, _, _) => match op {
+            BinaryOp::Add
+            | BinaryOp::Sub
+            | BinaryOp::Mul
+            | BinaryOp::Div
+            | BinaryOp::Rem
+            | BinaryOp::Pow
+            | BinaryOp::BitAnd
+            | BinaryOp::BitOr
+            | BinaryOp::BitXor
+            | BinaryOp::Shl
+            | BinaryOp::Shr => {
+                matches!(result_ty, Ty::Int | Ty::Float)
+                    || matches!(op, BinaryOp::Div | BinaryOp::Rem | BinaryOp::Pow)
+            }
+            _ => false,
+        },
+        _ => false,
     }
 }
 

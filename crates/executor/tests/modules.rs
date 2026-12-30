@@ -1158,3 +1158,30 @@ fn set_project_root_override_none_without_override_preserves_entry_root() {
     let ns = interp.load_module_by_name("util").expect("util module");
     assert_eq!(interp.module_export(&ns, "v").expect("util v"), Value::int(9));
 }
+
+#[test]
+fn nominal_type_test_head_resolution_errors_are_not_swallowed() {
+    let value = entry_result(
+        "nominal-head-errors",
+        &[
+            (
+                "lib.lv",
+                "record Point { x }\n_hidden = Point\n",
+            ),
+            (
+                "main.lv",
+                r#"
+import lib
+x = 1
+msgs = []
+try { y = x is lib.missing } catch e { msgs.append(e.message) }
+try { y = x is lib._hidden } catch e { msgs.append(e.message) }
+try { y = x is Later } catch e { msgs.append(e.message) }
+if false { Later = 1 }
+result = [length(msgs), msgs[0].contains("missing"), msgs[1].contains("_hidden") or msgs[1].contains("private"), msgs[2].contains("Later")]
+"#,
+            ),
+        ],
+    );
+    assert_eq!(value.repr(), "[3, true, true, true]");
+}

@@ -357,7 +357,7 @@ impl InstKind {
 
             Self::AssignPlace { .. } => Effects::PLACE_WRITE,
 
-            Self::TestPattern { .. } => Effects::PURE,
+            Self::TestPattern { .. } => Effects::CAN_ERROR,
             Self::BindPattern { .. } => Effects::WRITES_ENV.union(Effects::CAN_ERROR),
             Self::ResolveVariantHead { .. } | Self::NoMatch(_) => Effects::CAN_ERROR,
 

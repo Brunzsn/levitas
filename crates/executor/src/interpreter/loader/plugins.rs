@@ -79,6 +79,22 @@ impl Interpreter {
                 }
             }
         }
+        // Host types are compile-time type members and runtime descriptor
+        // values: runtime type-test paths can resolve them through normal
+        // namespace/from-import slots while the check interface keeps them
+        // type-only for value expressions.
+        for host in plugin.host_types() {
+            if host.name.starts_with('_') {
+                continue;
+            }
+            exports.insert(
+                host.name.clone(),
+                Value::HostType(Rc::new(levitas_core::value::HostTypeVal::new(
+                    dotted.to_string(),
+                    host.name,
+                ))),
+            );
+        }
         let identity = format!("native:{}", dotted);
         Ok(self.install_native_module_env(dotted, identity, exports))
     }

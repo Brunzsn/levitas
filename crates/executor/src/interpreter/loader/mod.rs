@@ -351,6 +351,24 @@ impl Interpreter {
                 }
             }
         }
+        // Expose real runtime descriptor values for plugin-declared host
+        // types carried on native descriptors (the defining module is set on
+        // their HostDescriptor templates). Built-in static host types have no
+        // defining module and remain type-name-only.
+        for descriptor in module.host_types() {
+            let Some(defining_module) = descriptor.module() else { continue };
+            if descriptor.name().starts_with('_') {
+                continue;
+            }
+            exports
+                .entry(descriptor.name().to_string())
+                .or_insert_with(|| {
+                    Value::HostType(Rc::new(levitas_core::value::HostTypeVal::new(
+                        defining_module.to_string(),
+                        descriptor.name().to_string(),
+                    )))
+                });
+        }
         Ok(exports)
     }
 

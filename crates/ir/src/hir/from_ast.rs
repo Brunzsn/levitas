@@ -66,7 +66,7 @@ use levitas_core::value::{prelude_record_type, EnumTypeVal, EnumVariantVal, Reco
 use levitas_stdlib::builtin_static;
 use levitas_syntax::ast::{
     AssignOp, CallArg, Expr, ExprKind, FormattedPart, MatchArm, MatchBody, Param,
-    Pattern as AstPattern, Stmt, StmtKind, Type as AstType, TypeKind,
+    Pattern as AstPattern, Stmt, StmtKind, Type as AstType, TypeKind, TypeParam,
 };
 use levitas_stdlib::BuiltinId;
 use std::collections::{HashMap, HashSet};
@@ -142,6 +142,7 @@ pub fn lower_program(
         options.flow_line_zero,
         options.repl_result,
         false,
+        &[],
     )
 }
 
@@ -177,6 +178,7 @@ pub fn lower_function(
         false,
         false,
         true,
+        &[],
     )
 }
 
@@ -192,6 +194,7 @@ struct FunctionLowerer<'a> {
     module: &'a ModuleContext,
     analysis: &'a ScopeAnalysis,
     scope_id: usize,
+    active_type_params: HashSet<String>,
     function: HirFunction,
     next_value: u32,
     const_index: HashMap<ConstKey, u32>,
@@ -217,6 +220,7 @@ fn lower_function_impl(
     flow_line_zero: bool,
     repl_result: bool,
     is_function: bool,
+    type_params: &[TypeParam],
 ) -> LowerResult<HirFunction> {
     let scope = &analysis.scopes[scope_id];
     let local_decls: Vec<LocalDecl> = scope
@@ -260,6 +264,7 @@ fn lower_function_impl(
         module,
         analysis,
         scope_id,
+        active_type_params: type_params.iter().map(|p| p.name.clone()).collect(),
         function,
         next_value: 0,
         const_index: HashMap::new(),
@@ -701,6 +706,7 @@ impl<'a> FunctionLowerer<'a> {
             }
             StmtKind::FnDef {
                 name,
+                type_params,
                 params,
                 body,
                 is_async,
@@ -710,6 +716,7 @@ impl<'a> FunctionLowerer<'a> {
                 let child_id = self.lower_nested_function(
                     node_ptr,
                     Some(name.as_str()),
+                    type_params,
                     params,
                     body,
                     *is_async,
@@ -725,7 +732,12 @@ impl<'a> FunctionLowerer<'a> {
                 self.bind_target_value(region, target, closure.operand, stmt.line);
             }
             StmtKind::EnumDecl { name, variants, .. } => {
-                let decl = EnumTypeVal::new(
+                let decl_id = format!(
+                    "{}:enum:{}:{}",
+                    self.module.module_identity, name, stmt.line
+                );
+                let decl = EnumTypeVal::with_decl_id(
+                    decl_id,
                     name.clone(),
                     variants
                         .iter()
@@ -743,7 +755,12 @@ impl<'a> FunctionLowerer<'a> {
                 self.bind_target_value(region, target, value.operand, stmt.line);
             }
             StmtKind::RecordDecl { name, fields, .. } => {
-                let decl = RecordTypeVal::new(
+                let decl_id = format!(
+                    "{}:record:{}:{}",
+                    self.module.module_identity, name, stmt.line
+                );
+                let decl = RecordTypeVal::with_decl_id(
+                    decl_id,
                     name.clone(),
                     fields.iter().map(|field| field.name.clone()).collect(),
                 );
@@ -1079,6 +1096,7 @@ impl<'a> FunctionLowerer<'a> {
         &mut self,
         node_ptr: usize,
         name: Option<&str>,
+        type_params: &[TypeParam],
         params: &[Param],
         body: &[Stmt],
         is_async: bool,
@@ -1103,6 +1121,7 @@ impl<'a> FunctionLowerer<'a> {
             false,
             false,
             true,
+            type_params,
         )?;
         let id = FunctionId(self.function.children.len() as u32);
         self.function.children.push(child);
@@ -1278,6 +1297,7 @@ impl<'a> FunctionLowerer<'a> {
             }
             ExprKind::Function {
                 name,
+                type_params,
                 params,
                 body,
                 is_async,
@@ -1287,6 +1307,7 @@ impl<'a> FunctionLowerer<'a> {
                 let child_id = self.lower_nested_function(
                     node_ptr,
                     name.as_deref(),
+                    type_params,
                     params,
                     body,
                     *is_async,
@@ -1821,7 +1842,68 @@ impl<'a> FunctionLowerer<'a> {
         Some(self.intern_const(Value::RecordType(ty)))
     }
 
+    fn known_concrete_type_name(&self, name: &str) -> bool {
+        matches!(
+            name,
+            "any"
+                | "never"
+                | "none"
+                | "bool"
+                | "int"
+                | "float"
+                | "string"
+                | "bytes"
+                | "error"
+                | "list"
+                | "map"
+                | "cell"
+                | "task"
+                | "channel"
+                | "iterator"
+                | "file"
+                | "process"
+                | "process_input"
+                | "process_output"
+                | "Pair"
+                | "IteratorStep"
+                | "RecvResult"
+        ) || self.module.globals.contains_key(name)
+            || self.module.imports.contains(name)
+            || self.module.namespace_imports.contains_key(name)
+    }
+
+    fn find_active_type_param(&self, ty: &AstType) -> Option<String> {
+        match &ty.kind {
+            TypeKind::Named { path, args } => {
+                if path.len() == 1 {
+                    let name = path[0].as_str();
+                    if self.active_type_params.contains(name)
+                        || !self.known_concrete_type_name(name)
+                    {
+                        return Some(path[0].clone());
+                    }
+                }
+                args.iter().find_map(|arg| self.find_active_type_param(arg))
+            }
+            TypeKind::Optional(inner) => self.find_active_type_param(inner),
+            TypeKind::Function { params, ret, .. } => params
+                .iter()
+                .find_map(|param| self.find_active_type_param(&param.ty))
+                .or_else(|| self.find_active_type_param(ret)),
+        }
+    }
+
     fn lower_type_test_desc(&mut self, ty: &AstType) -> LowerResult<TypeTestDesc> {
+        if let Some(param) = self.find_active_type_param(ty) {
+            return Err(LowerError::new(
+                ty.line,
+                "type-test",
+                format!(
+                    "cannot lower runtime type test for generic or unknown type (generic type parameter '{}')",
+                    param
+                ),
+            ));
+        }
         Ok(match &ty.kind {
             TypeKind::Optional(inner) => TypeTestDesc::Optional(Box::new(
                 self.lower_type_test_desc(inner)?,

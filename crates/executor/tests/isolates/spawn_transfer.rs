@@ -580,14 +580,12 @@ fn returned_enum_same_name_different_variants_stay_distinct() {
 }
 
 #[test]
-fn duplicate_record_declarations_dedupe_to_first_destination_identity() {
+fn distinct_same_shape_record_declarations_keep_distinct_destination_identities() {
     let _serial = serial_lock();
     // Modules a and b each declare a distinct record Point { x, y }
-    // allocation with the same nominal key; a also binds the alias
-    // PointAlias to its Point. Registry traversal encounters a's
-    // declaration first (module load order), so values from BOTH
-    // modules must rebind to a's allocation: equality is Rc identity,
-    // and a keep-last hash insertion would fail the from_b check.
+    // allocation with identical name/fields; declaration identity includes
+    // the defining module, so values from b rebind to b's declaration and
+    // stay distinct from a's.
     let (_project, interp) = run_project(
         "duplicate-point",
         &[
@@ -601,12 +599,44 @@ fn duplicate_record_declarations_dedupe_to_first_destination_identity() {
             ),
             (
                 "main.lv",
-                "import a\nimport b\nfrom std.isolate import spawn\nasync function main() {\n    from_a = await spawn(a.make)\n    from_b = await spawn(b.make)\n    direct = a.Point { x: 1, y: 2 }\n    return [from_a == direct, from_b == direct, from_a == from_b]\n}\nresult = await main()\n",
+                "import a\nimport b\nfrom std.isolate import spawn\nasync function main() {\n    from_a = await spawn(a.make)\n    from_b = await spawn(b.make)\n    direct = a.Point { x: 1, y: 2 }\n    return [from_a == direct, from_b == direct, from_b == b.Point { x: 1, y: 2 }, from_a == from_b]\n}\nresult = await main()\n",
             ),
         ],
     );
     let result = interp.get_global("result").expect("result global");
-    assert_eq!(result.repr(), "[true, true, true]");
+    assert_eq!(result.repr(), "[true, false, true, false]");
+}
+
+#[test]
+fn user_record_and_enum_identity_and_same_shape_declarations_survive_isolates() {
+    let _serial = serial_lock();
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.isolate import spawn
+record A { x }
+record B { x }
+enum E1 { V { x }, U }
+enum E2 { V { x }, U }
+function make_a() { return A { x: 1 } }
+function make_b() { return B { x: 1 } }
+function make_e1() { return E1.V { x: 2 } }
+function make_e2() { return E2.V { x: 2 } }
+async function main() {
+    ra = await spawn(make_a)
+    rb = await spawn(make_b)
+    re1 = await spawn(make_e1)
+    re2 = await spawn(make_e2)
+    return [ra == A { x: 1 }, ra is A, ra is B, rb == B { x: 1 }, rb is B, rb is A, ra == rb, re1 == E1.V { x: 2 }, re1 is E1, re1 is E2, re2 == E2.V { x: 2 }, re1 == re2]
+}
+await main()
+"#,
+    );
+    assert_eq!(
+        v,
+        "[true, true, false, true, true, false, false, true, true, false, true, false]"
+    );
 }
 
 #[test]

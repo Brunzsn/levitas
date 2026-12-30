@@ -44,6 +44,7 @@ pub(super) fn const_key(value: &Value) -> ConstKey {
         Value::Host(value) => ConstKey::Ptr("host", Rc::as_ptr(value) as usize),
         Value::EnumType(value) => ConstKey::Ptr("enum_type", Rc::as_ptr(value) as usize),
         Value::RecordType(value) => ConstKey::Ptr("record_type", Rc::as_ptr(value) as usize),
+        Value::HostType(value) => ConstKey::Ptr("host_type", Rc::as_ptr(value) as usize),
         Value::Record(value) => ConstKey::Ptr("record", Rc::as_ptr(value) as usize),
         Value::EnumValue(value) => ConstKey::Ptr("enum_value", Rc::as_ptr(value) as usize),
         Value::Module(value) => ConstKey::Ptr("module", Rc::as_ptr(value) as usize),
@@ -88,7 +89,8 @@ pub(super) fn constant_class(value: &Value) -> ValueClass {
         | Value::Builtin(_)
         | Value::BuiltinRef(_)
         | Value::EnumType(_)
-        | Value::RecordType(_) => ValueClass::Scalar,
+        | Value::RecordType(_)
+        | Value::HostType(_) => ValueClass::Scalar,
         Value::Cell(_) | Value::Task(_) | Value::Channel(_) | Value::Host(_) => {
             ValueClass::SharedHandle
         }

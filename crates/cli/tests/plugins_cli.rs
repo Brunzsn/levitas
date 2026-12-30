@@ -384,3 +384,47 @@ if c is lvtestplugin.counter {
     assert!(out.status.success(), "stderr={}", stderr(&out));
     assert_eq!(stdout(&out), "8 8 9\n");
 }
+
+
+#[test]
+fn cli_run_from_imported_plugin_host_types_and_iterator_loop() {
+    let project = TempProject::new("plugin_host_type_from_import");
+    install_fixture(&project, "lvtestplugin");
+    project.write(
+        "main.lv",
+        r#"
+from lvtestplugin import counter, seq
+import lvtestplugin
+function use_counter(c: counter) -> bool {
+    if c is counter {
+        return c.value is int
+    }
+    return false
+}
+function main() -> none {
+    raw = lvtestplugin.new_counter(5)
+    if raw is counter {
+        print(use_counter(raw), raw is lvtestplugin.counter)
+    }
+    s = lvtestplugin.make_seq([1, 2, 3])
+    out: list<bool> = []
+    if s is seq {
+        if s is iterator<any> {
+            for x in s {
+                out.append(x is int)
+            }
+        }
+    }
+    print(out)
+}
+main()
+"#,
+    );
+    let out = run_cli_in(&["check", "--root", project.dir.to_str().unwrap(), "main.lv"], &project.dir, None);
+    assert!(out.status.success(), "check stderr={}", stderr(&out));
+    let out = run_cli_in(&["build", "--root", project.dir.to_str().unwrap(), "main.lv"], &project.dir, None);
+    assert!(out.status.success(), "build stderr={}", stderr(&out));
+    let out = run_cli_in(&["run", "main.lv"], &project.dir, None);
+    assert!(out.status.success(), "run stderr={}", stderr(&out));
+    assert_eq!(stdout(&out), "true true\n[true, true, true]\n");
+}

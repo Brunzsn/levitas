@@ -156,7 +156,7 @@ pub(crate) struct CaptureFrame {
     pub bindings: HashMap<String, CaptureBinding>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct FlowState {
     pub reachable: bool,
     pub assigned: HashSet<String>,
@@ -279,6 +279,10 @@ pub(crate) struct Checker<'w> {
     pub var_start: usize,
     pub checking_module_id: usize,
     pub never_results: usize,
+    /// While checking a statically unreachable branch, completion/throw
+    /// flow recording is suppressed so unreachable code never contributes
+    /// catch-entry or finally-entry flows.
+    pub(crate) suppress_completions: usize,
 }
 
 impl<'w> Checker<'w> {
@@ -314,6 +318,7 @@ impl<'w> Checker<'w> {
             var_start: 0,
             checking_module_id: 0,
             never_results: 0,
+            suppress_completions: 0,
         }
     }
 
@@ -344,6 +349,7 @@ impl<'w> Checker<'w> {
         self.top_completion_frames.clear();
         self.var_start = self.solver.vars.len();
         self.checking_module_id = input.id;
+        self.suppress_completions = 0;
     }
 
     pub fn path_string(&self) -> Option<String> {
@@ -678,33 +684,47 @@ impl<'w> Checker<'w> {
         self.record_loop_break_at_depth(flow, self.loop_depth());
     }
 
+    pub(crate) fn suppress_completions_begin(&mut self) {
+        self.suppress_completions += 1;
+    }
+
+    pub(crate) fn suppress_completions_end(&mut self) {
+        self.suppress_completions = self.suppress_completions.saturating_sub(1);
+    }
+
+    fn push_unique_flow(flows: &mut Vec<FlowState>, flow: FlowState) {
+        if !flows.contains(&flow) {
+            flows.push(flow);
+        }
+    }
+
     pub fn record_loop_break_at_depth(&mut self, flow: FlowState, depth: usize) {
-        if !flow.reachable {
+        if !flow.reachable || self.suppress_completions > 0 {
             return;
         }
         match self.funcs.last_mut() {
             Some(f) => {
                 for frame in f.completion_frames.iter_mut().rev() {
                     if frame.has_finally && frame.loop_depth == depth {
-                        frame.pending_breaks.push(flow.clone());
-                        frame.flows.push(flow);
+                        Self::push_unique_flow(&mut frame.pending_breaks, flow.clone());
+                        Self::push_unique_flow(&mut frame.flows, flow);
                         return;
                     }
                 }
                 if let Some(top) = f.loop_breaks.last_mut() {
-                    top.push(flow);
+                    Self::push_unique_flow(top, flow);
                 }
             }
             None => {
                 for frame in self.top_completion_frames.iter_mut().rev() {
                     if frame.has_finally && frame.loop_depth == depth {
-                        frame.pending_breaks.push(flow.clone());
-                        frame.flows.push(flow);
+                        Self::push_unique_flow(&mut frame.pending_breaks, flow.clone());
+                        Self::push_unique_flow(&mut frame.flows, flow);
                         return;
                     }
                 }
                 if let Some(top) = self.top_loop_breaks.last_mut() {
-                    top.push(flow);
+                    Self::push_unique_flow(top, flow);
                 }
             }
         }
@@ -804,14 +824,14 @@ impl<'w> Checker<'w> {
     /// Record an uncatchable abrupt completion (return or a bottom-valued
     /// statement/expression) into the innermost enclosing finally frame.
     pub fn record_uncatchable_completion(&mut self, flow: FlowState) {
-        if !flow.reachable {
+        if !flow.reachable || self.suppress_completions > 0 {
             return;
         }
         let push = |frames: &mut Vec<CompletionFrame>, flow: FlowState| -> bool {
             for frame in frames.iter_mut().rev() {
                 if frame.has_finally {
-                    frame.pending_uncatchable.push(flow.clone());
-                    frame.flows.push(flow);
+                    Self::push_unique_flow(&mut frame.pending_uncatchable, flow.clone());
+                    Self::push_unique_flow(&mut frame.flows, flow);
                     return true;
                 }
             }
@@ -828,18 +848,21 @@ impl<'w> Checker<'w> {
     }
 
     pub fn record_never_completion_flow(&mut self, flow: FlowState) {
-        self.record_uncatchable_completion(flow);
+        // A never-returning expression may terminate by throwing; record the
+        // flow at that point as a catchable throw entry (routing through any
+        // intervening finally frames before an outer catch).
+        self.record_throw_completion(flow);
     }
 
     pub fn record_return_completion(&mut self, flow: FlowState) {
-        if !flow.reachable {
+        if !flow.reachable || self.suppress_completions > 0 {
             return;
         }
         let push = |frames: &mut Vec<CompletionFrame>, flow: FlowState| -> bool {
             for frame in frames.iter_mut().rev() {
                 if frame.has_finally {
-                    frame.pending_returns.push(flow.clone());
-                    frame.flows.push(flow);
+                    Self::push_unique_flow(&mut frame.pending_returns, flow.clone());
+                    Self::push_unique_flow(&mut frame.flows, flow);
                     return true;
                 }
             }
@@ -859,18 +882,24 @@ impl<'w> Checker<'w> {
     /// receives the flow; otherwise it runs the innermost finally (then
     /// propagates to outer catches/finallys after that finally exits).
     pub fn record_throw_completion(&mut self, flow: FlowState) {
-        if !flow.reachable {
+        if !flow.reachable || self.suppress_completions > 0 {
             return;
         }
         fn route(frames: &mut Vec<CompletionFrame>, flow: FlowState) {
             for frame in frames.iter_mut().rev() {
                 if frame.has_catch && !frame.in_catch {
-                    frame.throw_entry_flows.push(flow);
+                    if !frame.throw_entry_flows.contains(&flow) {
+                        frame.throw_entry_flows.push(flow);
+                    }
                     return;
                 }
                 if frame.has_finally {
-                    frame.pending_throws.push(flow.clone());
-                    frame.flows.push(flow);
+                    if !frame.pending_throws.contains(&flow) {
+                        frame.pending_throws.push(flow.clone());
+                    }
+                    if !frame.flows.contains(&flow) {
+                        frame.flows.push(flow);
+                    }
                     return;
                 }
             }
@@ -882,14 +911,14 @@ impl<'w> Checker<'w> {
     }
 
     pub fn record_continue_completion(&mut self, flow: FlowState, depth: usize) {
-        if !flow.reachable {
+        if !flow.reachable || self.suppress_completions > 0 {
             return;
         }
         let push = |frames: &mut Vec<CompletionFrame>, flow: FlowState| -> bool {
             for frame in frames.iter_mut().rev() {
                 if frame.has_finally && frame.loop_depth == depth {
-                    frame.pending_continues.push(flow.clone());
-                    frame.flows.push(flow);
+                    Self::push_unique_flow(&mut frame.pending_continues, flow.clone());
+                    Self::push_unique_flow(&mut frame.flows, flow);
                     return true;
                 }
             }

@@ -3,6 +3,13 @@
 
 use super::*;
 use crate::fast_hash::{FastHashMap, FastHasher};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_ANON_TYPE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn fresh_decl_id(kind: &str) -> String {
+    format!("anon:{}:{}", kind, NEXT_ANON_TYPE_ID.fetch_add(1, Ordering::Relaxed))
+}
 
 /// First declaration of a name wins for duplicate names, indexed with the
 /// shared deterministic fast hasher.
@@ -29,8 +36,11 @@ const RECORD_LINEAR_FIELD_LIMIT: usize = 4;
 /// not the name, so two declarations with the same name/fields differ.
 /// Storage is private and descriptors are immutable after construction, so
 /// the field-name index built by `new` stays in sync with `fields`.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct RecordTypeVal {
+    /// Stable declaration identity carried across bytecode shared constants,
+    /// channel snapshots, and isolate transfers.
+    pub(super) decl_id: String,
     pub(super) name: String,
     pub(super) fields: Vec<String>,
     // Empty for small records (linear scan in field_position);
@@ -38,14 +48,35 @@ pub struct RecordTypeVal {
     pub(super) field_positions: FastHashMap<String, usize>,
 }
 
+impl Clone for RecordTypeVal {
+    fn clone(&self) -> Self {
+        // A cloned descriptor is a fresh allocation with fresh nominal
+        // identity; declaration identity is only preserved explicitly through
+        // with_decl_id and transfer keys.
+        Self::with_decl_id(fresh_decl_id("record"), self.name.clone(), self.fields.clone())
+    }
+}
+
 impl RecordTypeVal {
     pub fn new(name: impl Into<String>, fields: Vec<String>) -> Self {
+        Self::with_decl_id(fresh_decl_id("record"), name, fields)
+    }
+
+    pub fn with_decl_id(
+        decl_id: impl Into<String>,
+        name: impl Into<String>,
+        fields: Vec<String>,
+    ) -> Self {
         let field_positions = if fields.len() <= RECORD_LINEAR_FIELD_LIMIT {
             FastHashMap::default()
         } else {
             first_positions(&fields, |field| field.as_str())
         };
-        Self { name: name.into(), fields, field_positions }
+        Self { decl_id: decl_id.into(), name: name.into(), fields, field_positions }
+    }
+
+    pub fn decl_id(&self) -> &str {
+        &self.decl_id
     }
 
     pub fn name(&self) -> &str {
@@ -258,6 +289,9 @@ impl Hash for EnumVariantVal {
 /// variants (Rc::ptr_eq, spec section 4.11).
 #[derive(Debug)]
 pub struct EnumTypeVal {
+    /// Stable declaration identity carried across bytecode shared constants,
+    /// channel snapshots, and isolate transfers.
+    pub(super) decl_id: String,
     pub(super) name: String,
     pub(super) variants: Vec<EnumVariantVal>,
     pub(super) variant_positions: FastHashMap<String, usize>,
@@ -275,25 +309,37 @@ impl Clone for EnumTypeVal {
         // A cloned declaration has fresh nominal identity, so it starts
         // with an empty weak cache; cached values belong to the source
         // declaration and would carry its identity.
-        Self {
-            name: self.name.clone(),
-            variants: self.variants.clone(),
-            variant_positions: self.variant_positions.clone(),
-            nullary_values: RefCell::new(vec![None; self.variants.len()]),
-        }
+        Self::with_decl_id(
+            fresh_decl_id("enum"),
+            self.name.clone(),
+            self.variants.clone(),
+        )
     }
 }
 
 impl EnumTypeVal {
     pub fn new(name: impl Into<String>, variants: Vec<EnumVariantVal>) -> Self {
+        Self::with_decl_id(fresh_decl_id("enum"), name, variants)
+    }
+
+    pub fn with_decl_id(
+        decl_id: impl Into<String>,
+        name: impl Into<String>,
+        variants: Vec<EnumVariantVal>,
+    ) -> Self {
         let variant_positions = first_positions(&variants, |variant| variant.name());
         let nullary_values = RefCell::new(vec![None; variants.len()]);
         Self {
+            decl_id: decl_id.into(),
             name: name.into(),
             variants,
             variant_positions,
             nullary_values,
         }
+    }
+
+    pub fn decl_id(&self) -> &str {
+        &self.decl_id
     }
 
     /// Nullary variant value, shared through the weak cache while a
@@ -618,17 +664,23 @@ impl ExactSizeIterator for EnumFieldIter<'_> {}
 
 
 
-fn known_record_schema(name: &str) -> Option<(&'static str, &'static [&'static str])> {
+fn prelude_record_schema(name: &str) -> Option<(&'static str, &'static [&'static str])> {
     Some(match name {
-        "Pair" => ("Pair", &["first", "second"]),
-        "IteratorStep" => ("IteratorStep", &["done", "value"]),
-        "RecvResult" => ("RecvResult", &["done", "value"]),
+        "Pair" => ("prelude:Pair", &["first", "second"]),
+        "IteratorStep" => ("prelude:IteratorStep", &["done", "value"]),
+        "RecvResult" => ("prelude:RecvResult", &["done", "value"]),
+        _ => return None,
+    })
+}
+
+fn catalog_record_schema(name: &str) -> Option<(&'static str, &'static [&'static str])> {
+    Some(match name {
         "ProcessResult" => (
-            "ProcessResult",
+            "std.process:ProcessResult",
             &["exit_code", "signal", "success", "timed_out", "stdout", "stderr"],
         ),
         "ProcessStatus" => (
-            "ProcessStatus",
+            "std.process:ProcessStatus",
             &["exit_code", "signal", "success", "timed_out"],
         ),
         _ => return None,
@@ -638,55 +690,60 @@ fn known_record_schema(name: &str) -> Option<(&'static str, &'static [&'static s
 thread_local! {
     /// Canonical compiler-known record declarations shared by every proto and
     /// transfer materialization on this thread (prelude records and bundled
-    /// catalog record types). Their runtime descriptors must be pointer-equal
-    /// within an isolate so type tests and record equality are stable.
-    static CANONICAL_RECORD_TYPES: RefCell<FastHashMap<&'static str, Rc<RecordTypeVal>>> =
+    /// catalog record types), keyed by their stable declaration identity.
+    /// User declarations never pass through this registry, so a user record
+    /// named ProcessResult cannot collide with std.process.ProcessResult.
+    static CANONICAL_RECORD_TYPES: RefCell<FastHashMap<String, Rc<RecordTypeVal>>> =
         RefCell::new(FastHashMap::default());
+    static CANONICAL_ENUM_TYPES: RefCell<FastHashMap<String, Rc<EnumTypeVal>>> =
+        RefCell::new(FastHashMap::default());
+}
+
+/// Return the canonical record declaration for an explicit stable identity.
+pub fn canonical_record_type_with_id(
+    id: &str,
+    name: &str,
+    fields: &[String],
+) -> Rc<RecordTypeVal> {
+    CANONICAL_RECORD_TYPES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(existing) = cache.get(id) {
+            return existing.clone();
+        }
+        let ty = Rc::new(RecordTypeVal::with_decl_id(id.to_string(), name, fields.to_vec()));
+        cache.insert(id.to_string(), ty.clone());
+        ty
+    })
+}
+
+/// Return the canonical enum declaration for an explicit stable identity.
+pub fn canonical_enum_type_with_id(
+    id: &str,
+    name: &str,
+    variants: &[EnumVariantVal],
+) -> Rc<EnumTypeVal> {
+    CANONICAL_ENUM_TYPES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(existing) = cache.get(id) {
+            return existing.clone();
+        }
+        let ty = Rc::new(EnumTypeVal::with_decl_id(id.to_string(), name, variants.to_vec()));
+        cache.insert(id.to_string(), ty.clone());
+        ty
+    })
 }
 
 /// Return the canonical shared declaration for a compiler-known prelude
 /// record, creating it once per thread on first use.
 pub fn prelude_record_type(name: &str) -> Option<Rc<RecordTypeVal>> {
-    match name {
-        "Pair" | "IteratorStep" | "RecvResult" => {}
-        _ => return None,
-    }
-    let (key, fields) = known_record_schema(name)?;
-    CANONICAL_RECORD_TYPES.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if let Some(existing) = cache.get(key) {
-            return Some(existing.clone());
-        }
-        let ty = Rc::new(RecordTypeVal::new(
-            key,
-            fields.iter().map(|f| (*f).to_string()).collect(),
-        ));
-        cache.insert(key, ty.clone());
-        Some(ty)
-    })
+    let (id, fields) = prelude_record_schema(name)?;
+    let fields: Vec<String> = fields.iter().map(|f| (*f).to_string()).collect();
+    Some(canonical_record_type_with_id(id, name, &fields))
 }
 
-/// Return a record declaration for the given name/fields, reusing the
-/// canonical shared descriptor when the declaration matches a compiler-known
-/// prelude or bundled catalog record schema.
-pub fn canonical_record_type(name: &str, fields: &[String]) -> Rc<RecordTypeVal> {
-    if let Some((key, known_fields)) = known_record_schema(name) {
-        if known_fields.len() == fields.len()
-            && known_fields.iter().zip(fields).all(|(k, f)| *k == f.as_str())
-        {
-            return CANONICAL_RECORD_TYPES.with(|cache| {
-                let mut cache = cache.borrow_mut();
-                if let Some(existing) = cache.get(key) {
-                    return existing.clone();
-                }
-                let ty = Rc::new(RecordTypeVal::new(
-                    key,
-                    known_fields.iter().map(|f| (*f).to_string()).collect(),
-                ));
-                cache.insert(key, ty.clone());
-                ty
-            });
-        }
-    }
-    Rc::new(RecordTypeVal::new(name.to_string(), fields.to_vec()))
+/// Return the canonical declaration for a bundled catalog record type.
+pub fn catalog_record_type(name: &str) -> Option<Rc<RecordTypeVal>> {
+    let (id, fields) = catalog_record_schema(name)?;
+    let fields: Vec<String> = fields.iter().map(|f| (*f).to_string()).collect();
+    Some(canonical_record_type_with_id(id, name, &fields))
 }

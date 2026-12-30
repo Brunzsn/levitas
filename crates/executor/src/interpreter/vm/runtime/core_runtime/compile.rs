@@ -55,6 +55,7 @@ impl Interpreter {
                 }
             }
             ModuleContext {
+                module_identity: env.identity.to_string(),
                 globals: env
                     .global_index
                     .iter()

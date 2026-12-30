@@ -5,6 +5,10 @@ use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Default)]
 pub struct ModuleContext {
+    /// Stable module identity used to derive declaration identities for
+    /// records/enums. Empty in synthetic/test contexts, yielding an
+    /// anonymous per-compile identity fallback.
+    pub module_identity: String,
     pub globals: HashMap<String, u16>,
     pub imports: HashSet<String>,
     /// Import binding name -> dense slot in the compiling module environment.

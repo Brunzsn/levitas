@@ -155,10 +155,24 @@ impl<'w> Checker<'w> {
         }
     }
 
+    fn host_iterator_compatible(&self, host: &Ty, iterator: &Ty) -> bool {
+        let Ty::Host(HostKind::Plugin { module, name }) = host else {
+            return false;
+        };
+        matches!(iterator, Ty::Iterator(_))
+            && self
+                .world
+                .host_type(module, name)
+                .is_some_and(|decl| decl.is_iterator)
+    }
+
     fn types_compatible_for_test(&mut self, a: &Ty, b: &Ty) -> bool {
         let a = self.resolve(a);
         let b = self.resolve(b);
         if matches!(a, Ty::Any) || matches!(b, Ty::Any) {
+            return true;
+        }
+        if self.host_iterator_compatible(&a, &b) || self.host_iterator_compatible(&b, &a) {
             return true;
         }
         if matches!(a, Ty::Var(_)) || matches!(b, Ty::Var(_)) {

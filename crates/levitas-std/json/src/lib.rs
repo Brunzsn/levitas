@@ -680,6 +680,9 @@ fn write_value(value: &Value, depth: usize, out: &mut String) -> Result<(), Host
         Value::RecordType(_) => {
             return Err(HostError::value("cannot serialize record type as JSON"));
         }
+        Value::HostType(_) => {
+            return Err(HostError::value("cannot serialize host type as JSON"));
+        }
         Value::EnumValue(_) => return Err(HostError::value("cannot serialize enum as JSON")),
         Value::EnumType(_) => return Err(HostError::value("cannot serialize enum type as JSON")),
         Value::Bytes(_) => return Err(HostError::value("cannot serialize bytes as JSON")),

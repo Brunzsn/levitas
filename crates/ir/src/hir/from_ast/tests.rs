@@ -541,6 +541,7 @@ fn resolves_static_builtins_imports_globals_and_namespace_exports() {
     exports.insert("answer".to_string(), 3u16);
     module_export_slots.insert(7usize, exports);
     let module = ModuleContext {
+        module_identity: String::new(),
         globals,
         imports,
         import_slots,
@@ -1343,6 +1344,27 @@ fn generic_type_parameter_type_test_lowering_is_rejected() {
         assert!(
             err.message.contains("generic or unknown type"),
             "source {source:?}: {err}"
+        );
+    }
+}
+
+
+#[test]
+fn runtime_type_tests_reject_generic_parameters_inside_structured_types() {
+    let cases = [
+        "record Box<T> { value: T }\nfunction f<T>(x) { return x is Box<T> }\n",
+        "record Maybe<T> { value: T }\nfunction f<T>(x) { return x is Maybe<T>? }\n",
+        "function f<T>(x) { return x is list<Maybe<T>> }\n",
+        "function f<T>(x) { return x is (a: T) -> none }\n",
+        "function f<T>(x) { return match x { v: list<T> => v } }\n",
+        "record Box<T> { value: T }\nx = 1\ny = x is Box<T>\n",
+    ];
+    for source in cases {
+        let err = try_lower_source(source).expect_err("generic runtime type test must be rejected");
+        let text = format!("{err:?}");
+        assert!(
+            text.contains("type-test") || text.contains("generic"),
+            "unexpected error for {source:?}: {text}"
         );
     }
 }

@@ -5,9 +5,9 @@ use super::*;
 use levitas_core::transfer::{EnumTypeKey, RecordTypeKey};
 use levitas_core::value::{EnumTypeVal, RecordTypeVal};
 
-/// Resolve a snapshot record type through `types`, falling back to the
-/// type key's own declaration when the destination has no matching nominal
-/// type.
+/// Resolve a snapshot record type through `types` (declaration identity
+/// key), falling back to a fresh destination declaration carrying the same
+/// declaration identity when the destination has no matching entry.
 pub(crate) fn resolve_record_type_in(
     types: &HashMap<RecordTypeKey, Rc<RecordTypeVal>>,
     key: &RecordTypeKey,
@@ -15,8 +15,9 @@ pub(crate) fn resolve_record_type_in(
     types.get(key).cloned().unwrap_or_else(|| key.to_type())
 }
 
-/// Resolve a snapshot enum type through `types`, falling back to the type
-/// key's own declaration when the destination has no matching nominal type.
+/// Resolve a snapshot enum type through `types` (declaration identity key),
+/// falling back to a fresh destination declaration carrying the same
+/// declaration identity when the destination has no matching entry.
 pub(crate) fn resolve_enum_type_in(
     types: &HashMap<EnumTypeKey, Rc<EnumTypeVal>>,
     key: &EnumTypeKey,
@@ -161,8 +162,6 @@ impl TransferResolver for ChannelTransferResolver {
     }
 
     fn resolve_enum_type(&self, key: &EnumTypeKey) -> Result<Rc<EnumTypeVal>, HostError> {
-        // EnumTypeKey equality is the canonical nominal match
-        // (name + variant names and field-name lists, in order).
         Ok(resolve_enum_type_in(&self.enum_types, key))
     }
 
@@ -221,6 +220,8 @@ pub(crate) struct DestResolver<'a> {
     pub(crate) env_bound: &'a HashSet<(usize, String, usize)>,
     pub(crate) native_exports: HashMap<String, HashMap<String, Value>>,
     pub(crate) canonical: RefCell<HashMap<(usize, String, usize), Value>>,
+    pub(crate) record_types: HashMap<RecordTypeKey, Rc<RecordTypeVal>>,
+    pub(crate) enum_types: HashMap<EnumTypeKey, Rc<EnumTypeVal>>,
 }
 
 impl TransferResolver for DestResolver<'_> {
@@ -268,9 +269,14 @@ impl TransferResolver for DestResolver<'_> {
     fn resolve_native_function(&self, identity: &NativeFunctionIdentity) -> Result<Value, HostError> {
         native_export_or_missing(&self.native_exports, identity)
     }
-    // Builtins rebound by name (core default), record/enum types fresh
-    // per snapshot type node (core default, memoized by the
-    // materializer), host values rejected at build time (core default).
+
+    fn resolve_record_type(&self, key: &RecordTypeKey) -> Result<Rc<RecordTypeVal>, HostError> {
+        Ok(resolve_record_type_in(&self.record_types, key))
+    }
+
+    fn resolve_enum_type(&self, key: &EnumTypeKey) -> Result<Rc<EnumTypeVal>, HostError> {
+        Ok(resolve_enum_type_in(&self.enum_types, key))
+    }
 }
 
 #[cfg(test)]

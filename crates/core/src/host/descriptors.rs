@@ -125,6 +125,8 @@ pub struct HostMethodInfo {
 #[derive(Clone)]
 pub struct HostDescriptor {
     pub(crate) name: String,
+    /// Defining native/plugin module for plugin-declared host types.
+    pub(crate) module: Option<String>,
     pub(crate) type_id: TypeId,
     pub(crate) display: Option<ErasedDisplayFn>,
     // Declaration order, kept for order-preserving introspection
@@ -162,6 +164,7 @@ impl std::fmt::Debug for HostDescriptor {
 
 impl HostDescriptor {
     pub fn name(&self) -> &str { &self.name }
+    pub fn module(&self) -> Option<&str> { self.module.as_deref() }
     pub fn is_iterator(&self) -> bool { self.step.is_some() }
     pub fn has_close(&self) -> bool { self.close.is_some() }
     // Indexed method lookup returning a reference (no String clone
@@ -707,6 +710,7 @@ type RestoreClosure<T> = Arc<dyn Fn(&dyn Any) -> Result<T, HostError> + Send + S
 
 pub struct HostType<T> {
     name: String,
+    module: Option<String>,
     display: Option<DisplayClosure<T>>,
     methods: Vec<(String, Arity, MethodKind, MethodClosure<T>)>,
     async_methods: Vec<(String, Arity, AsyncMethodClosure<T>)>,
@@ -725,6 +729,7 @@ impl<T: 'static> HostType<T> {
     pub fn new(name: impl Into<String>) -> Self {
         HostType {
             name: name.into(),
+            module: None,
             display: None,
             methods: Vec::new(),
             async_methods: Vec::new(),
@@ -738,6 +743,10 @@ impl<T: 'static> HostType<T> {
             restore: None,
             shared_declared: false,
         }
+    }
+    pub fn module_name(mut self, module: impl Into<String>) -> Self {
+        self.module = Some(module.into());
+        self
     }
     pub fn display<F>(mut self, f: F) -> Self
     where
@@ -1037,6 +1046,7 @@ impl<T: 'static> HostType<T> {
         );
         Ok(Rc::new(HostDescriptor {
             name: self.name,
+            module: self.module,
             type_id: TypeId::of::<T>(),
             display,
             methods,

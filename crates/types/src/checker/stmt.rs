@@ -99,10 +99,8 @@ impl<'w> Checker<'w> {
         let site = Site::line(stmt.line);
         match &stmt.kind {
             StmtKind::Expr(expr) => {
-                let flow_before = self.current_flow();
                 let ty = self.check_expr(expr, None);
                 if matches!(self.resolve(&ty), Ty::Never) {
-                    self.record_never_completion_flow(flow_before);
                     self.mark_flow_unreachable();
                 }
             }
@@ -118,33 +116,49 @@ impl<'w> Checker<'w> {
                 let cond_never = matches!(self.resolve(&cty), Ty::Never);
                 let saved = self.current_flow();
                 if cond_never {
-                    self.record_never_completion_flow(saved.clone());
-                }
-                let true_flow = self.refine_condition(cond, true, &saved);
-                self.set_current_flow(true_flow);
-                self.check_stmts(then_body);
-                let then_exit = self.current_flow();
-                let false_flow = self.refine_condition(cond, false, &saved);
-                self.set_current_flow(false_flow);
-                self.check_stmts(else_body);
-                let else_exit = self.current_flow();
-                let mut merged = self.merge_flows(&then_exit, &else_exit);
-                if cond_never {
-                    self.record_never_completion_flow(saved.clone());
+                    // Both branches are statically unreachable: still check
+                    // them for diagnostics, but suppress completion flows so
+                    // no unreachable branch contributes catch/finally entries.
+                    self.suppress_completions_begin();
+                    let true_flow = self.refine_condition(cond, true, &saved);
+                    self.set_current_flow(true_flow);
+                    self.check_stmts(then_body);
+                    let false_flow = self.refine_condition(cond, false, &saved);
+                    self.set_current_flow(false_flow);
+                    self.check_stmts(else_body);
+                    self.suppress_completions_end();
+                    let mut merged = saved;
                     merged.reachable = false;
+                    self.set_current_flow(merged);
+                } else {
+                    let true_flow = self.refine_condition(cond, true, &saved);
+                    self.set_current_flow(true_flow);
+                    self.check_stmts(then_body);
+                    let then_exit = self.current_flow();
+                    let false_flow = self.refine_condition(cond, false, &saved);
+                    self.set_current_flow(false_flow);
+                    self.check_stmts(else_body);
+                    let else_exit = self.current_flow();
+                    let merged = self.merge_flows(&then_exit, &else_exit);
+                    self.set_current_flow(merged);
                 }
-                self.set_current_flow(merged);
             }
             StmtKind::While { cond, body } => {
                 let cty = self.check_expr(cond, None);
                 self.require_bool_condition(&cty, Site::line(cond.line), "while condition");
                 let cond_never = matches!(self.resolve(&cty), Ty::Never);
                 let saved = self.current_flow();
+                if cond_never {
+                    self.suppress_completions_begin();
+                }
                 let true_flow = self.refine_condition(cond, true, &saved);
                 self.set_current_flow(true_flow);
                 self.enter_loop();
                 self.check_stmts(body);
                 let breaks = self.leave_loop();
+                if cond_never {
+                    self.suppress_completions_end();
+                }
                 let mut after: Option<FlowState> = None;
                 if !is_literal_true(cond) && !cond_never {
                     let false_flow = self.refine_condition(cond, false, &saved);
@@ -172,13 +186,14 @@ impl<'w> Checker<'w> {
                 let it_ty = self.check_expr(iter, None);
                 let saved = self.current_flow();
                 if matches!(self.resolve(&it_ty), Ty::Never) {
-                    self.record_never_completion_flow(saved.clone());
+                    self.suppress_completions_begin();
                     let mut flow = saved.clone();
                     self.bind_unreachable_loop_pattern(pattern, &mut flow, Site::line(stmt.line));
                     self.set_current_flow(flow);
                     self.enter_loop();
                     self.check_stmts(body);
                     let _ = self.leave_loop();
+                    self.suppress_completions_end();
                     self.mark_flow_unreachable();
                     return;
                 }
@@ -292,9 +307,7 @@ impl<'w> Checker<'w> {
                         false
                     }
                 };
-                if value_never {
-                    self.record_never_completion_flow(flow_before);
-                } else {
+                if !value_never {
                     if let Some(f) = self.funcs.last_mut() {
                         f.has_return = true;
                     }
@@ -330,7 +343,6 @@ impl<'w> Checker<'w> {
                 let ty = self.check_expr(expr, None);
                 let r = self.resolve(&ty);
                 if matches!(r, Ty::Never) {
-                    self.record_never_completion_flow(flow_before);
                     self.mark_flow_unreachable();
                     return;
                 }
@@ -378,6 +390,18 @@ impl<'w> Checker<'w> {
             Ty::String => Ty::String,
             Ty::Bytes => Ty::Int,
             Ty::Iterator(e) => self.resolve(&e),
+            Ty::Host(HostKind::Plugin { module, name }) => {
+                if self
+                    .world
+                    .host_type(&module, &name)
+                    .is_some_and(|decl| decl.is_iterator)
+                {
+                    Ty::Any
+                } else {
+                    self.error_at(site, format!("cannot iterate over host type '{}'", name));
+                    Ty::Never
+                }
+            }
             Ty::Var(_) => {
                 let elem = self.fresh_var(
                     crate::ty::Constraints::NONE,
@@ -468,7 +492,6 @@ impl<'w> Checker<'w> {
                 }
             }
             if value_is_never {
-                self.record_never_completion_flow(flow_before);
                 self.mark_flow_unreachable();
             } else {
                 self.flow_mark_assigned(name);
@@ -524,7 +547,6 @@ impl<'w> Checker<'w> {
             let flow_before = self.current_flow();
             let rhs_ty = self.check_expr(value, None);
             if matches!(self.resolve(&rhs_ty), Ty::Never) {
-                self.record_never_completion_flow(flow_before);
                 self.mark_flow_unreachable();
                 return;
             }
@@ -535,6 +557,11 @@ impl<'w> Checker<'w> {
         }
         let is_set = op == AssignOp::Set;
         let flow_before = self.current_flow();
+        if place_contains_index(target) {
+            // Indexed place assignment can fail (bounds/missing key/type)
+            // after previous assignments; keep a throw snapshot.
+            self.record_throw_completion(flow_before.clone());
+        }
         let info = self.resolve_place(target, is_set, line);
         match op {
             AssignOp::Set => {
@@ -582,7 +609,6 @@ impl<'w> Checker<'w> {
                     }
                 }
                 if rhs_never {
-                    self.record_never_completion_flow(flow_before);
                     self.mark_flow_unreachable();
                 } else if !info.readonly_error {
                     match &info.root {
@@ -616,7 +642,6 @@ impl<'w> Checker<'w> {
                     compound_never = matches!(self.resolve(&rhs), Ty::Never);
                 }
                 if compound_never {
-                    self.record_never_completion_flow(flow_before);
                     self.mark_flow_unreachable();
                 }
                 if !info.readonly_error {
@@ -1123,6 +1148,14 @@ impl<'w> Checker<'w> {
         } else {
             self.set_current_flow(normal_exit);
         }
+    }
+}
+
+fn place_contains_index(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Index(_, _) | ExprKind::Slice { .. } => true,
+        ExprKind::Get(base, _) | ExprKind::Paren(base) => place_contains_index(base),
+        _ => false,
     }
 }
 

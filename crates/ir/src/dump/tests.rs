@@ -1172,7 +1172,7 @@ use levitas_core::value::Value;
         assert!(dump.contains(
             "      raise kind=n2(\"type\") message=n3(\"bad\") ; line=6 effects=can_error"
         ));
-        assert!(dump.contains("      v18:? = test_pattern p0 value=v0 ; line=7 effects=pure"));
+        assert!(dump.contains("      v18:? = test_pattern p0 value=v0 ; line=7 effects=can_error"));
         assert!(dump.contains("      v19:? = unary not v18 ; line=7 effects=can_error"));
         assert!(dump.contains(
             "      v22:? = slice base=v0 start=v18 stop=none step=k0(1) ; line=7 effects=can_error|allocates"

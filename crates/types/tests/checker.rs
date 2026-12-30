@@ -2191,3 +2191,29 @@ function main() -> none {
         "unexpected keyword",
     );
 }
+
+
+#[test]
+fn catch_entry_merges_never_and_fallible_operation_flows() {
+    check_ok(
+        r#"
+function _die() -> never { throw "x" }
+function may() -> int { return 1 }
+function a() -> int { try { x = 1; _die() } catch e { return x } }
+function b() -> int { try { x = 1; return _die() } catch e { return x } }
+function c() -> int { try { x = 1; throw _die() } catch e { return x } }
+function d() -> int { try { x = 1; 1 / 0 } catch e { return x }
+    return 0 }
+function e() -> int { try { x = 1; may() } catch err { return x }
+    return 0 }
+"#,
+    );
+    err_contains(
+        "function _die() -> never { throw \"x\" }\nfunction f() -> int { try { _die()\n x = 1 } catch e { return x } }",
+        "used before assignment",
+    );
+    err_contains(
+        "function _die() -> never { throw \"x\" }\nfunction f() -> int { try { if _die() { x = 1 } } catch e { return x } }",
+        "used before assignment",
+    );
+}

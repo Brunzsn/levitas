@@ -364,6 +364,35 @@ fn channel_transfer_many_record_and_enum_types_rebind_to_destination() {
     assert_eq!(v, "[true, 0, 1]");
 }
 #[test]
+fn channel_transfer_user_record_and_enum_identity_and_same_shape_declarations() {
+    let mut interp = interp();
+    let v = eval_repr(
+        &mut interp,
+        r##"
+from std.channel import channel
+from std.task import spawn
+record A { x }
+record B { x }
+enum E1 { V { x }, U }
+enum E2 { V { x }, U }
+async function main() {
+    ch = channel(1)
+    payload = [A { x: 1 }, B { x: 1 }, E1.V { x: 2 }, E2.V { x: 2 }, A, B, E1, E2]
+    s = ch.send(payload)
+    spawn(s)
+    got = (await ch.receive())[1]
+    return [got[0] == A { x: 1 }, got[0] is A, got[0] is B, got[1] == B { x: 1 }, got[1] is B, got[2] == E1.V { x: 2 }, got[2] is E1, got[2] is E2, got[3] == E2.V { x: 2 }, got[4] == A, got[5] == B, got[6] == E1, got[7] == E2, got[0] == got[1], got[2] == got[3]]
+}
+await main()
+"##,
+    );
+    assert_eq!(
+        v,
+        "[true, true, false, true, true, true, true, false, true, true, true, true, true, false, false]"
+    );
+}
+
+#[test]
 fn channel_transfer_duplicate_alias_and_enum_name_edges() {
     // Duplicate alias: PointAlias holds the same record type value as
     // Point, so both received type values are the one destination

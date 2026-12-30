@@ -369,8 +369,6 @@ impl TransferResolver for ReturnResolver {
     }
 
     fn resolve_enum_type(&self, key: &EnumTypeKey) -> Result<Rc<EnumTypeVal>, HostError> {
-        // EnumTypeKey equality is the canonical nominal match
-        // (name + variant names and field-name lists, in order).
         Ok(resolve_enum_type_in(&self.enum_types, key))
     }
 

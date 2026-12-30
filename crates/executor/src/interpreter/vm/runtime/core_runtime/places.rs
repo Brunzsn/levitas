@@ -1027,41 +1027,23 @@ impl Interpreter {
                 })
             }
             CoreTypeTestDesc::Nominal { root, head } => {
-                let head_value = match self.core_pattern_path_value(fi, proto, root, head, line) {
-                    Ok(value) => value,
-                    Err(_) => {
-                        // Plugin host types are namespace type members rather
-                        // than runtime export values; a host value tests by
-                        // its declared host type-name tail.
-                        let tail = head
-                            .last()
-                            .and_then(|idx| proto.names.get(*idx as usize))
-                            .map(|s| s.as_str())
-                            .unwrap_or("");
-                        return Ok(match value {
-                            Value::Host(host) => host.type_name() == tail,
-                            _ => false,
-                        });
-                    }
-                };
+                // Path-resolution failures (missing exports, private names,
+                // undefined/uninitialized heads) propagate instead of turning
+                // into a false result or a tail-only host fallback.
+                let head_value = self.core_pattern_path_value(fi, proto, root, head, line)?;
                 match head_value {
                     Value::RecordType(rt) => Ok(match value {
-                        Value::Record(rec) => {
-                            Rc::ptr_eq(&rec.typ, &rt)
-                                || (rec.typ.name() == rt.name()
-                                    && rec.typ.fields() == rt.fields())
-                        }
+                        Value::Record(rec) => Rc::ptr_eq(&rec.typ, &rt),
                         _ => false,
                     }),
                     Value::EnumType(decl) => Ok(match value {
-                        Value::EnumValue(ev) => {
-                            let ev_decl = ev.enum_type();
-                            Rc::ptr_eq(ev_decl, &decl)
-                                || (ev_decl.name() == decl.name()
-                                    && ev_decl.variants().len() == decl.variants().len()
-                                    && ev_decl.variants().iter().zip(decl.variants()).all(
-                                        |(a, b)| a.name() == b.name() && a.fields() == b.fields(),
-                                    ))
+                        Value::EnumValue(ev) => Rc::ptr_eq(ev.enum_type(), &decl),
+                        _ => false,
+                    }),
+                    Value::HostType(expected) => Ok(match value {
+                        Value::Host(host) => {
+                            host.type_name() == expected.name
+                                && host.descriptor().module() == Some(expected.module.as_str())
                         }
                         _ => false,
                     }),
@@ -1069,7 +1051,7 @@ impl Interpreter {
                         line,
                         "type",
                         format!(
-                            "type test head must be a record or enum type, got {} (type {})",
+                            "type test head must be a record, enum, or host type, got {} (type {})",
                             other.repr(),
                             other.type_name()
                         ),

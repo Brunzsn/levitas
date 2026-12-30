@@ -79,16 +79,27 @@ impl NodeId {
 /// may map a descriptor to a destination declaration identity instead.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RecordTypeKey {
+    /// Stable declaration identity (module/declaration ID); distinct
+    /// declarations with identical names/fields stay distinct.
+    pub decl_id: String,
     pub name: String,
     pub fields: Vec<String>,
 }
 
 impl RecordTypeKey {
     pub fn from_type(typ: &RecordTypeVal) -> Self {
-        RecordTypeKey { name: typ.name().to_string(), fields: typ.fields().to_vec() }
+        RecordTypeKey {
+            decl_id: typ.decl_id().to_string(),
+            name: typ.name().to_string(),
+            fields: typ.fields().to_vec(),
+        }
     }
     pub fn to_type(&self) -> Rc<RecordTypeVal> {
-        crate::value::canonical_record_type(&self.name, &self.fields)
+        Rc::new(RecordTypeVal::with_decl_id(
+            self.decl_id.clone(),
+            self.name.clone(),
+            self.fields.clone(),
+        ))
     }
 }
 
@@ -100,6 +111,9 @@ impl RecordTypeKey {
 /// name and fields).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct EnumTypeKey {
+    /// Stable declaration identity (module/declaration ID); distinct
+    /// declarations with identical names/variants stay distinct.
+    pub decl_id: String,
     pub name: String,
     pub variants: Vec<EnumVariantVal>,
 }
@@ -107,12 +121,14 @@ pub struct EnumTypeKey {
 impl EnumTypeKey {
     pub fn from_type(typ: &EnumTypeVal) -> Self {
         EnumTypeKey {
+            decl_id: typ.decl_id().to_string(),
             name: typ.name().to_string(),
             variants: typ.variants().iter().map(|v| EnumVariantVal::new(v.name(), v.fields().to_vec())).collect(),
         }
     }
     pub fn to_type(&self) -> Rc<EnumTypeVal> {
-        Rc::new(EnumTypeVal::new(
+        Rc::new(EnumTypeVal::with_decl_id(
+            self.decl_id.clone(),
             self.name.clone(),
             self.variants.iter().map(|v| EnumVariantVal::new(v.name(), v.fields().to_vec())).collect(),
         ))
@@ -276,6 +292,7 @@ pub enum TransferNode {
     Enum { typ: NodeId, variant: String, fields: Vec<(String, NodeId)> },
     RecordType(RecordTypeKey),
     EnumType(EnumTypeKey),
+    HostType { module: String, name: String },
     Error { kind: String, message: String },
     /// Fresh destination cell per materialization. `None` occurs only
     /// transiently while building a cyclic graph; a finished snapshot
@@ -307,6 +324,9 @@ impl fmt::Debug for TransferNode {
             }
             TransferNode::RecordType(key) => write!(f, "RecordType({:?})", key),
             TransferNode::EnumType(key) => write!(f, "EnumType({:?})", key),
+            TransferNode::HostType { module, name } => {
+                write!(f, "HostType({}.{})", module, name)
+            }
             TransferNode::Error { kind, message } => write!(f, "Error {{ kind: {:?}, message: {:?} }}", kind, message),
             TransferNode::Cell { value } => write!(f, "Cell {{ value: {:?} }}", value),
             TransferNode::VmFunction { identity, captures } => {
@@ -897,6 +917,10 @@ impl<'a> Builder<'a> {
             }
             Value::EnumType(typ) => self.enum_type_node(typ),
             Value::RecordType(typ) => self.record_type_node(typ),
+            Value::HostType(typ) => Ok(self.alloc(TransferNode::HostType {
+                module: typ.module.clone(),
+                name: typ.name.clone(),
+            })),
             Value::Error(payload) => Ok(self.alloc(TransferNode::Error {
                 kind: payload.kind.as_str().to_owned(),
                 message: payload.message.as_str().to_owned(),
@@ -1162,6 +1186,13 @@ impl<'a> Materializer<'a> {
                 let typ = self.enum_type(id)?;
                 Ok(Value::EnumType(typ))
             }
+            TransferNode::HostType { module, name } => Ok(self.remember(
+                id,
+                Value::HostType(Rc::new(crate::value::HostTypeVal::new(
+                    module.clone(),
+                    name.clone(),
+                ))),
+            )),
             TransferNode::Error { kind, message } => {
                 Ok(self.remember(id, Value::error(kind.clone(), message.clone())))
             }

@@ -378,6 +378,7 @@ fn cmd_build(rest: &[String]) -> i32 {
             }
         }
         let ctx = levitas_executor::vm::ModuleContext {
+            module_identity: module.dotted.clone(),
             globals,
             imports,
             import_slots,
