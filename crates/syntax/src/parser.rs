@@ -548,7 +548,8 @@ impl Parser {
         let start_line = self.peek().line;
         let start = self.peek().span.start;
         let mut ty = self.parse_type_atom()?;
-        if self.check(&TokenKind::Question) {
+        if self.lookahead(&TokenKind::Question) {
+            self.skip_newlines();
             let question = self.advance();
             ty = Type {
                 line: start_line,
@@ -615,7 +616,9 @@ impl Parser {
                     _ => unreachable!(),
                 }];
                 let bare_none = matches!(path[0].as_str(), "none");
-                while self.eat(&TokenKind::Dot) {
+                while self.lookahead(&TokenKind::Dot) {
+                    self.skip_newlines();
+                    self.bump(); // '.'
                     self.skip_newlines();
                     let seg = self.parse_ident_type_name("type name after '.'")?;
                     end = seg.span.end;
@@ -624,7 +627,8 @@ impl Parser {
                     }
                 }
                 let mut args = Vec::new();
-                if self.check(&TokenKind::Lt) && self.type_args_follow() {
+                if self.type_args_follow() {
+                    self.skip_newlines();
                     if path.len() == 1 && matches!(path[0].as_str(), "never" | "any") {
                         return Err(self.error(format!(
                             "built-in type '{}' does not take type arguments",
@@ -648,12 +652,20 @@ impl Parser {
         }
     }
 
-    /// Whether the token after the current '<' can start a type argument (or
-    /// immediately closes an empty list, which parse_type_args rejects). This
-    /// keeps `x is int < 2` at comparison precedence instead of starting a
-    /// malformed generic type argument list.
+    /// Whether a '<' (possibly on a later line) can start type arguments, and
+    /// the token after that '<' can start a type argument (or immediately
+    /// closes an empty list, which parse_type_args rejects). This keeps
+    /// `x is int < 2` at comparison precedence instead of starting a malformed
+    /// generic type argument list.
     fn type_args_follow(&self) -> bool {
-        let mut i = self.pos + 1;
+        let mut i = self.pos;
+        while matches!(self.tokens.get(i).map(|t| &t.kind), Some(TokenKind::Newline)) {
+            i += 1;
+        }
+        if !matches!(self.tokens.get(i).map(|t| &t.kind), Some(TokenKind::Lt)) {
+            return false;
+        }
+        i += 1;
         while matches!(self.tokens.get(i).map(|t| &t.kind), Some(TokenKind::Newline)) {
             i += 1;
         }
@@ -1338,6 +1350,7 @@ impl Parser {
         } else {
             None
         };
+        self.skip_newlines();
         let type_params = if self.check(&TokenKind::Lt) {
             self.parse_type_params()?
         } else {

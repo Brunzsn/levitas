@@ -1885,3 +1885,94 @@ fn legacy_untyped_programs_still_parse_with_empty_annotations() {
     let Pattern::Variant { fields, .. } = &arms[0].pattern else { panic!("expected variant pattern") };
     assert!(matches!(fields[0].1, Pattern::Binding(ref name) if name == "v"));
 }
+
+#[test]
+fn multiline_type_syntax_and_named_function_expression_generics_parse() {
+    let source = "x: list\n<int> = []\nx: int\n? = none\nx: shapes\n.Point = p\nf = function g\n<T: Eq>(x: T) -> T { return x }\n";
+    let stmts = parse_source(source).expect("parse multiline type syntax");
+    assert_eq!(stmts.len(), 4);
+
+    let StmtKind::TypedBinding { name, ty, .. } = &stmts[0].kind else {
+        panic!("expected multiline generic typed binding");
+    };
+    assert_eq!(name, "x");
+    assert_eq!(ty.line, 1);
+    let TypeKind::Named { path, args } = &ty.kind else { panic!("expected list type") };
+    assert_eq!(path.join("."), "list");
+    assert_eq!(args.len(), 1);
+    assert!(matches!(&args[0].kind, TypeKind::Named { path, .. } if path.join(".") == "int"));
+
+    let StmtKind::TypedBinding { name, ty, value } = &stmts[1].kind else {
+        panic!("expected multiline optional typed binding");
+    };
+    assert_eq!(name, "x");
+    assert_eq!(ty.line, 3);
+    assert!(matches!(&ty.kind, TypeKind::Optional(inner) if matches!(&inner.kind, TypeKind::Named { path, .. } if path.join(".") == "int")));
+    assert!(matches!(value.kind, ExprKind::NoneLit));
+
+    let StmtKind::TypedBinding { name, ty, .. } = &stmts[2].kind else {
+        panic!("expected multiline qualified typed binding");
+    };
+    assert_eq!(name, "x");
+    let TypeKind::Named { path, args } = &ty.kind else { panic!("expected qualified type") };
+    assert_eq!(path.join("."), "shapes.Point");
+    assert!(args.is_empty());
+
+    let StmtKind::Assign { value, .. } = &stmts[3].kind else { panic!("expected assignment") };
+    let ExprKind::Function { name, type_params, params, return_type, .. } = &value.kind else {
+        panic!("expected named function expression");
+    };
+    assert_eq!(name.as_deref(), Some("g"));
+    assert_eq!(type_params.len(), 1);
+    assert_eq!(type_params[0].name, "T");
+    assert_eq!(params[0].name, "x");
+    assert!(matches!(params[0].ty.as_ref().map(|t| &t.kind), Some(TypeKind::Named { path, .. }) if path.join(".") == "T"));
+    assert!(matches!(return_type.as_ref().map(|t| &t.kind), Some(TypeKind::Named { path, .. }) if path.join(".") == "T"));
+}
+
+#[test]
+fn qualified_generic_types_preserve_paths_and_arguments() {
+    let source = "x: mod.Box<list<mod.Point<int>>> = v\n";
+    let stmts = parse_source(source).expect("parse qualified generic type");
+    let StmtKind::TypedBinding { ty, .. } = &stmts[0].kind else { panic!("expected binding") };
+    let TypeKind::Named { path, args } = &ty.kind else { panic!("expected named type") };
+    assert_eq!(path.join("."), "mod.Box");
+    assert_eq!(args.len(), 1);
+    let TypeKind::Named { path: list_path, args: list_args } = &args[0].kind else {
+        panic!("expected list argument");
+    };
+    assert_eq!(list_path.join("."), "list");
+    assert_eq!(list_args.len(), 1);
+    let TypeKind::Named { path: point_path, args: point_args } = &list_args[0].kind else {
+        panic!("expected qualified Point argument");
+    };
+    assert_eq!(point_path.join("."), "mod.Point");
+    assert_eq!(point_args.len(), 1);
+    assert!(matches!(&point_args[0].kind, TypeKind::Named { path, .. } if path.join(".") == "int"));
+}
+
+#[test]
+fn block_header_rejects_unparenthesized_typed_and_is_construction_literals() {
+    let record = "record Point { x: int }\n";
+    let cases: &[(&str, &str)] = &[
+        ("if Point { x: 1 } { print(1) }", "expected expression"),
+        ("while Point { x: 1 } { print(1) }", "expected expression"),
+        ("for v in Point { x: 1 } { print(v) }", "expected expression"),
+        ("y = if Point { x: 1 } { 1 } else { 2 }", "expected '}'"),
+        ("if x is Point { x: 1 } { print(1) }", "expected expression"),
+        ("while x is Point { x: 1 } { print(1) }", "expected expression"),
+        ("match x is Point { x: 1 }", "expected '=>'"),
+        ("match Point { x: 1 } { _ => 1 }", "expected '=>'"),
+    ];
+    for (body, expected) in cases {
+        let source = format!("{record}{body}");
+        let err = parse_err(&source);
+        assert!(
+            err.msg.contains(expected),
+            "source {source:?}: expected {expected:?}, got {:?}",
+            err.msg
+        );
+    }
+    parse_source("record Point { x: int }\nif (Point { x: 1 }).x > 0 { print(1) }\nmatch (Point { x: 1 }) { _ => 1 }\n")
+        .expect("parenthesized construction literals remain valid in headers");
+}

@@ -1,6 +1,6 @@
 use levitas_diagnostics::{Diagnostic, Span};
 use levitas_syntax::ast::{
-    Expr, ExprKind, FormattedPart, MatchBody, Pattern, Stmt, StmtKind, TypeParam,
+    Expr, ExprKind, FormattedPart, MatchBody, Pattern, Stmt, StmtKind, Type, TypeKind, TypeParam,
 };
 use levitas_syntax::lexer::{Lexed, Token, TokenKind, TriviaKind};
 
@@ -66,10 +66,28 @@ enum TokenRole {
 
 #[derive(Default)]
 struct TypeMarks {
-    /// Spans of outer type annotations; each includes all nested type syntax.
+    /// Spans of every type annotation and nested type node.
     types: Vec<Span>,
     /// One group per generic declaration parameter list.
     param_groups: Vec<Vec<Span>>,
+}
+
+fn collect_type_spans(ty: &Type, marks: &mut TypeMarks) {
+    marks.types.push(ty.span);
+    match &ty.kind {
+        TypeKind::Named { args, .. } => {
+            for arg in args {
+                collect_type_spans(arg, marks);
+            }
+        }
+        TypeKind::Optional(inner) => collect_type_spans(inner, marks),
+        TypeKind::Function { params, ret, .. } => {
+            for param in params {
+                collect_type_spans(&param.ty, marks);
+            }
+            collect_type_spans(ret, marks);
+        }
+    }
 }
 
 fn collect_type_params(params: &[TypeParam], marks: &mut TypeMarks) {
@@ -95,7 +113,7 @@ fn collect_stmt_marks(stmts: &[Stmt], marks: &mut TypeMarks) {
                 collect_expr_marks(value, marks);
             }
             StmtKind::TypedBinding { ty, value, .. } => {
-                marks.types.push(ty.span);
+                collect_type_spans(ty, marks);
                 collect_expr_marks(value, marks);
             }
             StmtKind::If { cond, then_body, else_body } => {
@@ -116,14 +134,14 @@ fn collect_stmt_marks(stmts: &[Stmt], marks: &mut TypeMarks) {
                 collect_type_params(type_params, marks);
                 for param in params {
                     if let Some(ty) = &param.ty {
-                        marks.types.push(ty.span);
+                        collect_type_spans(ty, marks);
                     }
                     if let Some(default) = &param.default {
                         collect_expr_marks(default, marks);
                     }
                 }
                 if let Some(ty) = return_type {
-                    marks.types.push(ty.span);
+                    collect_type_spans(ty, marks);
                 }
                 collect_stmt_marks(body, marks);
             }
@@ -132,7 +150,7 @@ fn collect_stmt_marks(stmts: &[Stmt], marks: &mut TypeMarks) {
                 for variant in variants {
                     for field in &variant.fields {
                         if let Some(ty) = &field.ty {
-                            marks.types.push(ty.span);
+                            collect_type_spans(ty, marks);
                         }
                     }
                 }
@@ -141,7 +159,7 @@ fn collect_stmt_marks(stmts: &[Stmt], marks: &mut TypeMarks) {
                 collect_type_params(type_params, marks);
                 for field in fields {
                     if let Some(ty) = &field.ty {
-                        marks.types.push(ty.span);
+                        collect_type_spans(ty, marks);
                     }
                 }
             }
@@ -219,14 +237,14 @@ fn collect_expr_marks(expr: &Expr, marks: &mut TypeMarks) {
             collect_type_params(type_params, marks);
             for param in params {
                 if let Some(ty) = &param.ty {
-                    marks.types.push(ty.span);
+                    collect_type_spans(ty, marks);
                 }
                 if let Some(default) = &param.default {
                     collect_expr_marks(default, marks);
                 }
             }
             if let Some(ty) = return_type {
-                marks.types.push(ty.span);
+                collect_type_spans(ty, marks);
             }
             collect_stmt_marks(body, marks);
         }
@@ -250,7 +268,7 @@ fn collect_expr_marks(expr: &Expr, marks: &mut TypeMarks) {
             }
         }
         ExprKind::TypeTest { value, ty } => {
-            marks.types.push(ty.span);
+            collect_type_spans(ty, marks);
             collect_expr_marks(value, marks);
         }
     }
@@ -258,7 +276,7 @@ fn collect_expr_marks(expr: &Expr, marks: &mut TypeMarks) {
 
 fn collect_pattern_marks(pattern: &Pattern, marks: &mut TypeMarks) {
     match pattern {
-        Pattern::TypedBinding { ty, .. } => marks.types.push(ty.span),
+        Pattern::TypedBinding { ty, .. } => collect_type_spans(ty, marks),
         Pattern::Variant { fields, .. } => {
             for (_, sub) in fields {
                 collect_pattern_marks(sub, marks);
@@ -274,6 +292,17 @@ fn classify_tokens(tokens: &[Token], marks: &TypeMarks) -> Vec<TokenRole> {
         if tok.span.is_empty() {
             continue;
         }
+        // A lexed `>=` that straddles the end of any (including a nested)
+        // type span is one generic close followed by `=`, even when an outer
+        // type span contains the whole token (e.g. a function type param).
+        let straddles_type_end = matches!(tok.kind, TokenKind::GtEq)
+            && marks.types.iter().any(|span| {
+                span.start <= tok.span.start && tok.span.start < span.end && span.end < tok.span.end
+            });
+        if straddles_type_end {
+            roles[i] = TokenRole::SplitGtEq;
+            continue;
+        }
         let in_type = marks
             .types
             .iter()
@@ -284,12 +313,6 @@ fn classify_tokens(tokens: &[Token], marks: &TypeMarks) -> Vec<TokenRole> {
                 TokenKind::Gt | TokenKind::Shr => roles[i] = TokenRole::GenericClose,
                 _ => {}
             }
-        } else if matches!(tok.kind, TokenKind::GtEq)
-            && marks.types.iter().any(|span| {
-                span.start <= tok.span.start && tok.span.start < span.end && span.end < tok.span.end
-            })
-        {
-            roles[i] = TokenRole::SplitGtEq;
         }
     }
     for group in &marks.param_groups {
@@ -696,6 +719,26 @@ mod tests {
             (
                 "function f<T : Eq+Ord >(x : list< map<string,int > > ) -> ( a : int , b : string=... ) -> bool{return true}\n",
                 "function f<T: Eq + Ord>(x: list<map<string, int>>) -> (a: int, b: string = ...) -> bool { return true }\n",
+            ),
+            (
+                "cb:(x:list<int>=...)->bool=f\n",
+                "cb: (x: list<int> = ...) -> bool = f\n",
+            ),
+            (
+                "x:list<list<int>>=[]\n",
+                "x: list<list<int>> = []\n",
+            ),
+            (
+                "if x is (a:list<int>=...)->bool { print(1) }\n",
+                "if x is (a: list<int> = ...) -> bool { print(1) }\n",
+            ),
+            (
+                "match v { v:list<int>=>v }\n",
+                "match v { v: list<int> => v }\n",
+            ),
+            (
+                "f = function g\n<T>(x: T) -> T { return x }\n",
+                "f = function g\n<T>(x: T) -> T { return x }\n",
             ),
         ];
         for (input, expected) in cases {

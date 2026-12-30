@@ -1772,13 +1772,11 @@ impl<'a> FunctionLowerer<'a> {
         match pattern {
             AstPattern::Wildcard => Ok(Pattern::Wildcard),
             AstPattern::Binding(name) => Ok(Pattern::Bind(self.resolve_value_target(name, line)?)),
-            AstPattern::TypedBinding { name, .. } => {
-                if name == "_" {
-                    Ok(Pattern::Wildcard)
-                } else {
-                    Ok(Pattern::Bind(self.resolve_value_target(name, line)?))
-                }
-            }
+            AstPattern::TypedBinding { .. } => Err(LowerError::new(
+                line,
+                "pattern",
+                "typed match patterns are not supported at runtime yet",
+            )),
             AstPattern::NoneLit => {
                 let id = self.intern_const(Value::None);
                 Ok(Pattern::Literal(id))

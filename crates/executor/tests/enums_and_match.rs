@@ -1222,3 +1222,23 @@ fn wide_enum_variant_access_and_match_48() {
         .contains("cannot access '.f0' on enum Big (match the value to extract its fields)"));
 }
 
+#[test]
+fn typed_patterns_and_type_tests_do_not_lower_silently() {
+    for source in [
+        "match 42 { v: string => v }",
+        "enum E { V { x } }\ne = E.V { x: 42 }\nmatch e { E.V { x: s: string } => s }",
+        "match 42 { _: string => 1 }",
+    ] {
+        let message = err(source);
+        assert!(
+            message.contains("typed match patterns are not supported at runtime yet"),
+            "source {source:?}: {message}"
+        );
+    }
+    let message = err("print(1 is int)");
+    assert!(
+        message.contains("type-test expressions ('is') are not supported at runtime yet"),
+        "{message}"
+    );
+}
+
