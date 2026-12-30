@@ -73,7 +73,7 @@ impl SharedConstant {
     }
 
     pub fn to_value(&self) -> levitas_core::value::Value {
-        use levitas_core::value::{EnumTypeVal, EnumVariantVal, MapVal, RecordTypeVal, Value};
+        use levitas_core::value::{EnumTypeVal, EnumVariantVal, MapVal, Value};
         use std::rc::Rc;
         match self {
             SharedConstant::None => Value::None,
@@ -90,9 +90,9 @@ impl SharedConstant {
             ))),
             SharedConstant::BuiltinRef(s) => Value::BuiltinRef(s),
             SharedConstant::Builtin(s) => Value::Builtin(s.clone()),
-            SharedConstant::RecordType { name, fields } => {
-                Value::RecordType(Rc::new(RecordTypeVal::new(name.clone(), fields.clone())))
-            }
+            SharedConstant::RecordType { name, fields } => Value::RecordType(
+                levitas_core::value::canonical_record_type(name, fields),
+            ),
             SharedConstant::EnumType { name, variants } => Value::EnumType(Rc::new(
                 EnumTypeVal::new(
                     name.clone(),

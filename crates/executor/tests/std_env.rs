@@ -243,10 +243,10 @@ fn arity_and_keyword_errors() {
             "x = env.has()",
             "x = env.has(\"A\", \"B\")",
             "x = env.vars(1)",
-            "x = env.get(name = \"A\")",
-            "x = env.set(name = \"A\", value = \"B\")",
-            "x = env.remove(name = \"A\")",
-            "x = env.has(name = \"A\")",
+            "x = env.get(nope = \"A\")",
+            "x = env.set(nope = \"A\", value = \"B\")",
+            "x = env.remove(nope = \"A\")",
+            "x = env.has(nope = \"A\")",
             "x = env.vars(x = 1)",
         ],
     );
@@ -264,12 +264,35 @@ fn arity_and_keyword_errors() {
             ("arity", "has() expects 1 argument(s), got 0"),
             ("arity", "has() expects 1 argument(s), got 2"),
             ("arity", "vars() expects 0 argument(s), got 1"),
-            ("arity", "native function std.env.get() does not accept keyword arguments"),
-            ("arity", "native function std.env.set() does not accept keyword arguments"),
-            ("arity", "native function std.env.remove() does not accept keyword arguments"),
-            ("arity", "native function std.env.has() does not accept keyword arguments"),
+            ("arity", "native function std.env.get() got an unexpected keyword argument 'nope'"),
+            ("arity", "native function std.env.set() got an unexpected keyword argument 'nope'"),
+            ("arity", "native function std.env.remove() got an unexpected keyword argument 'nope'"),
+            ("arity", "native function std.env.has() got an unexpected keyword argument 'nope'"),
             ("arity", "native function std.env.vars() does not accept keyword arguments"),
         ]
+    );
+
+    let key = format!("LEVITAS_TEST_ENV_KW_{}", std::process::id());
+    let mut interp = interp();
+    let value = eval(
+        &mut interp,
+        &format!(
+            r#"import std.env
+key = "{key}"
+out = []
+out.append(env.has(name = key))
+out.append(env.get(name = key))
+out.append(env.get(name = key, default = "fallback"))
+env.set(name = key, value = "v")
+out.append(env.get(name = key))
+out.append(env.remove(name = key))
+out.append(env.remove(name = key))
+out"#
+        ),
+    );
+    assert_eq!(
+        value.repr(),
+        "[false, none, \"fallback\", \"v\", true, false]"
     );
 }
 

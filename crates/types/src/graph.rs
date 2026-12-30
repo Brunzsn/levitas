@@ -5,7 +5,7 @@ use crate::diag::TypeDiagnostic;
 use crate::result::{
     CheckOptions, CheckResult, CheckedModule, ImportBindingInfo, ModuleKind,
 };
-use crate::ty::{FuncType, ModuleInterface, ParamSig, Ty, VariadicParam};
+use crate::ty::{FuncType, ModuleInterface, ParamSig, Ty, TypeExport, VariadicParam};
 use levitas_plugin_loader::{library_filename, PluginExportKind, PluginModule};
 use crate::world::World;
 use levitas_diagnostics::Span;
@@ -419,7 +419,7 @@ impl Loader {
                                 match PluginModule::load(&plugin_path, dotted) {
                                     Ok(plugin) => {
                                         let interface =
-                                            plugin_module_interface(dotted, &plugin);
+                                            plugin_module_interface(&mut self.world, dotted, &plugin);
                                         let mut export_names: Vec<String> = interface
                                             .exports
                                             .keys()
@@ -690,9 +690,10 @@ impl Loader {
             let mut export_names = m.export_names.clone();
             if export_names.is_empty() {
                 export_names.extend(interface.exports.keys().cloned());
-                if m.kind == ModuleKind::Source {
-                    export_names.extend(interface.types.keys().cloned());
-                }
+                // Catalog record types (std.process ProcessResult/Status) and
+                // source record/enum declarations both have runtime
+                // descriptors exported under the same name.
+                export_names.extend(interface.types.keys().cloned());
                 export_names.sort();
                 export_names.dedup();
             }
@@ -1019,7 +1020,11 @@ fn plugin_export_signature(
     }
 }
 
-fn plugin_module_interface(dotted: &str, plugin: &PluginModule) -> ModuleInterface {
+fn plugin_module_interface(
+    world: &mut World,
+    dotted: &str,
+    plugin: &PluginModule,
+) -> ModuleInterface {
     let mut exports = std::collections::BTreeMap::new();
     for info in plugin.exports() {
         if info.name.starts_with('_') {
@@ -1033,10 +1038,50 @@ fn plugin_module_interface(dotted: &str, plugin: &PluginModule) -> ModuleInterfa
         };
         exports.insert(info.name, ty);
     }
+    let mut types = std::collections::BTreeMap::new();
+    for host in plugin.host_types() {
+        let methods = host
+            .methods
+            .iter()
+            .map(|method| {
+                let arity = match method.arity {
+                    levitas_core::host::Arity::Exact(n) => {
+                        crate::ty::HostMethodArity::Exact(n)
+                    }
+                    levitas_core::host::Arity::Range(min, max) => {
+                        crate::ty::HostMethodArity::Range(min, max)
+                    }
+                    levitas_core::host::Arity::Any => crate::ty::HostMethodArity::Any,
+                };
+                crate::ty::HostMethodDecl {
+                    name: method.name.clone(),
+                    arity,
+                    is_async: method.kind
+                        == levitas_plugin_loader::PluginHostMethodKind::Async,
+                    is_mutating: method.kind
+                        == levitas_plugin_loader::PluginHostMethodKind::Mutating,
+                }
+            })
+            .collect();
+        world.register_host_type(crate::ty::HostTypeDecl {
+            module: dotted.to_string(),
+            name: host.name.clone(),
+            methods,
+            properties: host.properties.clone(),
+            is_iterator: host.is_iterator,
+        });
+        types.insert(
+            host.name.clone(),
+            TypeExport::Host {
+                module: dotted.to_string(),
+                name: host.name,
+            },
+        );
+    }
     ModuleInterface {
         name: dotted.to_string(),
         exports,
-        types: std::collections::BTreeMap::new(),
+        types,
         boundary_any: false,
     }
 }

@@ -40,5 +40,5 @@ fn channel_ctor(ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
 /// via NativeModule is lazy: nothing is materialized until first import,
 /// like the other bundled modules in bundled_modules().
 pub fn std_channel_module() -> NativeModule {
-    NativeModule::new("std.channel").function("channel", Arity::Range(0, Some(1)), channel_ctor)
+    NativeModule::new("std.channel").function_with_params("channel", Arity::Range(0, Some(1)), ["capacity"], channel_ctor)
 }

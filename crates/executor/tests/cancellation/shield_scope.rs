@@ -678,6 +678,8 @@ try { yield_now(1) } catch e { msgs.append(e.kind + "|" + e.message) }
 try { spawn(none, none) } catch e { msgs.append(e.kind + "|" + e.message) }
 try { cancel(none, none) } catch e { msgs.append(e.kind + "|" + e.message) }
 t = f()
+t2 = f()
+cancel(task = t2)
 try { cancel(t, extra = 1) } catch e { msgs.append(e.kind + "|" + e.message) }
 try { yield_now(extra = 1) } catch e { msgs.append(e.kind + "|" + e.message) }
 try { scope(f()) } catch e { msgs.append(e.kind + "|" + e.message) }
@@ -686,7 +688,7 @@ msgs
 "#);
     assert_eq!(
         v,
-        r##"["arity|scope() expects at least 1 argument(s), got 0", "arity|shield() expects at least 1 argument(s), got 0", "arity|spawn() expects 1 argument(s), got 0", "arity|cancel() expects 1 argument(s), got 0", "arity|yield_now() expects 0 argument(s), got 1", "arity|spawn() expects 1 argument(s), got 2", "arity|cancel() expects 1 argument(s), got 2", "arity|native function std.task.cancel() does not accept keyword arguments", "arity|native function std.task.yield_now() does not accept keyword arguments", "type|std.task.scope() first argument must be callable, got task", "type|std.task.shield() first argument must be callable, got task"]"##
+        r##"["arity|scope() expects at least 1 argument(s), got 0", "arity|shield() expects at least 1 argument(s), got 0", "arity|spawn() expects 1 argument(s), got 0", "arity|cancel() expects 1 argument(s), got 0", "arity|yield_now() expects 0 argument(s), got 1", "arity|spawn() expects 1 argument(s), got 2", "arity|cancel() expects 1 argument(s), got 2", "arity|native function std.task.cancel() got an unexpected keyword argument 'extra'", "arity|native function std.task.yield_now() does not accept keyword arguments", "type|std.task.scope() first argument must be callable, got task", "type|std.task.shield() first argument must be callable, got task"]"##
     );
 }
 

@@ -47,7 +47,7 @@ fn sig(name: &str, params: Vec<ParamSig>, ret: Ty) -> FuncType {
         ret,
         is_async: false,
         variadic: None,
-        allow_keywords: false,
+        allow_keywords: true,
         name: Some(name.to_string()),
     }
 }
@@ -551,10 +551,10 @@ pub fn build_catalog(world: &mut World) -> Catalog {
     {
         let mut exports: BTreeMap<String, Ty> = BTreeMap::new();
         let join_sig = FuncType {
-            params: vec![req("first", Ty::String)],
+            params: vec![anon(Ty::String)],
             ret: Ty::String,
             is_async: false,
-            variadic: Some(VariadicParam { name: Some("rest".into()), ty: Ty::String, min: 0 }),
+            variadic: Some(VariadicParam { name: None, ty: Ty::String, min: 0 }),
             allow_keywords: false,
             name: Some("join".to_string()),
         };
@@ -615,11 +615,11 @@ pub fn build_catalog(world: &mut World) -> Catalog {
         );
         exports.insert(
             "rename".into(),
-            Ty::function(sig(
+            Ty::function(positional(sig(
                 "rename",
-                vec![req("from", Ty::String), req("to", Ty::String)],
+                vec![anon(Ty::String), anon(Ty::String)],
                 Ty::None,
-            )),
+            ))),
         );
         for name in ["list_dir", "read_dir"] {
             exports.insert(
@@ -638,7 +638,7 @@ pub fn build_catalog(world: &mut World) -> Catalog {
             params: Vec::new(),
             ret: Ty::None,
             is_async: false,
-            variadic: Some(VariadicParam { name: Some("args".into()), ty: Ty::Any, min: 0 }),
+            variadic: Some(VariadicParam { name: None, ty: Ty::Any, min: 0 }),
             allow_keywords: false,
             name: Some("stderr".to_string()),
         };
@@ -707,34 +707,37 @@ pub fn build_catalog(world: &mut World) -> Catalog {
         let ps_ty = Ty::Record(ps_id, "ProcessStatus".into(), Vec::new());
         let opts_ty = Ty::map(Ty::String, Ty::Any);
         let run_cands = vec![
-            candidate(vec![], sig("run", vec![req("program", Ty::String)], pr_ty.clone())),
             candidate(
                 vec![],
-                sig(
-                    "run",
-                    vec![req("program", Ty::String), req("args", Ty::list(Ty::String))],
-                    pr_ty.clone(),
-                ),
+                positional(sig("run", vec![anon(Ty::String)], pr_ty.clone())),
             ),
             candidate(
                 vec![],
-                sig(
+                positional(sig(
                     "run",
-                    vec![req("program", Ty::String), req("options", opts_ty.clone())],
+                    vec![anon(Ty::String), anon(Ty::list(Ty::String))],
                     pr_ty.clone(),
-                ),
+                )),
             ),
             candidate(
                 vec![],
-                sig(
+                positional(sig(
+                    "run",
+                    vec![anon(Ty::String), anon(opts_ty.clone())],
+                    pr_ty.clone(),
+                )),
+            ),
+            candidate(
+                vec![],
+                positional(sig(
                     "run",
                     vec![
-                        req("program", Ty::String),
-                        req("args", Ty::list(Ty::String)),
-                        req("options", opts_ty.clone()),
+                        anon(Ty::String),
+                        anon(Ty::list(Ty::String)),
+                        anon(opts_ty.clone()),
                     ],
                     pr_ty.clone(),
-                ),
+                )),
             ),
         ];
         let run = overload(world, "run", None, run_cands);
@@ -754,35 +757,35 @@ pub fn build_catalog(world: &mut World) -> Catalog {
         let spawn_cands = vec![
             candidate(
                 vec![],
-                sig("spawn", vec![req("program", Ty::String)], Ty::Host(HostKind::Process)),
+                positional(sig("spawn", vec![anon(Ty::String)], Ty::Host(HostKind::Process))),
             ),
             candidate(
                 vec![],
-                sig(
+                positional(sig(
                     "spawn",
-                    vec![req("program", Ty::String), req("args", Ty::list(Ty::String))],
+                    vec![anon(Ty::String), anon(Ty::list(Ty::String))],
                     Ty::Host(HostKind::Process),
-                ),
+                )),
             ),
             candidate(
                 vec![],
-                sig(
+                positional(sig(
                     "spawn",
-                    vec![req("program", Ty::String), req("options", opts_ty.clone())],
+                    vec![anon(Ty::String), anon(opts_ty.clone())],
                     Ty::Host(HostKind::Process),
-                ),
+                )),
             ),
             candidate(
                 vec![],
-                sig(
+                positional(sig(
                     "spawn",
                     vec![
-                        req("program", Ty::String),
-                        req("args", Ty::list(Ty::String)),
-                        req("options", opts_ty),
+                        anon(Ty::String),
+                        anon(Ty::list(Ty::String)),
+                        anon(opts_ty),
                     ],
                     Ty::Host(HostKind::Process),
-                ),
+                )),
             ),
         ];
         let spawn = overload(world, "spawn", None, spawn_cands);

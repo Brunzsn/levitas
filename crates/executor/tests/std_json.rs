@@ -165,7 +165,7 @@ fn parse_errors_catchable_with_kind_and_position() {
 }
 
 #[test]
-fn arity_and_keyword_rejection_uniform() {
+fn arity_and_keyword_errors_uniform() {
     let setup = "from std.json import parse, stringify\nimport std.json\n";
     assert_eq!(
         catch_repr("arity0", setup, "parse()"),
@@ -184,16 +184,40 @@ fn arity_and_keyword_rejection_uniform() {
         "[\"arity\", \"stringify() expects 1 argument(s), got 2\"]"
     );
     assert_eq!(
-        catch_repr("kw-parse", setup, "parse(text = \"1\")"),
-        "[\"arity\", \"native function std.json.parse() does not accept keyword arguments\"]"
+        run("kw-parse", &format!("{setup}result = parse(text = \"1\")")).repr(),
+        "1"
     );
     assert_eq!(
-        catch_repr("kw-stringify", setup, "stringify(v = 1)"),
-        "[\"arity\", \"native function std.json.stringify() does not accept keyword arguments\"]"
+        run(
+            "kw-stringify",
+            &format!("{setup}result = stringify(value = 1)")
+        )
+        .repr(),
+        "\"1\""
     );
     assert_eq!(
-        catch_repr("kw-namespace", setup, "json.parse(\"1\", extra = 2)"),
-        "[\"arity\", \"native function std.json.parse() does not accept keyword arguments\"]"
+        run(
+            "kw-namespace",
+            &format!("{setup}result = json.parse(text = \"1\")")
+        )
+        .repr(),
+        "1"
+    );
+    assert_eq!(
+        catch_repr("kw-parse-bad", setup, "parse(txt = \"1\")"),
+        "[\"arity\", \"native function std.json.parse() got an unexpected keyword argument 'txt'\"]"
+    );
+    assert_eq!(
+        catch_repr("kw-stringify-bad", setup, "stringify(v = 1)"),
+        "[\"arity\", \"native function std.json.stringify() got an unexpected keyword argument 'v'\"]"
+    );
+    assert_eq!(
+        catch_repr("kw-namespace-extra", setup, "json.parse(\"1\", extra = 2)"),
+        "[\"arity\", \"native function std.json.parse() got an unexpected keyword argument 'extra'\"]"
+    );
+    assert_eq!(
+        catch_repr("kw-dup", setup, "parse(\"1\", text = \"2\")"),
+        "[\"arity\", \"native function std.json.parse() got multiple values for argument 'text'\"]"
     );
 }
 

@@ -88,7 +88,7 @@ impl RecordTypeKey {
         RecordTypeKey { name: typ.name().to_string(), fields: typ.fields().to_vec() }
     }
     pub fn to_type(&self) -> Rc<RecordTypeVal> {
-        Rc::new(RecordTypeVal::new(self.name.clone(), self.fields.clone()))
+        crate::value::canonical_record_type(&self.name, &self.fields)
     }
 }
 

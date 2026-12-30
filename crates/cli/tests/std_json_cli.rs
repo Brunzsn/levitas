@@ -54,7 +54,7 @@ fn cli_try_catch_exposes_error_kinds() {
         text
     );
     assert_eq!(
-        lines[5], "arity: native function std.json.stringify() does not accept keyword arguments",
+        lines[5], "arity: native function std.json.stringify() got an unexpected keyword argument 'v'",
         "{}",
         text
     );

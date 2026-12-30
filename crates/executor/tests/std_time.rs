@@ -284,16 +284,17 @@ fn sleep_keyword_and_non_number_type_messages_are_exact() {
         &mut interp,
         r#"
 from std.time import sleep
+kw_kind = type(sleep(ms = 1))
 msgs = []
-try { sleep(ms = 1) } catch e { msgs.append(e.kind + "|" + e.message) }
-try { await sleep(none) } catch e { msgs.append(e.kind + "|" + e.message) }
+try { sleep(t = 1) } catch e { msgs.append(e.kind + "|" + e.message) }
+try { await sleep(ms = none) } catch e { msgs.append(e.kind + "|" + e.message) }
 try { await sleep([]) } catch e { msgs.append(e.kind + "|" + e.message) }
-msgs
+[kw_kind, msgs]
 "#,
     );
     assert_eq!(
         v,
-        "[\"arity|native function std.time.sleep() does not accept keyword arguments\", \"type|sleep() argument must be a number, got none\", \"type|sleep() argument must be a number, got list\"]"
+        "[\"task\", [\"arity|native function std.time.sleep() got an unexpected keyword argument 't'\", \"type|sleep() argument must be a number, got none\", \"type|sleep() argument must be a number, got list\"]]"
     );
 }
 

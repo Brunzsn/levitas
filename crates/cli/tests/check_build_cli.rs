@@ -271,3 +271,133 @@ fn run_type_tests_resolve_imported_nominal_types() {
     assert!(out.status.success(), "stderr={}", stderr(&out));
     assert_eq!(stdout(&out), "true true true\n");
 }
+
+#[test]
+fn check_rejects_generic_runtime_type_tests_and_run_reports_lowering_error() {
+    let project = TempProject::new("generic_is");
+    let file = project.write(
+        "main.lv",
+        "function f<T>(x: T) -> bool { return x is T }\n",
+    );
+    let out = run_cli(&["check", file.to_str().unwrap()], None);
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(err.contains("generic type parameter"), "{err}");
+    let out = run_cli(&["run", file.to_str().unwrap()], None);
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(
+        err.contains("type-test") || err.contains("generic"),
+        "runtime lowering must reject generic type tests: {err}"
+    );
+}
+
+#[test]
+fn run_type_test_nominal_identity_across_channels() {
+    let project = TempProject::new("nominal_transfer");
+    project.write("levitas.toml", "");
+    let channel_script = project.write(
+        "channel.lv",
+        r#"
+from std.channel import channel
+p = Pair { first: 1, second: 2 }
+ch = channel(1)
+await ch.send(p)
+r = await ch.receive()
+q = r[1]
+print(q is Pair, p is Pair, p == q)
+"#,
+    );
+    let out = run_cli_in(&["run", channel_script.to_str().unwrap()], &project.dir, None);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(stdout(&out), "true true true\n");
+
+
+}
+
+#[test]
+fn process_record_types_check_build_and_run() {
+    let project = TempProject::new("process_result_runtime");
+    let file = project.write(
+        "main.lv",
+        r#"
+from std.process import ProcessResult, ProcessStatus
+function describe() -> none {
+    r: ProcessResult = ProcessResult {
+        exit_code: 0,
+        signal: none,
+        success: true,
+        timed_out: false,
+        stdout: b"hi",
+        stderr: b"",
+    }
+    s: ProcessStatus = ProcessStatus {
+        exit_code: 0,
+        signal: none,
+        success: true,
+        timed_out: false,
+    }
+    print(r is ProcessResult, r.exit_code, r.success, s is ProcessStatus)
+}
+describe()
+"#,
+    );
+    let out = run_cli(&["check", file.to_str().unwrap()], None);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    let out = run_cli(&["build", file.to_str().unwrap()], None);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    let out = run_cli(&["run", file.to_str().unwrap()], None);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(stdout(&out), "true 0 true true\n");
+}
+
+#[test]
+fn run_and_check_first_class_namespace_alias_calls() {
+    let project = TempProject::new("namespace_alias_calls");
+    project.write("levitas.toml", "");
+    project.write("lib.lv", "function add(a: int) -> int { return a + 1 }\nitems: list<int> = [1]\nfrom std.cell import cell\nc: cell<int> = cell(0)\n");
+    let main = project.write(
+        "main.lv",
+        r#"
+import lib
+function _get_ns() {
+    return lib
+}
+function main() -> none {
+    ns = lib
+    a: int = ns.add(1)
+    b: int = (lib).add(2)
+    c: int = _get_ns().add(3)
+    ns.c.set(4)
+    print(a, b, c, lib.c.get())
+}
+main()
+"#,
+    );
+    let out = run_cli_in(&["check", "--root", project.dir.to_str().unwrap(), main.to_str().unwrap()], &project.dir, None);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    let out = run_cli_in(&["run", main.to_str().unwrap()], &project.dir, None);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(stdout(&out), "2 3 4 4\n");
+}
+
+#[test]
+fn check_and_run_named_std_native_keywords() {
+    let project = TempProject::new("std_named_keywords");
+    let file = project.write(
+        "main.lv",
+        r#"
+from std.math import idiv, floor
+from std.json import parse, stringify
+function main() -> none {
+    print(idiv(a=7, b=2), floor(x=2.5), stringify(value=parse(text="1")))
+}
+main()
+"#,
+    );
+    let out = run_cli(&["check", file.to_str().unwrap()], None);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    let out = run_cli(&["run", file.to_str().unwrap()], None);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(stdout(&out), "3 2 1\n");
+}

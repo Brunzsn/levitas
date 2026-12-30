@@ -72,7 +72,9 @@ impl<'w> Checker<'w> {
                 VarLookup::Value(v) => v.ty,
                 VarLookup::TypeName { export, .. } | VarLookup::TypePathHead { export } => {
                     let display = match export {
-                        TypeExport::Record(_, n) | TypeExport::Enum(_, n) => n,
+                        TypeExport::Record(_, n)
+                        | TypeExport::Enum(_, n)
+                        | TypeExport::Host { name: n, .. } => n,
                     };
                     self.error_at(
                         site,
@@ -483,7 +485,22 @@ impl<'w> Checker<'w> {
                 if rr == Ty::Any {
                     return Ty::Never;
                 }
-                if left_never || matches!(rr, Ty::Never) {
+                let lhs_const = {
+                    let mut e = left;
+                    while let ExprKind::Paren(inner) = &e.kind {
+                        e = inner;
+                    }
+                    match &e.kind {
+                        ExprKind::BoolLit(b) => Some(*b),
+                        _ => None,
+                    }
+                };
+                let rhs_runs = match op {
+                    BinaryOp::And => lhs_const != Some(false),
+                    BinaryOp::Or => lhs_const != Some(true),
+                    _ => true,
+                };
+                if left_never || (rhs_runs && matches!(rr, Ty::Never)) {
                     return Ty::Never;
                 }
                 Ty::Bool
@@ -1295,7 +1312,7 @@ impl<'w> Checker<'w> {
                     Ty::Never
                 }
             },
-            Ty::Host(kind) => self.host_property(kind, field, site),
+            Ty::Host(kind) => self.host_property(&kind, field, site),
             Ty::Optional(_) => {
                 self.error_at(
                     site,
@@ -1310,7 +1327,7 @@ impl<'w> Checker<'w> {
         }
     }
 
-    pub(crate) fn host_property(&mut self, kind: HostKind, field: &str, site: Site) -> Ty {
+    pub(crate) fn host_property(&mut self, kind: &HostKind, field: &str, site: Site) -> Ty {
         match kind {
             HostKind::File => match field {
                 "path" => Ty::String,
@@ -1332,6 +1349,19 @@ impl<'w> Checker<'w> {
                 self.error_at(site, format!("{} has no property '{}'", kind.name(), field));
                 Ty::Never
             }
+            HostKind::Plugin { module, name } => {
+                let decl = self.world.host_type(module, name).cloned();
+                let Some(decl) = decl else {
+                    self.error_at(site, format!("{} has no property '{}'", name, field));
+                    return Ty::Never;
+                };
+                if decl.properties.iter().any(|p| p == field) {
+                    Ty::Any
+                } else {
+                    self.error_at(site, format!("{} has no property '{}'", name, field));
+                    Ty::Never
+                }
+            }
         }
     }
 
@@ -1339,6 +1369,10 @@ impl<'w> Checker<'w> {
         match export {
             TypeExport::Record(_, name) => {
                 self.error_at(site, format!("record type '{}' has no variant '{}'", name, field));
+                Ty::Never
+            }
+            TypeExport::Host { name, .. } => {
+                self.error_at(site, format!("host type '{}' has no variant '{}'", name, field));
                 Ty::Never
             }
             TypeExport::Enum(id, name) => {
@@ -1452,6 +1486,10 @@ impl<'w> Checker<'w> {
                         self.error_at(site, format!("enum '{}' requires a variant name in construction", name));
                         None
                     }
+                    TypeExport::Host { name, .. } => {
+                        self.error_at(site, format!("host type '{}' cannot be constructed", name));
+                        None
+                    }
                 }
             }
             ExprKind::Get(base, name) => {
@@ -1472,6 +1510,10 @@ impl<'w> Checker<'w> {
                             self.error_at(site, format!("record '{}' cannot be constructed with a variant", rec_name));
                             return None;
                         }
+                        TypeExport::Host { name, .. } => {
+                            self.error_at(site, format!("host type '{}' cannot be constructed", name));
+                            return None;
+                        }
                     }
                 }
                 if let ExprKind::Var(ns_binding) = &base.kind {
@@ -1489,6 +1531,10 @@ impl<'w> Checker<'w> {
                                     }
                                     TypeExport::Enum(_, enum_name) => {
                                         self.error_at(site, format!("enum '{}' requires a variant name in construction", enum_name));
+                                        return None;
+                                    }
+                                    TypeExport::Host { name, .. } => {
+                                        self.error_at(site, format!("host type '{}' cannot be constructed", name));
                                         return None;
                                     }
                                 }
@@ -1678,10 +1724,7 @@ impl<'w> Checker<'w> {
         let site = Site::line(line);
         let scrutinee_ty = self.check_expr(scrutinee, None);
         let s = self.resolve(&scrutinee_ty);
-        if matches!(s, Ty::Never) {
-            self.never_results = never_before;
-            return Ty::Never;
-        }
+        let scrutinee_never = matches!(s, Ty::Never);
         let base_flow = self.current_flow();
         let arm_expected = match expected {
             Some(e) if !matches!(self.resolve(e), Ty::Var(_)) => expected,
@@ -1754,6 +1797,14 @@ impl<'w> Checker<'w> {
         let mut result = results[0].clone();
         for (i, t) in results.iter().enumerate().skip(1) {
             result = self.join(&result, t, Site::line(arm_checks[i].arm_line));
+        }
+        if scrutinee_never {
+            self.record_never_completion_flow(base_flow);
+            let mut flow = self.current_flow();
+            flow.reachable = false;
+            self.set_current_flow(flow);
+            self.never_results = never_before;
+            return Ty::Never;
         }
         let resolved = self.resolve(&result);
         self.never_results = never_before;
@@ -1903,6 +1954,14 @@ impl<'w> Checker<'w> {
             Ty::None => {
                 if !covered_all && !covered_none {
                     self.error_at(site, "non-exhaustive match on none");
+                }
+            }
+            Ty::Never => {
+                if !covered_all {
+                    self.error_at(
+                        site,
+                        "non-exhaustive match on value of type never: add a wildcard or binding arm",
+                    );
                 }
             }
             other => {

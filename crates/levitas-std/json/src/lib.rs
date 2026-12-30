@@ -17,8 +17,8 @@ pub const MAX_DEPTH: usize = 256;
 /// lazily on first import (SPEC 10.6).
 pub fn json_module() -> NativeModule {
     NativeModule::new("std.json")
-        .function("parse", Arity::exact(1), parse_native)
-        .function("stringify", Arity::exact(1), stringify_native)
+        .function_with_params("parse", Arity::exact(1), ["text"], parse_native)
+        .function_with_params("stringify", Arity::exact(1), ["value"], stringify_native)
 }
 
 fn parse_native(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {

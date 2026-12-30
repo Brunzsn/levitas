@@ -64,8 +64,8 @@ fn shield_fn(ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
 /// async task control within the current isolate.
 pub fn std_task_module() -> NativeModule {
     NativeModule::new("std.task")
-        .function("spawn", Arity::Exact(1), spawn_fn)
-        .function("cancel", Arity::Exact(1), cancel_fn)
+        .function_with_params("spawn", Arity::Exact(1), ["task"], spawn_fn)
+        .function_with_params("cancel", Arity::Exact(1), ["task"], cancel_fn)
         .function("scope", Arity::Range(1, None), scope_fn)
         .function("shield", Arity::Range(1, None), shield_fn)
         .function("yield_now", Arity::Exact(0), yield_now_fn)

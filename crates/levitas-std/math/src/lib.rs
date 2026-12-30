@@ -17,11 +17,11 @@ pub fn math_module() -> NativeModule {
     NativeModule::new("std.math")
         .constant("pi", Value::float(std::f64::consts::PI))
         .constant("e", Value::float(std::f64::consts::E))
-        .function("idiv", Arity::Exact(2), idiv_fn)
-        .function("divmod", Arity::Exact(2), divmod_fn)
-        .function("floor", Arity::Exact(1), floor_fn)
-        .function("ceil", Arity::Exact(1), ceil_fn)
-        .function("round", Arity::Exact(1), round_fn)
+        .function_with_params("idiv", Arity::Exact(2), ["a", "b"], idiv_fn)
+        .function_with_params("divmod", Arity::Exact(2), ["a", "b"], divmod_fn)
+        .function_with_params("floor", Arity::Exact(1), ["x"], floor_fn)
+        .function_with_params("ceil", Arity::Exact(1), ["x"], ceil_fn)
+        .function_with_params("round", Arity::Exact(1), ["x"], round_fn)
 }
 
 /// The SPEC 5.7 integer rule with a `std.math` label: an exact integer, or a

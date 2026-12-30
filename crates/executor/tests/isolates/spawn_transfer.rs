@@ -1082,3 +1082,36 @@ result = await main()\n",
     let result = interp.get_global("result").expect("result global");
     assert_eq!(result.repr(), "[77, 0, 5, 5]");
 }
+
+
+#[test]
+fn prelude_record_type_tests_and_equality_survive_channels_and_child_isolates() {
+    let _serial = serial_lock();
+    let mut interp = repl_interp();
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.channel import channel
+from std.isolate import spawn
+function check_pair(x) -> bool { return x is Pair }
+function own_pair() -> bool {
+    p = Pair { first: 1, second: 2 }
+    return p is Pair
+}
+async function main() {
+    p = Pair { first: 1, second: 2 }
+    ch = channel(1)
+    await ch.send(p)
+    r = await ch.receive()
+    q = r[1]
+    a = q is Pair
+    b = p == q
+    c = await spawn(check_pair, p)
+    d = await spawn(own_pair)
+    return [a, b, c, d]
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "[true, true, true, true]");
+}

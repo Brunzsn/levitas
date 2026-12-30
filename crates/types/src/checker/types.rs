@@ -266,6 +266,15 @@ impl<'w> Checker<'w> {
                 }
                 Ty::Record(id, name, args)
             }
+            TypeExport::Host { module, name } => {
+                if !args.is_empty() {
+                    self.error_at(
+                        site,
+                        format!("host type '{}' does not take type arguments", name),
+                    );
+                }
+                return Ty::Host(crate::ty::HostKind::Plugin { module, name });
+            }
             TypeExport::Enum(id, name) => {
                 let Some(decl) = self.world.enum_decl(id).cloned() else {
                     self.error_at(site, format!("unknown enum type '{}'", display_name));

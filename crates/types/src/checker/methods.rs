@@ -4,17 +4,22 @@ use crate::ty::{Constraints, FuncType, HostKind, ParamSig, Ty, TypeExport};
 use levitas_syntax::ast::{CallArg, Expr, ExprKind};
 use std::rc::Rc;
 
+pub(super) struct MutationPathInfo {
+    pub(super) ty: Option<Ty>,
+    pub(super) module_access: Option<(String, String)>,
+}
+
 impl<'w> Checker<'w> {
     pub(crate) fn check_method_call(
         &mut self,
         receiver: &Expr,
+        recv_ty_raw: Ty,
         method: &str,
         args: &[CallArg],
         line: usize,
         _expected: Option<&Ty>,
     ) -> Ty {
         let site = Site::line(line);
-        let recv_ty_raw = self.check_expr(receiver, None);
         let mut recv = self.resolve(&recv_ty_raw);
         if matches!(recv, Ty::Never) {
             for arg in args {
@@ -77,7 +82,7 @@ impl<'w> Checker<'w> {
             Ty::Channel(inner) => self.channel_method(inner, method, args, line),
             Ty::Iterator(inner) => self.iterator_method(inner, method, args, line),
             Ty::Host(kind) => {
-                if let Some(result) = self.host_method(*kind, method, args, line) {
+                if let Some(result) = self.host_method(kind.clone(), method, args, line) {
                     result
                 } else {
                     self.error_at(site, format!("{} has no method '{}'", kind.name(), method));
@@ -203,11 +208,233 @@ impl<'w> Checker<'w> {
         self.module.globals.get(name).map(|b| self.resolve(&b.ty))
     }
 
+    fn mutation_lookup_type(&self, name: &str) -> Option<Ty> {
+        if let Some(func) = self.funcs.last() {
+            if let Some(info) = func.locals.get(name) {
+                return Some(self.resolve_deep(&info.ty));
+            }
+            for frame in &func.captures {
+                if let Some(binding) = frame.bindings.get(name) {
+                    return Some(self.resolve_deep(&binding.ty));
+                }
+            }
+        }
+        self.module.globals.get(name).map(|b| self.resolve_deep(&b.ty))
+    }
+
+    fn mutation_function_return(&self, sig: &FuncType) -> Ty {
+        let ret = self.resolve_deep(&sig.ret);
+        if sig.is_async {
+            Ty::task(ret)
+        } else {
+            ret
+        }
+    }
+
+    fn mutation_type_export(&self, expr: &Expr) -> Option<TypeExport> {
+        match &expr.kind {
+            ExprKind::Paren(inner) => self.mutation_type_export(inner),
+            ExprKind::Var(name) => self
+                .module
+                .own_types
+                .get(name)
+                .cloned()
+                .or_else(|| self.module.imported_types.get(name).cloned())
+                .or_else(|| self.world.prelude_type(name)),
+            ExprKind::Get(base, type_name) => {
+                let ExprKind::Var(ns_name) = &base.kind else {
+                    return None;
+                };
+                let ns = self.module.namespaces.get(ns_name)?;
+                self.world
+                    .interface(ns.namespace_id)
+                    .and_then(|iface| iface.types.get(type_name))
+                    .cloned()
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn mutation_path_info(&self, expr: &Expr) -> MutationPathInfo {
+        match &expr.kind {
+            ExprKind::Paren(inner) => self.mutation_path_info(inner),
+            ExprKind::Var(name) => MutationPathInfo {
+                ty: self.mutation_lookup_type(name),
+                module_access: None,
+            },
+            ExprKind::Get(base, field) => {
+                let info = self.mutation_path_info(base);
+                let base_ty = info.ty.as_ref().map(|t| self.resolve_deep(t));
+                let mut module_access = info.module_access;
+                let ty = match base_ty {
+                    Some(Ty::Module { id, name, .. }) => {
+                        module_access = Some((name.clone(), field.clone()));
+                        self.world
+                            .interface(id)
+                            .and_then(|iface| iface.exports.get(field))
+                            .map(|t| self.resolve_deep(t))
+                    }
+                    Some(Ty::Map(k, v)) if matches!(self.resolve_deep(&k), Ty::String) => {
+                        Some(self.resolve_deep(&v))
+                    }
+                    Some(Ty::Record(id, _, args)) => self
+                        .world
+                        .record_field_types(id, &args)
+                        .and_then(|fields| {
+                            fields
+                                .into_iter()
+                                .find(|f| f.name == *field)
+                                .map(|f| self.resolve_deep(&f.ty))
+                        }),
+                    Some(Ty::Error) if field == "message" || field == "kind" => {
+                        Some(Ty::String)
+                    }
+                    _ => None,
+                };
+                MutationPathInfo { ty, module_access }
+            }
+            ExprKind::Index(base, _) => {
+                let info = self.mutation_path_info(base);
+                let ty = match info.ty.as_ref().map(|t| self.resolve_deep(t)) {
+                    Some(Ty::List(elem)) => Some(self.resolve_deep(&elem)),
+                    Some(Ty::Map(_, value)) => Some(self.resolve_deep(&value)),
+                    Some(Ty::String) => Some(Ty::String),
+                    Some(Ty::Bytes) => Some(Ty::Int),
+                    _ => None,
+                };
+                MutationPathInfo {
+                    ty,
+                    module_access: info.module_access,
+                }
+            }
+            ExprKind::Slice { object, .. } => {
+                let info = self.mutation_path_info(object);
+                let ty = match info.ty.as_ref().map(|t| self.resolve_deep(t)) {
+                    Some(Ty::List(_) | Ty::String | Ty::Bytes) => info.ty,
+                    _ => None,
+                };
+                MutationPathInfo {
+                    ty,
+                    module_access: None,
+                }
+            }
+            ExprKind::Call(callee, _) => {
+                if let ExprKind::Get(base, method) = &callee.kind {
+                    let base_info = self.mutation_path_info(base);
+                    if method == "copy" {
+                        return MutationPathInfo {
+                            ty: base_info.ty,
+                            module_access: None,
+                        };
+                    }
+                    if let Some(Ty::Module { id, .. }) =
+                        base_info.ty.as_ref().map(|t| self.resolve_deep(t))
+                    {
+                        let ty = self
+                            .world
+                            .interface(id)
+                            .and_then(|iface| iface.exports.get(method))
+                            .and_then(|t| match self.resolve_deep(t) {
+                                Ty::Function(sig) => Some(self.mutation_function_return(&sig)),
+                                _ => None,
+                            });
+                        return MutationPathInfo {
+                            ty,
+                            module_access: None,
+                        };
+                    }
+                    return MutationPathInfo {
+                        ty: None,
+                        module_access: None,
+                    };
+                }
+                let callee_info = self.mutation_path_info(callee);
+                let ty = match callee_info.ty.as_ref().map(|t| self.resolve_deep(t)) {
+                    Some(Ty::Function(sig)) => Some(self.mutation_function_return(&sig)),
+                    Some(ty @ Ty::GenericFn(_)) => match ty {
+                        Ty::GenericFn(g) if g.type_params.is_empty() => {
+                            Some(self.mutation_function_return(&g.sig))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                MutationPathInfo {
+                    ty,
+                    module_access: None,
+                }
+            }
+            ExprKind::Construct { head, fields } => {
+                let ty = match self.mutation_type_export(head) {
+                    Some(TypeExport::Record(id, name)) => {
+                        if let Some(decl) = self.world.record(id).cloned() {
+                            let mut args = Vec::new();
+                            for param in &decl.type_params {
+                                let mut inferred = None;
+                                for field in &decl.fields {
+                                    if matches!(
+                                        self.resolve_deep(&field.ty),
+                                        Ty::GenericParam { id: pid, .. } if pid == param.id
+                                    ) {
+                                        if let Some((_, expr)) =
+                                            fields.iter().find(|(n, _)| *n == field.name)
+                                        {
+                                            inferred = self.mutation_path_info(expr).ty;
+                                        }
+                                    }
+                                }
+                                args.push(inferred.unwrap_or(Ty::Any));
+                            }
+                            Some(Ty::Record(id, name, args))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                MutationPathInfo {
+                    ty,
+                    module_access: None,
+                }
+            }
+            ExprKind::List(items) => {
+                let elem = items
+                    .first()
+                    .and_then(|item| self.mutation_path_info(item).ty);
+                MutationPathInfo {
+                    ty: elem.map(Ty::list),
+                    module_access: None,
+                }
+            }
+            ExprKind::Map(pairs) => {
+                let kv = pairs.first().and_then(|(k, v)| {
+                    Some((self.mutation_path_info(k).ty?, self.mutation_path_info(v).ty?))
+                });
+                MutationPathInfo {
+                    ty: kv.map(|(k, v)| Ty::map(k, v)),
+                    module_access: None,
+                }
+            }
+            _ => MutationPathInfo {
+                ty: None,
+                module_access: None,
+            },
+        }
+    }
+
     fn check_cow_mutation(&mut self, receiver: &Expr, line: usize) {
+        let site = Site::line(line);
+        let path = self.mutation_path_info(receiver);
+        if let Some((module, field)) = path.module_access {
+            self.error_at(
+                site,
+                format!("module '{}' is read-only: cannot mutate '.{}'", module, field),
+            );
+            return;
+        }
         let Some((root, first_field)) = place_root(receiver) else {
             return; // temporary receiver: mutation discarded
         };
-        let site = Site::line(line);
         if let Some(ty) = self.binding_type_for_name(&root) {
             if let Ty::Module { name, .. } = ty {
                 if let Some(field) = first_field {
@@ -889,6 +1116,33 @@ impl<'w> Checker<'w> {
                 "copy" => Some(Ty::Host(HostKind::ProcessOutput)),
                 _ => None,
             },
+            HostKind::Plugin { module, name } => {
+                let decl = self.world.host_type(&module, &name).cloned()?;
+                let decl_method = decl.methods.into_iter().find(|m| m.name == method)?;
+                if !decl_method.arity.allows(args.len()) {
+                    self.error_at(
+                        site,
+                        format!(
+                            "{}() expects {} argument(s), got {}",
+                            method,
+                            decl_method.arity.describe(),
+                            args.len()
+                        ),
+                    );
+                    for arg in args {
+                        self.check_expr(&arg.expr, None);
+                    }
+                    return Some(Ty::Never);
+                }
+                for arg in args {
+                    self.check_arg(arg, &Ty::Any);
+                }
+                Some(if decl_method.is_async {
+                    Ty::task(Ty::Any)
+                } else {
+                    Ty::Any
+                })
+            }
         }
     }
 }

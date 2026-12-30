@@ -34,12 +34,14 @@ impl<'w> Checker<'w> {
     ) -> Ty {
         let site = Site::line(line);
         if let ExprKind::Get(base, method) = &callee.kind {
-            if let ExprKind::Var(ns_name) = &base.kind {
-                if self.visible_namespace(ns_name).is_some() {
-                    return self.check_namespace_attr_call(ns_name, method, args, line, expected);
-                }
+            let recv_ty_raw = self.check_expr(base, None);
+            let recv = self.resolve(&recv_ty_raw);
+            if let Ty::Module { id, name, boundary } = recv {
+                return self.check_namespace_attr_call(
+                    id, &name, boundary, method, args, line, expected,
+                );
             }
-            return self.check_method_call(base, method, args, line, expected);
+            return self.check_method_call(base, recv_ty_raw, method, args, line, expected);
         }
         let callee_ty = self.check_expr(callee, None);
         let label = callable_label(callee);
@@ -67,22 +69,20 @@ impl<'w> Checker<'w> {
 
     fn check_namespace_attr_call(
         &mut self,
-        ns_name: &str,
+        namespace_id: u32,
+        display: &str,
+        boundary: bool,
         method: &str,
         args: &[CallArg],
         line: usize,
         expected: Option<&Ty>,
     ) -> Ty {
         let site = Site::line(line);
-        let Some(ns) = self.module.namespaces.get(ns_name).cloned() else {
-            self.error_at(site, format!("unknown module namespace '{}'", ns_name));
+        let Some(interface) = self.world.interface(namespace_id).cloned() else {
+            self.error_at(site, format!("module '{}' has no exported name '{}'", display, method));
             return Ty::Never;
         };
-        let Some(interface) = self.world.interface(ns.namespace_id).cloned() else {
-            self.error_at(site, format!("module '{}' has no exported name '{}'", ns.display, method));
-            return Ty::Never;
-        };
-        if interface.boundary_any {
+        if interface.boundary_any || boundary {
             if method == "copy" {
                 if !args.is_empty() {
                     self.error_at(site, format!("copy() expects 0 argument(s), got {}", args.len()));
@@ -92,8 +92,8 @@ impl<'w> Checker<'w> {
                     return Ty::Never;
                 }
                 return Ty::Module {
-                    id: ns.namespace_id,
-                    name: ns.display,
+                    id: namespace_id,
+                    name: display.to_string(),
                     boundary: true,
                 };
             }
@@ -118,20 +118,20 @@ impl<'w> Checker<'w> {
                 return Ty::Never;
             }
             return Ty::Module {
-                id: ns.namespace_id,
-                name: ns.display,
+                id: namespace_id,
+                name: display.to_string(),
                 boundary: false,
             };
         }
         if method.starts_with('_') {
-            self.error_at(site, format!("name '{}' in module '{}' is private", method, ns.display));
+            self.error_at(site, format!("name '{}' in module '{}' is private", method, display));
         } else if interface.types.contains_key(method) {
             self.error_at(
                 site,
-                format!("'{}' in module '{}' is a type, not a callable value", method, ns.display),
+                format!("'{}' in module '{}' is a type, not a callable value", method, display),
             );
         } else {
-            self.error_at(site, format!("module '{}' has no exported name '{}'", ns.display, method));
+            self.error_at(site, format!("module '{}' has no exported name '{}'", display, method));
         }
         for arg in args {
             self.check_expr(&arg.expr, None);
@@ -276,7 +276,11 @@ impl<'w> Checker<'w> {
                     bound[pos_idx] = true;
                 } else if let Some(rest) = &sig.variadic {
                     let expected = rest.ty.clone();
-                    self.check_call_arg_strict(arg, &expected);
+                    if display == "stderr" {
+                        self.check_call_arg_strict(arg, &expected);
+                    } else {
+                        self.check_call_arg(arg, &expected);
+                    }
                     extra_variadic += 1;
                 } else {
                     let n = args.iter().filter(|a| a.keyword.is_none()).count();
@@ -514,6 +518,7 @@ impl<'w> Checker<'w> {
                     message: String::new(),
                 },
                 reported: true,
+                bottom_only: false,
             });
             map.insert(p.id, Ty::Var(id));
         }
@@ -797,6 +802,12 @@ impl<'w> Checker<'w> {
             self.check_expr(&args[0].expr, None)
         };
         let first = self.resolve(&first_ty);
+        if matches!(first, Ty::Never) {
+            for arg in args.iter().skip(1) {
+                self.check_expr(&arg.expr, None);
+            }
+            return Ty::Never;
+        }
         if self.reject_any(&first, Site::line(args[0].expr.line), Some("callable")) {
             for arg in args.iter().skip(1) {
                 self.check_expr(&arg.expr, None);

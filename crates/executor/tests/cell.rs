@@ -312,6 +312,7 @@ m2 = {[c]: "listkey"}
 
 #[test]
 fn method_error_messages_and_kinds_are_exact() {
+    let (_p, mut interp) = repl_interp("methoderr");
     let cases: &[(&str, &str, &str)] = &[
         ("from std.cell import cell\nc = cell(1)\nc.get(1)", "get() expects 0 argument(s), got 1", "arity"),
         ("from std.cell import cell\nc = cell(1)\nc.set()", "set() expects 1 argument(s), got 0", "arity"),
@@ -331,8 +332,10 @@ fn method_error_messages_and_kinds_are_exact() {
         assert_eq!(e.msg(), *msg, "case {} src={:?}", i, src);
         assert_eq!(e.kind(), *kind, "case {} src={:?}", i, src);
     }
-    let e = err_of("ctorkw", "from std.cell import cell\nc = cell(initial=1)");
-    assert_eq!(e.msg(), "native function std.cell.cell() does not accept keyword arguments");
+    let v = run_value(&mut interp, "from std.cell import cell\nc = cell(initial=42)\nc.get()");
+    assert_eq!(v.repr(), "42");
+    let e = err_of("ctorkwbad", "from std.cell import cell\nc = cell(value=1)");
+    assert_eq!(e.msg(), "native function std.cell.cell() got an unexpected keyword argument 'value'");
     assert_eq!(e.kind(), "arity");
 }
 

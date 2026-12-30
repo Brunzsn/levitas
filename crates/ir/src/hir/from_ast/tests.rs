@@ -1330,3 +1330,19 @@ fn typed_match_patterns_lower_to_type_tests_and_binds() {
         .iter()
         .any(|p| matches!(p, Pattern::TypeTest(TypeTestDesc::String))));
 }
+
+
+#[test]
+fn generic_type_parameter_type_test_lowering_is_rejected() {
+    for source in [
+        "function f<T>(x: T) -> bool { return x is T }\n",
+        "function f<T>(xs: list<T>) -> bool { return xs is list<T> }\n",
+        "function f<T>(x: T) -> none { match x { v: T => print(v) } }\n",
+    ] {
+        let err = try_lower_source(source).expect_err("generic type test must not lower");
+        assert!(
+            err.message.contains("generic or unknown type"),
+            "source {source:?}: {err}"
+        );
+    }
+}

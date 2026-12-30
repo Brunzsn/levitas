@@ -16,5 +16,5 @@ fn cell_ctor(ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
 /// The bundled std.cell native module (SPEC 10.5). Registration via
 /// NativeModule is lazy: nothing is materialized until first import.
 pub fn std_cell_module() -> NativeModule {
-    NativeModule::new("std.cell").function("cell", Arity::Exact(1), cell_ctor)
+    NativeModule::new("std.cell").function_with_params("cell", Arity::Exact(1), ["initial"], cell_ctor)
 }

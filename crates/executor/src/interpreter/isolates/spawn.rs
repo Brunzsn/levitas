@@ -140,6 +140,16 @@ impl Interpreter {
                 visit(value, &mut records, &mut enums);
             }
         }
+        // Prelude record descriptors may never appear in module globals
+        // (they are compiler constants), but transferred records still need
+        // to rebind to this isolate's canonical prelude declaration.
+        for name in ["Pair", "IteratorStep", "RecvResult"] {
+            if let Some(typ) = levitas_core::value::prelude_record_type(name) {
+                records
+                    .entry(RecordTypeKey::from_type(&typ))
+                    .or_insert(typ);
+            }
+        }
         (records, enums)
     }
 

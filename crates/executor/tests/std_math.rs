@@ -204,17 +204,28 @@ fn arity_and_keyword_errors() {
             "x = ceil(1, 2, 3)",
             "x = round()",
             "x = round(1, 2)",
-            "x = idiv(a = 7, b = 2)",
-            "x = divmod(a = 7, b = 2)",
-            "x = floor(x = 2.5)",
-            "x = ceil(x = 2.5)",
-            "x = round(x = 2.5)",
+            "x = idiv(nope = 7, b = 2)",
+            "x = divmod(nope = 7, b = 2)",
+            "x = floor(nope = 2.5)",
+            "x = ceil(nope = 2.5)",
+            "x = round(nope = 2.5)",
         ],
     );
     assert_eq!(
         pairs_repr(&v),
-        "[[\"arity\", \"idiv() expects 2 argument(s), got 0\"], [\"arity\", \"idiv() expects 2 argument(s), got 1\"], [\"arity\", \"idiv() expects 2 argument(s), got 3\"], [\"arity\", \"divmod() expects 2 argument(s), got 1\"], [\"arity\", \"floor() expects 1 argument(s), got 0\"], [\"arity\", \"floor() expects 1 argument(s), got 2\"], [\"arity\", \"ceil() expects 1 argument(s), got 0\"], [\"arity\", \"ceil() expects 1 argument(s), got 3\"], [\"arity\", \"round() expects 1 argument(s), got 0\"], [\"arity\", \"round() expects 1 argument(s), got 2\"], [\"arity\", \"native function std.math.idiv() does not accept keyword arguments\"], [\"arity\", \"native function std.math.divmod() does not accept keyword arguments\"], [\"arity\", \"native function std.math.floor() does not accept keyword arguments\"], [\"arity\", \"native function std.math.ceil() does not accept keyword arguments\"], [\"arity\", \"native function std.math.round() does not accept keyword arguments\"]]"
+        "[[\"arity\", \"idiv() expects 2 argument(s), got 0\"], [\"arity\", \"idiv() expects 2 argument(s), got 1\"], [\"arity\", \"idiv() expects 2 argument(s), got 3\"], [\"arity\", \"divmod() expects 2 argument(s), got 1\"], [\"arity\", \"floor() expects 1 argument(s), got 0\"], [\"arity\", \"floor() expects 1 argument(s), got 2\"], [\"arity\", \"ceil() expects 1 argument(s), got 0\"], [\"arity\", \"ceil() expects 1 argument(s), got 3\"], [\"arity\", \"round() expects 1 argument(s), got 0\"], [\"arity\", \"round() expects 1 argument(s), got 2\"], [\"arity\", \"native function std.math.idiv() got an unexpected keyword argument 'nope'\"], [\"arity\", \"native function std.math.divmod() got an unexpected keyword argument 'nope'\"], [\"arity\", \"native function std.math.floor() got an unexpected keyword argument 'nope'\"], [\"arity\", \"native function std.math.ceil() got an unexpected keyword argument 'nope'\"], [\"arity\", \"native function std.math.round() got an unexpected keyword argument 'nope'\"]]"
     );
+
+    let (_p, mut interp) = bundled_interp("math_kw");
+    run_ok(
+        &mut interp,
+        "from std.math import idiv, divmod, floor, ceil, round",
+    );
+    let value = run_value(
+        &mut interp,
+        "[idiv(a = 7, b = 2), divmod(a = 7, b = 2), floor(x = 2.5), ceil(x = 2.5), round(x = 2.5)]\n",
+    );
+    assert_eq!(value.repr(), "[3, [3, 1], 2, 3, 3]");
 }
 
 #[test]

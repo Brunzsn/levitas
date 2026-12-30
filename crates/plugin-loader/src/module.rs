@@ -96,6 +96,31 @@ pub struct PluginExportInfo {
     pub params: Vec<String>,
 }
 
+/// Classification of a plugin host type method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginHostMethodKind {
+    ReadOnly,
+    Mutating,
+    Async,
+}
+
+/// One member signature reported by a plugin host type descriptor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginHostMethodInfo {
+    pub name: String,
+    pub arity: Arity,
+    pub kind: PluginHostMethodKind,
+}
+
+/// Public metadata for one plugin-declared host type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginHostTypeInfo {
+    pub name: String,
+    pub methods: Vec<PluginHostMethodInfo>,
+    pub properties: Vec<String>,
+    pub is_iterator: bool,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum PluginExportImplKind {
     Function(LvNativeFn),
@@ -764,15 +789,44 @@ impl PluginModule {
             .collect()
     }
 
-    /// Declared host type names in declaration order.
-    pub fn host_type_names(&self) -> Vec<String> {
+    /// Declared host type metadata in declaration order.
+    pub fn host_types(&self) -> Vec<PluginHostTypeInfo> {
         self.inner
             .host_types
             .get()
             .map(|types| {
                 types
                     .iter()
-                    .map(|runtime| runtime.template.name().to_string())
+                    .map(|runtime| {
+                        let template = &runtime.template;
+                        let methods = template
+                            .method_names()
+                            .into_iter()
+                            .filter_map(|name| {
+                                template.method(&name).map(|info| PluginHostMethodInfo {
+                                    name: info.name,
+                                    arity: info.arity,
+                                    kind: match info.kind {
+                                        levitas_core::host::MethodKind::ReadOnly => {
+                                            PluginHostMethodKind::ReadOnly
+                                        }
+                                        levitas_core::host::MethodKind::Mutating => {
+                                            PluginHostMethodKind::Mutating
+                                        }
+                                        levitas_core::host::MethodKind::Async => {
+                                            PluginHostMethodKind::Async
+                                        }
+                                    },
+                                })
+                            })
+                            .collect();
+                        PluginHostTypeInfo {
+                            name: template.name().to_string(),
+                            methods,
+                            properties: template.property_names(),
+                            is_iterator: template.is_iterator(),
+                        }
+                    })
                     .collect()
             })
             .unwrap_or_default()

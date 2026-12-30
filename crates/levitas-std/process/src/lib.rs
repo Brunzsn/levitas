@@ -153,10 +153,18 @@ pub fn std_process_module() -> NativeModule {
         chunks_descriptor().expect("std.process chunks host descriptor must be valid");
     NativeModule::new("std.process")
         .function("run", Arity::Range(1, Some(3)), run_fn)
-        .function("shell", Arity::Range(1, Some(2)), shell_fn)
+        .function_with_params("shell", Arity::Range(1, Some(2)), ["command", "options"], shell_fn)
         .function("spawn", Arity::Range(1, Some(3)), spawn_fn)
-        .function("which", Arity::Exact(1), which_fn)
+        .function_with_params("which", Arity::Exact(1), ["program"], which_fn)
         .function("pid", Arity::Exact(0), pid_fn)
+        .constant(
+            "ProcessResult",
+            Value::RecordType(values::process_result_type()),
+        )
+        .constant(
+            "ProcessStatus",
+            Value::RecordType(values::process_status_type()),
+        )
         .host_type(process_desc)
         .host_type(input_desc)
         .host_type(output_desc)
@@ -176,7 +184,18 @@ mod tests {
         assert!(m.init_hook().is_none());
         m.validate().unwrap();
         let names: Vec<&str> = m.exports().iter().map(|e| e.name()).collect();
-        assert_eq!(names, ["run", "shell", "spawn", "which", "pid"]);
+        assert_eq!(
+            names,
+            [
+                "run",
+                "shell",
+                "spawn",
+                "which",
+                "pid",
+                "ProcessResult",
+                "ProcessStatus"
+            ]
+        );
         let arities: Vec<Option<Arity>> = m.exports().iter().map(|e| e.arity()).collect();
         assert_eq!(
             arities,
@@ -186,6 +205,8 @@ mod tests {
                 Some(Arity::Range(1, Some(3))),
                 Some(Arity::Exact(1)),
                 Some(Arity::Exact(0)),
+                None,
+                None,
             ]
         );
         let host_names: Vec<&str> = m.host_types().iter().map(|d| d.name()).collect();

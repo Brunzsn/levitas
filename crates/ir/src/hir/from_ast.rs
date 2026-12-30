@@ -1316,7 +1316,7 @@ impl<'a> FunctionLowerer<'a> {
                 }),
             ExprKind::TypeTest { value, ty } => {
                 let value = self.lower_expr(region, value)?;
-                let desc = self.lower_type_test_desc(ty);
+                let desc = self.lower_type_test_desc(ty)?;
                 let pattern = self.push_pattern(Pattern::TypeTest(desc));
                 Ok(self.emit_value(
                     region,
@@ -1821,11 +1821,11 @@ impl<'a> FunctionLowerer<'a> {
         Some(self.intern_const(Value::RecordType(ty)))
     }
 
-    fn lower_type_test_desc(&mut self, ty: &AstType) -> TypeTestDesc {
-        match &ty.kind {
-            TypeKind::Optional(inner) => {
-                TypeTestDesc::Optional(Box::new(self.lower_type_test_desc(inner)))
-            }
+    fn lower_type_test_desc(&mut self, ty: &AstType) -> LowerResult<TypeTestDesc> {
+        Ok(match &ty.kind {
+            TypeKind::Optional(inner) => TypeTestDesc::Optional(Box::new(
+                self.lower_type_test_desc(inner)?,
+            )),
             TypeKind::Function { is_async, .. } => TypeTestDesc::Function {
                 is_async: *is_async,
             },
@@ -1833,21 +1833,21 @@ impl<'a> FunctionLowerer<'a> {
                 if path.len() == 1 {
                     let name = path[0].as_str();
                     match name {
-                        "any" => return TypeTestDesc::Any,
-                        "never" => return TypeTestDesc::Never,
-                        "none" => return TypeTestDesc::None,
-                        "bool" => return TypeTestDesc::Bool,
-                        "int" => return TypeTestDesc::Int,
-                        "float" => return TypeTestDesc::Float,
-                        "string" => return TypeTestDesc::String,
-                        "bytes" => return TypeTestDesc::Bytes,
-                        "error" => return TypeTestDesc::Error,
+                        "any" => return Ok(TypeTestDesc::Any),
+                        "never" => return Ok(TypeTestDesc::Never),
+                        "none" => return Ok(TypeTestDesc::None),
+                        "bool" => return Ok(TypeTestDesc::Bool),
+                        "int" => return Ok(TypeTestDesc::Int),
+                        "float" => return Ok(TypeTestDesc::Float),
+                        "string" => return Ok(TypeTestDesc::String),
+                        "bytes" => return Ok(TypeTestDesc::Bytes),
+                        "error" => return Ok(TypeTestDesc::Error),
                         "list" | "cell" | "task" | "channel" | "iterator" | "map" => {
-                            let lowered: Vec<TypeTestDesc> = args
-                                .iter()
-                                .map(|a| self.lower_type_test_desc(a))
-                                .collect();
-                            return match name {
+                            let mut lowered: Vec<TypeTestDesc> = Vec::new();
+                            for a in args {
+                                lowered.push(self.lower_type_test_desc(a)?);
+                            }
+                            return Ok(match name {
                                 "list" => TypeTestDesc::List(Box::new(
                                     lowered.first().cloned().unwrap_or(TypeTestDesc::Any),
                                 )),
@@ -1867,11 +1867,11 @@ impl<'a> FunctionLowerer<'a> {
                                     Box::new(lowered.first().cloned().unwrap_or(TypeTestDesc::Any)),
                                     Box::new(lowered.get(1).cloned().unwrap_or(TypeTestDesc::Any)),
                                 ),
-                            };
+                            });
                         }
                         "file" | "process" | "process_input" | "process_output" => {
                             let name = self.intern_name(name);
-                            return TypeTestDesc::Host(name);
+                            return Ok(TypeTestDesc::Host(name));
                         }
                         _ => {}
                     }
@@ -1879,21 +1879,33 @@ impl<'a> FunctionLowerer<'a> {
                 if path.len() == 1 {
                     if let Some(id) = self.prelude_record_const(&path[0]) {
                         let head_name = self.intern_name(&path[0]);
-                        return TypeTestDesc::Nominal {
+                        return Ok(TypeTestDesc::Nominal {
                             root: PatternHeadRoot::Const(id),
                             head: vec![head_name],
-                        };
+                        });
                     }
                 }
                 let root_name = path
                     .first()
                     .map(|s| s.as_str())
                     .unwrap_or("");
+                let root_known = self.module.imports.contains(root_name)
+                    || self.module.globals.contains_key(root_name);
+                if root_name.is_empty() || !root_known {
+                    return Err(LowerError::new(
+                        ty.line,
+                        "type-test",
+                        format!(
+                            "cannot lower runtime type test for generic or unknown type '{}'",
+                            path.join(".")
+                        ),
+                    ));
+                }
                 let root = self.resolve_type_path_root(root_name);
                 let head = path.iter().map(|s| self.intern_name(s)).collect();
                 TypeTestDesc::Nominal { root, head }
             }
-        }
+        })
     }
 
     fn lower_match_pattern(&mut self, pattern: &AstPattern, line: usize) -> LowerResult<Pattern> {
@@ -1901,7 +1913,7 @@ impl<'a> FunctionLowerer<'a> {
             AstPattern::Wildcard => Ok(Pattern::Wildcard),
             AstPattern::Binding(name) => Ok(Pattern::Bind(self.resolve_value_target(name, line)?)),
             AstPattern::TypedBinding { name, ty } => {
-                let desc = self.lower_type_test_desc(ty);
+                let desc = self.lower_type_test_desc(ty)?;
                 if name == "_" {
                     Ok(Pattern::TypeTest(desc))
                 } else {

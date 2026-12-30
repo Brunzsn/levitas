@@ -182,6 +182,9 @@ impl HostDescriptor {
     pub fn method_names(&self) -> Vec<String> {
         self.methods.iter().map(|m| m.name.clone()).collect()
     }
+    pub fn property_names(&self) -> Vec<String> {
+        self.properties.iter().map(|p| p.name.clone()).collect()
+    }
     /// Method classification by name (`Async` for async producers),
     /// or `None` when the descriptor declares no such method.
     pub fn method_kind(&self, name: &str) -> Option<MethodKind> {

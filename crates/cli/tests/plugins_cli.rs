@@ -275,6 +275,56 @@ async function run() -> none {
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains("no exported name"), "{}", stderr(&out));
 
+    // Plugin variadic exports accept raw boundary any arguments like fixed
+    // any parameters and typed native boundary functions.
+    let variadic = project.write(
+        "variadic.lv",
+        r#"
+from std.json import parse
+import lvtestplugin
+function f() -> bool {
+    raw = parse("1")
+    x = lvtestplugin.call_with_script(raw)
+    y = lvtestplugin.fail(raw)
+    print(x is int, y is int)
+    return true
+}
+"#,
+    );
+    let out = run_cli_in(
+        &["check", "--root", project.dir.to_str().expect("root"), variadic.to_str().expect("path")],
+        &project.dir,
+        None,
+    );
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+
+    // Plugin-declared host types are part of the checked module interface:
+    // narrowing exposes their methods and properties.
+    let host_type = project.write(
+        "host_type.lv",
+        r#"
+import lvtestplugin
+from lvtestplugin import counter
+function _host_param(c: counter) -> bool { return c.value is int }
+async function g() -> bool {
+    c = lvtestplugin.new_counter(5)
+    if c is lvtestplugin.counter {
+        x = c.add(3)
+        y = c.value
+        z = await c.later()
+        return (x is int) and (y is int) and (z is int)
+    }
+    return false
+}
+"#,
+    );
+    let out = run_cli_in(
+        &["check", "--root", project.dir.to_str().expect("root"), host_type.to_str().expect("path")],
+        &project.dir,
+        None,
+    );
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+
     // --no-plugins fails before probing even when the library is installed.
     let out = run_cli_in(
         &["check", "--no-plugins", "--root", project.dir.to_str().expect("root"), main.to_str().expect("main")],
@@ -312,4 +362,25 @@ async function run() -> none {
         "{}",
         stderr(&out)
     );
+}
+
+#[test]
+fn cli_run_plugin_host_type_narrowing_and_methods() {
+    let project = TempProject::new("plugin_host_type_run");
+    install_fixture(&project, "lvtestplugin");
+    project.write(
+        "main.lv",
+        r#"
+import lvtestplugin
+c = lvtestplugin.new_counter(5)
+if c is lvtestplugin.counter {
+    print(c.add(3), c.value, await c.later())
+} else {
+    print("no")
+}
+"#,
+    );
+    let out = run_cli_in(&["run", "main.lv"], &project.dir, None);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(stdout(&out), "8 8 9\n");
 }

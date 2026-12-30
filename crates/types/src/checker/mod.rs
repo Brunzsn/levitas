@@ -180,6 +180,13 @@ pub(crate) struct CompletionFrame {
     pub has_finally: bool,
     pub in_catch: bool,
     pub loop_depth: usize,
+    /// Flows that can enter this frame's catch body (explicit throw sites).
+    pub throw_entry_flows: Vec<FlowState>,
+    /// Abrupt exits that run finallys but are never caught (return/never).
+    pub pending_uncatchable: Vec<FlowState>,
+    pub pending_returns: Vec<FlowState>,
+    pub pending_throws: Vec<FlowState>,
+    pub pending_continues: Vec<FlowState>,
     pub pending_breaks: Vec<FlowState>,
 }
 
@@ -714,6 +721,11 @@ impl<'w> Checker<'w> {
             has_finally,
             in_catch: false,
             loop_depth: self.loop_depth(),
+            throw_entry_flows: Vec::new(),
+            pending_uncatchable: Vec::new(),
+            pending_returns: Vec::new(),
+            pending_throws: Vec::new(),
+            pending_continues: Vec::new(),
             pending_breaks: Vec::new(),
         };
         match self.funcs.last_mut() {
@@ -748,6 +760,11 @@ impl<'w> Checker<'w> {
                     has_finally: false,
                     in_catch: false,
                     loop_depth: 0,
+                    throw_entry_flows: Vec::new(),
+                    pending_uncatchable: Vec::new(),
+                    pending_returns: Vec::new(),
+                    pending_throws: Vec::new(),
+                    pending_continues: Vec::new(),
                     pending_breaks: Vec::new(),
                 }),
             None => self
@@ -759,79 +776,143 @@ impl<'w> Checker<'w> {
                     has_finally: false,
                     in_catch: false,
                     loop_depth: 0,
+                    throw_entry_flows: Vec::new(),
+                    pending_uncatchable: Vec::new(),
+                    pending_returns: Vec::new(),
+                    pending_throws: Vec::new(),
+                    pending_continues: Vec::new(),
                     pending_breaks: Vec::new(),
                 }),
         }
     }
 
-    pub fn record_return_throw_completion(&mut self, is_throw: bool) {
-        let flow = self.current_flow();
+    pub fn take_throw_entry_flows(&mut self) -> Vec<FlowState> {
+        match self.funcs.last_mut() {
+            Some(f) => f
+                .completion_frames
+                .last_mut()
+                .map(|frame| std::mem::take(&mut frame.throw_entry_flows))
+                .unwrap_or_default(),
+            None => self
+                .top_completion_frames
+                .last_mut()
+                .map(|frame| std::mem::take(&mut frame.throw_entry_flows))
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Record an uncatchable abrupt completion (return or a bottom-valued
+    /// statement/expression) into the innermost enclosing finally frame.
+    pub fn record_uncatchable_completion(&mut self, flow: FlowState) {
         if !flow.reachable {
             return;
         }
-        match self.funcs.last_mut() {
-            Some(f) => {
-                if is_throw {
-                    // Iterate from innermost outward. A throw in a try body
-                    // is caught by that frame's catch; a throw in a catch body
-                    // (or a try-finally without catch) carries the flow into
-                    // the finally/completion path and continues outward.
-                    for frame in f.completion_frames.iter_mut().rev() {
-                        if frame.has_catch && !frame.in_catch {
-                            break;
-                        }
-                        frame.flows.push(flow.clone());
-                        if frame.has_catch && !frame.in_catch {
-                            break;
-                        }
-                    }
-                } else {
-                    for frame in f.completion_frames.iter_mut() {
-                        frame.flows.push(flow.clone());
-                    }
+        let push = |frames: &mut Vec<CompletionFrame>, flow: FlowState| -> bool {
+            for frame in frames.iter_mut().rev() {
+                if frame.has_finally {
+                    frame.pending_uncatchable.push(flow.clone());
+                    frame.flows.push(flow);
+                    return true;
                 }
             }
+            false
+        };
+        match self.funcs.last_mut() {
+            Some(f) => {
+                let _ = push(&mut f.completion_frames, flow);
+            }
             None => {
-                if is_throw {
-                    for frame in self.top_completion_frames.iter_mut().rev() {
-                        if frame.has_catch && !frame.in_catch {
-                            break;
-                        }
-                        frame.flows.push(flow.clone());
-                        if frame.has_catch && !frame.in_catch {
-                            break;
-                        }
-                    }
-                } else {
-                    for frame in self.top_completion_frames.iter_mut() {
-                        frame.flows.push(flow.clone());
-                    }
-                }
+                let _ = push(&mut self.top_completion_frames, flow);
             }
         }
     }
 
-    pub fn record_break_continue_completion(&mut self, _is_continue: bool) {
-        let flow = self.current_flow();
+    pub fn record_never_completion_flow(&mut self, flow: FlowState) {
+        self.record_uncatchable_completion(flow);
+    }
+
+    pub fn record_return_completion(&mut self, flow: FlowState) {
         if !flow.reachable {
             return;
         }
-        let depth = self.loop_depth();
+        let push = |frames: &mut Vec<CompletionFrame>, flow: FlowState| -> bool {
+            for frame in frames.iter_mut().rev() {
+                if frame.has_finally {
+                    frame.pending_returns.push(flow.clone());
+                    frame.flows.push(flow);
+                    return true;
+                }
+            }
+            false
+        };
         match self.funcs.last_mut() {
             Some(f) => {
-                for frame in f.completion_frames.iter_mut() {
-                    if frame.loop_depth == depth {
-                        frame.flows.push(flow.clone());
-                    }
-                }
+                let _ = push(&mut f.completion_frames, flow);
             }
             None => {
-                for frame in self.top_completion_frames.iter_mut() {
-                    if frame.loop_depth == depth {
-                        frame.flows.push(flow.clone());
-                    }
+                let _ = push(&mut self.top_completion_frames, flow);
+            }
+        }
+    }
+
+    /// Record a catchable throw: the innermost active catch in a try body
+    /// receives the flow; otherwise it runs the innermost finally (then
+    /// propagates to outer catches/finallys after that finally exits).
+    pub fn record_throw_completion(&mut self, flow: FlowState) {
+        if !flow.reachable {
+            return;
+        }
+        fn route(frames: &mut Vec<CompletionFrame>, flow: FlowState) {
+            for frame in frames.iter_mut().rev() {
+                if frame.has_catch && !frame.in_catch {
+                    frame.throw_entry_flows.push(flow);
+                    return;
+                }
+                if frame.has_finally {
+                    frame.pending_throws.push(flow.clone());
+                    frame.flows.push(flow);
+                    return;
                 }
             }
+        }
+        match self.funcs.last_mut() {
+            Some(f) => route(&mut f.completion_frames, flow),
+            None => route(&mut self.top_completion_frames, flow),
+        }
+    }
+
+    pub fn record_continue_completion(&mut self, flow: FlowState, depth: usize) {
+        if !flow.reachable {
+            return;
+        }
+        let push = |frames: &mut Vec<CompletionFrame>, flow: FlowState| -> bool {
+            for frame in frames.iter_mut().rev() {
+                if frame.has_finally && frame.loop_depth == depth {
+                    frame.pending_continues.push(flow.clone());
+                    frame.flows.push(flow);
+                    return true;
+                }
+            }
+            false
+        };
+        match self.funcs.last_mut() {
+            Some(f) => {
+                let _ = push(&mut f.completion_frames, flow);
+            }
+            None => {
+                let _ = push(&mut self.top_completion_frames, flow);
+            }
+        }
+    }
+
+    pub fn route_continue_exit(&mut self, flow: FlowState, depth: usize) {
+        self.record_continue_completion(flow, depth);
+    }
+
+    pub fn bind_bottom_never(&mut self, id: u32) {
+        if let Some(var) = self.solver.vars.get_mut(id as usize) {
+            var.binding = Some(Ty::Never);
+            var.bottom_only = true;
         }
     }
 
@@ -863,7 +944,10 @@ impl<'w> Checker<'w> {
                 None => true,
                 Some(t) => matches!(deref(&self.solver, &t), Ty::Var(_)),
             };
-            if !unresolved || self.solver.vars[idx].reported {
+            if !unresolved
+                || self.solver.vars[idx].reported
+                || self.solver.vars[idx].bottom_only
+            {
                 continue;
             }
             if self.solver.vars[idx].origin.module_id != self.module.id {
@@ -963,6 +1047,7 @@ impl<'w> Checker<'w> {
                                 message: String::new(),
                             },
                             reported: true,
+                            bottom_only: false,
                         });
                         map.insert(p.id, Ty::Var(id));
                     }
@@ -1002,6 +1087,7 @@ impl<'w> Checker<'w> {
                                 message: String::new(),
                             },
                             reported: true,
+                            bottom_only: false,
                         });
                         map.insert(p.id, Ty::Var(id));
                     }
@@ -1047,6 +1133,7 @@ impl<'w> Checker<'w> {
                                         message: String::new(),
                                     },
                                     reported: true,
+                                    bottom_only: false,
                                 });
                                 map.insert(p.id, Ty::Var(id));
                             }

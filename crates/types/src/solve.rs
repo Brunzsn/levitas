@@ -27,6 +27,10 @@ pub struct VarInfo {
     pub constraints: Constraints,
     pub origin: VarOrigin,
     pub reported: bool,
+    /// True when this variable has been constrained only by assigning the
+    /// bottom type never; it stays unbound so other branches/uses determine
+    /// a concrete type, and unresolved-var reporting skips it.
+    pub bottom_only: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -37,7 +41,13 @@ pub struct Solver {
 impl Solver {
     pub fn fresh_var(&mut self, constraints: Constraints, origin: VarOrigin) -> Ty {
         let id = self.vars.len() as u32;
-        self.vars.push(VarInfo { binding: None, constraints, origin, reported: false });
+        self.vars.push(VarInfo {
+            binding: None,
+            constraints,
+            origin,
+            reported: false,
+            bottom_only: false,
+        });
         Ty::Var(id)
     }
 }
@@ -269,8 +279,10 @@ fn bind_var(
         }
         // Merge constraints onto the surviving variable.
         let constraints = solver.vars[id as usize].constraints;
+        let bottom_only = solver.vars[id as usize].bottom_only;
         solver.vars[other as usize].constraints =
             solver.vars[other as usize].constraints.union(constraints);
+        solver.vars[other as usize].bottom_only |= bottom_only;
         solver.vars[id as usize].binding = Some(Ty::Var(other));
         return Ok(Ty::Var(other));
     }
@@ -375,6 +387,14 @@ fn unify_inner(
     let a = deref(solver, a);
     let b = deref(solver, b);
     match (&a, &b) {
+        (Ty::Never, Ty::Var(y)) => {
+            solver.vars[*y as usize].bottom_only = true;
+            Ok(Ty::Var(*y))
+        }
+        (Ty::Var(x), Ty::Never) => {
+            solver.vars[*x as usize].bottom_only = true;
+            Ok(Ty::Var(*x))
+        }
         (Ty::Var(x), Ty::Var(y)) if x == y => Ok(Ty::Var(*x)),
         (Ty::Var(x), _) => bind_var(*x, b.clone(), solver, world),
         (_, Ty::Var(y)) => bind_var(*y, a.clone(), solver, world),
@@ -451,8 +471,10 @@ fn assign_inner(
     let a = deref(solver, actual);
     let e = deref(solver, expected);
     if matches!(a, Ty::Never) {
+        // Bottom is assignable to every type without constraining an
+        // unbound target variable; later non-bottom uses determine its type.
         if let Ty::Var(ve) = e {
-            let _ = bind_var(ve, Ty::Never, solver, world);
+            solver.vars[ve as usize].bottom_only = true;
         }
         return Ok(());
     }

@@ -17,6 +17,6 @@ mod module;
 mod platform;
 
 pub use module::{
-    library_filename, PluginExport, PluginExportInfo, PluginExportKind, PluginLoadError,
-    PluginModule,
+    library_filename, PluginExport, PluginExportInfo, PluginExportKind, PluginHostMethodInfo,
+    PluginHostMethodKind, PluginHostTypeInfo, PluginLoadError, PluginModule,
 };

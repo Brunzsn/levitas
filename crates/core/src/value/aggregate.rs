@@ -618,25 +618,41 @@ impl ExactSizeIterator for EnumFieldIter<'_> {}
 
 
 
+fn known_record_schema(name: &str) -> Option<(&'static str, &'static [&'static str])> {
+    Some(match name {
+        "Pair" => ("Pair", &["first", "second"]),
+        "IteratorStep" => ("IteratorStep", &["done", "value"]),
+        "RecvResult" => ("RecvResult", &["done", "value"]),
+        "ProcessResult" => (
+            "ProcessResult",
+            &["exit_code", "signal", "success", "timed_out", "stdout", "stderr"],
+        ),
+        "ProcessStatus" => (
+            "ProcessStatus",
+            &["exit_code", "signal", "success", "timed_out"],
+        ),
+        _ => return None,
+    })
+}
+
 thread_local! {
-    /// Canonical prelude record declarations shared by every module compiled
-    /// or executed on this thread: Pair, IteratorStep, and RecvResult are
-    /// compiler-known nominal records, so their runtime descriptors must be
-    /// pointer-equal across module functions and type tests.
-    static PRELUDE_RECORD_TYPES: RefCell<FastHashMap<&'static str, Rc<RecordTypeVal>>> =
+    /// Canonical compiler-known record declarations shared by every proto and
+    /// transfer materialization on this thread (prelude records and bundled
+    /// catalog record types). Their runtime descriptors must be pointer-equal
+    /// within an isolate so type tests and record equality are stable.
+    static CANONICAL_RECORD_TYPES: RefCell<FastHashMap<&'static str, Rc<RecordTypeVal>>> =
         RefCell::new(FastHashMap::default());
 }
 
 /// Return the canonical shared declaration for a compiler-known prelude
 /// record, creating it once per thread on first use.
 pub fn prelude_record_type(name: &str) -> Option<Rc<RecordTypeVal>> {
-    let (key, fields): (&'static str, &[&str]) = match name {
-        "Pair" => ("Pair", &["first", "second"]),
-        "IteratorStep" => ("IteratorStep", &["done", "value"]),
-        "RecvResult" => ("RecvResult", &["done", "value"]),
+    match name {
+        "Pair" | "IteratorStep" | "RecvResult" => {}
         _ => return None,
-    };
-    PRELUDE_RECORD_TYPES.with(|cache| {
+    }
+    let (key, fields) = known_record_schema(name)?;
+    CANONICAL_RECORD_TYPES.with(|cache| {
         let mut cache = cache.borrow_mut();
         if let Some(existing) = cache.get(key) {
             return Some(existing.clone());
@@ -648,4 +664,29 @@ pub fn prelude_record_type(name: &str) -> Option<Rc<RecordTypeVal>> {
         cache.insert(key, ty.clone());
         Some(ty)
     })
+}
+
+/// Return a record declaration for the given name/fields, reusing the
+/// canonical shared descriptor when the declaration matches a compiler-known
+/// prelude or bundled catalog record schema.
+pub fn canonical_record_type(name: &str, fields: &[String]) -> Rc<RecordTypeVal> {
+    if let Some((key, known_fields)) = known_record_schema(name) {
+        if known_fields.len() == fields.len()
+            && known_fields.iter().zip(fields).all(|(k, f)| *k == f.as_str())
+        {
+            return CANONICAL_RECORD_TYPES.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                if let Some(existing) = cache.get(key) {
+                    return existing.clone();
+                }
+                let ty = Rc::new(RecordTypeVal::new(
+                    key,
+                    known_fields.iter().map(|f| (*f).to_string()).collect(),
+                ));
+                cache.insert(key, ty.clone());
+                ty
+            });
+        }
+    }
+    Rc::new(RecordTypeVal::new(name.to_string(), fields.to_vec()))
 }

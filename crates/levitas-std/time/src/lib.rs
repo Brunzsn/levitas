@@ -27,7 +27,7 @@ pub fn std_time_module() -> NativeModule {
     NativeModule::new("std.time")
         .function("unix", Arity::Exact(0), unix_fn)
         .function("unix_ms", Arity::Exact(0), unix_ms_fn)
-        .async_function("sleep", Arity::Exact(1), sleep_fn)
+        .async_function_with_params("sleep", Arity::Exact(1), ["ms"], sleep_fn)
 }
 
 fn unix_duration() -> Result<Duration, HostError> {

@@ -54,7 +54,7 @@ try { channel(cap = 1) } catch e { msgs.append(e.kind + "|" + e.message) }
 try { channel(none) } catch e { msgs.append(e.kind + "|" + e.message) }
 try { channel(true) } catch e { msgs.append(e.kind + "|" + e.message) }
 try { channel([]) } catch e { msgs.append(e.kind + "|" + e.message) }
-rendezvous = channel()
+rendezvous = channel(capacity = 0)
 zero = channel(0)
 bounded = channel(2)
 floatint = channel(2.0)
@@ -67,7 +67,7 @@ if rendezvous { truthy = "truthy" }
     );
     assert_eq!(
         v,
-        r#"["channel", "<channel>", "truthy", true, true, false, false, "channel", "channel", "hit", ["type|channel() capacity must be a number, got string", "type|channel() capacity must be an integer", "value|channel() capacity must not be negative", "arity|channel() expects 0 or 1 argument(s), got 2", "arity|native function std.channel.channel() does not accept keyword arguments", "type|channel() capacity must be a number, got none", "type|channel() capacity must be a number, got bool", "type|channel() capacity must be a number, got list"]]"#
+        r#"["channel", "<channel>", "truthy", true, true, false, false, "channel", "channel", "hit", ["type|channel() capacity must be a number, got string", "type|channel() capacity must be an integer", "value|channel() capacity must not be negative", "arity|channel() expects 0 or 1 argument(s), got 2", "arity|native function std.channel.channel() got an unexpected keyword argument 'cap'", "type|channel() capacity must be a number, got none", "type|channel() capacity must be a number, got bool", "type|channel() capacity must be a number, got list"]]"#
     );
 }
 

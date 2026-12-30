@@ -367,7 +367,7 @@ impl<'w> Checker<'w> {
             if return_inferred && !has_return {
                 if let Some(id) = return_var_id {
                     if matches!(self.resolve(&Ty::Var(id)), Ty::Var(_)) {
-                        let _ = self.require_assign(&Ty::Never, &return_ty, site);
+                        self.bind_bottom_never(id);
                     }
                 }
             }

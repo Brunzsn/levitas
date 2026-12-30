@@ -3,21 +3,20 @@
 use super::*;
 use levitas_core::value::RecordTypeVal;
 
-thread_local! {
-    static PROCESS_RESULT_TYPE: Rc<RecordTypeVal> = Rc::new(RecordTypeVal::new(
-        "ProcessResult",
-        ["exit_code", "signal", "success", "timed_out", "stdout", "stderr"]
-            .iter()
-            .map(|name| (*name).to_string())
-            .collect(),
-    ));
-    static PROCESS_STATUS_TYPE: Rc<RecordTypeVal> = Rc::new(RecordTypeVal::new(
-        "ProcessStatus",
-        ["exit_code", "signal", "success", "timed_out"]
-            .iter()
-            .map(|name| (*name).to_string())
-            .collect(),
-    ));
+pub(crate) fn process_result_type() -> Rc<RecordTypeVal> {
+    let fields: Vec<String> = ["exit_code", "signal", "success", "timed_out", "stdout", "stderr"]
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect();
+    levitas_core::value::canonical_record_type("ProcessResult", &fields)
+}
+
+pub(crate) fn process_status_type() -> Rc<RecordTypeVal> {
+    let fields: Vec<String> = ["exit_code", "signal", "success", "timed_out"]
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect();
+    levitas_core::value::canonical_record_type("ProcessStatus", &fields)
 }
 
 #[derive(Clone)]
@@ -42,9 +41,9 @@ pub(crate) fn optional_int_value(value: Option<i32>) -> Value {
 }
 
 pub(crate) fn process_status_value(status: &ProcessStatusData) -> Value {
-    PROCESS_STATUS_TYPE.with(|typ| {
-        Value::Record(Rc::new(RecordVal {
-            typ: typ.clone(),
+    let typ = process_status_type();
+    Value::Record(Rc::new(RecordVal {
+            typ,
             fields: vec![
                 optional_int_value(status.exit_code),
                 optional_int_value(status.signal),
@@ -52,14 +51,13 @@ pub(crate) fn process_status_value(status: &ProcessStatusData) -> Value {
                 Value::Bool(status.timed_out),
             ],
         }))
-    })
 }
 
 pub(crate) fn process_result_value(result: ProcessResultData) -> Value {
     let status = result.status;
-    PROCESS_RESULT_TYPE.with(|typ| {
-        Value::Record(Rc::new(RecordVal {
-            typ: typ.clone(),
+    let typ = process_result_type();
+    Value::Record(Rc::new(RecordVal {
+            typ,
             fields: vec![
                 optional_int_value(status.exit_code),
                 optional_int_value(status.signal),
@@ -69,7 +67,6 @@ pub(crate) fn process_result_value(result: ProcessResultData) -> Value {
                 Value::bytes(result.stderr),
             ],
         }))
-    })
 }
 
 pub(crate) fn status_from_exit(status: &ExitStatus, timed_out: bool) -> ProcessStatusData {

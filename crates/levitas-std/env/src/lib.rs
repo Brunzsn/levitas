@@ -220,10 +220,10 @@ fn vars_fn(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
 /// is lazy on first import in the engine.
 pub fn std_env_module() -> NativeModule {
     NativeModule::new("std.env")
-        .function("get", Arity::Range(1, Some(2)), get_fn)
-        .function("set", Arity::Exact(2), set_fn)
-        .function("remove", Arity::Exact(1), remove_fn)
-        .function("has", Arity::Exact(1), has_fn)
+        .function_with_params("get", Arity::Range(1, Some(2)), ["name", "default"], get_fn)
+        .function_with_params("set", Arity::Exact(2), ["name", "value"], set_fn)
+        .function_with_params("remove", Arity::Exact(1), ["name"], remove_fn)
+        .function_with_params("has", Arity::Exact(1), ["name"], has_fn)
         .function("vars", Arity::Exact(0), vars_fn)
 }
 

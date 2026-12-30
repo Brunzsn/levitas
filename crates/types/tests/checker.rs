@@ -915,7 +915,7 @@ function main() -> none {
     err_contains("function f() -> none { m: map<string, int> = {\"a\": 1}\n m.get(1) }", "expected string");
     err_contains("function f() -> none { s = \"x\"\n s.append(\"y\") }", "has no method");
     err_contains("function f() -> none { b = b\"a\"\n b.contains(1.0) }", "int or bytes");
-    err_contains("function f() -> none { c: cell<int> = cell(1)\n c.set(\"x\") }", "expected int");
+    err_contains("from std.cell import cell\nfunction f() -> none { c: cell<int> = cell(1)\n c.set(\"x\") }", "expected int");
     err_contains("function f() -> none { m = {1: 2}\n x = m.name\n }", "non-string key");
 }
 
@@ -1502,9 +1502,17 @@ function main() -> none { print(use(g)) }
         "from std.fs import join\nfunction f() -> none { x = join(first=\"a\", rest=\"b\") }",
         "does not accept keyword arguments",
     );
-    err_contains(
-        "from std.math import idiv\nfunction f() -> none { x = idiv(a=7, b=2) }",
-        "does not accept keyword arguments",
+    check_ok(
+        "from std.math import idiv\nfunction f() -> none { x = idiv(a=7, b=2)\n print(x) }",
+    );
+    check_ok(
+        "from std.fs import read_text\nfunction f() -> none { s: string = read_text(path=\"x\")\n print(s) }",
+    );
+    check_ok(
+        "from std.json import parse, stringify\nfunction f() -> none { raw = parse(text=\"{{}}\")\n s: string = stringify(value=raw)\n print(s) }",
+    );
+    check_ok(
+        "from std.env import get\nfunction f() -> none { s: string? = get(name=\"A\")\n d: string = get(name=\"A\", default=\"d\")\n print(s, d) }",
     );
     check_ok(
         r#"
@@ -1863,6 +1871,323 @@ function main() -> none {
     let process = result.module_by_dotted("std.process").unwrap();
     assert!(process.interface.types.contains_key("ProcessResult"));
     assert!(process.interface.types.contains_key("ProcessStatus"));
-    assert!(!process.export_names.iter().any(|n| n == "ProcessResult" || n == "ProcessStatus"));
-    assert_eq!(process.export_names, vec!["pid", "run", "shell", "spawn", "which"]);
+    assert_eq!(
+        process.export_names,
+        vec![
+            "ProcessResult",
+            "ProcessStatus",
+            "pid",
+            "run",
+            "shell",
+            "spawn",
+            "which"
+        ]
+    );
+}
+
+
+// ---------------------------------------------------------------------------
+// Wave 2 strict-verifier follow-up regressions
+// ---------------------------------------------------------------------------
+
+#[test]
+fn never_bottom_leaves_target_vars_unconstrained_and_propagates() {
+    err_contains(
+        "function _f(c: bool) -> int { if c { x = exit(1) } else { x = \"hello\" }\n return x + 1 }",
+        "cannot be applied",
+    );
+    check_ok(
+        r#"
+function _f(c: bool) {
+    if c { return exit(1) }
+    return 5
+}
+function _g() {
+    x = exit(1)
+}
+"#,
+    );
+    check_ok(
+        r#"
+function _die() -> never { exit(1) }
+function f() -> bool { return false and _die() }
+function g() -> bool { return true or _die() }
+function h() -> never { return true and _die() }
+function i() -> never { return false or _die() }
+function j() -> never { return _die() and true }
+function main() -> none { print(f(), g()) }
+"#,
+    );
+    check_ok(
+        r#"
+from std.task import scope
+function _die() -> never { exit(1) }
+function f() -> never { return scope(_die()) }
+function g() -> none {
+    for x in _die() { print(x) }
+    for [a, b] in _die() { print(a, b) }
+}
+"#,
+    );
+    err_contains(
+        "function _f() -> none { match exit(1) { x: NoSuchType => print(x) } }",
+        "unknown type",
+    );
+    err_contains(
+        "function _f() -> none { match exit(1) { _ if 1 => print(1) } }",
+        "must be bool",
+    );
+    err_contains(
+        "enum E { A }\nfunction _f() -> none { match exit(1) { E.Nope => print(1)\n _ => print(2) } }",
+        "no variant",
+    );
+    err_contains(
+        "function _f() -> none { match exit(1) { 1 => print(1) } }",
+        "non-exhaustive",
+    );
+    err_contains(
+        "match exit(1) { x => print(x) }",
+        "explicit type annotation",
+    );
+    check_ok("function _f() -> none { match exit(1) { x: int => print(x) } }");
+}
+
+#[test]
+fn generic_type_parameters_are_rejected_in_runtime_type_tests() {
+    err_contains(
+        "function _f<T>(x: T) -> bool { return x is T }",
+        "generic type parameter",
+    );
+    err_contains(
+        "function _f<T>(xs: list<T>) -> bool { return xs is list<T> }",
+        "generic type parameter",
+    );
+    err_contains(
+        "record Box<T> { value: T }\nfunction _f<T>(x: Box<T>) -> bool { return x is Box<T> }",
+        "generic type parameter",
+    );
+    err_contains(
+        "enum Maybe<T> { None, Some { value: T } }\nfunction _f<T>(x: Maybe<T>) -> bool { return x is Maybe<T> }",
+        "generic type parameter",
+    );
+    err_contains(
+        "function _f<T>(x: T) -> none { match x { v: T => print(v)\n _ => print(1) } }",
+        "generic type parameter",
+    );
+    check_ok(
+        r#"
+function _f<T>(x: T) -> bool { return x is int }
+"#,
+    );
+}
+
+#[test]
+fn nested_finally_and_catch_completion_flows() {
+    check_ok(
+        r#"
+function _die() -> never { throw "x" }
+function return_through_finally() -> int {
+    try {
+        try {
+            return 1
+        } finally {
+            x = 2
+        }
+    } finally {
+        print(x)
+    }
+}
+function throw_through_finally() -> int {
+    try {
+        try {
+            x = 1
+            throw "e"
+        } finally {
+            y = 2
+        }
+    } catch e {
+        print(x, y)
+    } finally {
+        print(x)
+    }
+    return 0
+}
+function continue_through_finally() -> none {
+    while true {
+        try {
+            try {
+                continue
+            } finally {
+                z = 3
+            }
+        } finally {
+            print(z)
+        }
+    }
+}
+function never_statement_finally() -> none {
+    try {
+        x = 1
+        _die()
+    } finally {
+        print(x)
+    }
+}
+function never_return_finally() -> int {
+    try {
+        x = 1
+        return _die()
+    } finally {
+        print(x)
+    }
+}
+function never_throw_finally() -> int {
+    try {
+        x = 1
+        throw _die()
+    } finally {
+        print(x)
+    }
+}
+function never_assign_finally() -> none {
+    try {
+        x = 1
+        y = _die()
+    } finally {
+        print(x)
+    }
+}
+function catch_throw_site() -> int {
+    try {
+        x = 1
+        throw "e"
+    } catch e {
+        return x
+    }
+}
+"#,
+    );
+    err_contains(
+        "function _die() -> never { exit(1) }\nfunction _f() -> none { try { x = _die() } finally { print(x) } }",
+        "used before assignment",
+    );
+    err_contains(
+        "function _f() -> int { if false { x = 1 }\n try { throw \"e\" } catch e { return x } }",
+        "used before assignment",
+    );
+}
+
+#[test]
+fn namespace_values_and_nested_mutation_rules() {
+    let project = TempProject::new("ns_values");
+    project.write("levitas.toml", "");
+    project.write(
+        "lib.lv",
+        "items: list<int> = [1]\nfrom std.cell import cell\nc: cell<int> = cell(0)\nfunction add(a: int) -> int { return a + 1 }\nrecord Holder<T> { value: T }\n",
+    );
+    let ok = project.write(
+        "ok.lv",
+        r#"
+import lib
+function _get_ns() {
+    return lib
+}
+function ok() -> int {
+    ns = lib
+    a: int = ns.add(1)
+    b: int = (lib).add(2)
+    c: int = _get_ns().add(3)
+    lib.c.set(4)
+    xs = [lib]
+    xs[0].c.set(5)
+    return lib.c.get() + a + b + c
+}
+"#,
+    );
+    project_check_ok(&project, &ok);
+    let cases = [
+        ("e1.lv", "import lib\nfunction f() -> none { xs = [lib]\n xs[0].items.append(1) }\n"),
+        ("e2.lv", "import lib\nfunction f() -> none { (lib).items.append(1) }\n"),
+        ("e3.lv", "import lib\nfunction _get_ns() { return lib }\nfunction f() -> none { _get_ns().items.append(1) }\n"),
+        ("e4.lv", "import lib\nfunction f() -> none { xs = [lib]\n xs[0].items[0] = 2 }\n"),
+        ("e5.lv", "import lib\nfunction f() -> none { h = lib.Holder { value: lib }\n h.value.items.append(1) }\n"),
+        ("e6.lv", "import lib\nfunction f() -> none { lib.Holder { value: lib }.value.items.append(1) }\n"),
+        ("e7.lv", "import lib\nfunction f() -> none { (lib).items[0] = 2 }\n"),
+    ];
+    for (name, source) in cases {
+        let file = project.write(name, source);
+        let result = project_check_err(&project, &file);
+        assert!(
+            result.diagnostics.iter().any(|d| d.message.contains("read-only")),
+            "{name}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
+fn process_record_types_have_runtime_compatible_static_interfaces() {
+    check_ok(
+        r#"
+from std.process import ProcessResult, ProcessStatus
+from std.json import parse
+function f() -> bool {
+    r: ProcessResult = ProcessResult { exit_code: 0, signal: none, success: true, timed_out: false, stdout: b"", stderr: b"" }
+    s: ProcessStatus = ProcessStatus { exit_code: none, signal: none, success: false, timed_out: true }
+    raw = parse("{}")
+    print(r is ProcessResult, s is ProcessStatus, r.exit_code, raw is ProcessResult)
+    return r is ProcessResult
+}
+"#,
+    );
+    let project = TempProject::new("process_types");
+    project.write("levitas.toml", "");
+    let file = project.write(
+        "main.lv",
+        "import std.process as proc\nfrom std.process import ProcessResult\nfunction f() -> bool {\n r: ProcessResult = proc.ProcessResult { exit_code: 0, signal: none, success: true, timed_out: false, stdout: b\"\", stderr: b\"\" }\n return r is proc.ProcessResult\n}\n",
+    );
+    project_check_ok(&project, &file);
+}
+
+#[test]
+fn std_named_native_keywords_are_accepted_consistently() {
+    check_ok(
+        r#"
+from std.math import idiv, divmod, floor, ceil, round
+from std.fs import read_text, write_text, open, list_dir, mkdir
+from std.json import parse, stringify
+from std.env import get, set, has, remove
+from std.time import sleep
+from std.task import spawn, cancel
+from std.channel import channel
+from std.cell import cell
+function main() -> none {
+    print(idiv(a=7, b=2), divmod(a=7, b=2), floor(x=2.5), ceil(x=1.2), round(x=2.5))
+    print(read_text(path="x"), list_dir(path="."))
+    write_text(path="x", text="y")
+    mkdir(path="x")
+    f: file = open(path="x", mode="r")
+    f.close()
+    raw = parse(text="{}")
+    print(stringify(value=raw))
+    print(get(name="A"), get(name="A", default="d"), has(name="A"))
+    set(name="A", value="B")
+    remove(name="A")
+    t: task<none> = spawn(task=sleep(ms=1))
+    cancel(task=t)
+    ch: channel<int> = channel(capacity=1)
+    ch.close()
+    c: cell<int> = cell(initial=1)
+    print(c.get())
+}
+"#,
+    );
+    err_contains(
+        "from std.fs import join\nfunction f() -> none { x = join(first=\"a\", rest=\"b\") }",
+        "does not accept keyword arguments",
+    );
+    err_contains(
+        "from std.process import which\nfunction f() -> none { x = which(bin=\"git\") }",
+        "unexpected keyword",
+    );
 }

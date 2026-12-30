@@ -1,7 +1,7 @@
 use crate::catalog::{build_catalog, Catalog};
 use crate::ty::{
-    Constraints, EnumDecl, FieldDef, ModuleInterface, RecordDecl, TypeExport, TypeParamDef, Ty,
-    VariantDef,
+    Constraints, EnumDecl, FieldDef, HostTypeDecl, ModuleInterface, RecordDecl, TypeExport,
+    TypeParamDef, Ty, VariantDef,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -14,6 +14,7 @@ pub struct World {
     pub enums: Vec<EnumDecl>,
     pub prelude: HashMap<String, TypeExport>,
     pub module_interfaces: HashMap<u32, ModuleInterface>,
+    pub host_types: HashMap<String, HostTypeDecl>,
     pub next_param_id: u32,
     pub next_fn_id: u32,
     pub next_module_id: u32,
@@ -27,6 +28,7 @@ impl World {
             enums: Vec::new(),
             prelude: HashMap::new(),
             module_interfaces: HashMap::new(),
+            host_types: HashMap::new(),
             next_param_id: 0,
             next_fn_id: 0,
             next_module_id: 0,
@@ -143,6 +145,15 @@ impl World {
 
     pub fn interface(&self, id: u32) -> Option<&ModuleInterface> {
         self.module_interfaces.get(&id)
+    }
+
+    pub fn register_host_type(&mut self, decl: HostTypeDecl) {
+        let key = format!("{}.{}", decl.module, decl.name);
+        self.host_types.insert(key, decl);
+    }
+
+    pub fn host_type(&self, module: &str, name: &str) -> Option<&HostTypeDecl> {
+        self.host_types.get(&format!("{}.{}", module, name))
     }
 
     pub fn prelude_type(&self, name: &str) -> Option<TypeExport> {

@@ -50,6 +50,16 @@ impl<'w> Checker<'w> {
     ) -> bool {
         let s = self.resolve(scrutinee);
         let t = self.resolve(target);
+        if let Some(name) = self.generic_type_param_name(&t) {
+            self.error_at(
+                site,
+                format!(
+                    "cannot perform runtime type test against generic type parameter '{}'; generic types are erased at runtime",
+                    name
+                ),
+            );
+            return false;
+        }
         if matches!(s, Ty::Any) || matches!(s, Ty::Var(_)) {
             return true;
         }
@@ -111,6 +121,38 @@ impl<'w> Checker<'w> {
             format!("impossible type test: a value of type {} can never be {}", s, t),
         );
         false
+    }
+
+    fn generic_type_param_name(&self, ty: &Ty) -> Option<String> {
+        match self.resolve(ty) {
+            Ty::GenericParam { name, .. } => Some(name),
+            Ty::List(t)
+            | Ty::Task(t)
+            | Ty::Channel(t)
+            | Ty::Cell(t)
+            | Ty::Iterator(t)
+            | Ty::Optional(t) => self.generic_type_param_name(&t),
+            Ty::Map(k, v) => self
+                .generic_type_param_name(&k)
+                .or_else(|| self.generic_type_param_name(&v)),
+            Ty::Record(_, _, args) | Ty::Enum(_, _, args) => {
+                args.iter().find_map(|a| self.generic_type_param_name(a))
+            }
+            Ty::Function(sig) => {
+                for p in &sig.params {
+                    if let Some(name) = self.generic_type_param_name(&p.ty) {
+                        return Some(name);
+                    }
+                }
+                if let Some(rest) = &sig.variadic {
+                    if let Some(name) = self.generic_type_param_name(&rest.ty) {
+                        return Some(name);
+                    }
+                }
+                self.generic_type_param_name(&sig.ret)
+            }
+            _ => None,
+        }
     }
 
     fn types_compatible_for_test(&mut self, a: &Ty, b: &Ty) -> bool {
@@ -389,7 +431,9 @@ impl<'w> Checker<'w> {
                         }
                     },
                     _ => {
-                        if self.types_compatible_for_test(&s, &target) {
+                        if matches!(s, Ty::Never)
+                            || self.types_compatible_for_test(&s, &target)
+                        {
                             summary.is_irrefutable = true;
                             summary.covers_none = true;
                             summary.covers_present = true;
@@ -403,7 +447,7 @@ impl<'w> Checker<'w> {
             }
             Pattern::NoneLit => {
                 let compatible = match &s {
-                    Ty::None | Ty::Any | Ty::Optional(_) | Ty::Var(_) => true,
+                    Ty::None | Ty::Any | Ty::Optional(_) | Ty::Var(_) | Ty::Never => true,
                     _ => false,
                 };
                 if !compatible {
@@ -421,7 +465,7 @@ impl<'w> Checker<'w> {
             }
             Pattern::BoolLit(b) => {
                 let inner_ok = match &s {
-                    Ty::Bool | Ty::Any | Ty::Var(_) => true,
+                    Ty::Bool | Ty::Any | Ty::Var(_) | Ty::Never => true,
                     Ty::Optional(inner) => matches!(self.resolve(inner), Ty::Bool | Ty::Any),
                     _ => false,
                 };
@@ -438,7 +482,7 @@ impl<'w> Checker<'w> {
                 let is_float = matches!(n, Number::Float(_));
                 let want = if is_float { Ty::Float } else { Ty::Int };
                 let target_ok = match &s {
-                    Ty::Any | Ty::Var(_) => true,
+                    Ty::Any | Ty::Var(_) | Ty::Never => true,
                     Ty::Optional(inner) => self.types_compatible_for_test(inner, &want),
                     _ => self.types_compatible_for_test(&s, &want),
                 };
@@ -452,7 +496,7 @@ impl<'w> Checker<'w> {
             }
             Pattern::StrLit(_) => {
                 let inner_ok = match &s {
-                    Ty::String | Ty::Any | Ty::Var(_) => true,
+                    Ty::String | Ty::Any | Ty::Var(_) | Ty::Never => true,
                     Ty::Optional(inner) => matches!(self.resolve(inner), Ty::String | Ty::Any),
                     _ => false,
                 };
@@ -463,7 +507,7 @@ impl<'w> Checker<'w> {
             }
             Pattern::BytesLit(_) => {
                 let inner_ok = match &s {
-                    Ty::Bytes | Ty::Any | Ty::Var(_) => true,
+                    Ty::Bytes | Ty::Any | Ty::Var(_) | Ty::Never => true,
                     Ty::Optional(inner) => matches!(self.resolve(inner), Ty::Bytes | Ty::Any),
                     _ => false,
                 };
@@ -494,7 +538,9 @@ impl<'w> Checker<'w> {
                             Vec::new()
                         }
                     },
-                    Ty::Any => self.fresh_enum_args(&decl.type_params, site, &enum_name),
+                    Ty::Any | Ty::Never => {
+                        self.fresh_enum_args(&decl.type_params, site, &enum_name)
+                    }
                     Ty::Enum(id, _, _) => {
                         self.error_at(
                             site,
@@ -550,7 +596,7 @@ impl<'w> Checker<'w> {
                 }
                 summary.enum_variant = Some((enum_id, variant.clone(), variant_irrefutable));
                 let single_variant_enum = decl.variants.len() == 1;
-                if matches!(s, Ty::Enum(..)) && single_variant_enum && variant_irrefutable {
+                if matches!(s, Ty::Enum(..) | Ty::Never) && single_variant_enum && variant_irrefutable {
                     summary.is_irrefutable = true;
                     summary.covers_present = true;
                 } else if matches!(s, Ty::Optional(_)) && variant_irrefutable && single_variant_enum {
@@ -650,6 +696,10 @@ impl<'w> Checker<'w> {
             }
             TypeExport::Record(_, name) => {
                 self.error_at(site, format!("record '{}' cannot be used in a variant pattern", name));
+                None
+            }
+            TypeExport::Host { name, .. } => {
+                self.error_at(site, format!("host type '{}' cannot be used in a variant pattern", name));
                 None
             }
         }

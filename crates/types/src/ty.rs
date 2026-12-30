@@ -248,22 +248,25 @@ pub struct OverloadFn {
     pub special: Option<SpecialFn>,
 }
 
-/// Named host value types (SPEC §10.3, §10.5).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Named host value types (SPEC §10.3, §10.5): the built-in host types
+/// plus nominal host types declared by dynamic plugin descriptors.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum HostKind {
     File,
     Process,
     ProcessInput,
     ProcessOutput,
+    Plugin { module: String, name: String },
 }
 
 impl HostKind {
-    pub fn name(self) -> &'static str {
+    pub fn name(&self) -> &str {
         match self {
             HostKind::File => "file",
             HostKind::Process => "process",
             HostKind::ProcessInput => "process_input",
             HostKind::ProcessOutput => "process_output",
+            HostKind::Plugin { name, .. } => name.as_str(),
         }
     }
 
@@ -276,6 +279,62 @@ impl HostKind {
             _ => return None,
         })
     }
+
+    pub fn key(&self) -> String {
+        match self {
+            HostKind::Plugin { module, name } => format!("{}.{}", module, name),
+            other => other.name().to_string(),
+        }
+    }
+}
+
+/// Arity of a plugin-declared host method.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostMethodArity {
+    Exact(usize),
+    Range(usize, Option<usize>),
+    Any,
+}
+
+impl HostMethodArity {
+    pub fn allows(&self, count: usize) -> bool {
+        match self {
+            HostMethodArity::Exact(n) => count == *n,
+            HostMethodArity::Range(min, Some(max)) => count >= *min && count <= *max,
+            HostMethodArity::Range(min, None) => count >= *min,
+            HostMethodArity::Any => true,
+        }
+    }
+    pub fn describe(&self) -> String {
+        match self {
+            HostMethodArity::Exact(n) => n.to_string(),
+            HostMethodArity::Range(min, Some(max)) => format!("{}..{}", min, max),
+            HostMethodArity::Range(min, None) => format!("at least {}", min),
+            HostMethodArity::Any => "any number of".to_string(),
+        }
+    }
+}
+
+/// One method signature of a plugin-declared host type. The plugin ABI
+/// carries arity and read-only/mutating/async classification; parameter and
+/// return values cross the native boundary as boundary values, so they are
+/// typed as any at the static boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostMethodDecl {
+    pub name: String,
+    pub arity: HostMethodArity,
+    pub is_async: bool,
+    pub is_mutating: bool,
+}
+
+/// Static descriptor for one plugin-declared host type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostTypeDecl {
+    pub module: String,
+    pub name: String,
+    pub methods: Vec<HostMethodDecl>,
+    pub properties: Vec<String>,
+    pub is_iterator: bool,
 }
 
 /// Static type of an expression/value (SPEC §4.13). Types are erased before
@@ -474,6 +533,7 @@ impl fmt::Display for Ty {
 pub enum TypeExport {
     Record(u32, String),
     Enum(u32, String),
+    Host { module: String, name: String },
 }
 
 /// Checked module interface: exported value bindings (with fixed static
