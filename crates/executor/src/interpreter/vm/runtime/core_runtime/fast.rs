@@ -164,6 +164,17 @@ fn fast_length(v: &Value) -> Option<i64> {
 }
 
 #[inline(always)]
+fn fast_index_i64(len: usize, i: i64) -> Option<usize> {
+    let len = i64::try_from(len).ok()?;
+    let idx = if i < 0 { i.checked_add(len)? } else { i };
+    if idx < 0 || idx >= len {
+        None
+    } else {
+        Some(idx as usize)
+    }
+}
+
+#[inline(always)]
 fn fast_index_int(base: &Value, i: i64) -> Option<Value> {
     match base {
         Value::List(items) => {
@@ -257,10 +268,10 @@ fn fast_for_next_step(
     match desc {
         CoreForDesc::RangeNext {
             item,
-            next_state,
             done,
             backedge_safepoint,
             clear,
+            ..
         } => {
             if *backedge_safepoint && !safepoint_inactive {
                 return None;
@@ -268,13 +279,8 @@ fn fast_for_next_step(
             if clear.is_some() {
                 return None;
             }
-            let (item, next_state, done) =
-                (*item as usize, *next_state as usize, *done as usize);
-            if item >= regs.len()
-                || next_state >= regs.len()
-                || done > proto.code.len()
-                || base >= loop_states.len()
-            {
+            let (item, done) = (*item as usize, *done as usize);
+            if item >= regs.len() || done > proto.code.len() || base >= loop_states.len() {
                 return None;
             }
             match loop_states[base] {
@@ -284,7 +290,6 @@ fn fast_for_next_step(
                     remaining,
                 }) if remaining > 0 => {
                     regs[item] = Some(Value::int(cur));
-                    regs[next_state] = Some(Value::None);
                     let next_remaining = remaining - 1;
                     loop_states[base] = Some(LoopState::Range {
                         cur: if next_remaining > 0 {
@@ -836,6 +841,50 @@ pub(in crate::interpreter) fn try_core_fast_step(
             *ip = next;
             true
         }
+        CoreOp::GetAttr => {
+            let Some(desc) = proto.attr_descs.get(c as usize) else {
+                return false;
+            };
+            if desc.export.is_some() {
+                return false;
+            }
+            let a_idx = a as usize;
+            let b_idx = b as usize;
+            if a_idx >= regs.len() || b_idx >= regs.len() {
+                return false;
+            }
+            let Some(name) = proto.names.get(desc.name as usize).map(String::as_str) else {
+                return false;
+            };
+            let Some(base) = regs[b_idx].as_ref() else {
+                return false;
+            };
+            let value = match base {
+                Value::Record(rec) => rec
+                    .typ
+                    .field_position(name)
+                    .and_then(|pos| rec.fields.get(pos).cloned()),
+                Value::Map(_) => base.map_get_str(name).cloned(),
+                Value::EnumType(decl) => decl
+                    .variant_position(name)
+                    .filter(|&idx| {
+                        decl.variants()
+                            .get(idx)
+                            .is_some_and(|variant| variant.fields().is_empty())
+                    })
+                    .map(|idx| decl.nullary_value(idx)),
+                _ => None,
+            };
+            let Some(value) = value else {
+                return false;
+            };
+            regs[a_idx] = Some(value);
+            if desc.consume_base {
+                regs[b_idx] = Some(Value::None);
+            }
+            *ip = next;
+            true
+        }
         CoreOp::MethodCall => {
             let Some(desc) = proto.methods.get(b as usize) else {
                 return false;
@@ -848,6 +897,139 @@ pub(in crate::interpreter) fn try_core_fast_step(
                 return false;
             }
             match desc.method_id {
+                MethodId::Get => {
+                    if !matches!(desc.args.len(), 1 | 2) {
+                        return false;
+                    }
+                    let CoreMethodReceiver::Place(place) = &desc.receiver else {
+                        return false;
+                    };
+                    if !place.segments.is_empty() {
+                        return false;
+                    }
+                    let CoreSlotRef::Local(local) = place.root else {
+                        return false;
+                    };
+                    if !matches!(regs.get(local as usize), Some(Some(Value::Map(_)))) {
+                        return false;
+                    }
+                    let key_source = desc.args[0];
+                    let default_source = desc.args.get(1).copied();
+                    let Some(key_ref) = fast_operand_ref(regs, proto, key_source) else {
+                        return false;
+                    };
+                    if validate_map_key(key_ref, 0).is_err() {
+                        return false;
+                    }
+                    // Only arguments whose evaluation has no observable
+                    // temporary-consume effect may be short-circuited here:
+                    // constants, lexical locals, and scalar temporaries.
+                    match key_source {
+                        CoreValue::Const(_) => {}
+                        CoreValue::Register(reg) => {
+                            let reg = reg as usize;
+                            if reg >= proto.local_count as usize
+                                && !regs
+                                    .get(reg)
+                                    .and_then(|v| v.as_ref())
+                                    .is_some_and(core_scalar_value)
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                    if let Some(source) = default_source {
+                        match source {
+                            CoreValue::Const(idx) => {
+                                if proto.constants.get(idx as usize).is_none() {
+                                    return false;
+                                }
+                            }
+                            CoreValue::Register(reg) => {
+                                let reg = reg as usize;
+                                let Some(Some(value)) = regs.get(reg) else {
+                                    return false;
+                                };
+                                if reg >= proto.local_count as usize
+                                    && !core_scalar_value(value)
+                                {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    let result = match regs.get(local as usize) {
+                        Some(Some(map_value @ Value::Map(_))) => match map_value.map_get(key_ref) {
+                            Some(found) => found.clone(),
+                            None => match default_source {
+                                None => Value::None,
+                                Some(CoreValue::Const(idx)) => {
+                                    proto.constants[idx as usize].clone()
+                                }
+                                Some(CoreValue::Register(reg)) => regs
+                                    .get(reg as usize)
+                                    .and_then(|v| v.as_ref())
+                                    .cloned()
+                                    .unwrap_or(Value::None),
+                            },
+                        },
+                        _ => return false,
+                    };
+                    regs[a_idx] = if desc.discard {
+                        Some(Value::None)
+                    } else {
+                        Some(result)
+                    };
+                    *ip = next;
+                    true
+                }
+                MethodId::Find => {
+                    if desc.args.len() != 1 {
+                        return false;
+                    }
+                    let CoreMethodReceiver::Place(place) = &desc.receiver else {
+                        return false;
+                    };
+                    if !place.segments.is_empty() {
+                        return false;
+                    }
+                    let CoreSlotRef::Local(local) = place.root else {
+                        return false;
+                    };
+                    let Some(Some(Value::Str(text))) = regs.get(local as usize) else {
+                        return false;
+                    };
+                    let arg_source = desc.args[0];
+                    let Some(Value::Str(needle)) = fast_operand_ref(regs, proto, arg_source)
+                    else {
+                        return false;
+                    };
+                    let text_str = text.as_str();
+                    let needle_str = needle.as_str();
+                    let result = match text_str.find(needle_str) {
+                        Some(byte) => {
+                            if text.is_ascii() {
+                                byte as i64
+                            } else {
+                                text_str[..byte].chars().count() as i64
+                            }
+                        }
+                        None => -1,
+                    };
+                    if let CoreValue::Register(reg) = arg_source {
+                        let reg = reg as usize;
+                        if reg >= proto.local_count as usize {
+                            drop(core_take_temp_slot(&mut regs[reg]));
+                        }
+                    }
+                    regs[a_idx] = if desc.discard {
+                        Some(Value::None)
+                    } else {
+                        Some(Value::int(result))
+                    };
+                    *ip = next;
+                    true
+                }
                 MethodId::Length => {
                     if !desc.args.is_empty() {
                         return false;
@@ -1421,6 +1603,75 @@ pub(in crate::interpreter) fn try_core_fast_step(
                     }
                     _ => return false,
                 }
+                *ip = next;
+                return true;
+            }
+            if desc.place.segments.len() == 2 {
+                let (
+                    CorePlaceSegment::Index(key0),
+                    CorePlaceSegment::Index(key1),
+                ) = (desc.place.segments[0], desc.place.segments[1])
+                else {
+                    return false;
+                };
+                let CoreSlotRef::Local(slot) = root else {
+                    return false;
+                };
+                let slot = slot as usize;
+                let Some(Some(Value::List(root_rc))) = regs.get(slot) else {
+                    return false;
+                };
+                let Some(Value::Number(Number::Int(i0))) =
+                    fast_operand_ref(regs, proto, key0)
+                else {
+                    return false;
+                };
+                let Some(idx0) = fast_index_i64(root_rc.len(), *i0) else {
+                    return false;
+                };
+                let Some(Value::List(row_rc)) = root_rc.get(idx0) else {
+                    return false;
+                };
+                let row_len = row_rc.len();
+                let Some(Value::Number(Number::Int(i1))) =
+                    fast_operand_ref(regs, proto, key1)
+                else {
+                    return false;
+                };
+                let Some(idx1) = fast_index_i64(row_len, *i1) else {
+                    return false;
+                };
+                if let CoreValue::Register(rv) = desc.value {
+                    if rv as usize >= proto.local_count as usize {
+                        let aliases_key = matches!(key0, CoreValue::Register(k) if k == rv)
+                            || matches!(key1, CoreValue::Register(k) if k == rv);
+                        if aliases_key {
+                            return false;
+                        }
+                    }
+                }
+                match desc.value {
+                    CoreValue::Const(idx) => {
+                        if proto.constants.get(idx as usize).is_none() {
+                            return false;
+                        }
+                    }
+                    CoreValue::Register(reg) => {
+                        if regs.get(reg as usize).and_then(|v| v.as_ref()).is_none() {
+                            return false;
+                        }
+                    }
+                }
+                let Some(rhs) = fast_take_operand(proto, regs, desc.value) else {
+                    return false;
+                };
+                let Some(Some(root_value)) = regs.get_mut(slot) else {
+                    return false;
+                };
+                let items = root_value.make_list_mut().expect("checked list root");
+                let row = items.get_mut(idx0).expect("checked row index");
+                let row_items = row.make_list_mut().expect("checked row list");
+                *row_items.get_mut(idx1).expect("checked cell index") = rhs;
                 *ip = next;
                 return true;
             }

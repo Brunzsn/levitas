@@ -60,10 +60,11 @@
 //!     allocating; A is unused/ignored by runtime (lowering encodes the zero
 //!     placeholder and the verifier only bounds it as a register base).
 //! * `FOR_NEXT` uses `for_descs[b]`: `IterNext` or `RangeNext` writes the
-//!   next item into `item`, writes the next-state carrier for range loops,
-//!   performs the optional cleanup watermark `clear`, and branches to
-//!   `done` (a word ip) when exhausted. `backedge_safepoint` selects the
-//!   loop cancellation safepoint behavior.
+//!   next item into `item`, performs the optional cleanup watermark
+//!   `clear`, and branches to `done` (a word ip) when exhausted. Range loop
+//!   state lives in the frame loop-state slot; the descriptor's `next_state`
+//!   field is retained SSA carrier metadata and is not written per iteration.
+//!   `backedge_safepoint` selects the loop cancellation safepoint behavior.
 //! * `CALL` / `METHOD_CALL` descriptors hold fully evaluated register or
 //!   constant `CoreValue` operands; constant values refer to
 //!   `CoreProto::constants`. `MethodCall` may carry a `Place` receiver for

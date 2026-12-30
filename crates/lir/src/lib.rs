@@ -383,8 +383,10 @@ pub enum ForDesc {
         backedge_safepoint: bool,
         clear: Option<Watermark>,
     },
-    /// `RangeNext`/`FOR_NEXT`: write the next item into `item`, initialize
-    /// the SSA next-state carrier register on success, or branch to `done`.
+    /// `RangeNext`/`FOR_NEXT`: write the next item into `item`, or branch
+    /// to `done`. `next_state` is retained SSA state-carrier metadata; the
+    /// runtime keeps range state in the frame loop-state slot instead of
+    /// writing that register on every iteration.
     RangeNext {
         item: Register,
         next_state: Register,

@@ -1214,10 +1214,10 @@ impl Interpreter {
                     }
                     CoreForDesc::RangeNext {
                         item,
-                        next_state,
                         done,
                         backedge_safepoint,
                         clear,
+                        ..
                     } => {
                         if let Some(watermark) = clear {
                             self.vm_clear_temps_range(
@@ -1245,7 +1245,6 @@ impl Interpreter {
                         match state {
                             Some((cur, step, remaining)) if remaining > 0 => {
                                 self.reg_set(fi, *item as u32, Value::int(cur));
-                                self.reg_set(fi, *next_state as u32, Value::None);
                                 let next_remaining = remaining - 1;
                                 let frame = &mut self.vm_frames[fi];
                                 if let Some(slot) = frame.loop_states.get_mut(base) {

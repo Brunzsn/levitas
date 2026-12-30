@@ -430,7 +430,9 @@ pub enum CoreForDesc {
         backedge_safepoint: bool,
         clear: Option<CoreWatermark>,
     },
-    /// Range step: write next `item` and `next_state`, or branch to `done` word ip.
+    /// Range step: write next `item`, or branch to `done` word ip. The
+    /// `next_state` field is retained SSA state-carrier metadata; runtime
+    /// range state lives in the frame loop-state slot.
     RangeNext {
         item: u16,
         next_state: u16,
