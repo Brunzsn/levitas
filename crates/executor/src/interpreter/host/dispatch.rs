@@ -65,7 +65,7 @@ impl Interpreter {
 
     pub(crate) fn host_iterator_step(&mut self, receiver: &Value, line: usize) -> IResult<Option<Value>> {
         let host = match receiver {
-            Value::Host(h) => h.clone(),
+            Value::Host(h) => h,
             _ => return Err(err_kind(line, "type", "cannot iterate over host")),
         };
         let result = host.step().map_err(|e| host_err(line, &e));

@@ -116,6 +116,16 @@ pub(in crate::interpreter) fn fast_binary_value(
                             Some(Value::float(x.as_f64() % d))
                         }
                     }
+                    CoreOp::Pow => Some(Value::float(x.as_f64().powf(y.as_f64()))),
+                    CoreOp::Lt | CoreOp::LtEq | CoreOp::Gt | CoreOp::GtEq => {
+                        let ord = levitas_core::number::numbers_cmp(*x, *y)?;
+                        Some(Value::Bool(match op {
+                            CoreOp::Lt => ord == std::cmp::Ordering::Less,
+                            CoreOp::LtEq => ord != std::cmp::Ordering::Greater,
+                            CoreOp::Gt => ord == std::cmp::Ordering::Greater,
+                            _ => ord != std::cmp::Ordering::Less,
+                        }))
+                    }
                     _ => None,
                 },
             }
@@ -769,8 +779,7 @@ pub(in crate::interpreter) fn try_core_fast_step(
                         Value::Str(_) => LoopIterKind::Str,
                         _ => return false,
                     };
-                    let iter_val = iter_val.clone();
-                    regs[base] = Some(Value::None);
+                    let iter_val = regs[base].take().expect("checked above");
                     regs[base + 1] = Some(iter_val);
                     regs[base + 2] = Some(Value::None);
                     regs[base + 3] = Some(Value::None);

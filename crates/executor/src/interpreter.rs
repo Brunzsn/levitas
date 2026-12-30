@@ -106,6 +106,10 @@ impl StdioHandle {
 }
 
 /// Run a builtin against whichever stdio kind this isolate holds.
+/// Pure builtins (length/type/string/bytes/integer/float/boolean/abs/
+/// min/max/enumerate/range/now) need no stdio or script args, so they
+/// dispatch by id without locking shared stdio; impure ones still
+/// resolve their id once before taking the handle lock.
 pub(crate) fn call_builtin_on_stdio(
     handle: &mut StdioHandle,
     name: &str,
@@ -113,12 +117,36 @@ pub(crate) fn call_builtin_on_stdio(
     line: usize,
     script_args: &[String],
 ) -> IResult<Value> {
+    let resolved = levitas_stdlib::BuiltinId::from_name(name);
+    if let Some(id) = resolved {
+        if id.is_pure() {
+            return levitas_stdlib::call_builtin_id_pure(id, args, line);
+        }
+    }
     match handle {
         StdioHandle::Shared(arc) => {
             let mut guard = arc.lock().unwrap_or_else(|e| e.into_inner());
-            call_builtin_with_stdio(name, args, line, script_args, &mut **guard)
+            match resolved {
+                Some(id) => levitas_stdlib::call_builtin_id_with_stdio(
+                    id,
+                    args,
+                    line,
+                    script_args,
+                    &mut **guard,
+                ),
+                None => call_builtin_with_stdio(name, args, line, script_args, &mut **guard),
+            }
         }
-        StdioHandle::Local(stdio) => call_builtin_with_stdio(name, args, line, script_args, &mut **stdio),
+        StdioHandle::Local(stdio) => match resolved {
+            Some(id) => levitas_stdlib::call_builtin_id_with_stdio(
+                id,
+                args,
+                line,
+                script_args,
+                &mut **stdio,
+            ),
+            None => call_builtin_with_stdio(name, args, line, script_args, &mut **stdio),
+        },
     }
 }
 

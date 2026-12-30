@@ -366,6 +366,16 @@ pub fn call_builtin_id_pure_borrowed(id: BuiltinId, args: &[&Value], line: usize
     call_builtin_pure_impl(id, args, line)
 }
 
+/// Pure builtin call on an owned argument slice without interpreter state
+/// (no stdio lock, script args, or process exit). The generic VM call path
+/// uses this for statically known pure builtins; diagnostics are identical
+/// to the full dispatcher.
+#[inline]
+pub fn call_builtin_id_pure(id: BuiltinId, args: &[Value], line: usize) -> IResult<Value> {
+    debug_assert!(id.is_pure());
+    call_builtin_pure_impl(id, args, line)
+}
+
 fn call_builtin_impl<A: BuiltinArg, S: ScriptStdio + ?Sized>(
     id: BuiltinId,
     args: &[A],

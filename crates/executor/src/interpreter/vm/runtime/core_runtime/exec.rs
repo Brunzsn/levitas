@@ -437,8 +437,15 @@ impl Interpreter {
                 Ok(Step::Continue)
             }
             CoreOp::Truthy => {
-                let value = self.core_reg_get_named(fi, proto, b, line)?;
-                self.reg_set(fi, a, Value::Bool(value.truthy()));
+                let truthy = {
+                    let regs = &self.vm_frames[fi].registers;
+                    let value = regs
+                        .get(b as usize)
+                        .and_then(|v| v.as_ref())
+                        .ok_or_else(|| core_unset_reg_error(proto, b, line))?;
+                    value.truthy()
+                };
+                self.reg_set(fi, a, Value::Bool(truthy));
                 Ok(Step::Continue)
             }
             CoreOp::Jump => {
@@ -446,8 +453,14 @@ impl Interpreter {
                 Ok(Step::Continue)
             }
             CoreOp::JumpIfFalse => {
-                let cond = self.core_reg_get_named(fi, proto, a, line)?;
-                let take_branch = !cond.truthy();
+                let take_branch = {
+                    let regs = &self.vm_frames[fi].registers;
+                    let cond = regs
+                        .get(a as usize)
+                        .and_then(|v| v.as_ref())
+                        .ok_or_else(|| core_unset_reg_error(proto, a, line))?;
+                    !cond.truthy()
+                };
                 if proto.consume_mask_at(start_ip) & 1 != 0
                     && (a as usize) >= proto.local_count as usize
                 {
@@ -530,12 +543,18 @@ impl Interpreter {
                     .list_descs
                     .get(b as usize)
                     .ok_or_else(|| err_kind(line, "value", "internal error: missing list descriptor"))?;
-                for item in &desc.items {
-                    self.core_check_value(fi, proto, item, line)?;
+                {
+                    let regs = &self.vm_frames[fi].registers;
+                    for item in &desc.items {
+                        core_check_value_regs(proto, regs, *item, line)?;
+                    }
                 }
                 let mut items = Vec::with_capacity(desc.items.len());
-                for item in &desc.items {
-                    items.push(self.core_value_take_operand(fi, proto, item, line)?);
+                {
+                    let regs = &mut self.vm_frames[fi].registers;
+                    for item in &desc.items {
+                        items.push(core_take_value_operand_regs(proto, regs, *item, line)?);
+                    }
                 }
                 self.reg_set(fi, a, Value::list(items));
                 Ok(Step::Continue)
@@ -545,23 +564,33 @@ impl Interpreter {
                     .map_descs
                     .get(b as usize)
                     .ok_or_else(|| err_kind(line, "value", "internal error: missing map descriptor"))?;
-                for (key, value) in &desc.entries {
-                    self.core_check_value(fi, proto, key, line)?;
-                    self.core_check_value(fi, proto, value, line)?;
+                {
+                    let regs = &self.vm_frames[fi].registers;
+                    for (key, value) in &desc.entries {
+                        core_check_value_regs(proto, regs, *key, line)?;
+                        core_check_value_regs(proto, regs, *value, line)?;
+                    }
                 }
                 let mut pairs = Vec::with_capacity(desc.entries.len());
-                for (key, value) in &desc.entries {
-                    let k = self.core_value_take_operand(fi, proto, key, line)?;
-                    let v = self.core_value_take_operand(fi, proto, value, line)?;
-                    pairs.push((k, v));
+                {
+                    let regs = &mut self.vm_frames[fi].registers;
+                    for (key, value) in &desc.entries {
+                        let k = core_take_value_operand_regs(proto, regs, *key, line)?;
+                        let v = core_take_value_operand_regs(proto, regs, *value, line)?;
+                        pairs.push((k, v));
+                    }
                 }
                 let map = Value::map(pairs).map_err(|e| host_err(line, &e))?;
                 self.reg_set(fi, a, map);
                 Ok(Step::Continue)
             }
             CoreOp::ValidateMapKey => {
-                let key = self.core_reg_get_named(fi, proto, a, line)?;
-                validate_map_key(&key, line)?;
+                let regs = &self.vm_frames[fi].registers;
+                let key = regs
+                    .get(a as usize)
+                    .and_then(|v| v.as_ref())
+                    .ok_or_else(|| core_unset_reg_error(proto, a, line))?;
+                validate_map_key(key, line)?;
                 Ok(Step::Continue)
             }
             CoreOp::GetAttr => {
@@ -574,18 +603,28 @@ impl Interpreter {
                     .get(desc.name as usize)
                     .map(|s| s.as_str())
                     .unwrap_or("<attr>");
-                let base = self.core_reg_get_named(fi, proto, b, line)?;
-                let value = match &base {
-                    Value::Module(mv) => {
-                        let mv = mv.clone();
-                        if let Some(slot) = desc.export {
-                            self.module_export_slot(&mv, slot, name, line)?
+                let value = {
+                    let regs = &self.vm_frames[fi].registers;
+                    let base = regs
+                        .get(b as usize)
+                        .and_then(|v| v.as_ref())
+                        .ok_or_else(|| core_unset_reg_error(proto, b, line))?;
+                    match base {
+                        Value::Module(mv) => Some(if let Some(slot) = desc.export {
+                            self.module_export_slot(mv, slot, name, line)?
                         } else {
-                            self.module_export_value(&mv, name, line)?
-                        }
+                            self.module_export_value(mv, name, line)?
+                        }),
+                        Value::Host(_) => None,
+                        _ => Some(get_attribute(base, name, line)?),
                     }
-                    Value::Host(_) => self.host_property(&base, name, line)?,
-                    _ => get_attribute(&base, name, line)?,
+                };
+                let value = match value {
+                    Some(value) => value,
+                    None => {
+                        let base = self.core_reg_get_named(fi, proto, b, line)?;
+                        self.host_property(&base, name, line)?
+                    }
                 };
                 self.reg_set(fi, a, value);
                 if desc.consume_base {
@@ -598,9 +637,15 @@ impl Interpreter {
                     .index_descs
                     .get(c as usize)
                     .ok_or_else(|| err_kind(line, "value", "internal error: missing index descriptor"))?;
-                let base = self.core_reg_get_named(fi, proto, b, line)?;
-                let key = self.core_value_clone(fi, proto, &desc.key, line)?;
-                let value = index_value(&base, &key, line)?;
+                let value = {
+                    let regs = &self.vm_frames[fi].registers;
+                    let base = regs
+                        .get(b as usize)
+                        .and_then(|v| v.as_ref())
+                        .ok_or_else(|| core_unset_reg_error(proto, b, line))?;
+                    let key = core_value_ref(proto, regs, desc.key, line)?;
+                    index_value(base, key, line)?
+                };
                 self.reg_set(fi, a, value);
                 if desc.consume_base {
                     self.reg_set(fi, b, Value::None);
@@ -612,26 +657,26 @@ impl Interpreter {
                     .slice_descs
                     .get(c as usize)
                     .ok_or_else(|| err_kind(line, "value", "internal error: missing slice descriptor"))?;
-                let base = self.core_reg_get_named(fi, proto, b, line)?;
-                let start = match &desc.start {
-                    Some(v) => Some(self.core_value_clone(fi, proto, v, line)?),
-                    None => None,
+                let value = {
+                    let regs = &self.vm_frames[fi].registers;
+                    let base = regs
+                        .get(b as usize)
+                        .and_then(|v| v.as_ref())
+                        .ok_or_else(|| core_unset_reg_error(proto, b, line))?;
+                    let start = match desc.start {
+                        Some(v) => Some(core_value_ref(proto, regs, v, line)?),
+                        None => None,
+                    };
+                    let stop = match desc.stop {
+                        Some(v) => Some(core_value_ref(proto, regs, v, line)?),
+                        None => None,
+                    };
+                    let step = match desc.step {
+                        Some(v) => Some(core_value_ref(proto, regs, v, line)?),
+                        None => None,
+                    };
+                    index_slice(base, start, stop, step, line)?
                 };
-                let stop = match &desc.stop {
-                    Some(v) => Some(self.core_value_clone(fi, proto, v, line)?),
-                    None => None,
-                };
-                let step = match &desc.step {
-                    Some(v) => Some(self.core_value_clone(fi, proto, v, line)?),
-                    None => None,
-                };
-                let value = index_slice(
-                    &base,
-                    start.as_ref(),
-                    stop.as_ref(),
-                    step.as_ref(),
-                    line,
-                )?;
                 self.reg_set(fi, a, value);
                 Ok(Step::Continue)
             }
@@ -647,16 +692,20 @@ impl Interpreter {
                         CoreFormatPart::Value(_) => capacity += 16,
                     }
                 }
-                let mut out = String::with_capacity(capacity);
-                for part in &desc.parts {
-                    match part {
-                        CoreFormatPart::Text(text) => out.push_str(text),
-                        CoreFormatPart::Value(value) => {
-                            let v = self.core_value_clone(fi, proto, value, line)?;
-                            let _ = write!(&mut out, "{}", v);
+                let out = {
+                    let regs = &self.vm_frames[fi].registers;
+                    let mut out = String::with_capacity(capacity);
+                    for part in &desc.parts {
+                        match part {
+                            CoreFormatPart::Text(text) => out.push_str(text),
+                            CoreFormatPart::Value(value) => {
+                                let v = core_value_ref(proto, regs, *value, line)?;
+                                let _ = write!(&mut out, "{}", v);
+                            }
                         }
                     }
-                }
+                    out
+                };
                 self.reg_set(fi, a, Value::str_owned(out));
                 for (index, part) in desc.parts.iter().enumerate() {
                     if desc.consume.get(index).copied().unwrap_or(false) {
@@ -752,17 +801,26 @@ impl Interpreter {
                     .variant_heads
                     .get(b as usize)
                     .ok_or_else(|| err_kind(line, "value", "internal error: missing variant head descriptor"))?;
-                let head = self.core_reg_get_named(fi, proto, a, line)?;
-                let Value::EnumType(decl) = head else {
-                    return Err(err_kind(
-                        line,
-                        "type",
-                        format!(
-                            "variant pattern requires an enum type value, got {} (type {})",
-                            head.repr(),
-                            head.type_name()
-                        ),
-                    ));
+                let decl = {
+                    let regs = &self.vm_frames[fi].registers;
+                    let head = regs
+                        .get(a as usize)
+                        .and_then(|v| v.as_ref())
+                        .ok_or_else(|| core_unset_reg_error(proto, a, line))?;
+                    match head {
+                        Value::EnumType(decl) => decl,
+                        other => {
+                            return Err(err_kind(
+                                line,
+                                "type",
+                                format!(
+                                    "variant pattern requires an enum type value, got {} (type {})",
+                                    other.repr(),
+                                    other.type_name()
+                                ),
+                            ));
+                        }
+                    }
                 };
                 let variant_name = proto
                     .names
@@ -1032,19 +1090,25 @@ impl Interpreter {
                     .ok_or_else(|| err_kind(line, "value", "internal error: missing for descriptor"))?;
                 match desc {
                     CoreForDesc::PrepareIter => {
-                        let iter_val = self.core_reg_get_line0(fi, base as u32)?;
-                        let kind = match &iter_val {
-                            Value::Host(h) if h.descriptor().is_iterator() => LoopIterKind::Host,
-                            Value::List(_) => LoopIterKind::List,
-                            Value::Map(_) => LoopIterKind::Map,
-                            Value::Bytes(_) => LoopIterKind::Bytes,
-                            Value::Str(_) => LoopIterKind::Str,
-                            _ => {
-                                return Err(err_kind(
-                                    line,
-                                    "type",
-                                    format!("cannot iterate over {}", iter_val.type_name()),
-                                ))
+                        let kind = {
+                            let regs = &self.vm_frames[fi].registers;
+                            let iter_val = regs
+                                .get(base)
+                                .and_then(|v| v.as_ref())
+                                .ok_or_else(|| core_unset_reg_error(proto, base as u32, line))?;
+                            match iter_val {
+                                Value::Host(h) if h.descriptor().is_iterator() => LoopIterKind::Host,
+                                Value::List(_) => LoopIterKind::List,
+                                Value::Map(_) => LoopIterKind::Map,
+                                Value::Bytes(_) => LoopIterKind::Bytes,
+                                Value::Str(_) => LoopIterKind::Str,
+                                other => {
+                                    return Err(err_kind(
+                                        line,
+                                        "type",
+                                        format!("cannot iterate over {}", other.type_name()),
+                                    ))
+                                }
                             }
                         };
                         let needed = base + 4;
@@ -1057,8 +1121,8 @@ impl Interpreter {
                             frame.registers[base + 2] = Some(Value::None);
                             frame.registers[base + 3] = Some(Value::None);
                         } else {
-                            frame.registers[base] = Some(Value::None);
-                            frame.registers[base + 1] = Some(iter_val);
+                            let iter_val = frame.registers[base].take();
+                            frame.registers[base + 1] = iter_val;
                             frame.registers[base + 2] = Some(Value::None);
                             frame.registers[base + 3] = Some(Value::None);
                         }
@@ -1097,19 +1161,26 @@ impl Interpreter {
                         });
                     }
                     CoreForDesc::ValidateEnumerate { source } => {
-                        let source_val = self.core_value_clone(fi, proto, source, line)?;
-                        match &source_val {
-                            Value::List(_) | Value::Map(_) | Value::Bytes(_) | Value::Str(_) => {}
-                            other => {
-                                return Err(err_kind(
-                                    line,
-                                    "type",
-                                    format!(
-                                        "enumerate() expects a list, string, map or bytes, got {}",
-                                        other.type_name()
-                                    ),
-                                ))
+                        let bad = {
+                            let regs = &self.vm_frames[fi].registers;
+                            let source_val = core_value_ref(proto, regs, *source, line)?;
+                            match source_val {
+                                Value::List(_)
+                                | Value::Map(_)
+                                | Value::Bytes(_)
+                                | Value::Str(_) => None,
+                                other => Some(other.type_name()),
                             }
+                        };
+                        if let Some(kind) = bad {
+                            return Err(err_kind(
+                                line,
+                                "type",
+                                format!(
+                                    "enumerate() expects a list, string, map or bytes, got {}",
+                                    kind
+                                ),
+                            ));
                         }
                     }
                     _ => {

@@ -132,6 +132,97 @@ pub(in crate::interpreter) fn core_operand_ref<'a>(
     }
 }
 
+/// Borrowed descriptor operand read: a constant-pool entry or a frame
+/// register. Never clones; call sites compute their result before writing
+/// through the mutable interpreter handle.
+#[inline]
+pub(in crate::interpreter) fn core_value_ref<'a>(
+    proto: &'a CoreProto,
+    regs: &'a [Option<Value>],
+    value: CoreValue,
+    line: usize,
+) -> IResult<&'a Value> {
+    match value {
+        CoreValue::Register(reg) => regs
+            .get(reg as usize)
+            .and_then(|v| v.as_ref())
+            .ok_or_else(|| core_unset_reg_error(proto, reg as u32, line)),
+        CoreValue::Const(idx) => core_const(proto, idx, line),
+    }
+}
+
+/// Validate a descriptor operand against a borrowed register slice, with the
+/// same diagnostics and source order as `core_check_value`.
+#[inline]
+pub(in crate::interpreter) fn core_check_value_regs(
+    proto: &CoreProto,
+    regs: &[Option<Value>],
+    value: CoreValue,
+    line: usize,
+) -> IResult<()> {
+    match value {
+        CoreValue::Register(reg) => {
+            if regs.get(reg as usize).and_then(|v| v.as_ref()).is_some() {
+                Ok(())
+            } else {
+                Err(core_unset_reg_error(proto, reg as u32, line))
+            }
+        }
+        CoreValue::Const(idx) => {
+            if proto.constants.get(idx as usize).is_some() {
+                Ok(())
+            } else {
+                Err(err_kind(line, "value", "internal error: missing constant"))
+            }
+        }
+    }
+}
+
+/// Resolve a descriptor value as an owned clone using a register slice
+/// directly, matching `core_value_clone` diagnostics.
+#[inline]
+pub(in crate::interpreter) fn core_clone_value_operand_regs(
+    proto: &CoreProto,
+    regs: &[Option<Value>],
+    value: CoreValue,
+    line: usize,
+) -> IResult<Value> {
+    match value {
+        CoreValue::Register(reg) => regs
+            .get(reg as usize)
+            .and_then(|v| v.clone())
+            .ok_or_else(|| core_unset_reg_error(proto, reg as u32, line)),
+        CoreValue::Const(idx) => core_const(proto, idx, line).cloned(),
+    }
+}
+
+/// Resolve a consumed descriptor operand using a register slice directly:
+/// temporaries move (scalar values clone so shared SSA operands stay
+/// readable), locals and constants clone. Matches `core_value_take_operand`.
+#[inline]
+pub(in crate::interpreter) fn core_take_value_operand_regs(
+    proto: &CoreProto,
+    regs: &mut [Option<Value>],
+    value: CoreValue,
+    line: usize,
+) -> IResult<Value> {
+    match value {
+        CoreValue::Register(reg) => {
+            if (reg as usize) >= proto.local_count as usize {
+                match regs.get_mut(reg as usize).and_then(core_take_temp_slot) {
+                    Some(v) => Ok(v),
+                    None => Err(core_unset_reg_error(proto, reg as u32, line)),
+                }
+            } else {
+                regs.get(reg as usize)
+                    .and_then(|v| v.clone())
+                    .ok_or_else(|| core_unset_reg_error(proto, reg as u32, line))
+            }
+        }
+        CoreValue::Const(idx) => core_const(proto, idx, line).cloned(),
+    }
+}
+
 impl Interpreter {
     /// Checked borrowed register read for core frames using the core proto's
     /// local-name table for unset local diagnostics.
@@ -161,38 +252,6 @@ impl Interpreter {
             .get(reg as usize)
             .and_then(|v| v.clone())
             .ok_or_else(|| core_unset_reg_error(proto, reg, line))
-    }
-
-    /// Validate that a descriptor value source currently resolves without
-    /// cloning or consuming it. Preserves first-source error order.
-    pub(in crate::interpreter) fn core_check_value(
-        &self,
-        fi: usize,
-        proto: &CoreProto,
-        value: &CoreValue,
-        line: usize,
-    ) -> IResult<()> {
-        match value {
-            CoreValue::Register(reg) => {
-                if self.vm_frames[fi]
-                    .registers
-                    .get(*reg as usize)
-                    .and_then(|v| v.as_ref())
-                    .is_some()
-                {
-                    Ok(())
-                } else {
-                    Err(core_unset_reg_error(proto, *reg as u32, line))
-                }
-            }
-            CoreValue::Const(idx) => {
-                if (proto.constants.get(*idx as usize)).is_some() {
-                    Ok(())
-                } else {
-                    Err(err_kind(line, "value", "internal error: missing constant"))
-                }
-            }
-        }
     }
 
     /// Resolve a descriptor value as an owned clone (never consumes a temp).

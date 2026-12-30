@@ -1,25 +1,61 @@
 //! Core CALL / METHOD_CALL execution (descriptor-driven calls and methods).
 
 use super::*;
-use crate::interpreter::vm::bytecode::core::{CoreCallDesc, CoreMethodDesc, CoreMethodReceiver, CoreValue};
+use crate::interpreter::vm::bytecode::core::{CoreCallDesc, CoreMethodDesc, CoreMethodReceiver, CoreSlotRef, CoreValue};
 use levitas_core::ops::{arity, MethodFlags};
+
+/// Evaluated positional arguments: the common 0..=8 argument shapes live in
+/// an inline array variant (only the slots actually supplied are initialized),
+/// and larger calls spill to a heap Vec.
+enum CorePositional {
+    None,
+    One([Value; 1]),
+    Two([Value; 2]),
+    Three([Value; 3]),
+    Four([Value; 4]),
+    Five([Value; 5]),
+    Six([Value; 6]),
+    Seven([Value; 7]),
+    Eight([Value; 8]),
+    Heap(Vec<Value>),
+}
+
+impl CorePositional {
+    #[inline]
+    fn as_slice(&self) -> &[Value] {
+        match self {
+            CorePositional::None => &[],
+            CorePositional::One(values) => values,
+            CorePositional::Two(values) => values,
+            CorePositional::Three(values) => values,
+            CorePositional::Four(values) => values,
+            CorePositional::Five(values) => values,
+            CorePositional::Six(values) => values,
+            CorePositional::Seven(values) => values,
+            CorePositional::Eight(values) => values,
+            CorePositional::Heap(values) => values,
+        }
+    }
+
+    fn into_vec(self) -> Vec<Value> {
+        match self {
+            CorePositional::Heap(values) => values,
+            other => other.as_slice().to_vec(),
+        }
+    }
+}
 
 /// Evaluated core call arguments stored on the stack for the common 0..=8
 /// positional / keyword-free case, spilling to a Vec only beyond that.
 pub(in crate::interpreter) struct CoreCallArgs {
-    inline: [Value; 8],
-    inline_len: usize,
-    heap: Option<Vec<Value>>,
+    positional: CorePositional,
     keywords: Vec<(String, Value)>,
 }
 
 impl CoreCallArgs {
     #[inline]
     pub(in crate::interpreter) fn positional(&self) -> &[Value] {
-        match &self.heap {
-            Some(values) => values.as_slice(),
-            None => &self.inline[..self.inline_len],
-        }
+        self.positional.as_slice()
     }
 
     #[inline]
@@ -28,19 +64,9 @@ impl CoreCallArgs {
     }
 
     fn into_evaluated(self) -> EvaluatedArgs {
-        let CoreCallArgs {
-            inline,
-            inline_len,
-            heap,
-            keywords,
-        } = self;
-        let positional = match heap {
-            Some(values) => values,
-            None => inline[..inline_len].to_vec(),
-        };
         EvaluatedArgs {
-            positional,
-            keywords,
+            positional: self.positional.into_vec(),
+            keywords: self.keywords,
         }
     }
 }
@@ -54,21 +80,73 @@ impl Interpreter {
         kwargs: &[(u32, CoreValue)],
         line: usize,
     ) -> IResult<CoreCallArgs> {
-        let mut inline: [Value; 8] = [const { Value::None }; 8];
-        let mut inline_len = 0usize;
-        let mut heap = None;
-        if args.len() <= 8 {
-            for (i, arg) in args.iter().enumerate() {
-                inline[i] = self.core_value_take_operand(fi, proto, arg, line)?;
-                inline_len = i + 1;
+        let positional = match args.len() {
+            0 => CorePositional::None,
+            1 => CorePositional::One([self.core_value_take_operand(fi, proto, &args[0], line)?]),
+            2 => {
+                let a0 = self.core_value_take_operand(fi, proto, &args[0], line)?;
+                let a1 = self.core_value_take_operand(fi, proto, &args[1], line)?;
+                CorePositional::Two([a0, a1])
             }
-        } else {
-            let mut positional = Vec::with_capacity(args.len());
-            for arg in args {
-                positional.push(self.core_value_take_operand(fi, proto, arg, line)?);
+            3 => {
+                let a0 = self.core_value_take_operand(fi, proto, &args[0], line)?;
+                let a1 = self.core_value_take_operand(fi, proto, &args[1], line)?;
+                let a2 = self.core_value_take_operand(fi, proto, &args[2], line)?;
+                CorePositional::Three([a0, a1, a2])
             }
-            heap = Some(positional);
-        }
+            4 => {
+                let a0 = self.core_value_take_operand(fi, proto, &args[0], line)?;
+                let a1 = self.core_value_take_operand(fi, proto, &args[1], line)?;
+                let a2 = self.core_value_take_operand(fi, proto, &args[2], line)?;
+                let a3 = self.core_value_take_operand(fi, proto, &args[3], line)?;
+                CorePositional::Four([a0, a1, a2, a3])
+            }
+            5 => {
+                let a0 = self.core_value_take_operand(fi, proto, &args[0], line)?;
+                let a1 = self.core_value_take_operand(fi, proto, &args[1], line)?;
+                let a2 = self.core_value_take_operand(fi, proto, &args[2], line)?;
+                let a3 = self.core_value_take_operand(fi, proto, &args[3], line)?;
+                let a4 = self.core_value_take_operand(fi, proto, &args[4], line)?;
+                CorePositional::Five([a0, a1, a2, a3, a4])
+            }
+            6 => {
+                let a0 = self.core_value_take_operand(fi, proto, &args[0], line)?;
+                let a1 = self.core_value_take_operand(fi, proto, &args[1], line)?;
+                let a2 = self.core_value_take_operand(fi, proto, &args[2], line)?;
+                let a3 = self.core_value_take_operand(fi, proto, &args[3], line)?;
+                let a4 = self.core_value_take_operand(fi, proto, &args[4], line)?;
+                let a5 = self.core_value_take_operand(fi, proto, &args[5], line)?;
+                CorePositional::Six([a0, a1, a2, a3, a4, a5])
+            }
+            7 => {
+                let a0 = self.core_value_take_operand(fi, proto, &args[0], line)?;
+                let a1 = self.core_value_take_operand(fi, proto, &args[1], line)?;
+                let a2 = self.core_value_take_operand(fi, proto, &args[2], line)?;
+                let a3 = self.core_value_take_operand(fi, proto, &args[3], line)?;
+                let a4 = self.core_value_take_operand(fi, proto, &args[4], line)?;
+                let a5 = self.core_value_take_operand(fi, proto, &args[5], line)?;
+                let a6 = self.core_value_take_operand(fi, proto, &args[6], line)?;
+                CorePositional::Seven([a0, a1, a2, a3, a4, a5, a6])
+            }
+            8 => {
+                let a0 = self.core_value_take_operand(fi, proto, &args[0], line)?;
+                let a1 = self.core_value_take_operand(fi, proto, &args[1], line)?;
+                let a2 = self.core_value_take_operand(fi, proto, &args[2], line)?;
+                let a3 = self.core_value_take_operand(fi, proto, &args[3], line)?;
+                let a4 = self.core_value_take_operand(fi, proto, &args[4], line)?;
+                let a5 = self.core_value_take_operand(fi, proto, &args[5], line)?;
+                let a6 = self.core_value_take_operand(fi, proto, &args[6], line)?;
+                let a7 = self.core_value_take_operand(fi, proto, &args[7], line)?;
+                CorePositional::Eight([a0, a1, a2, a3, a4, a5, a6, a7])
+            }
+            _ => {
+                let mut positional = Vec::with_capacity(args.len());
+                for arg in args {
+                    positional.push(self.core_value_take_operand(fi, proto, arg, line)?);
+                }
+                CorePositional::Heap(positional)
+            }
+        };
         let mut keywords = if kwargs.is_empty() {
             Vec::new()
         } else {
@@ -83,9 +161,7 @@ impl Interpreter {
             keywords.push((name, self.core_value_take_operand(fi, proto, value, line)?));
         }
         Ok(CoreCallArgs {
-            inline,
-            inline_len,
-            heap,
+            positional,
             keywords,
         })
     }
@@ -415,7 +491,88 @@ impl Interpreter {
                 Ok(())
             }
             CoreMethodReceiver::Place(place) => {
-                let info = self.core_root_info(fi, proto, &place.root);
+                // Direct local receiver with no index/attr segments: borrow
+                // the register slot for the common string/container method
+                // paths instead of cloning the receiver twice through
+                // CoreRootInfo and core_read_place.
+                if place.segments.is_empty() {
+                    if let CoreSlotRef::Local(slot) = place.root {
+                        let slot = slot as usize;
+                        enum LocalDispatch {
+                            ReadOnly,
+                            Mutating,
+                            Fallthrough,
+                        }
+                        let dispatch = {
+                            let regs = &self.vm_frames[fi].registers;
+                            let Some(Some(value)) = regs.get(slot) else {
+                                let name = proto
+                                    .local_names
+                                    .get(slot)
+                                    .map(String::as_str)
+                                    .unwrap_or("<local>");
+                                return Err(uninitialized_error(line, name));
+                            };
+                            let by_value = is_copy
+                                || matches!(value, Value::EnumType(_) | Value::EnumValue(_));
+                            if by_value
+                                || matches!(
+                                    value,
+                                    Value::Cell(_)
+                                        | Value::Module(_)
+                                        | Value::Host(_)
+                                        | Value::Channel(_)
+                                )
+                            {
+                                LocalDispatch::Fallthrough
+                            } else if !args.keywords().is_empty() {
+                                return Err(err_kind(
+                                    line,
+                                    "arity",
+                                    format!("{}() does not accept keyword arguments", method),
+                                ));
+                            } else if id.is_receiver_mutating(value) {
+                                LocalDispatch::Mutating
+                            } else {
+                                LocalDispatch::ReadOnly
+                            }
+                        };
+                        match dispatch {
+                            LocalDispatch::Fallthrough => {}
+                            LocalDispatch::ReadOnly => {
+                                let out = {
+                                    let regs = &self.vm_frames[fi].registers;
+                                    let value = regs[slot].as_ref().expect("checked present");
+                                    call_method_on_value_readonly(
+                                        value,
+                                        id,
+                                        method,
+                                        args.positional(),
+                                        line,
+                                    )?
+                                };
+                                self.reg_set(fi, dest, out);
+                                return Ok(());
+                            }
+                            LocalDispatch::Mutating => {
+                                let out = {
+                                    let regs = &mut self.vm_frames[fi].registers;
+                                    let value = regs[slot].as_mut().expect("checked present");
+                                    call_method_on_value_id(
+                                        value,
+                                        id,
+                                        method,
+                                        args.positional(),
+                                        line,
+                                    )?
+                                };
+                                self.reg_set(fi, dest, out);
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                let mut info = self.core_root_info(fi, proto, &place.root);
                 let root_name = info.name;
                 let is_enum = matches!(
                     info.value,
@@ -423,8 +580,16 @@ impl Interpreter {
                 );
                 let by_value = flags.contains(MethodFlags::COPY) || is_enum;
                 let segments = self.core_place_seg_views(fi, proto, place, line)?;
+                let empty_segments = segments.is_empty();
                 if by_value {
-                    let mut owned = self.core_read_place(fi, proto, &info, &segments, line)?;
+                    let mut owned = if empty_segments {
+                        match info.value.take() {
+                            Some(value) => value,
+                            None => self.core_read_place(fi, proto, &info, &segments, line)?,
+                        }
+                    } else {
+                        self.core_read_place(fi, proto, &info, &segments, line)?
+                    };
                     if matches!(owned, Value::Cell(_)) {
                         self.register_cell_value(&owned);
                     }
@@ -454,7 +619,14 @@ impl Interpreter {
                         format!("undefined variable '{}'", name),
                     ));
                 }
-                let receiver_value = self.core_read_place(fi, proto, &info, &segments, line)?;
+                let receiver_value = if empty_segments {
+                    match info.value.take() {
+                        Some(value) => value,
+                        None => self.core_read_place(fi, proto, &info, &segments, line)?,
+                    }
+                } else {
+                    self.core_read_place(fi, proto, &info, &segments, line)?
+                };
                 if matches!(receiver_value, Value::Cell(_)) {
                     self.register_cell_value(&receiver_value);
                 }
@@ -632,16 +804,13 @@ impl Interpreter {
                     return Ok(());
                 }
                 arity("sort()", args.positional(), &[0, 1], line)?;
-                let items = match &base {
-                    Value::List(items) => (**items).clone(),
-                    other => {
-                        return Err(err_kind(
-                            line,
-                            "type",
-                            format!("sort() must be called on a list, got {}", other.type_name()),
-                        ))
-                    }
-                };
+                if !matches!(&base, Value::List(_)) {
+                    return Err(err_kind(
+                        line,
+                        "type",
+                        format!("sort() must be called on a list, got {}", base.type_name()),
+                    ));
+                }
                 if let Some(Value::Module(mv)) = &info.value {
                     if let Some(SegView::Key(k)) = segments.first() {
                         return Err(err_kind(
@@ -667,9 +836,12 @@ impl Interpreter {
                     return Err(captured_mutation_error(line, &name));
                 }
                 let meta_root = info.meta();
+                let sorted = match &base {
+                    Value::List(items) => self.sorted_items(items, args.positional(), line)?,
+                    _ => unreachable!("checked list receiver"),
+                };
                 drop(base);
                 drop(info);
-                let sorted = self.sorted_items(&items, args.positional(), line)?;
                 let root = place.root;
                 self.core_mutate_root(fi, proto, &root, meta_root, line, |_interp, root_value| {
                     let mut target: &mut Value = root_value;
@@ -707,8 +879,8 @@ impl Interpreter {
                     return Ok(());
                 }
                 arity("sort()", args.positional(), &[0, 1], line)?;
-                let items = match &base {
-                    Value::List(items) => (**items).clone(),
+                let sorted = match &base {
+                    Value::List(items) => self.sorted_items(items, args.positional(), line)?,
                     other => {
                         return Err(err_kind(
                             line,
@@ -717,7 +889,6 @@ impl Interpreter {
                         ))
                     }
                 };
-                let sorted = self.sorted_items(&items, args.positional(), line)?;
                 drop(sorted);
                 self.reg_set(fi, dest, Value::None);
                 Ok(())

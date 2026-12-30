@@ -128,18 +128,8 @@ impl Interpreter {
                 let module_id = self.vm_frames[fi].module_id;
                 let env = &self.loader.modules[module_id];
                 let idx = *slot as usize;
-                if env
-                    .global_slots
-                    .get(idx)
-                    .and_then(|v| v.as_ref())
-                    .is_some()
-                {
-                    let v = env
-                        .global_slots
-                        .get(idx)
-                        .and_then(|v| v.as_ref())
-                        .cloned()
-                        .expect("checked above");
+                if let Some(v) = env.global_slots.get(idx).and_then(|v| v.as_ref()) {
+                    let v = v.clone();
                     CoreRootInfo {
                         name: CoreRootName::Global(idx),
                         kind: RootKind::Global,
@@ -914,6 +904,33 @@ impl Interpreter {
         }
     }
 
+    /// Whether pattern head resolved_head/root.path resolves to the exact
+    /// enum type allocation expected. The resolved-head path only borrows
+    /// the head value for the pointer comparison, avoiding an
+    /// Rc<EnumTypeVal> clone per pattern arm attempt.
+    fn core_pattern_head_is_type(
+        &mut self,
+        fi: usize,
+        proto: &CoreProto,
+        root: &CorePatternHeadRoot,
+        head_segments: &[u32],
+        resolved_head: &Option<CoreValue>,
+        expected: &Rc<EnumTypeVal>,
+        line: usize,
+    ) -> IResult<bool> {
+        if let Some(head_value) = resolved_head {
+            let regs = &self.vm_frames[fi].registers;
+            let head = core_value_ref(proto, regs, *head_value, line)?;
+            return match head {
+                Value::EnumType(decl) => Ok(Rc::ptr_eq(decl, expected)),
+                _ => Err(err_kind(line, "type", "internal error: unresolved enum head")),
+            };
+        }
+        let decl =
+            self.core_pattern_head_decl(fi, proto, root, head_segments, resolved_head, line)?;
+        Ok(Rc::ptr_eq(&decl, expected))
+    }
+
     pub(in crate::interpreter) fn core_pattern_matches(
         &mut self,
         fi: usize,
@@ -938,8 +955,16 @@ impl Interpreter {
                 let Value::EnumValue(ev) = value else {
                     return Ok(false);
                 };
-                let decl = self.core_pattern_head_decl(fi, proto, root, head, resolved_head, line)?;
-                if !Rc::ptr_eq(ev.enum_type(), &decl) {
+                let decl = ev.enum_type();
+                if !self.core_pattern_head_is_type(
+                    fi,
+                    proto,
+                    root,
+                    head,
+                    resolved_head,
+                    decl,
+                    line,
+                )? {
                     return Ok(false);
                 }
                 let variant_name = proto
@@ -1068,8 +1093,16 @@ impl Interpreter {
                         "internal error: pattern binding out of sync with match",
                     ));
                 };
-                let decl = self.core_pattern_head_decl(fi, proto, root, head, resolved_head, line)?;
-                if !Rc::ptr_eq(ev.enum_type(), &decl) {
+                let decl = ev.enum_type();
+                if !self.core_pattern_head_is_type(
+                    fi,
+                    proto,
+                    root,
+                    head,
+                    resolved_head,
+                    decl,
+                    line,
+                )? {
                     return Err(err_kind(
                         line,
                         "type",
@@ -1151,25 +1184,10 @@ impl Interpreter {
         line: usize,
     ) -> IResult<bool> {
         let value = self.core_reg_get_line0(fi, reg)?;
-        let matched = self.core_pattern_matches(fi, proto, desc, &value, line)?;
-        if !matched {
+        if !self.core_pattern_matches(fi, proto, desc, &value, line)? {
             return Ok(false);
         }
-        let raw = self.vm_frames[fi]
-            .registers
-            .get_mut(reg as usize)
-            .and_then(core_take_temp_slot)
-            .ok_or_else(|| err_kind(0, "value", "internal error: read of unset VM register"))?;
-        let result = self.core_bind_pattern(fi, proto, desc, &raw, line);
-        let slot_unset = self.vm_frames[fi]
-            .registers
-            .get(reg as usize)
-            .map(|slot| slot.is_none())
-            .unwrap_or(true);
-        if slot_unset {
-            self.reg_set(fi, reg, raw);
-        }
-        result?;
+        self.core_bind_pattern(fi, proto, desc, &value, line)?;
         Ok(true)
     }
 }

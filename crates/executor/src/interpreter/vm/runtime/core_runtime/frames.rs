@@ -221,7 +221,6 @@ impl Interpreter {
         let child = self
             .vm_core_protos
             .get(child_id)
-            .cloned()
             .ok_or_else(|| err_kind(line, "value", "internal error: missing child proto"))?;
         let module_id = self.vm_frames[fi].module_id;
         let captures = core_captures_from_sources(&self.vm_frames[fi], &child.capture_sources);
@@ -232,10 +231,11 @@ impl Interpreter {
             if self.core_closure_names.len() <= child_id {
                 self.core_closure_names.resize(child_id + 1, None);
             }
+            let child_name = child.name.as_str();
             let entry = &mut self.core_closure_names[child_id];
             Some(
                 entry
-                    .get_or_insert_with(|| Rc::from(child.name.as_str()))
+                    .get_or_insert_with(|| Rc::from(child_name))
                     .clone(),
             )
         };
