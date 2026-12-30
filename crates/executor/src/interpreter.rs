@@ -243,6 +243,12 @@ pub struct Interpreter {
     /// Immutable encoded core bytecode protos (73-op core ISA). Functions
     /// executing these protos store their index in `VmFunctionVal::proto_id`.
     vm_core_protos: Vec<Rc<vm::bytecode::core::CoreProto>>,
+    /// Per-proto cached eligibility for leaf-inline call execution
+    /// (parallel to vm_core_protos; lazily filled: 0 unknown, 1 trivial
+    /// return, 2 leaf inline, 3 not eligible).
+    core_leaf_inline: Vec<u8>,
+    /// Reusable local register window for leaf-inline call execution.
+    leaf_regs: [Option<Value>; 16],
     /// Lazily interned shared closure names for core protos (parallel to
     /// `vm_core_protos`; entries are created on first closure creation so
     /// each closure only bumps an Rc refcount instead of allocating a name).
@@ -350,6 +356,8 @@ impl Interpreter {
             next_channel_id: 1,
             channel_wakes: OnceLock::new(),
             vm_core_protos: Vec::new(),
+            core_leaf_inline: Vec::new(),
+            leaf_regs: [const { None }; 16],
             core_closure_names: Vec::new(),
             construct_index_cache: vm::ConstructIndexCache::new(),
             empty_captures: Captures::Empty,

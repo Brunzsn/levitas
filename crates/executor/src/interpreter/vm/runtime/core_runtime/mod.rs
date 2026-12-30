@@ -39,9 +39,22 @@ mod fast;
 mod frames;
 mod places;
 
-pub(in crate::interpreter) use fast::{fast_take_operand, try_core_fast_step};
+pub(in crate::interpreter) use fast::{
+    fast_binary_value, fast_take_operand, fast_unary_value, try_core_fast_step,
+};
+pub(in crate::interpreter) use calls::{
+    core_fast_bind_plan, core_fast_try_leaf_call, core_fast_try_mini_call,
+    core_fast_try_trivial_return,
+};
 
 use decode::{decode_core_instruction, CoreInst};
+pub(in crate::interpreter) const VM_MAX_CALL_DEPTH: usize = 1024;
+
+#[cold]
+pub(in crate::interpreter) fn recursion_depth_error(line: usize) -> RuntimeError {
+    err_kind(line, "stack", "recursion depth exceeded")
+}
+
 pub(in crate::interpreter) use exec::CoreDispatch;
 use super::construct::{
     cannot_construct_record, enum_has_no_variant, enum_type_requires_variant,

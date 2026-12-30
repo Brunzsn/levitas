@@ -58,6 +58,7 @@ pub(in crate::interpreter) fn vm_frame_pool_retained_bytes(frame: &Frame) -> usi
 }
 
 impl Interpreter {
+    #[inline]
     pub(in crate::interpreter) fn vm_recycle_frame(&mut self, mut frame: Box<Frame>) {
         // Admission first: Vec capacities (hence both pooled
         // budgets) are identical before and after clearing, so a
@@ -90,18 +91,13 @@ impl Interpreter {
         frame.bound_params.clear();
         frame.try_states.clear();
         frame.caught_error = None;
-        frame.return_reg = None;
-        frame.discard_return = false;
-        frame.is_external_root = false;
-        frame.call_line = 0;
-        frame.ip = 0;
-        frame.last_ip = 0;
         self.vm_frame_pool.push(frame);
     }
 
     /// Take a frame out of the pool (or build a fresh one), settling
     /// the pool budget counters for the popped buffers so retained
     /// accounting only ever covers frames actually in the pool.
+    #[inline]
     pub(in crate::interpreter) fn vm_take_pooled_frame(&mut self) -> Box<Frame> {
         match self.vm_frame_pool.pop() {
             Some(f) => {
@@ -129,6 +125,7 @@ impl Interpreter {
     }
 
     /// Initialize a taken frame in place for its next activation.
+    #[inline]
     pub(in crate::interpreter) fn vm_prepare_frame(
         frame: &mut Frame,
         proto_id: usize,
@@ -164,6 +161,7 @@ impl Interpreter {
         frame.is_external_root = external;
     }
 
+    #[inline]
     pub(in crate::interpreter) fn vm_alloc_frame(
         &mut self,
         proto_id: usize,
@@ -229,6 +227,7 @@ impl Interpreter {
         self.vm_frames[fi].registers[slot] = Some(value);
     }
 
+    #[inline]
     pub(in crate::interpreter) fn vm_return_frame(&mut self, value: Value) -> IResult<Step> {
         let frame = self.vm_frames.pop().expect("active frame");
         let return_reg = frame.return_reg;

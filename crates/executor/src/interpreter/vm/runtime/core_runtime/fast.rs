@@ -367,6 +367,7 @@ fn fast_for_next_step(
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub(in crate::interpreter) fn try_core_fast_step(
     proto: &CoreProto,
     word: u32,
@@ -377,6 +378,10 @@ pub(in crate::interpreter) fn try_core_fast_step(
     global_slots: &mut [Option<Value>],
     safepoint_inactive: bool,
     sweep_armed: bool,
+    callee_protos: &[Rc<CoreProto>],
+    leaf_status: &mut [u8],
+    leaf_regs: &mut [Option<Value>],
+    interp_id: u64,
     ip: &mut usize,
 ) -> bool {
     let start_ip = *ip;
@@ -1740,56 +1745,199 @@ pub(in crate::interpreter) fn try_core_fast_step(
             let Some(desc) = proto.calls.get(b as usize) else {
                 return false;
             };
-            // User-function calls have a dynamic/register callee and are
-            // handled by the dispatch loop's CALL bypass; only the static
-            // one-argument `length` builtin is fast-stepped here.
-            let CoreValue::Const(callee_idx) = desc.callee else {
-                return false;
+            let static_builtin_name: Option<&str> = if let CoreValue::Const(callee_idx) = desc.callee {
+                match proto.constants.get(callee_idx as usize) {
+                    Some(Value::BuiltinRef(name)) => Some(*name),
+                    Some(Value::Builtin(name)) => Some(name.as_str()),
+                    _ => None,
+                }
+            } else {
+                None
             };
-            if !desc.kwargs.is_empty() || desc.args.len() != 1 {
-                return false;
-            }
-            let is_length_builtin = match proto.constants.get(callee_idx as usize) {
-                Some(Value::BuiltinRef(name)) => *name == "length",
-                Some(Value::Builtin(name)) => name == "length",
-                _ => false,
-            };
-            if !is_length_builtin {
-                return false;
-            }
-            let arg_source = desc.args[0];
-            let len = match arg_source {
-                CoreValue::Const(idx) => {
-                    let Some(value) = proto.constants.get(idx as usize) else {
-                        return false;
+            if let Some(callee_name) = static_builtin_name {
+                if !desc.kwargs.is_empty() {
+                    return false;
+                }
+                let Some(builtin_id) = levitas_stdlib::BuiltinId::from_name(callee_name) else {
+                    return false;
+                };
+                if builtin_id == levitas_stdlib::BuiltinId::Length && desc.args.len() == 1 {
+                    let arg_source = desc.args[0];
+                    let len = match arg_source {
+                        CoreValue::Const(idx) => {
+                            let Some(value) = proto.constants.get(idx as usize) else {
+                                return false;
+                            };
+                            match fast_length(value) {
+                                Some(len) => len,
+                                None => return false,
+                            }
+                        }
+                        CoreValue::Register(reg) => {
+                            let reg = reg as usize;
+                            let Some(Some(value)) = regs.get(reg) else {
+                                return false;
+                            };
+                            let Some(len) = fast_length(value) else {
+                                return false;
+                            };
+                            if reg >= proto.local_count as usize {
+                                core_release_temp_slot(&mut regs[reg]);
+                            }
+                            len
+                        }
                     };
-                    match fast_length(value) {
-                        Some(len) => len,
-                        None => return false,
+                    let a_idx = a as usize;
+                    if a_idx >= regs.len() {
+                        return false;
+                    }
+                    regs[a_idx] = if desc.discard {
+                        Some(Value::None)
+                    } else {
+                        Some(Value::int(len))
+                    };
+                    *ip = next;
+                    return true;
+                }
+                if !builtin_id.is_pure() || desc.args.len() > 8 {
+                    return false;
+                }
+                let a_idx = a as usize;
+                if a_idx >= regs.len() {
+                    return false;
+                }
+                let arg_len = desc.args.len();
+                let line = proto.line_for(start_ip) as usize;
+                let result = {
+                    let none_holder = Value::None;
+                    let mut refs: [&Value; 8] = [&none_holder; 8];
+                    for (i, source) in desc.args.iter().enumerate() {
+                        let value = match *source {
+                            CoreValue::Const(idx) => match proto.constants.get(idx as usize) {
+                                Some(value) => value,
+                                None => return false,
+                            },
+                            CoreValue::Register(reg) => {
+                                let reg = reg as usize;
+                                match regs.get(reg).and_then(|v| v.as_ref()) {
+                                    Some(value) => value,
+                                    None => return false,
+                                }
+                            }
+                        };
+                        refs[i] = value;
+                    }
+                    match levitas_stdlib::call_builtin_id_pure_borrowed(
+                        builtin_id,
+                        &refs[..arg_len],
+                        line,
+                    ) {
+                        Ok(value) => Some(value),
+                        Err(_) => None,
+                    }
+                };
+                let Some(result) = result else {
+                    return false;
+                };
+                for source in &desc.args {
+                    if let CoreValue::Register(reg) = *source {
+                        let reg = reg as usize;
+                        if reg >= proto.local_count as usize {
+                            core_release_temp_slot(&mut regs[reg]);
+                        }
                     }
                 }
-                CoreValue::Register(reg) => {
-                    let reg = reg as usize;
-                    let Some(Some(value)) = regs.get(reg) else {
-                        return false;
-                    };
-                    let Some(len) = fast_length(value) else {
-                        return false;
-                    };
-                    if reg >= proto.local_count as usize {
-                        core_release_temp_slot(&mut regs[reg]);
-                    }
-                    len
-                }
-            };
+                regs[a_idx] = if desc.discard {
+                    Some(Value::None)
+                } else {
+                    Some(result)
+                };
+                *ip = next;
+                return true;
+            }
+            // User-function fast path: only cached trivial-return or leaf
+            // callees run here; plain/dynamic/frame-creating calls still
+            // fall through to the dispatch loop's CALL bypass.
             let a_idx = a as usize;
             if a_idx >= regs.len() {
                 return false;
             }
+            let (callee_proto_id, status, f_rc_for_leaf) = {
+                let callee_value = match desc.callee {
+                    CoreValue::Const(idx) => match proto.constants.get(idx as usize) {
+                        Some(value) => value,
+                        None => return false,
+                    },
+                    CoreValue::Register(reg) => {
+                        match regs.get(reg as usize).and_then(|value| value.as_ref()) {
+                            Some(value) => value,
+                            None => return false,
+                        }
+                    }
+                };
+                let Value::VmFunction(f_rc) = callee_value else {
+                    return false;
+                };
+                let pid = f_rc.proto_id;
+                let status = match leaf_status.get(pid) {
+                    Some(&status) => status,
+                    None => return false,
+                };
+                if status == 0 || status == 3 {
+                    return false;
+                }
+                if f_rc.interpreter_id != 0 && f_rc.interpreter_id != interp_id {
+                    return false;
+                }
+                (
+                    pid,
+                    status,
+                    if status == 2 || status == 4 {
+                        Some(f_rc.clone())
+                    } else {
+                        None
+                    },
+                )
+            };
+            let Some(cp_rc) = callee_protos.get(callee_proto_id) else {
+                return false;
+            };
+            let cp = cp_rc.as_ref();
+            let Some(plan) = core_fast_bind_plan(proto, cp, desc) else {
+                return false;
+            };
+            let line = proto.line_for(start_ip) as usize;
+            let result = if status == 1 {
+                core_fast_try_trivial_return(proto, desc, cp, &plan, regs, line)
+            } else if status == 4 {
+                let Some(f_rc) = f_rc_for_leaf else {
+                    return false;
+                };
+                core_fast_try_mini_call(
+                    proto,
+                    desc,
+                    cp,
+                    &f_rc,
+                    &plan,
+                    regs,
+                    callee_protos,
+                    leaf_status,
+                    interp_id,
+                    line,
+                )
+            } else {
+                let Some(f_rc) = f_rc_for_leaf else {
+                    return false;
+                };
+                core_fast_try_leaf_call(proto, desc, cp, &f_rc, &plan, regs, leaf_regs, line)
+            };
+            let Some(value) = result else {
+                return false;
+            };
             regs[a_idx] = if desc.discard {
                 Some(Value::None)
             } else {
-                Some(Value::int(len))
+                Some(value)
             };
             *ip = next;
             true

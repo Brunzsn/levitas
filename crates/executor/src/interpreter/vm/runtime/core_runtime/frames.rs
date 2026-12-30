@@ -65,6 +65,9 @@ impl Interpreter {
         return_reg: Option<u16>,
         external: bool,
     ) -> IResult<Box<Frame>> {
+        if self.vm_frames.len() >= VM_MAX_CALL_DEPTH {
+            return Err(recursion_depth_error(line));
+        }
         let core_id = f.proto_id;
         let proto = self
             .vm_core_protos

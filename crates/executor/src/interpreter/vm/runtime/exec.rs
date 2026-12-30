@@ -84,12 +84,21 @@ impl Interpreter {
                 let safepoint_inactive = !self.safepoint_checks_active;
                 let sweep_armed = self.collector.scoped_sweep_armed();
                 let module_id = self.vm_frames[fi].module_id;
+                let interp_id = self.id;
                 let proto = &d.proto;
                 let mut ip = d.ip;
-                let frame = &mut self.vm_frames[fi];
+                let Interpreter {
+                    vm_frames,
+                    loader,
+                    leaf_regs,
+                    vm_core_protos,
+                    core_leaf_inline,
+                    ..
+                } = self;
+                let frame = &mut vm_frames[fi];
                 let mut empty_slots: [Option<Value>; 0] = [];
                 let global_slots: &mut [Option<Value>] =
-                    match self.loader.modules.get_mut(module_id) {
+                    match loader.modules.get_mut(module_id) {
                         Some(env) => &mut env.global_slots,
                         None => &mut empty_slots,
                     };
@@ -110,6 +119,10 @@ impl Interpreter {
                         global_slots,
                         safepoint_inactive,
                         sweep_armed,
+                        vm_core_protos,
+                        core_leaf_inline,
+                        leaf_regs,
+                        interp_id,
                         &mut ip,
                     ) {
                         break;
