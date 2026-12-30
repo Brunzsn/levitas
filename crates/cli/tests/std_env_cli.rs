@@ -121,3 +121,44 @@ print(env.has("LEVITAS_ENV_ERR"))
     );
 }
 
+
+
+#[test]
+fn cli_std_env_named_keyword_mutation_and_readback_roundtrip() {
+    let project = TempProject::new("keyword_roundtrip");
+    let entry = project.write(
+        "main.lv",
+        r#"import std.env
+key = "LEVITAS_ENV_KW_ROUNDTRIP"
+print(env.has(name=key))
+print(env.get(name=key, default="absent"))
+env.set(name=key, value="first")
+print(env.get(name=key))
+print(env.has(name=key))
+env.set(name=key, value="second")
+print(env.get(name=key, default="fallback"))
+print(env.remove(name=key))
+print(env.has(name=key))
+print(env.get(name=key, default="gone"))
+"#,
+    );
+    let out = run_cli_with_env(
+        &["run", entry.to_str().expect("path")],
+        &[],
+        &["LEVITAS_ENV_KW_ROUNDTRIP"],
+    );
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(
+        stdout(&out).lines().collect::<Vec<_>>(),
+        [
+            "false",
+            "absent",
+            "first",
+            "true",
+            "second",
+            "true",
+            "false",
+            "gone",
+        ]
+    );
+}
