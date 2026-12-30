@@ -9,6 +9,9 @@ use levitas_core::ops::{BinaryOp, MethodFlags, MethodId, UnaryOp};
 use std::collections::HashMap;
 
 pub mod build;
+mod hir_lower;
+mod hir_scan;
+mod repair;
 pub mod opt;
 pub mod verify;
 pub use build::{BuildError, build_function};

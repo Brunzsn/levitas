@@ -12,6 +12,7 @@
 //! owned by plugin code can never dangle while values still refer to them.
 
 mod host;
+mod host_types;
 mod module;
 mod platform;
 

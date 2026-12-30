@@ -1,194 +1,5 @@
-#![forbid(unsafe_code)]
+use super::*;
 
-//! Cooperative cancellation, shielding, and full structured scope
-//! closing (SPEC 6.7 Cancellation / Shielding / Structured scope
-//! closing, 10.5 `std.task`, 10.6 `check_cancelled`, 11.4): sticky
-//! pending requests, delivery only at cancellation points and VM
-//! safepoints, shield masking (including awaiting shielded tasks),
-//! `scope`/`shield` adoption, unobserved-error teardown ordering,
-//! cancellation during scope waiting, and finally overrides.
-
-use levitas_core::host::{AsyncNativeStart, HostContext, HostError, NativeModule, NativeResult};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use levitas_core::{Arity, RuntimeError, Value};
-use levitas_executor::Interpreter;
-use levitas_syntax::{lexer, parser};
-
-fn check_fn(ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
-    ctx.check_cancelled()?;
-    Ok(Value::Bool(true))
-}
-
-fn loop_check_fn(ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
-    let n = args[0].as_i64().unwrap_or(0);
-    for _ in 0..n {
-        ctx.check_cancelled()?;
-    }
-    Ok(Value::int(n))
-}
-
-fn call1_fn(ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
-    ctx.call(&args[0], &[args[1].clone()])
-}
-
-fn call1_check_fn(ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
-    let value = ctx.call(&args[0], &[args[1].clone()])?;
-    ctx.check_cancelled()?;
-    Ok(value)
-}
-
-static ASYNC_READY_CALLS: AtomicUsize = AtomicUsize::new(0);
-
-fn async_ready_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> Result<AsyncNativeStart, HostError> {
-    ASYNC_READY_CALLS.fetch_add(1, Ordering::SeqCst);
-    Ok(AsyncNativeStart::ready(args[0].clone()))
-}
-
-fn async_calls_fn(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
-    Ok(Value::int(ASYNC_READY_CALLS.load(Ordering::SeqCst) as i64))
-}
-
-fn rt_module() -> NativeModule {
-    NativeModule::new("myapp.rt")
-        .function("check", Arity::Exact(0), check_fn)
-        .function("loop_check", Arity::Exact(1), loop_check_fn)
-        .function("call1", Arity::Exact(2), call1_fn)
-        .function("call1_check", Arity::Exact(2), call1_check_fn)
-        .function("async_calls", Arity::Exact(0), async_calls_fn)
-        .async_function("async_ready", Arity::Exact(1), async_ready_fn)
-}
-
-fn parse(src: &str) -> Vec<levitas_syntax::ast::Stmt> {
-    let tokens = lexer::lex(src).expect("lex");
-    parser::parse(tokens).expect("parse")
-}
-
-fn interp() -> Interpreter {
-    let mut interp = Interpreter::new();
-    interp.register_bundled_modules().expect("bundled modules");
-    interp.register_native_module(rt_module()).expect("rt module");
-    interp
-}
-
-fn eval_repr(interp: &mut Interpreter, src: &str) -> String {
-    let stmts = parse(src);
-    interp
-        .run_repl(&stmts)
-        .expect("script should run")
-        .expect("expected trailing value")
-        .repr()
-}
-
-fn eval_err(interp: &mut Interpreter, src: &str) -> RuntimeError {
-    let stmts = parse(src);
-    interp.run_repl(&stmts).expect_err("script should fail")
-}
-
-const TASK_PRELUDE: &str =
-    "from std.task import cancel, spawn, yield_now, shield, scope\nfrom std.cell import cell\nholder = cell(none)\n";
-
-/// Run a cancellation test script with the standard task/cell imports
-/// preloaded on a fresh interpreter, returning both result and interpreter.
-fn run_task_with_interp(body: &str) -> (String, Interpreter) {
-    let mut interp = interp();
-    let value = eval_repr(&mut interp, &format!("{TASK_PRELUDE}{body}"));
-    (value, interp)
-}
-
-/// Run a cancellation test script with the standard task/cell imports
-/// preloaded on a fresh interpreter.
-fn run_task(body: &str) -> String {
-    run_task_with_interp(body).0
-}
-
-/// Run a cancellation test expected to fail, with task/cell preloaded.
-fn run_task_err(body: &str) -> RuntimeError {
-    let mut interp = interp();
-    eval_err(&mut interp, &format!("{TASK_PRELUDE}{body}"))
-}
-
-/// Build a standard async `main` wrapper around setup code.
-fn main_scaffold(setup: &str, main_body: &str) -> String {
-    format!(
-        "{setup}\nasync function main() {{\n{main_body}\n}}\nawait main()\n"
-    )
-}
-
-/// Build an async `victim`/`main` pair around setup code.
-fn victim_main_scaffold(setup: &str, victim_body: &str, main_body: &str) -> String {
-    format!(
-        "{setup}\nasync function victim() {{\n{victim_body}\n}}\nasync function main() {{\n{main_body}\n}}\nawait main()\n"
-    )
-}
-
-/// Build an async `main` wrapper around setup code, followed by `tail`.
-fn main_with_tail_scaffold(setup: &str, main_body: &str, tail: &str) -> String {
-    format!(
-        "{setup}\nasync function main() {{\n{main_body}\n}}\n{tail}\n"
-    )
-}
-
-/// Build a single-argument async `victim`/`main` pair around setup code.
-fn victim_main_with_params_scaffold(
-    setup: &str,
-    params: &str,
-    victim_body: &str,
-    main_body: &str,
-) -> String {
-    format!(
-        "{setup}\nasync function victim({params}) {{\n{victim_body}\n}}\nasync function main() {{\n{main_body}\n}}\nawait main()\n"
-    )
-}
-
-/// Build the standard `holder` cell plus async `victim`/`main` scaffold.
-fn victim_scaffold(
-    extra_imports: &str,
-    setup: &str,
-    victim_body: &str,
-    main_body: &str,
-    tail: &str,
-) -> String {
-    format!(
-        r#"{extra_imports}
-{setup}
-async function victim() {{
-    h = holder.get()
-{victim_body}
-}}
-async function main() {{
-    v = victim()
-    holder.set(v)
-{main_body}
-}}
-{tail}
-"#
-    )
-}
-
-#[test]
-fn cancel_argument_type_errors_and_unstarted_never_runs() {
-    let v = run_task(r#"
-log = []
-msgs = []
-function mark(v) { log.append(v); return v }
-async function w(a, d = mark("default")) { log.append("body"); return a }
-try { cancel(5) } catch e { msgs.append(e.kind + "|" + e.message) }
-try { cancel("s") } catch e { msgs.append(e.kind + "|" + e.message) }
-t = w(1)
-r = cancel(t)
-outcome = ""
-try { await t } catch e { outcome = e.kind + "|" + e.message }
-outcome2 = ""
-try { await t } catch e { outcome2 = e.kind + "|" + e.message }
-try { spawn(t) } catch e { msgs.append(e.kind + "|" + e.message) }
-again = cancel(t)
-[r == none, again == none, outcome, outcome2, msgs, log]
-"#);
-    assert_eq!(
-        v,
-        "[true, true, \"cancelled|task cancelled\", \"cancelled|task cancelled\", [\"type|std.task.cancel() argument must be a task, got number\", \"type|std.task.cancel() argument must be a task, got string\", \"task|task has already completed\"], []]"
-    );
-}
 
 #[test]
 fn cancel_is_idempotent_for_completed_and_running_tasks() {
@@ -215,6 +26,7 @@ fn cancel_is_idempotent_for_completed_and_running_tasks() {
     assert_eq!(v, "[5, true, true, 5, true, true, true, \"cancelled\"]");
 }
 
+
 #[test]
 fn suspended_at_yield_is_sticky_fresh_and_completes_normally_after_catching() {
     let v = run_task(&victim_scaffold(
@@ -232,6 +44,7 @@ fn suspended_at_yield_is_sticky_fresh_and_completes_normally_after_catching() {
         "[\"caught1:cancelled:task cancelled\", \"caught2:cancelled:task cancelled\"]"
     );
 }
+
 
 #[test]
 fn suspended_await_wakes_cancelled_without_consuming_target() {
@@ -269,6 +82,7 @@ async function slow() {
     );
 }
 
+
 #[test]
 fn loop_back_edge_safepoint_while() {
     let v = run_task(&victim_scaffold(
@@ -288,6 +102,7 @@ fn loop_back_edge_safepoint_while() {
         ));
     assert_eq!(v, "[\"cancelled:task cancelled:1\"]");
 }
+
 
 #[test]
 fn loop_back_edge_safepoint_for() {
@@ -309,55 +124,6 @@ fn loop_back_edge_safepoint_for() {
     assert_eq!(v, "[\"cancelled:1\"]");
 }
 
-#[test]
-fn function_call_boundary_safepoint_and_async_creation_allowed() {
-    let v = run_task(&victim_scaffold(
-            "",
-            r#"log = []
-function helper() { log.append("helper-ran"); return 1 }
-async function asyncfn() { log.append("async-ran"); return 2 }"#,
-            r#"out = []
-    try {
-        cancel(h)
-        x = helper()
-        out.append("after-call")
-    } catch e {
-        out.append(e.kind + ":" + e.message)
-    }
-    t2 = asyncfn()
-    out.append(type(t2))
-    return out"#,
-            r#"r = await v
-    return [r, log]"#,
-            "await main()",
-        ));
-    assert_eq!(v, "[[\"cancelled:task cancelled\", \"task\"], []]");
-}
-
-#[test]
-fn host_context_call_sync_boundary_and_async_lazy() {
-    let v = run_task(&victim_scaffold(
-            "from myapp.rt import call1",
-            r#"log = []
-function syncfn(x) { log.append("sync-ran"); return x + 1 }
-async function asyncfn(x) { log.append("async-ran"); return x }"#,
-            r#"out = []
-    t = call1(asyncfn, 1)
-    out.append(type(t))
-    cancel(h)
-    try {
-        r = call1(syncfn, 41)
-        out.append("call:" + string(r))
-    } catch e {
-        out.append(e.kind + ":" + e.message)
-    }
-    return out"#,
-            r#"r = await v
-    return [r, log]"#,
-            "await main()",
-        ));
-    assert_eq!(v, "[[\"task\", \"cancelled:task cancelled\"], []]");
-}
 
 #[test]
 fn await_completed_is_not_a_cancellation_point() {
@@ -380,6 +146,7 @@ async function quick() { return 5 }"#,
     ));
     assert_eq!(v, "[5, [\"got:5\"]]");
 }
+
 
 #[test]
 fn await_incomplete_while_pending_raises_before_starting_target() {
@@ -405,33 +172,6 @@ async function target() { log.append("target-ran"); return 9 }"#,
     assert_eq!(v, "[[\"cancelled:task cancelled\", \"task\"], []]");
 }
 
-#[test]
-fn spawn_inherited_cancel_at_start_skips_defaults_and_body() {
-    let v = run_task(&main_scaffold(
-        r#"log = []
-function mark(v) { log.append(v); return v }
-async function child(a, d = mark("child-default")) { log.append("child-body"); return a }
-async function parent() {
-    h = holder.get()
-    out = []
-    cancel(h)
-    t = child(1)
-    spawn(t)
-    try {
-        r = await t
-        out.append("got:" + string(r))
-    } catch e {
-        out.append(e.kind + ":" + e.message)
-    }
-    return out
-}"#,
-        r#"    p = parent()
-    holder.set(p)
-    r = await p
-    return [r, log]"#,
-    ));
-    assert_eq!(v, "[[\"cancelled:task cancelled\"], []]");
-}
 
 #[test]
 fn recursive_propagation_wakes_suspended_descendants() {
@@ -468,37 +208,6 @@ async function owner() {
     );
 }
 
-#[test]
-fn pending_before_close_loses_race_and_cancelled_descendants_do_not_fail_owners() {
-    let v = run_task(&main_scaffold(
-        r#"log = []
-function mark(v) { log.append(v); return v }
-async function grandchild(d = mark("g-default")) { log.append("g-body"); return 1 }
-async function child() {
-    log.append("c-start")
-    g = grandchild()
-    spawn(g)
-    try { await yield_now(); log.append("c-after") } catch e { log.append("c-caught:" + e.kind) }
-    return "c-val"
-}
-async function owner() {
-    c = child()
-    spawn(c)
-    h = holder.get()
-    cancel(h)
-    try { await yield_now(); log.append("o-after") } catch e { log.append("o-caught:" + e.kind) }
-    return "o-val"
-}"#,
-        r#"    o = owner()
-    holder.set(o)
-    r = await o
-    return [r, log]"#,
-    ));
-    assert_eq!(
-        v,
-        "[\"o-val\", [\"o-caught:cancelled\", \"c-start\", \"c-caught:cancelled\"]]"
-    );
-}
 
 #[test]
 fn finally_runs_on_cancellation_and_propagates() {
@@ -515,6 +224,7 @@ fn finally_runs_on_cancellation_and_propagates() {
     assert_eq!(v, "[\"cancelled:task cancelled\", [\"fin\"]]");
 }
 
+
 #[test]
 fn finally_error_overrides_pending_cancellation() {
     let v = run_task(&victim_scaffold(
@@ -529,6 +239,7 @@ fn finally_error_overrides_pending_cancellation() {
         ));
     assert_eq!(v, "\"user:finally-boom\"");
 }
+
 
 #[test]
 fn finally_return_and_break_override_pending_cancellation() {
@@ -570,27 +281,6 @@ async function victim_continue() {
     assert_eq!(v, "[2, 1, []]");
 }
 
-#[test]
-fn shield_masks_cancellation_and_discards_pending_at_completion() {
-    let v = run_task(&main_scaffold(
-        r#"log = []
-async function inner() {
-    log.append("inner-start")
-    y = await yield_now()
-    log.append(string(y == none))
-    log.append("inner-end")
-    return 3
-}
-async function shielded_body() { return await inner() }"#,
-        r#"    sh = shield(shielded_body)
-    spawn(sh)
-    await yield_now()
-    cancel(sh)
-    r = await sh
-    return [r, log]"#,
-    ));
-    assert_eq!(v, "[3, [\"inner-start\", \"true\", \"inner-end\"]]");
-}
 
 #[test]
 fn awaiting_shielded_is_not_interrupting_then_next_point_raises() {
@@ -624,6 +314,7 @@ async function cleanup() {
     );
 }
 
+
 #[test]
 fn awaiting_shielded_error_delivers_normally_then_next_point_raises() {
     let v = run_task(&victim_scaffold(
@@ -644,78 +335,6 @@ fn awaiting_shielded_error_delivers_normally_then_next_point_raises() {
     assert_eq!(v, "[\"shield-err:user:shield-boom\", \"next:cancelled\"]");
 }
 
-#[test]
-fn shield_spawned_by_pending_owner_runs() {
-    let v = run_task(&main_scaffold(
-        r#"log = []
-function mark(v) { log.append(v); return v }
-async function cleanup(d = mark("default")) { log.append("cleanup-body"); return 4 }
-async function parent() {
-    h = holder.get()
-    out = []
-    cancel(h)
-    sh = shield(cleanup)
-    spawn(sh)
-    try {
-        r = await sh
-        out.append("got:" + string(r))
-    } catch e {
-        out.append("err:" + e.kind)
-    }
-    return out
-}"#,
-        r#"    p = parent()
-    holder.set(p)
-    r = await p
-    return [r, log]"#,
-    ));
-    assert_eq!(v, "[[\"got:4\"], [\"default\", \"cleanup-body\"]]");
-}
-
-#[test]
-fn shield_descendants_inherit_through_spawn() {
-    let v = run_task(&main_scaffold(
-        r#"log = []
-async function child() {
-    log.append("child-start")
-    await yield_now()
-    log.append("child-end")
-    return 2
-}
-async function body() {
-    c = child()
-    spawn(c)
-    await yield_now()
-    log.append("body-after-yield")
-    return await c
-}"#,
-        r#"    sh = shield(body)
-    spawn(sh)
-    await yield_now()
-    cancel(sh)
-    r = await sh
-    return [r, log]"#,
-    ));
-    assert_eq!(v, "[2, [\"child-start\", \"body-after-yield\", \"child-end\"]]");
-}
-
-#[test]
-fn shielded_ordinary_error_propagates_despite_pending() {
-    let v = run_task(&main_scaffold(
-        r#"async function bad() {
-    await yield_now()
-    throw "shield-boom"
-}"#,
-        r#"    sh = shield(bad)
-    spawn(sh)
-    await yield_now()
-    cancel(sh)
-    outcome = ""
-    try { await sh } catch e { outcome = e.kind + ":" + e.message }
-    return outcome"#,
-    ));
-    assert_eq!(v, "\"user:shield-boom\"");
-}
 
 #[test]
 fn scope_adoption_sync_async_wrapper_builtin_native_and_completed() {
@@ -747,287 +366,6 @@ async function quick() { return 5 }"#,
     );
 }
 
-#[test]
-fn scope_adoption_errors_propagate() {
-    let v = run_task(&main_scaffold(
-        r#"async function badasync() { throw "async-boom" }
-function badsync() { throw "sync-boom" }
-function wrapper() { return badasync() }"#,
-        r#"    out = []
-    try { await scope(badasync) } catch e { out.append(e.kind + ":" + e.message) }
-    try { await scope(badsync) } catch e { out.append(e.kind + ":" + e.message) }
-    try { await scope(wrapper) } catch e { out.append(e.kind + ":" + e.message) }
-    return out"#,
-    ));
-    assert_eq!(v, "[\"user:async-boom\", \"user:sync-boom\", \"user:async-boom\"]");
-}
-
-#[test]
-fn scope_and_shield_first_argument_errors_and_arity_at_start() {
-    let v = run_task(r#"
-log = []
-msgs = []
-function mark(v) { log.append(v); return v }
-async function needs(a) { return a }
-async function af(a, d = mark("dflt")) { log.append("body"); return a }
-try { scope(needs, a = 1) } catch e { msgs.append(e.kind + "|" + e.message) }
-try { scope(5) } catch e { msgs.append(e.kind + "|" + e.message) }
-try { scope("x") } catch e { msgs.append(e.kind + "|" + e.message) }
-try { shield(none) } catch e { msgs.append(e.kind + "|" + e.message) }
-try { shield([]) } catch e { msgs.append(e.kind + "|" + e.message) }
-try { await scope(needs) } catch e { msgs.append(e.kind + "|" + e.message) }
-try { await shield(needs, 1, 2) } catch e { msgs.append(e.kind + "|" + e.message) }
-t = scope(af, 3)
-cancel(t)
-try { await t } catch e { msgs.append(e.kind + "|" + e.message) }
-kw = await scope(() => needs(a = 3))
-[msgs, log, kw]
-"#);
-    assert_eq!(
-        v,
-        "[[\"arity|native function std.task.scope() does not accept keyword arguments\", \"type|std.task.scope() first argument must be callable, got number\", \"type|std.task.scope() first argument must be callable, got string\", \"type|std.task.shield() first argument must be callable, got none\", \"type|std.task.shield() first argument must be callable, got list\", \"arity|function 'needs' missing required argument(s): 'a'\", \"arity|function 'needs' expects at most 1 argument(s), got 2\", \"cancelled|task cancelled\"], [], 3]"
-    );
-}
-
-#[test]
-fn direct_cancel_of_unstarted_shield_records_request_masked_and_runs() {
-    let v = run_task(r#"
-log = []
-async function body() {
-    log.append("ran")
-    await yield_now()
-    log.append("after-yield")
-    return 1
-}
-t = shield(body)
-r = cancel(t)
-outcome = ""
-try { outcome = await t } catch e { outcome = e.kind + "|" + e.message }
-t2 = shield(body)
-cancel(t2)
-spawn(t2)
-outcome2 = ""
-try { outcome2 = await t2 } catch e { outcome2 = e.kind + "|" + e.message }
-[r == none, outcome, outcome2, log]
-"#);
-    assert_eq!(
-        v,
-        "[true, 1, 1, [\"ran\", \"after-yield\", \"ran\", \"after-yield\"]]"
-    );
-}
-
-#[test]
-fn scope_task_drains_children_spawned_by_callable() {
-    let v = run_task(&main_scaffold(
-        r#"log = []
-async function child() { log.append("child-ran"); return 1 }
-function syncbody() {
-    t = child()
-    spawn(t)
-    log.append("syncbody-ran")
-    return 9
-}
-async function asyncbody() {
-    c = child()
-    spawn(c)
-    log.append("asyncbody-ran")
-    return 11
-}
-function wrapper2() {
-    t = child()
-    spawn(t)
-    return t
-}"#,
-        r#"    out = []
-    out.append(await scope(syncbody))
-    out.append(await scope(asyncbody))
-    out.append(await scope(wrapper2))
-    return [out, log]"#,
-    ));
-    assert_eq!(
-        v,
-        "[[9, 11, 1], [\"syncbody-ran\", \"child-ran\", \"asyncbody-ran\", \"child-ran\", \"child-ran\"]]"
-    );
-}
-
-#[test]
-fn scope_close_unobserved_arriving_while_closing_cancels_remaining_at_points() {
-    let v = run_task(&main_with_tail_scaffold(
-        r#"log = []
-async function fail() { throw "first-error" }
-async function looper() {
-    log.append("looper-start")
-    try { await yield_now(); log.append("looper-after") } catch e { log.append("looper-caught:" + e.kind) }
-    return 1
-}
-async function ok() { log.append("ok-ran"); return 2 }"#,
-        r#"    spawn(fail())
-    spawn(looper())
-    spawn(ok())
-    log.append("main-body")
-    return "main-value""#,
-        r#"outcome = ""
-try { await main() } catch e { outcome = e.kind + ":" + e.message }
-[outcome, log]"#,
-    ));
-    assert_eq!(
-        v,
-        "[\"user:first-error\", [\"main-body\", \"looper-start\", \"looper-caught:cancelled\", \"ok-ran\"]]"
-    );
-}
-
-#[test]
-fn scope_close_unobserved_existing_at_close_cancels_remaining() {
-    let v = run_task(&main_with_tail_scaffold(
-        r#"log = []
-async function fail() { throw "early-error" }
-async function looper() {
-    log.append("l-start")
-    try { await yield_now(); await yield_now(); log.append("l-after") } catch e { log.append("l-caught:" + e.kind) }
-    return 1
-}"#,
-        r#"    spawn(fail())
-    spawn(looper())
-    await yield_now()
-    await yield_now()
-    log.append("main-body")
-    return "v""#,
-        r#"outcome = ""
-try { await main() } catch e { outcome = e.kind + ":" + e.message }
-[outcome, log]"#,
-    ));
-    assert_eq!(
-        v,
-        "[\"user:early-error\", [\"l-start\", \"main-body\", \"l-caught:cancelled\"]]"
-    );
-}
-
-#[test]
-fn scope_close_earliest_unobserved_is_ownership_order() {
-    let v = run_task(&main_with_tail_scaffold(
-        r#"async function failafter(msg) {
-    await yield_now()
-    throw msg
-}"#,
-        r#"    spawn(failafter("first-attached"))
-    spawn(failafter("second-attached"))
-    await yield_now()
-    await yield_now()
-    await yield_now()
-    return "v""#,
-        r#"outcome = ""
-try { await main() } catch e { outcome = e.kind + ":" + e.message }
-outcome"#,
-    ));
-    assert_eq!(v, "\"user:first-attached\"");
-}
-
-#[test]
-fn abnormal_completion_original_error_wins_over_teardown_errors() {
-    let v = run_task(&main_with_tail_scaffold(
-        r#"log = []
-async function looper() {
-    log.append("looper-start")
-    try { await yield_now(); log.append("looper-after") } catch e { log.append("looper-caught:" + e.kind) }
-    return 1
-}
-async function failchild() { log.append("failchild-ran"); throw "teardown-error" }"#,
-        r#"    spawn(looper())
-    spawn(failchild())
-    log.append("main-body")
-    throw "original-error""#,
-        r#"outcome = ""
-try { await main() } catch e { outcome = e.kind + ":" + e.message }
-[outcome, log]"#,
-    ));
-    assert_eq!(
-        v,
-        "[\"user:original-error\", [\"main-body\", \"looper-start\", \"looper-caught:cancelled\", \"failchild-ran\"]]"
-    );
-}
-
-#[test]
-fn cancellation_during_scope_waiting_switches_to_cancelled() {
-    let v = run_task(&main_scaffold(
-        r#"owner_holder = cell(none)
-log = []
-async function child() {
-    log.append("child-start")
-    try { await yield_now(); log.append("child-after") } catch e { log.append("child-caught:" + e.kind) }
-    return 1
-}
-async function owner() {
-    c = child()
-    spawn(c)
-    log.append("owner-body")
-    return "owner-value"
-}
-async function canceller() {
-    await yield_now()
-    cancel(owner_holder.get())
-    log.append("canceller-did-cancel")
-    return none
-}"#,
-        r#"    o = owner()
-    owner_holder.set(o)
-    x = canceller()
-    spawn(o)
-    spawn(x)
-    outcome = ""
-    try { r = await o; outcome = "ok:" + r } catch e { outcome = e.kind + ":" + e.message }
-    return [outcome, log]"#,
-    ));
-    assert_eq!(
-        v,
-        "[\"cancelled:task cancelled\", [\"owner-body\", \"child-start\", \"canceller-did-cancel\", \"child-caught:cancelled\"]]"
-    );
-}
-
-#[test]
-fn check_cancelled_host_context_pending_and_shielded() {
-    let v = run_task(&victim_main_scaffold(
-        r#"from myapp.rt import check, loop_check"#,
-        r#"    h = holder.get()
-    out = []
-    try { r = check(); out.append("before:" + string(r)) } catch e { out.append("before-err:" + e.kind) }
-    cancel(h)
-    try { r = check(); out.append("after-ok:" + string(r)) } catch e { out.append("after:" + e.kind + ":" + e.message) }
-    try { n = loop_check(100); out.append("loop:" + string(n)) } catch e { out.append("loop:" + e.kind) }
-    return out
-}
-async function checker() {
-    out = []
-    try { r = check(); out.append("shield-check:" + string(r)) } catch e { out.append("shield-check-err:" + e.kind) }
-    try { n = loop_check(5); out.append("shield-loop:" + string(n)) } catch e { out.append("shield-loop-err:" + e.kind) }
-    return out"#,
-        r#"    v = victim()
-    holder.set(v)
-    vr = await v
-    sh = shield(checker)
-    spawn(sh)
-    await yield_now()
-    cancel(sh)
-    cr = await sh
-    return [vr, cr]"#,
-    ));
-    assert_eq!(
-        v,
-        "[[\"before:true\", \"after:cancelled:task cancelled\", \"loop:cancelled\"], [\"shield-check:true\", \"shield-loop:5\"]]"
-    );
-}
-
-#[test]
-fn root_uncaught_cancellation_is_an_ordinary_runtime_error() {
-    let err = run_task_err(&victim_scaffold(
-        "",
-        "",
-        "cancel(h); await yield_now()",
-        "return await v",
-        "await main()",
-    ));
-    assert_eq!(err.kind(), "cancelled");
-    assert_eq!(err.msg(), "task cancelled");
-}
 
 #[test]
 fn sort_keyback_call_boundary_delivers_cancellation() {
@@ -1053,27 +391,6 @@ function keyback(x) {
     assert_eq!(v, "[[3, 1, 2], [\"key:3\", \"caught:cancelled\"]]");
 }
 
-#[test]
-fn nested_sync_helper_loop_safepoint() {
-    let v = run_task(&victim_main_scaffold(
-        r#"
-function loophelper() {
-    cancel(holder.get())
-    i = 0
-    try {
-        while i < 100 { i = i + 1 }
-    } catch e {
-        return e.kind + ":" + string(i)
-    }
-    return "no-cancel"
-}"#,
-        "    return loophelper()",
-        r#"    v = victim()
-    holder.set(v)
-    return await v"#,
-    ));
-    assert_eq!(v, "\"cancelled:1\"");
-}
 
 #[test]
 fn cancel_while_suspended_awaiting_shielded_does_not_interrupt() {
@@ -1109,69 +426,6 @@ async function cleanup() {
     );
 }
 
-#[test]
-fn shielded_owner_cancelling_during_scope_wait_still_completes_normally() {
-    let v = run_task(&main_scaffold(
-        r#"shield_holder = cell(none)
-async function child() {
-    await yield_now()
-    return 1
-}
-async function ownerbody() {
-    c = child()
-    spawn(c)
-    return "owner-val"
-}
-async function canceller() {
-    await yield_now()
-    cancel(shield_holder.get())
-    return none
-}"#,
-        r#"    sh = shield(ownerbody)
-    shield_holder.set(sh)
-    x = canceller()
-    spawn(sh)
-    spawn(x)
-    r = await sh
-    return r"#,
-    ));
-    assert_eq!(v, "\"owner-val\"");
-}
-
-#[test]
-fn abnormal_close_cancel_during_wait_keeps_original_error() {
-    let v = run_task(&main_scaffold(
-        r#"owner_holder = cell(none)
-log = []
-async function child() {
-    log.append("child-start")
-    try { await yield_now(); await yield_now(); log.append("child-after") } catch e { log.append("child-caught:" + e.kind) }
-    return 1
-}
-async function owner() {
-    c = child()
-    spawn(c)
-    throw "original-error"
-}
-async function canceller() {
-    await yield_now()
-    cancel(owner_holder.get())
-    return none
-}"#,
-        r#"    o = owner()
-    owner_holder.set(o)
-    x = canceller()
-    spawn(o)
-    spawn(x)
-    outcome = ""
-    try { await o } catch e { outcome = e.kind + ":" + e.message }
-    return [outcome, log]"#,
-    ));
-    assert_eq!(
-        v,
-        "[\"user:original-error\", [\"child-start\", \"child-caught:cancelled\"]]"
-    );
-}
 
 #[test]
 fn continue_in_try_crossing_finally_safepoints_at_dispatch_while() {
@@ -1202,6 +456,7 @@ fn continue_in_try_crossing_finally_safepoints_at_dispatch_while() {
     assert_eq!(v, "[[\"cancelled:1\"], [\"fin:1\"]]");
 }
 
+
 #[test]
 fn continue_in_try_crossing_finally_safepoints_at_dispatch_for() {
     let v = run_task(&victim_scaffold(
@@ -1226,6 +481,7 @@ fn continue_in_try_crossing_finally_safepoints_at_dispatch_for() {
     assert_eq!(v, "[[\"cancelled:1\"], [\"fin:1\"]]");
 }
 
+
 #[test]
 fn continue_in_catch_crossing_finally_safepoints_at_dispatch() {
     let v = run_task(&victim_scaffold(
@@ -1249,6 +505,7 @@ fn continue_in_catch_crossing_finally_safepoints_at_dispatch() {
     ));
     assert_eq!(v, "[[\"cancelled:1\"], [\"fin:1\"]]");
 }
+
 
 #[test]
 fn continue_crossing_nested_finallys_safepoints_only_at_final_dispatch() {
@@ -1279,6 +536,7 @@ fn continue_crossing_nested_finallys_safepoints_only_at_final_dispatch() {
     );
 }
 
+
 #[test]
 fn continue_inside_finally_crossing_outer_finally_still_overrides() {
     // The continue is lexically inside the inner finally body, so it
@@ -1301,6 +559,7 @@ fn continue_inside_finally_crossing_outer_finally_still_overrides() {
     ));
     assert_eq!(v, "[3, [\"outer-fin:1\", \"outer-fin:2\", \"outer-fin:3\"]]");
 }
+
 
 #[test]
 fn continue_crossing_finally_in_shielded_task_is_masked() {
@@ -1329,6 +588,7 @@ async function body() {
     ));
     assert_eq!(v, "[3, [\"fin:1\", \"fin:2\", \"fin:3\"]]");
 }
+
 
 #[test]
 fn cancel_from_another_task_then_continue_through_finally_safepoints() {
@@ -1362,6 +622,7 @@ async function cleanup() {
     ));
     assert_eq!(v, "[[\"resumed:8\", \"cancelled:1\"], [\"fin:1\"]]");
 }
+
 
 #[test]
 fn awaiting_an_already_spawned_yield_now_task() {
@@ -1403,6 +664,7 @@ async function victim_spawned_yield() {
         r##"[[true, true, true, true, true], ["spawned:cancelled:task cancelled"], "cancelled|task cancelled"]"##
     );
 }
+
 
 #[test]
 fn multiple_awaiters_on_error_and_cancelled_tasks() {
@@ -1455,6 +717,7 @@ r = await main_cancelled()
         r##"["user|shared-boom", ["c1", "c2", "main-ok"], ["w1:user:shared-boom", "w2:user:shared-boom", "c1:cancelled:task cancelled", "c2:cancelled:task cancelled"]]"##
     );
 }
+
 
 #[test]
 fn cancelled_middle_waiter_removed_and_survivors_wake_fifo_53() {
@@ -1509,9 +772,10 @@ async function waiter(name, t) {
     );
 }
 
+
 #[test]
 fn non_owner_completed_await_does_not_clear_then_owner_observes() {
-    // Explicit §6.7 observation across both delivery paths: a
+    // Explicit ┬º6.7 observation across both delivery paths: a
     // non-owner awaiting the *completed* cached error receives it
     // but the owner's obligation remains (first main fails); when
     // the owner later awaits the same completed handle itself, the
@@ -1555,6 +819,7 @@ r2 = await main_observed()
         r##"["user|still-mine", ["other-saw:still-mine", "user|still-mine", "owner-ok"]]"##
     );
 }
+
 
 #[test]
 fn fresh_cancellation_at_each_point_and_completed_await_is_not_a_point() {
@@ -1608,6 +873,7 @@ async function target() { log.append("target-ran"); return 9 }"#,
     );
 }
 
+
 #[test]
 fn loop_condition_for_iterable_and_method_awaits_are_points() {
     let v = run_task(&victim_main_scaffold(
@@ -1642,6 +908,7 @@ async function list_task() { log.append("list-ran"); return [1, 2] }"#,
         r##"[false, ["while:cancelled", "for:cancelled", "arg:cancelled", "recv:cancelled", "cond-false-passed"], []]"##
     );
 }
+
 
 #[test]
 fn finally_await_shield_overrides_and_unshielded_await_replaces() {
@@ -1734,52 +1001,6 @@ async function victim_break_through() {
     );
 }
 
-#[test]
-fn scope_adoption_cancelled_before_start_leaves_returned_task_unstarted() {
-    let v = run_task(&main_scaffold(
-        r#"bag = []
-log = []
-async function adopted() { log.append("adopted-body"); return 9 }
-function wrapper() {
-    t = adopted()
-    bag.append(t)
-    cancel(holder.get())
-    return t
-}"#,
-        r#"    st = scope(wrapper)
-    holder.set(st)
-    outcome = ""
-    try { await st } catch e { outcome = e.kind + "|" + e.message }
-    adopted_result = await bag[0]
-    return [outcome, adopted_result, log]"#,
-    ));
-    assert_eq!(v, r##"["cancelled|task cancelled", 9, ["adopted-body"]]"##);
-}
-
-#[test]
-fn shield_adoption_of_returned_task_after_self_cancel_runs_it() {
-    let v = run_task(&main_scaffold(
-        r#"bag = []
-log = []
-async function adopted() {
-    log.append("adopted-start")
-    await yield_now()
-    log.append("adopted-end")
-    return 7
-}
-function wrapper() {
-    t = adopted()
-    bag.append(t)
-    cancel(holder.get())
-    return t
-}"#,
-        r#"    st = shield(wrapper)
-    holder.set(st)
-    r = await st
-    return [r, log, await bag[0]]"#,
-    ));
-    assert_eq!(v, r##"[7, ["adopted-start", "adopted-end"], 7]"##);
-}
 
 #[test]
 fn adoption_cancelled_while_suspended_adopting_running_task() {
@@ -1813,6 +1034,7 @@ async function canceller(h) {
     assert_eq!(v, r##"["cancelled|task cancelled", 5, ["adopted-start", "adopted-caught:cancelled"]]"##);
 }
 
+
 #[test]
 fn cancelled_await_does_not_observe_target_error_at_owner_close() {
     // The victim is cancelled while suspended awaiting its owned
@@ -1820,7 +1042,7 @@ fn cancelled_await_does_not_observe_target_error_at_owner_close() {
     // child's later error. The child itself catches its yield
     // cancellation and then throws: that error is still unobserved
     // for the victim, so scope close replaces the victim's normal
-    // return with the child error (§6.7 observation rule).
+    // return with the child error (┬º6.7 observation rule).
     let v = run_task(&victim_main_scaffold(
         r#"log = []
 async function bad() {
@@ -1847,97 +1069,6 @@ async function bad() {
     assert_eq!(v, r##"["user|child-error", ["bad-start", "bad-caught:cancelled"]]"##);
 }
 
-#[test]
-fn pending_owner_spawned_scope_child_skips_callable_at_start() {
-    let v = run_task(&main_scaffold(
-        r#"log = []
-function body() { log.append("body-ran"); return 1 }
-async function parent() {
-    h = holder.get()
-    out = []
-    cancel(h)
-    st = scope(body)
-    spawn(st)
-    try { await st } catch e { out.append("await:" + e.kind) }
-    return [out, st]
-}"#,
-        r#"    p = parent()
-    holder.set(p)
-    r = await p
-    msg = ""
-    try { await r[1] } catch e { msg = e.kind + "|" + e.message }
-    return [r[0], msg, log]"#,
-    ));
-    assert_eq!(v, r##"[["await:cancelled"], "cancelled|task cancelled", []]"##);
-}
-
-#[test]
-fn shield_grandchildren_attached_after_pending_inherit_shield() {
-    let v = run_task(&main_scaffold(
-        r#"log = []
-async function gc() {
-    log.append("gc-start")
-    await yield_now()
-    log.append("gc-end")
-    return 3
-}
-async function child() {
-    log.append("child-start")
-    await yield_now()
-    await yield_now()
-    log.append("child-after")
-    r = await gc()
-    log.append("child-got:" + string(r))
-    return r + 1
-}
-async function body() {
-    c = child()
-    spawn(c)
-    await yield_now()
-    return await c
-}"#,
-        r#"    sh = shield(body)
-    spawn(sh)
-    await yield_now()
-    await yield_now()
-    cancel(sh)
-    r = await sh
-    return [r, log]"#,
-    ));
-    assert_eq!(v, r##"[4, ["child-start", "child-after", "gc-start", "gc-end", "child-got:3"]]"##);
-}
-
-#[test]
-fn external_cancel_during_teardown_keeps_frozen_unobserved_error() {
-    let v = run_task(&main_scaffold(
-        r#"log = []
-async function fail() { throw "first-error" }
-async function looper() {
-    log.append("looper-start")
-    try { await yield_now(); await yield_now(); log.append("looper-end") } catch e { log.append("looper-caught:" + e.kind) }
-    return 1
-}
-async function owner() {
-    spawn(fail())
-    spawn(shield(looper))
-    return "owner-value"
-}
-async function canceller(h) {
-    await yield_now()
-    cancel(h)
-    return none
-}"#,
-        r#"    o = owner()
-    holder.set(o)
-    x = canceller(holder.get())
-    spawn(o)
-    spawn(x)
-    outcome = ""
-    try { await o } catch e { outcome = e.kind + "|" + e.message }
-    return [outcome, log]"#,
-    ));
-    assert_eq!(v, r##"["user|first-error", ["looper-start", "looper-end"]]"##);
-}
 
 #[test]
 fn nested_loop_safepoints_inner_and_outer_continue_through_finally() {
@@ -1987,99 +1118,6 @@ async function victim_outer() {
     assert_eq!(v, r##"[[["cancelled:1:2"], ["cancelled:2"]], ["inner-fin:1:1", "inner-fin:1:2", "outer-fin:1", "outer-fin:2"]]"##);
 }
 
-#[test]
-fn std_task_arity_keyword_and_callable_errors_are_exact() {
-    let v = run_task(r#"
-msgs = []
-async function f() { return 1 }
-try { scope() } catch e { msgs.append(e.kind + "|" + e.message) }
-try { shield() } catch e { msgs.append(e.kind + "|" + e.message) }
-try { spawn() } catch e { msgs.append(e.kind + "|" + e.message) }
-try { cancel() } catch e { msgs.append(e.kind + "|" + e.message) }
-try { yield_now(1) } catch e { msgs.append(e.kind + "|" + e.message) }
-try { spawn(none, none) } catch e { msgs.append(e.kind + "|" + e.message) }
-try { cancel(none, none) } catch e { msgs.append(e.kind + "|" + e.message) }
-t = f()
-try { cancel(t, extra = 1) } catch e { msgs.append(e.kind + "|" + e.message) }
-try { yield_now(extra = 1) } catch e { msgs.append(e.kind + "|" + e.message) }
-try { scope(f()) } catch e { msgs.append(e.kind + "|" + e.message) }
-try { shield(yield_now()) } catch e { msgs.append(e.kind + "|" + e.message) }
-msgs
-"#);
-    assert_eq!(
-        v,
-        r##"["arity|scope() expects at least 1 argument(s), got 0", "arity|shield() expects at least 1 argument(s), got 0", "arity|spawn() expects 1 argument(s), got 0", "arity|cancel() expects 1 argument(s), got 0", "arity|yield_now() expects 0 argument(s), got 1", "arity|spawn() expects 1 argument(s), got 2", "arity|cancel() expects 1 argument(s), got 2", "arity|native function std.task.cancel() does not accept keyword arguments", "arity|native function std.task.yield_now() does not accept keyword arguments", "type|std.task.scope() first argument must be callable, got task", "type|std.task.shield() first argument must be callable, got task"]"##
-    );
-}
-
-#[test]
-fn scope_and_shield_accept_builtin_and_native_callables() {
-    let v = run_task(&main_scaffold(
-        r#"from std.math import idiv
-from myapp.rt import check, loop_check
-out = []
-msgs = []"#,
-        r#"    out.append(await scope(idiv, 7, 2))
-    out.append(await shield(string, 42))
-    out.append(await scope(type, 1))
-    out.append(await shield(abs, -5))
-    out.append(await scope(loop_check, 3))
-    out.append(await scope(check))
-    try { await scope(string) } catch e { msgs.append(e.kind + "|" + e.message) }
-    try { await scope(idiv, 1, 0) } catch e { msgs.append(e.kind + "|" + e.message) }
-    try { await shield(idiv, 1) } catch e { msgs.append(e.kind + "|" + e.message) }
-    return [out, msgs]"#,
-    ));
-    assert_eq!(
-        v,
-        r##"[[3, "42", "number", 5, 3, true], ["arity|string() expects 1 argument(s), got 0", "zero_division|division by zero", "arity|idiv() expects 2 argument(s), got 1"]]"##
-    );
-}
-
-#[test]
-fn repeated_cancelled_task_cycles_are_reclaimed_and_root_drains() {
-    let (v, mut interp) = run_task_with_interp(&main_with_tail_scaffold(
-        r#"holder = none
-log = []
-async function child(c) {
-    c.set([c])
-    try { await yield_now() } catch e { return e.kind }
-    return "ran"
-}"#,
-        r#"    seen = []
-    for i in range(40) {
-        c = cell(none)
-        t = child(c)
-        spawn(t)
-        cancel(t)
-        r = await t
-        seen.append(r)
-        t = none
-        c = none
-        r = none
-    }
-    for i in range(40) {
-        c = cell(none)
-        t = child(c)
-        spawn(t)
-        await yield_now()
-        cancel(t)
-        r = await t
-        seen.append(r)
-        t = none
-        c = none
-        r = none
-    }
-    return seen"#,
-        r#"done = await main()
-log = []
-[done.length(), done[0], done[79], log]"#,
-    ));
-    assert_eq!(v, r##"[80, "cancelled", "cancelled", []]"##);
-    let _ = interp.collect_scoped_cycles();
-    assert_eq!(interp.live_task_count(), 0, "root scope drained: no live task leaks");
-    assert_eq!(interp.live_cell_count(), 0, "cancelled-task cell cycles reclaimed");
-}
 
 #[test]
 fn adoption_of_completed_task_delivers_inline_even_when_scope_pending() {
@@ -2120,6 +1158,7 @@ function wrapper_bad() {
     assert_eq!(v, r##"[5, "adopted-boom", 5, "user|adopted-boom"]"##);
 }
 
+
 #[test]
 fn waiter_cancelled_after_target_completes_before_resuming_raises_at_await() {
     // The waiter suspended at its await before the target completed;
@@ -2153,32 +1192,6 @@ async function canceller(h) {
     assert_eq!(v, r##"["waiter-caught:cancelled:task cancelled", 7]"##);
 }
 
-#[test]
-fn shield_scope_close_propagates_unobserved_descendant_error() {
-    let v = run_task(&main_scaffold(
-        r#"log = []
-async function bad() {
-    log.append("bad-start")
-    await yield_now()
-    await yield_now()
-    throw "descendant-error"
-}
-async function body() {
-    spawn(bad())
-    await yield_now()
-    return "body-value"
-}"#,
-        r#"    sh = shield(body)
-    spawn(sh)
-    await yield_now()
-    await yield_now()
-    cancel(sh)
-    outcome = ""
-    try { await sh } catch e { outcome = e.kind + "|" + e.message }
-    return [outcome, log]"#,
-    ));
-    assert_eq!(v, r##"["user|descendant-error", ["bad-start"]]"##);
-}
 
 #[test]
 fn shielded_waiter_catches_target_error_despite_pending() {
@@ -2205,84 +1218,6 @@ async function body() {
     assert_eq!(v, r##"["caught:user:target-boom", []]"##);
 }
 
-#[test]
-fn cancellation_during_close_with_shielded_child_still_cancels_owner() {
-    let v = run_task(&main_scaffold(
-        r#"log = []
-async function child() {
-    log.append("child-start")
-    await yield_now()
-    await yield_now()
-    log.append("child-end")
-    return 1
-}
-async function owner() {
-    spawn(shield(child))
-    log.append("owner-body")
-    return "owner-value"
-}
-async function canceller(h) {
-    await yield_now()
-    cancel(h)
-    return none
-}"#,
-        r#"    o = owner()
-    holder.set(o)
-    x = canceller(holder.get())
-    spawn(o)
-    spawn(x)
-    outcome = ""
-    try { await o } catch e { outcome = e.kind + "|" + e.message }
-    return [outcome, log]"#,
-    ));
-    assert_eq!(v, r##"["cancelled|task cancelled", ["owner-body", "child-start", "child-end"]]"##);
-}
-
-#[test]
-fn inherited_pending_skips_channel_send_and_async_native_producer() {
-    let v = run_task(&main_scaffold(
-        r#"from std.channel import channel
-from myapp.rt import async_calls, async_ready
-ch = channel(1)
-async function parent_channel() {
-    h = holder.get()
-    out = []
-    cancel(h)
-    st = ch.send(42)
-    spawn(st)
-    try { await st } catch e { out.append("send-await:" + e.kind) }
-    return [out, st]
-}
-async function parent_hostop() {
-    h = holder.get()
-    out = []
-    cancel(h)
-    ht = async_ready(5)
-    spawn(ht)
-    try { await ht } catch e { out.append("hostop-await:" + e.kind) }
-    return [out, ht]
-}"#,
-        r#"    before = async_calls()
-    p = parent_channel()
-    holder.set(p)
-    pr = await p
-    send_msg = ""
-    try { await pr[1] } catch e { send_msg = e.kind + "|" + e.message }
-    sent = await ch.send(7)
-    pair = await ch.receive()
-    mid = async_calls()
-    p2 = parent_hostop()
-    holder.set(p2)
-    pr2 = await p2
-    hostop_msg = ""
-    try { await pr2[1] } catch e { hostop_msg = e.kind + "|" + e.message }
-    after_spawn = async_calls()
-    scoped = await scope(async_ready, 11)
-    after_scope = async_calls()
-    return [pr[0], send_msg, sent == none, pair, mid - before, pr2[0], hostop_msg, after_spawn - before, scoped, after_scope - before]"#,
-    ));
-    assert_eq!(v, r##"[["send-await:cancelled"], "cancelled|task cancelled", true, [true, 7], 0, ["hostop-await:cancelled"], "cancelled|task cancelled", 0, 11, 1]"##);
-}
 
 #[test]
 fn return_through_shield_finally_and_shield_cleanup_error_in_finally() {
@@ -2336,120 +1271,6 @@ async function victim_catch_shield_then_fresh_point() {
     assert_eq!(v, r##"[[1, "user|cleanup-boom", ["caught:cancelled", "after-cleanup", "fresh:cancelled"]], ["cleanup", "cleanup"]]"##);
 }
 
-#[test]
-fn scope_and_shield_cannot_adopt_themselves() {
-    let v = run_task(&main_scaffold(
-        r#"function wrapper() { return holder.get() }"#,
-        r#"    out = []
-    st = scope(wrapper)
-    holder.set(st)
-    try { await st } catch e { out.append("scope:" + e.kind + "|" + e.message) }
-    st2 = shield(wrapper)
-    holder.set(st2)
-    try { await st2 } catch e { out.append("shield:" + e.kind + "|" + e.message) }
-    return out"#,
-    ));
-    assert_eq!(v, r##"["scope:task|task cannot await itself", "shield:task|task cannot await itself"]"##);
-}
-
-#[test]
-fn scope_adoption_of_shielded_returned_task_while_pending_runs_it() {
-    let v = run_task(&main_scaffold(
-        r#"sh_holder = cell(none)
-log = []
-async function cleanup() {
-    log.append("cleanup-start")
-    await yield_now()
-    log.append("cleanup-end")
-    return 8
-}
-function wrapper_running() {
-    cancel(holder.get())
-    return sh_holder.get()
-}
-function wrapper_unstarted() {
-    cancel(holder.get())
-    return shield(cleanup)
-}"#,
-        r#"    out = []
-    sh = shield(cleanup)
-    sh_holder.set(sh)
-    spawn(sh)
-    st = scope(wrapper_running)
-    holder.set(st)
-    out.append(await st)
-    st2 = scope(wrapper_unstarted)
-    holder.set(st2)
-    out.append(await st2)
-    return [out, log]"#,
-    ));
-    assert_eq!(v, r##"[[8, 8], ["cleanup-start", "cleanup-end", "cleanup-start", "cleanup-end"]]"##);
-}
-
-#[test]
-fn scope_adoption_channel_send_commits_or_not_before_adoption() {
-    let v = run_task(&main_scaffold(
-        r#"from std.channel import channel
-ch = channel(1)
-function wrapper_send() { return ch.send(42) }
-function wrapper_send_cancelled() {
-    cancel(holder.get())
-    return ch.send(43)
-}"#,
-        r#"    out = []
-    out.append(await scope(wrapper_send))
-    out.append(await ch.receive())
-    st = scope(wrapper_send_cancelled)
-    holder.set(st)
-    msg = ""
-    try { await st } catch e { msg = e.kind + "|" + e.message }
-    out.append(msg)
-    sent = await ch.send(7)
-    out.append(await ch.receive())
-    return out"#,
-    ));
-    assert_eq!(v, r##"[none, [true, 42], "cancelled|task cancelled", [true, 7]]"##);
-}
-
-#[test]
-fn sync_native_callback_cancels_observed_at_next_point_or_check() {
-    let v = run_task(&main_scaffold(
-        r#"from myapp.rt import call1, call1_check
-log = []
-function helper(x) {
-    log.append("helper:" + string(x))
-    cancel(holder.get())
-    return x + 1
-}
-async function victim_plain() {
-    out = []
-    try {
-        r = call1(helper, 41)
-        out.append("native-returned:" + string(r))
-        i = 0
-        while i < 100 { i = i + 1 }
-    } catch e { out.append(e.kind + ":" + string(i)) }
-    return out
-}
-async function victim_check() {
-    out = []
-    try {
-        r = call1_check(helper, 1)
-        out.append("native-returned:" + string(r))
-    } catch e { out.append("native-check:" + e.kind + ":" + e.message) }
-    return out
-}"#,
-        r#"    out = []
-    v = victim_plain()
-    holder.set(v)
-    out.append(await v)
-    v = victim_check()
-    holder.set(v)
-    out.append(await v)
-    return [out, log]"#,
-    ));
-    assert_eq!(v, r##"[[["native-returned:42", "cancelled:1"], ["native-check:cancelled:task cancelled"]], ["helper:41", "helper:1"]]"##);
-}
 
 #[test]
 fn catch_continue_through_shield_finally_safepoints_at_dispatch() {
@@ -2478,35 +1299,6 @@ async function cleanup() {
     assert_eq!(v, r##"[["cancelled:1"], ["cleanup"]]"##);
 }
 
-#[test]
-fn spawned_then_cancelled_before_first_slice_without_a_point_completes() {
-    // §6.7 state distinction: cancel of an *unstarted* task completes
-    // it cancelled without running defaults/body, and a child
-    // *attached while* the owner is pending completes cancelled at
-    // start (cancel_at_start, covered above). A task that was
-    // already spawned (running) when the request lands is delivered
-    // cancellation only at a cancellation point; with no point
-    // before normal completion it loses the race and keeps its
-    // value, exactly like a body that caught cancellation and then
-    // reached completion without another point.
-    let v = run_task(&main_scaffold(
-        r#"async function literal(d = 1) { return d }"#,
-        r#"    out = []
-    y0 = yield_now()
-    cancel(y0)
-    try { await y0 } catch e { out.append("unstarted-yield:" + e.kind) }
-    t = literal()
-    spawn(t)
-    cancel(t)
-    out.append(await t)
-    y = yield_now()
-    spawn(y)
-    cancel(y)
-    out.append(await y == none)
-    return out"#,
-    ));
-    assert_eq!(v, r##"["unstarted-yield:cancelled", 1, true]"##);
-}
 
 #[test]
 fn shielded_body_awaiting_spawned_yield_now_after_pending() {
@@ -2531,6 +1323,7 @@ async function body() {
     ));
     assert_eq!(v, r##"[true, ["body-resumed", "yield-done"]]"##);
 }
+
 
 #[test]
 fn uncaught_cancellation_at_await_wins_over_child_error_at_close() {
@@ -2562,6 +1355,7 @@ async function bad() {
     ));
     assert_eq!(v, r##"["cancelled|task cancelled", ["bad-start", "bad-caught:cancelled"]]"##);
 }
+
 
 /// Cancelling a task suspended at an await wakes
 /// it at that await (cached runtime handles in the wake path),

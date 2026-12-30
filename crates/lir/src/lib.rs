@@ -50,15 +50,22 @@ use crate::core_isa::{CoreOp, Effects as CoreEffects};
 use levitas_core::ops::{BinaryOp, MethodFlags, MethodId};
 use std::collections::HashMap;
 
+mod analysis;
 pub mod core_isa;
 pub mod dump;
+mod error;
+mod inst_lower;
+pub mod legacy_isa;
 pub mod lower;
+mod opt;
+mod plan;
 pub mod verify;
 
 #[cfg(test)]
 mod tests;
 
-pub use lower::{LowerError, lower_function, lower_functions};
+pub use error::LowerError;
+pub use lower::{lower_function, lower_functions};
 pub use lower::lower_function_owned_verified;
 pub use verify::{LirVerifyError, verify_function as verify_lir_function};
 

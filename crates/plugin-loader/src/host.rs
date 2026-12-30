@@ -17,13 +17,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+pub(crate) use crate::host_types::build_host_type_template;
+
 // ---------------------------------------------------------------------------
 // Value boxes and call context
 // ---------------------------------------------------------------------------
 
 pub(crate) struct ValueBox {
     pub(crate) value: Value,
-    refs: Cell<usize>,
+    pub(crate) refs: Cell<usize>,
 }
 
 const VALUE_BOX_POOL_CAP: usize = 256;
@@ -38,7 +40,7 @@ thread_local! {
     static VALUE_BOX_POOL: RefCell<Vec<Box<ValueBox>>> = RefCell::new(Vec::new());
 }
 
-fn recycle_value_box(mut boxed: Box<ValueBox>) {
+pub(crate) fn recycle_value_box(mut boxed: Box<ValueBox>) {
     boxed.value = Value::None;
     boxed.refs.set(0);
     let _ = VALUE_BOX_POOL.try_with(|pool| {
@@ -68,7 +70,7 @@ pub(crate) fn box_value(value: Value) -> LvHandle {
 
 /// Box argument values into ABI handles using stack storage for the common
 /// small-arity case (the handles are still recycled ValueBox allocations).
-fn boxed_arg_handles<R>(args: &[Value], call: impl FnOnce(*const LvHandle, usize) -> R) -> R {
+pub(crate) fn boxed_arg_handles<R>(args: &[Value], call: impl FnOnce(*const LvHandle, usize) -> R) -> R {
     if args.len() <= INLINE_ARG_HANDLES {
         let mut handles = [null_mut(); INLINE_ARG_HANDLES];
         for (index, value) in args.iter().enumerate() {
@@ -106,18 +108,18 @@ pub(crate) struct HostCallContext {
     /// callbacks (display/hash/step/close/...) or manually driven core
     /// polls without a host. Present for plugin exports, producers,
     /// method/property dispatch, and pending host-operation polls.
-    host: Option<*mut dyn HostContext>,
+    pub(crate) host: Option<*mut dyn HostContext>,
     /// Defining plugin module, valid for the duration of the call.
-    module: *const PluginModuleInner,
+    pub(crate) module: *const PluginModuleInner,
     /// Active host-operation poll context, when polling a plugin op.
     /// Lifetime erased: the pointer is only dereferenced during `poll`.
-    op_ctx: Option<*const HostOpContext<'static>>,
+    pub(crate) op_ctx: Option<*const HostOpContext<'static>>,
     /// Owned waker handle handed to the plugin during one poll call.
-    op_waker: Option<*mut c_void>,
-    last_error: Option<(String, String)>,
+    pub(crate) op_waker: Option<*mut c_void>,
+    pub(crate) last_error: Option<(String, String)>,
 }
 
-fn host_raw(host: &mut dyn HostContext) -> *mut dyn HostContext {
+pub(crate) fn host_raw(host: &mut dyn HostContext) -> *mut dyn HostContext {
     let raw: *mut (dyn HostContext + '_) = host;
     // SAFETY: the raw pointer is only dereferenced for the duration of the
     // host API call while the original mutable borrow is live; the object
@@ -125,11 +127,11 @@ fn host_raw(host: &mut dyn HostContext) -> *mut dyn HostContext {
     unsafe { std::mem::transmute::<*mut (dyn HostContext + '_), *mut dyn HostContext>(raw) }
 }
 
-fn module_raw(module: &PluginModuleInner) -> *const PluginModuleInner {
+pub(crate) fn module_raw(module: &PluginModuleInner) -> *const PluginModuleInner {
     module as *const PluginModuleInner
 }
 
-fn module_ref<'a>(cctx: &HostCallContext) -> &'a PluginModuleInner {
+pub(crate) fn module_ref<'a>(cctx: &HostCallContext) -> &'a PluginModuleInner {
     // SAFETY: HostCallContext is stack-scoped to calls whose caller keeps the
     // module Arc alive for the entire call.
     unsafe { &*cctx.module }
@@ -152,24 +154,24 @@ impl ModuleRef {
         ModuleRef(Arc::as_ptr(inner))
     }
 
-    fn get(self) -> &'static PluginModuleInner {
+    pub(crate) fn get(self) -> &'static PluginModuleInner {
         // SAFETY: see type-level invariant above.
         unsafe { &*self.0 }
     }
 }
 
-fn store_error(cctx: &mut HostCallContext, kind: &str, message: &str) {
+pub(crate) fn store_error(cctx: &mut HostCallContext, kind: &str, message: &str) {
     cctx.last_error = Some((kind.to_string(), message.to_string()));
 }
 
-fn context_error(cctx: &mut HostCallContext, fallback: String) -> HostError {
+pub(crate) fn context_error(cctx: &mut HostCallContext, fallback: String) -> HostError {
     match cctx.last_error.take() {
         Some((kind, message)) => HostError::new(kind, message),
         None => HostError::host(fallback),
     }
 }
 
-fn bytes_from_raw<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
+pub(crate) fn bytes_from_raw<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
     if len == 0 || ptr.is_null() {
         &[]
     } else {
@@ -178,17 +180,17 @@ fn bytes_from_raw<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
     }
 }
 
-fn lossy_from_raw(ptr: *const u8, len: usize) -> String {
+pub(crate) fn lossy_from_raw(ptr: *const u8, len: usize) -> String {
     String::from_utf8_lossy(bytes_from_raw(ptr, len)).into_owned()
 }
 
-enum ArgValues {
+pub(crate) enum ArgValues {
     Inline { values: [Value; INLINE_ARG_HANDLES], len: usize },
     Heap(Vec<Value>),
 }
 
 impl ArgValues {
-    fn as_slice(&self) -> &[Value] {
+    pub(crate) fn as_slice(&self) -> &[Value] {
         match self {
             ArgValues::Inline { values, len } => &values[..*len],
             ArgValues::Heap(values) => values,
@@ -196,7 +198,7 @@ impl ArgValues {
     }
 }
 
-fn args_values(args: *const LvHandle, argc: usize) -> Option<ArgValues> {
+pub(crate) fn args_values(args: *const LvHandle, argc: usize) -> Option<ArgValues> {
     if argc == 0 {
         return Some(ArgValues::Inline {
             values: std::array::from_fn(|_| Value::None),
@@ -229,7 +231,7 @@ fn args_values(args: *const LvHandle, argc: usize) -> Option<ArgValues> {
     }
 }
 
-fn ctx_handle<'a>(ctx: *mut LvContext) -> Option<&'a mut HostCallContext> {
+pub(crate) fn ctx_handle<'a>(ctx: *mut LvContext) -> Option<&'a mut HostCallContext> {
     if ctx.is_null() {
         None
     } else {
@@ -238,7 +240,7 @@ fn ctx_handle<'a>(ctx: *mut LvContext) -> Option<&'a mut HostCallContext> {
     }
 }
 
-fn call_host<F>(cctx: &mut HostCallContext, f: F) -> NativeResult
+pub(crate) fn call_host<F>(cctx: &mut HostCallContext, f: F) -> NativeResult
 where
     F: FnOnce(&mut dyn HostContext) -> NativeResult,
 {
@@ -250,7 +252,7 @@ where
     }
 }
 
-fn finish_value_result(
+pub(crate) fn finish_value_result(
     cctx: &mut HostCallContext,
     out: *mut LvHandle,
     result: NativeResult,
@@ -272,7 +274,7 @@ fn finish_value_result(
     }
 }
 
-fn host_value_call(
+pub(crate) fn host_value_call(
     ctx: *mut LvContext,
     out: *mut LvHandle,
     op: impl FnOnce(&mut dyn HostContext) -> NativeResult,
@@ -291,19 +293,19 @@ fn host_value_call(
 // Value constructors/getters
 // ---------------------------------------------------------------------------
 
-extern "C" fn value_new_none() -> LvHandle {
+pub(crate) extern "C" fn value_new_none() -> LvHandle {
     box_value(Value::None)
 }
-extern "C" fn value_new_bool(value: u8) -> LvHandle {
+pub(crate) extern "C" fn value_new_bool(value: u8) -> LvHandle {
     box_value(Value::Bool(value != 0))
 }
-extern "C" fn value_new_int(value: i64) -> LvHandle {
+pub(crate) extern "C" fn value_new_int(value: i64) -> LvHandle {
     box_value(Value::int(value))
 }
-extern "C" fn value_new_float(value: f64) -> LvHandle {
+pub(crate) extern "C" fn value_new_float(value: f64) -> LvHandle {
     box_value(Value::float(value))
 }
-extern "C" fn value_new_str(ptr: *const u8, len: usize) -> LvHandle {
+pub(crate) extern "C" fn value_new_str(ptr: *const u8, len: usize) -> LvHandle {
     let bytes = bytes_from_raw(ptr, len);
     let value = match std::str::from_utf8(bytes) {
         Ok(text) => Value::str(text),
@@ -311,10 +313,10 @@ extern "C" fn value_new_str(ptr: *const u8, len: usize) -> LvHandle {
     };
     box_value(value)
 }
-extern "C" fn value_new_bytes(ptr: *const u8, len: usize) -> LvHandle {
+pub(crate) extern "C" fn value_new_bytes(ptr: *const u8, len: usize) -> LvHandle {
     box_value(Value::bytes(bytes_from_raw(ptr, len).to_vec()))
 }
-extern "C" fn value_new_error(
+pub(crate) extern "C" fn value_new_error(
     kind_ptr: *const u8,
     kind_len: usize,
     message_ptr: *const u8,
@@ -325,7 +327,7 @@ extern "C" fn value_new_error(
         lossy_from_raw(message_ptr, message_len),
     ))
 }
-extern "C" fn value_new_list(items: *const LvHandle, len: usize) -> LvHandle {
+pub(crate) extern "C" fn value_new_list(items: *const LvHandle, len: usize) -> LvHandle {
     let mut values = Vec::with_capacity(len);
     if len > 0 && !items.is_null() {
         // SAFETY: array of len handles valid for this call.
@@ -336,7 +338,7 @@ extern "C" fn value_new_list(items: *const LvHandle, len: usize) -> LvHandle {
     }
     box_value(Value::list(values))
 }
-extern "C" fn value_new_map(
+pub(crate) extern "C" fn value_new_map(
     ctx: *mut LvContext,
     pairs: *const LvPair,
     len: usize,
@@ -369,7 +371,7 @@ extern "C" fn value_new_map(
     }
 }
 
-extern "C" fn value_retain(handle: LvHandle) -> LvHandle {
+pub(crate) extern "C" fn value_retain(handle: LvHandle) -> LvHandle {
     if !handle.is_null() {
         // SAFETY: non-null handles are host-allocated boxes.
         let boxed = unsafe { handle_box(handle) };
@@ -378,7 +380,7 @@ extern "C" fn value_retain(handle: LvHandle) -> LvHandle {
     handle
 }
 
-extern "C" fn value_release(handle: LvHandle) {
+pub(crate) extern "C" fn value_release(handle: LvHandle) {
     if handle.is_null() {
         return;
     }
@@ -394,7 +396,7 @@ extern "C" fn value_release(handle: LvHandle) {
     }
 }
 
-extern "C" fn value_tag(handle: LvHandle) -> u32 {
+pub(crate) extern "C" fn value_tag(handle: LvHandle) -> u32 {
     if handle.is_null() {
         return LV_TAG_OTHER;
     }
@@ -419,7 +421,7 @@ extern "C" fn value_tag(handle: LvHandle) -> u32 {
     }
 }
 
-extern "C" fn value_type_name(
+pub(crate) extern "C" fn value_type_name(
     handle: LvHandle,
     out_ptr: *mut *const u8,
     out_len: *mut usize,
@@ -437,7 +439,7 @@ extern "C" fn value_type_name(
     LV_OK
 }
 
-extern "C" fn value_as_bool(handle: LvHandle, out: *mut u8) -> LvStatus {
+pub(crate) extern "C" fn value_as_bool(handle: LvHandle, out: *mut u8) -> LvStatus {
     if handle.is_null() || out.is_null() {
         return LV_ERR_INVALID;
     }
@@ -450,7 +452,7 @@ extern "C" fn value_as_bool(handle: LvHandle, out: *mut u8) -> LvStatus {
         Err(_) => LV_ERR_TYPE,
     }
 }
-extern "C" fn value_as_int(handle: LvHandle, out: *mut i64) -> LvStatus {
+pub(crate) extern "C" fn value_as_int(handle: LvHandle, out: *mut i64) -> LvStatus {
     if handle.is_null() || out.is_null() {
         return LV_ERR_INVALID;
     }
@@ -463,7 +465,7 @@ extern "C" fn value_as_int(handle: LvHandle, out: *mut i64) -> LvStatus {
         Err(_) => LV_ERR_TYPE,
     }
 }
-extern "C" fn value_as_float(handle: LvHandle, out: *mut f64) -> LvStatus {
+pub(crate) extern "C" fn value_as_float(handle: LvHandle, out: *mut f64) -> LvStatus {
     if handle.is_null() || out.is_null() {
         return LV_ERR_INVALID;
     }
@@ -476,7 +478,7 @@ extern "C" fn value_as_float(handle: LvHandle, out: *mut f64) -> LvStatus {
         Err(_) => LV_ERR_TYPE,
     }
 }
-extern "C" fn value_as_str(
+pub(crate) extern "C" fn value_as_str(
     handle: LvHandle,
     out_ptr: *mut *const u8,
     out_len: *mut usize,
@@ -496,7 +498,7 @@ extern "C" fn value_as_str(
         Err(_) => LV_ERR_TYPE,
     }
 }
-extern "C" fn value_as_bytes(
+pub(crate) extern "C" fn value_as_bytes(
     handle: LvHandle,
     out_ptr: *mut *const u8,
     out_len: *mut usize,
@@ -516,7 +518,7 @@ extern "C" fn value_as_bytes(
         Err(_) => LV_ERR_TYPE,
     }
 }
-extern "C" fn value_list_len(handle: LvHandle, out_len: *mut usize) -> LvStatus {
+pub(crate) extern "C" fn value_list_len(handle: LvHandle, out_len: *mut usize) -> LvStatus {
     if handle.is_null() || out_len.is_null() {
         return LV_ERR_INVALID;
     }
@@ -529,7 +531,7 @@ extern "C" fn value_list_len(handle: LvHandle, out_len: *mut usize) -> LvStatus 
         Err(_) => LV_ERR_TYPE,
     }
 }
-extern "C" fn value_list_get(handle: LvHandle, index: usize, out: *mut LvHandle) -> LvStatus {
+pub(crate) extern "C" fn value_list_get(handle: LvHandle, index: usize, out: *mut LvHandle) -> LvStatus {
     if handle.is_null() || out.is_null() {
         return LV_ERR_INVALID;
     }
@@ -545,7 +547,7 @@ extern "C" fn value_list_get(handle: LvHandle, index: usize, out: *mut LvHandle)
         Err(_) => LV_ERR_TYPE,
     }
 }
-extern "C" fn value_map_len(handle: LvHandle, out_len: *mut usize) -> LvStatus {
+pub(crate) extern "C" fn value_map_len(handle: LvHandle, out_len: *mut usize) -> LvStatus {
     if handle.is_null() || out_len.is_null() {
         return LV_ERR_INVALID;
     }
@@ -558,7 +560,7 @@ extern "C" fn value_map_len(handle: LvHandle, out_len: *mut usize) -> LvStatus {
         Err(_) => LV_ERR_TYPE,
     }
 }
-extern "C" fn value_map_get(
+pub(crate) extern "C" fn value_map_get(
     handle: LvHandle,
     index: usize,
     key_out: *mut LvHandle,
@@ -587,7 +589,7 @@ extern "C" fn value_map_get(
 // HostContext bridge
 // ---------------------------------------------------------------------------
 
-extern "C" fn ctx_call(
+pub(crate) extern "C" fn ctx_call(
     ctx: *mut LvContext,
     callee: LvHandle,
     args: *const LvHandle,
@@ -606,7 +608,7 @@ extern "C" fn ctx_call(
     })
 }
 
-extern "C" fn ctx_check_cancelled(ctx: *mut LvContext) -> LvStatus {
+pub(crate) extern "C" fn ctx_check_cancelled(ctx: *mut LvContext) -> LvStatus {
     let Some(cctx) = ctx_handle(ctx) else {
         return LV_ERR_INVALID;
     };
@@ -619,7 +621,7 @@ extern "C" fn ctx_check_cancelled(ctx: *mut LvContext) -> LvStatus {
     }
 }
 
-extern "C" fn ctx_interpreter_id(ctx: *mut LvContext) -> u64 {
+pub(crate) extern "C" fn ctx_interpreter_id(ctx: *mut LvContext) -> u64 {
     let Some(cctx) = ctx_handle(ctx) else {
         return 0;
     };
@@ -629,7 +631,7 @@ extern "C" fn ctx_interpreter_id(ctx: *mut LvContext) -> u64 {
     }
 }
 
-extern "C" fn ctx_write_stdout(ctx: *mut LvContext, ptr: *const u8, len: usize) -> LvStatus {
+pub(crate) extern "C" fn ctx_write_stdout(ctx: *mut LvContext, ptr: *const u8, len: usize) -> LvStatus {
     if len > 0 && ptr.is_null() {
         return LV_ERR_INVALID;
     }
@@ -646,7 +648,7 @@ extern "C" fn ctx_write_stdout(ctx: *mut LvContext, ptr: *const u8, len: usize) 
     }
 }
 
-extern "C" fn ctx_flush_stdout(ctx: *mut LvContext) -> LvStatus {
+pub(crate) extern "C" fn ctx_flush_stdout(ctx: *mut LvContext) -> LvStatus {
     let Some(cctx) = ctx_handle(ctx) else {
         return LV_ERR_INVALID;
     };
@@ -659,7 +661,7 @@ extern "C" fn ctx_flush_stdout(ctx: *mut LvContext) -> LvStatus {
     }
 }
 
-extern "C" fn ctx_write_stderr(ctx: *mut LvContext, ptr: *const u8, len: usize) -> LvStatus {
+pub(crate) extern "C" fn ctx_write_stderr(ctx: *mut LvContext, ptr: *const u8, len: usize) -> LvStatus {
     if len > 0 && ptr.is_null() {
         return LV_ERR_INVALID;
     }
@@ -676,7 +678,7 @@ extern "C" fn ctx_write_stderr(ctx: *mut LvContext, ptr: *const u8, len: usize) 
     }
 }
 
-extern "C" fn ctx_flush_stderr(ctx: *mut LvContext) -> LvStatus {
+pub(crate) extern "C" fn ctx_flush_stderr(ctx: *mut LvContext) -> LvStatus {
     let Some(cctx) = ctx_handle(ctx) else {
         return LV_ERR_INVALID;
     };
@@ -689,7 +691,7 @@ extern "C" fn ctx_flush_stderr(ctx: *mut LvContext) -> LvStatus {
     }
 }
 
-extern "C" fn ctx_read_line(ctx: *mut LvContext, out: *mut LvBuffer) -> LvStatus {
+pub(crate) extern "C" fn ctx_read_line(ctx: *mut LvContext, out: *mut LvBuffer) -> LvStatus {
     if out.is_null() {
         return LV_ERR_INVALID;
     }
@@ -721,7 +723,7 @@ extern "C" fn ctx_read_line(ctx: *mut LvContext, out: *mut LvBuffer) -> LvStatus
     }
 }
 
-extern "C" fn host_free_buffer(ptr: *mut u8, len: usize) {
+pub(crate) extern "C" fn host_free_buffer(ptr: *mut u8, len: usize) {
     if ptr.is_null() {
         return;
     }
@@ -732,7 +734,7 @@ extern "C" fn host_free_buffer(ptr: *mut u8, len: usize) {
     }
 }
 
-extern "C" fn ctx_task_spawn(
+pub(crate) extern "C" fn ctx_task_spawn(
     ctx: *mut LvContext,
     task: LvHandle,
     out: *mut LvHandle,
@@ -743,10 +745,10 @@ extern "C" fn ctx_task_spawn(
     let task_value = clone_handle_value(task);
     host_value_call(ctx, out, |host| host.task_spawn(&task_value))
 }
-extern "C" fn ctx_task_yield_now(ctx: *mut LvContext, out: *mut LvHandle) -> LvStatus {
+pub(crate) extern "C" fn ctx_task_yield_now(ctx: *mut LvContext, out: *mut LvHandle) -> LvStatus {
     host_value_call(ctx, out, |host| host.task_yield_now())
 }
-extern "C" fn ctx_task_cancel(
+pub(crate) extern "C" fn ctx_task_cancel(
     ctx: *mut LvContext,
     task: LvHandle,
     out: *mut LvHandle,
@@ -757,7 +759,7 @@ extern "C" fn ctx_task_cancel(
     let task_value = clone_handle_value(task);
     host_value_call(ctx, out, |host| host.task_cancel(&task_value))
 }
-extern "C" fn ctx_task_scope(
+pub(crate) extern "C" fn ctx_task_scope(
     ctx: *mut LvContext,
     callable: LvHandle,
     args: *const LvHandle,
@@ -776,7 +778,7 @@ extern "C" fn ctx_task_scope(
         host.task_scope(&callable_value, arg_values.as_slice(), shielded != 0)
     })
 }
-extern "C" fn ctx_channel_new(
+pub(crate) extern "C" fn ctx_channel_new(
     ctx: *mut LvContext,
     capacity: usize,
     out: *mut LvHandle,
@@ -785,7 +787,7 @@ extern "C" fn ctx_channel_new(
         host.channel_new(capacity)
     })
 }
-extern "C" fn ctx_isolate_spawn(
+pub(crate) extern "C" fn ctx_isolate_spawn(
     ctx: *mut LvContext,
     callable: LvHandle,
     args: *const LvHandle,
@@ -804,7 +806,7 @@ extern "C" fn ctx_isolate_spawn(
     })
 }
 
-extern "C" fn ctx_new_cell(
+pub(crate) extern "C" fn ctx_new_cell(
     ctx: *mut LvContext,
     initial: LvHandle,
     out: *mut LvHandle,
@@ -820,7 +822,7 @@ extern "C" fn ctx_new_cell(
     })
 }
 
-extern "C" fn cell_get(handle: LvHandle, out: *mut LvHandle) -> LvStatus {
+pub(crate) extern "C" fn cell_get(handle: LvHandle, out: *mut LvHandle) -> LvStatus {
     if handle.is_null() || out.is_null() {
         return LV_ERR_INVALID;
     }
@@ -835,7 +837,7 @@ extern "C" fn cell_get(handle: LvHandle, out: *mut LvHandle) -> LvStatus {
     }
 }
 
-extern "C" fn cell_set(handle: LvHandle, value: LvHandle) -> LvStatus {
+pub(crate) extern "C" fn cell_set(handle: LvHandle, value: LvHandle) -> LvStatus {
     if handle.is_null() || value.is_null() {
         return LV_ERR_INVALID;
     }
@@ -852,15 +854,15 @@ extern "C" fn cell_set(handle: LvHandle, value: LvHandle) -> LvStatus {
 
 // Callbacks -----------------------------------------------------------------
 
-struct CallbackBox {
-    refs: AtomicUsize,
-    callback: Callback,
+pub(crate) struct CallbackBox {
+    pub(crate) refs: AtomicUsize,
+    pub(crate) callback: Callback,
 }
 
 unsafe impl Send for CallbackBox {}
 unsafe impl Sync for CallbackBox {}
 
-extern "C" fn ctx_callback(
+pub(crate) extern "C" fn ctx_callback(
     ctx: *mut LvContext,
     callee: LvHandle,
     out: *mut *mut c_void,
@@ -887,7 +889,7 @@ extern "C" fn ctx_callback(
     }
 }
 
-extern "C" fn callback_retain(cb: *mut c_void) -> *mut c_void {
+pub(crate) extern "C" fn callback_retain(cb: *mut c_void) -> *mut c_void {
     if !cb.is_null() {
         unsafe { &*(cb as *const CallbackBox) }
             .refs
@@ -896,7 +898,7 @@ extern "C" fn callback_retain(cb: *mut c_void) -> *mut c_void {
     cb
 }
 
-extern "C" fn callback_release(cb: *mut c_void) {
+pub(crate) extern "C" fn callback_release(cb: *mut c_void) {
     if cb.is_null() {
         return;
     }
@@ -908,7 +910,7 @@ extern "C" fn callback_release(cb: *mut c_void) {
     }
 }
 
-extern "C" fn ctx_invoke(
+pub(crate) extern "C" fn ctx_invoke(
     ctx: *mut LvContext,
     cb: *mut c_void,
     args: *const LvHandle,
@@ -931,12 +933,12 @@ extern "C" fn ctx_invoke(
 
 // Async op context and wakers ------------------------------------------------
 
-struct WakerBox {
-    refs: AtomicUsize,
-    waker: levitas_core::HostWaker,
+pub(crate) struct WakerBox {
+    pub(crate) refs: AtomicUsize,
+    pub(crate) waker: levitas_core::HostWaker,
 }
 
-extern "C" fn op_ctx_waker(ctx: *mut LvContext) -> *mut c_void {
+pub(crate) extern "C" fn op_ctx_waker(ctx: *mut LvContext) -> *mut c_void {
     let Some(cctx) = ctx_handle(ctx) else {
         return null_mut();
     };
@@ -948,7 +950,7 @@ extern "C" fn op_ctx_waker(ctx: *mut LvContext) -> *mut c_void {
     waker_ptr
 }
 
-extern "C" fn waker_retain(waker: *mut c_void) -> *mut c_void {
+pub(crate) extern "C" fn waker_retain(waker: *mut c_void) -> *mut c_void {
     if !waker.is_null() {
         unsafe { &*(waker as *const WakerBox) }
             .refs
@@ -957,7 +959,7 @@ extern "C" fn waker_retain(waker: *mut c_void) -> *mut c_void {
     waker
 }
 
-extern "C" fn waker_release(waker: *mut c_void) {
+pub(crate) extern "C" fn waker_release(waker: *mut c_void) {
     if waker.is_null() {
         return;
     }
@@ -969,14 +971,14 @@ extern "C" fn waker_release(waker: *mut c_void) {
     }
 }
 
-extern "C" fn waker_wake(waker: *mut c_void) {
+pub(crate) extern "C" fn waker_wake(waker: *mut c_void) {
     if waker.is_null() {
         return;
     }
     unsafe { &*(waker as *const WakerBox) }.waker.wake();
 }
 
-extern "C" fn waker_same(a: *mut c_void, b: *mut c_void) -> u8 {
+pub(crate) extern "C" fn waker_same(a: *mut c_void, b: *mut c_void) -> u8 {
     if a == b {
         return u8::from(!a.is_null());
     }
@@ -988,7 +990,7 @@ extern "C" fn waker_same(a: *mut c_void, b: *mut c_void) -> u8 {
     u8::from(a.waker.same_handler(&b.waker))
 }
 
-extern "C" fn op_ctx_register_pending(ctx: *mut LvContext) -> LvStatus {
+pub(crate) extern "C" fn op_ctx_register_pending(ctx: *mut LvContext) -> LvStatus {
     let Some(cctx) = ctx_handle(ctx) else {
         return LV_ERR_INVALID;
     };
@@ -1005,7 +1007,7 @@ extern "C" fn op_ctx_register_pending(ctx: *mut LvContext) -> LvStatus {
     }
 }
 
-extern "C" fn op_ctx_schedule_wake_after(
+pub(crate) extern "C" fn op_ctx_schedule_wake_after(
     ctx: *mut LvContext,
     delay_secs: u64,
     delay_nanos: u32,
@@ -1031,7 +1033,7 @@ extern "C" fn op_ctx_schedule_wake_after(
     }
 }
 
-extern "C" fn op_ctx_unregister_pending(ctx: *mut LvContext) {
+pub(crate) extern "C" fn op_ctx_unregister_pending(ctx: *mut LvContext) {
     let Some(cctx) = ctx_handle(ctx) else {
         return;
     };
@@ -1040,7 +1042,7 @@ extern "C" fn op_ctx_unregister_pending(ctx: *mut LvContext) {
     }
 }
 
-extern "C" fn op_ctx_wake(ctx: *mut LvContext) {
+pub(crate) extern "C" fn op_ctx_wake(ctx: *mut LvContext) {
     let Some(cctx) = ctx_handle(ctx) else {
         return;
     };
@@ -1051,7 +1053,7 @@ extern "C" fn op_ctx_wake(ctx: *mut LvContext) {
 
 // Error context -------------------------------------------------------------
 
-extern "C" fn error_set(
+pub(crate) extern "C" fn error_set(
     ctx: *mut LvContext,
     kind_ptr: *const u8,
     kind_len: usize,
@@ -1067,7 +1069,7 @@ extern "C" fn error_set(
     ));
 }
 
-extern "C" fn error_get(
+pub(crate) extern "C" fn error_get(
     ctx: *mut LvContext,
     kind_ptr: *mut *const u8,
     kind_len: *mut usize,
@@ -1107,7 +1109,7 @@ pub(crate) struct PluginHostState {
 }
 
 impl PluginHostState {
-    fn new(ptr: *mut c_void, drop: LvStateDropFn, type_id: u64, module_id: u64) -> Self {
+    pub(crate) fn new(ptr: *mut c_void, drop: LvStateDropFn, type_id: u64, module_id: u64) -> Self {
         PluginHostState { ptr, drop, type_id, module_id }
     }
 }
@@ -1128,7 +1130,7 @@ impl Drop for PluginHostState {
 unsafe impl Send for PluginHostState {}
 unsafe impl Sync for PluginHostState {}
 
-extern "C" fn host_value_new(
+pub(crate) extern "C" fn host_value_new(
     ctx: *mut LvContext,
     type_id: u64,
     state_ptr: *mut c_void,
@@ -1170,7 +1172,7 @@ extern "C" fn host_value_new(
     }
 }
 
-extern "C" fn value_host_state(
+pub(crate) extern "C" fn value_host_state(
     ctx: *mut LvContext,
     handle: LvHandle,
     type_id: u64,
@@ -1203,7 +1205,7 @@ extern "C" fn value_host_state(
 // Export invocation and async operations
 // ---------------------------------------------------------------------------
 
-fn context_for_export(
+pub(crate) fn context_for_export(
     host_ctx: &mut dyn HostContext,
     module: &PluginModuleInner,
 ) -> HostCallContext {
@@ -1219,7 +1221,7 @@ fn context_for_export(
 /// Convert the status/out-handle pair of a plugin entry point into a host
 /// result, releasing any returned handle on failure and falling back to the
 /// context error captured during the call.
-fn finish_plugin_result(
+pub(crate) fn finish_plugin_result(
     cctx: &mut HostCallContext,
     out: LvHandle,
     status: LvStatus,
@@ -1289,7 +1291,7 @@ pub(crate) fn invoke_const_export(
     )
 }
 
-fn async_start_from_out(
+pub(crate) fn async_start_from_out(
     status: LvStatus,
     out: &LvAsyncStartOut,
     cctx: &mut HostCallContext,
@@ -1451,596 +1453,6 @@ impl Drop for PluginHostOp {
             }
         }
     }
-}
-
-// ---------------------------------------------------------------------------
-// Host type descriptor template construction and dispatch
-// ---------------------------------------------------------------------------
-
-pub(crate) struct PluginHostPayload {
-    pub(crate) ptr: *mut c_void,
-    pub(crate) drop: extern "C" fn(*mut c_void),
-}
-
-impl Drop for PluginHostPayload {
-    fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            let drop_fn = self.drop;
-            let ptr = self.ptr;
-            self.ptr = null_mut();
-            drop_fn(ptr);
-        }
-    }
-}
-
-unsafe impl Send for PluginHostPayload {}
-unsafe impl Sync for PluginHostPayload {}
-
-pub(crate) fn build_host_type_template(
-    inner: &Arc<PluginModuleInner>,
-    def: &HostTypeDef,
-) -> Result<HostTypeRuntime, HostError> {
-    let module = ModuleRef::new(inner);
-    let dispatch = def.dispatch;
-    let mut builder: HostType<PluginHostState> = HostType::new(def.name.clone());
-
-    if def.display_op != LV_OP_NONE {
-        let type_id = def.type_id;
-        let op_id = def.display_op;
-        let fallback_name = def.name.clone();
-        builder = builder.display(move |state: &PluginHostState| {
-            dispatch_display(module, dispatch, type_id, op_id, state, &fallback_name)
-        });
-    }
-
-    for method in &def.methods {
-        let op_id = method.op_id;
-        let type_id = def.type_id;
-        let qualified = format!("{}.{}", def.name, method.name);
-        match method.kind {
-            LV_HOST_METHOD_READ_ONLY => {
-                builder = builder.read_only_method(
-                    method.name.clone(),
-                    method.arity,
-                    move |ctx, state, args| {
-                        dispatch_method(module, dispatch, type_id, op_id, &qualified, ctx, state, args)
-                    },
-                );
-            }
-            LV_HOST_METHOD_MUTATING => {
-                builder = builder.mutating_method(
-                    method.name.clone(),
-                    method.arity,
-                    move |ctx, state, args| {
-                        dispatch_method(module, dispatch, type_id, op_id, &qualified, ctx, state, args)
-                    },
-                );
-            }
-            LV_HOST_METHOD_ASYNC => {
-                builder = builder.async_method(
-                    method.name.clone(),
-                    method.arity,
-                    move |ctx, state, args| {
-                        dispatch_async_method(module, dispatch, type_id, op_id, &qualified, ctx, state, args)
-                    },
-                );
-            }
-            other => {
-                return Err(HostError::host(format!(
-                    "host type '{}' method '{}' has invalid kind {}",
-                    def.name, method.name, other
-                )));
-            }
-        }
-    }
-
-    for property in &def.properties {
-        let type_id = def.type_id;
-        let op_id = property.op_id;
-        let qualified = format!("{}.{}", def.name, property.name);
-        builder = builder.property(property.name.clone(), move |ctx, state| {
-            dispatch_property(module, dispatch, type_id, op_id, &qualified, ctx, state)
-        });
-    }
-
-    if def.eq_op != LV_OP_NONE {
-        let eq_type = def.type_id;
-        let eq_op = def.eq_op;
-        let hash_type = def.type_id;
-        let hash_op = def.hash_op;
-        builder = builder.value_equality(
-            move |a: &PluginHostState, b: &PluginHostState| {
-                dispatch_eq(module, dispatch, eq_type, eq_op, a, b)
-            },
-            move |state: &PluginHostState| {
-                dispatch_hash(module, dispatch, hash_type, hash_op, state)
-            },
-        );
-    }
-
-    if def.step_op != LV_OP_NONE {
-        let type_id = def.type_id;
-        let op_id = def.step_op;
-        builder = builder.iterator(move |state: &PluginHostState| {
-            dispatch_step(module, dispatch, type_id, op_id, state)
-        });
-    }
-    if def.close_op != LV_OP_NONE {
-        let type_id = def.type_id;
-        let op_id = def.close_op;
-        builder = builder.close(move |state: &PluginHostState| {
-            dispatch_close(module, dispatch, type_id, op_id, state)
-        });
-    }
-
-    match def.policy {
-        LV_HOST_POLICY_LOCAL => {
-            builder = builder.local();
-        }
-        LV_HOST_POLICY_TRANSFER => {
-            let t_type = def.type_id;
-            let t_op = def.transfer_op;
-            let r_type = def.type_id;
-            let r_op = def.restore_op;
-            let state_drop = def.state_drop;
-            builder = builder.transfer(
-                move |state: &PluginHostState| {
-                    dispatch_transfer(module, dispatch, t_type, t_op, state)
-                },
-                move |payload: &dyn Any| {
-                    dispatch_restore(module, dispatch, r_type, r_op, state_drop, payload)
-                },
-            );
-        }
-        LV_HOST_POLICY_SHARED => {
-            builder = builder.shared();
-        }
-        other => {
-            return Err(HostError::host(format!(
-                "host type '{}' has invalid transfer policy {}",
-                def.name, other
-            )));
-        }
-    }
-
-    let descriptor = builder.build()?;
-    let template = Arc::new((*descriptor).clone());
-    Ok(HostTypeRuntime { type_id: def.type_id, template })
-}
-
-fn dispatch_host_value(
-    module: ModuleRef,
-    dispatch: LvHostTypeDispatchFn,
-    op_kind: u32,
-    type_id: u64,
-    op_id: u64,
-    qualified: &str,
-    host: &mut dyn HostContext,
-    state: &PluginHostState,
-    args: Option<&[Value]>,
-) -> NativeResult {
-    let module = module.get();
-    let mut out: LvHandle = null_mut();
-    let mut cctx = HostCallContext {
-        host: Some(host_raw(host)),
-        module: module_raw(module),
-        op_ctx: None,
-        op_waker: None,
-        last_error: None,
-    };
-    let ctx_ptr = &mut cctx as *mut HostCallContext as *mut LvContext;
-    // SAFETY: dispatch pointer and state pointer belong to the loaded plugin.
-    let status = match args {
-        Some(args) => boxed_arg_handles(args, |arg_handles, argc| {
-            dispatch(
-                ctx_ptr,
-                op_kind,
-                type_id,
-                op_id,
-                state.ptr,
-                null_mut(),
-                arg_handles,
-                argc,
-                &mut out as *mut LvHandle as *mut c_void,
-            )
-        }),
-        None => dispatch(
-            ctx_ptr,
-            op_kind,
-            type_id,
-            op_id,
-            state.ptr,
-            null_mut(),
-            std::ptr::null(),
-            0,
-            &mut out as *mut LvHandle as *mut c_void,
-        ),
-    };
-    let label = if op_kind == LV_HOST_OP_METHOD { "method" } else { "property" };
-    finish_plugin_result(
-        &mut cctx,
-        out,
-        status,
-        format!("plugin {} '{}' returned no value", label, qualified),
-        format!("plugin {} '{}' failed", label, qualified),
-    )
-}
-
-fn dispatch_method(
-    module: ModuleRef,
-    dispatch: LvHostTypeDispatchFn,
-    type_id: u64,
-    op_id: u64,
-    qualified: &str,
-    host: &mut dyn HostContext,
-    state: &PluginHostState,
-    args: &[Value],
-) -> NativeResult {
-    dispatch_host_value(
-        module,
-        dispatch,
-        LV_HOST_OP_METHOD,
-        type_id,
-        op_id,
-        qualified,
-        host,
-        state,
-        Some(args),
-    )
-}
-
-fn dispatch_property(
-    module: ModuleRef,
-    dispatch: LvHostTypeDispatchFn,
-    type_id: u64,
-    op_id: u64,
-    qualified: &str,
-    host: &mut dyn HostContext,
-    state: &PluginHostState,
-) -> NativeResult {
-    dispatch_host_value(
-        module,
-        dispatch,
-        LV_HOST_OP_PROPERTY,
-        type_id,
-        op_id,
-        qualified,
-        host,
-        state,
-        None,
-    )
-}
-
-fn dispatch_async_method(
-    module: ModuleRef,
-    dispatch: LvHostTypeDispatchFn,
-    type_id: u64,
-    op_id: u64,
-    qualified: &str,
-    host: &mut dyn HostContext,
-    state: &PluginHostState,
-    args: &[Value],
-) -> Result<AsyncNativeStart, HostError> {
-    let mut out = LvAsyncStartOut { kind: 0, _reserved: 0, value: null_mut(), op: null_mut() };
-    let mut cctx = HostCallContext {
-        host: Some(host_raw(host)),
-        module: module_raw(module.get()),
-        op_ctx: None,
-        op_waker: None,
-        last_error: None,
-    };
-    let ctx_ptr = &mut cctx as *mut HostCallContext as *mut LvContext;
-    let status = boxed_arg_handles(args, |arg_handles, argc| {
-        dispatch(
-            ctx_ptr,
-            LV_HOST_OP_ASYNC_METHOD,
-            type_id,
-            op_id,
-            state.ptr,
-            null_mut(),
-            arg_handles,
-            argc,
-            &mut out as *mut LvAsyncStartOut as *mut c_void,
-        )
-    });
-    async_start_from_out(status, &out, &mut cctx, module, qualified)
-}
-
-fn dispatch_display(
-    module: ModuleRef,
-    dispatch: LvHostTypeDispatchFn,
-    type_id: u64,
-    op_id: u64,
-    state: &PluginHostState,
-    fallback_name: &str,
-) -> String {
-    let mut out = LvBuffer { ptr: null_mut(), len: 0, free: None };
-    let mut cctx = HostCallContext {
-        host: None,
-        module: module_raw(module.get()),
-        op_ctx: None,
-        op_waker: None,
-        last_error: None,
-    };
-    let ctx_ptr = &mut cctx as *mut HostCallContext as *mut LvContext;
-    let status = dispatch(
-        ctx_ptr,
-        LV_HOST_OP_DISPLAY,
-        type_id,
-        op_id,
-        state.ptr,
-        null_mut(),
-        std::ptr::null(),
-        0,
-        &mut out as *mut LvBuffer as *mut c_void,
-    );
-    if status != LV_OK {
-        cleanup_buffer(&mut out);
-        return format!("<host {}>", fallback_name);
-    }
-    let text = if out.ptr.is_null() || out.len == 0 {
-        String::new()
-    } else {
-        let bytes = unsafe { std::slice::from_raw_parts(out.ptr, out.len) };
-        String::from_utf8_lossy(bytes).into_owned()
-    };
-    cleanup_buffer(&mut out);
-    text
-}
-
-fn cleanup_buffer(buffer: &mut LvBuffer) {
-    if let Some(free) = buffer.free {
-        if !buffer.ptr.is_null() {
-            free(buffer.ptr, buffer.len);
-        }
-        buffer.ptr = null_mut();
-        buffer.len = 0;
-        buffer.free = None;
-    }
-}
-
-fn dispatch_eq(
-    module: ModuleRef,
-    dispatch: LvHostTypeDispatchFn,
-    type_id: u64,
-    op_id: u64,
-    a: &PluginHostState,
-    b: &PluginHostState,
-) -> bool {
-    let module = module.get();
-    if a.type_id != type_id
-        || b.type_id != type_id
-        || a.module_id != module.module_id
-        || b.module_id != module.module_id
-    {
-        return false;
-    }
-    let mut out = LvBoolOut { value: 0 };
-    let mut cctx = HostCallContext {
-        host: None,
-        module: module_raw(module),
-        op_ctx: None,
-        op_waker: None,
-        last_error: None,
-    };
-    let ctx_ptr = &mut cctx as *mut HostCallContext as *mut LvContext;
-    let status = dispatch(
-        ctx_ptr,
-        LV_HOST_OP_EQ,
-        type_id,
-        op_id,
-        a.ptr,
-        b.ptr,
-        std::ptr::null(),
-        0,
-        &mut out as *mut LvBoolOut as *mut c_void,
-    );
-    status == LV_OK && out.value != 0
-}
-
-fn dispatch_hash(
-    module: ModuleRef,
-    dispatch: LvHostTypeDispatchFn,
-    type_id: u64,
-    op_id: u64,
-    state: &PluginHostState,
-) -> u64 {
-    let module = module.get();
-    if state.type_id != type_id || state.module_id != module.module_id {
-        return 0;
-    }
-    let mut out = LvU64Out { value: 0 };
-    let mut cctx = HostCallContext {
-        host: None,
-        module: module_raw(module),
-        op_ctx: None,
-        op_waker: None,
-        last_error: None,
-    };
-    let ctx_ptr = &mut cctx as *mut HostCallContext as *mut LvContext;
-    let status = dispatch(
-        ctx_ptr,
-        LV_HOST_OP_HASH,
-        type_id,
-        op_id,
-        state.ptr,
-        null_mut(),
-        std::ptr::null(),
-        0,
-        &mut out as *mut LvU64Out as *mut c_void,
-    );
-    if status == LV_OK { out.value } else { 0 }
-}
-
-fn dispatch_step(
-    module: ModuleRef,
-    dispatch: LvHostTypeDispatchFn,
-    type_id: u64,
-    op_id: u64,
-    state: &PluginHostState,
-) -> Result<Option<Value>, HostError> {
-    let mut out = LvOptValueOut { kind: LV_OPT_NONE, _reserved: 0, value: null_mut() };
-    let mut cctx = HostCallContext {
-        host: None,
-        module: module_raw(module.get()),
-        op_ctx: None,
-        op_waker: None,
-        last_error: None,
-    };
-    let ctx_ptr = &mut cctx as *mut HostCallContext as *mut LvContext;
-    let status = dispatch(
-        ctx_ptr,
-        LV_HOST_OP_STEP,
-        type_id,
-        op_id,
-        state.ptr,
-        null_mut(),
-        std::ptr::null(),
-        0,
-        &mut out as *mut LvOptValueOut as *mut c_void,
-    );
-    if status != LV_OK {
-        if !out.value.is_null() {
-            value_release(out.value);
-        }
-        return Err(context_error(&mut cctx, "plugin iterator step failed".to_string()));
-    }
-    match out.kind {
-        LV_OPT_NONE => Ok(None),
-        LV_OPT_VALUE => {
-            if out.value.is_null() {
-                Err(HostError::host("plugin iterator step returned no value"))
-            } else {
-                Ok(Some(take_handle_value(out.value)))
-            }
-        }
-        other => {
-            if !out.value.is_null() {
-                value_release(out.value);
-            }
-            Err(HostError::host(format!("plugin iterator step returned invalid kind {}", other)))
-        }
-    }
-}
-
-fn dispatch_close(
-    module: ModuleRef,
-    dispatch: LvHostTypeDispatchFn,
-    type_id: u64,
-    op_id: u64,
-    state: &PluginHostState,
-) -> Result<(), HostError> {
-    let mut cctx = HostCallContext {
-        host: None,
-        module: module_raw(module.get()),
-        op_ctx: None,
-        op_waker: None,
-        last_error: None,
-    };
-    let ctx_ptr = &mut cctx as *mut HostCallContext as *mut LvContext;
-    let status = dispatch(
-        ctx_ptr,
-        LV_HOST_OP_CLOSE,
-        type_id,
-        op_id,
-        state.ptr,
-        null_mut(),
-        std::ptr::null(),
-        0,
-        null_mut(),
-    );
-    if status == LV_OK {
-        Ok(())
-    } else {
-        Err(context_error(&mut cctx, "plugin close failed".to_string()))
-    }
-}
-
-fn dispatch_transfer(
-    module: ModuleRef,
-    dispatch: LvHostTypeDispatchFn,
-    type_id: u64,
-    op_id: u64,
-    state: &PluginHostState,
-) -> Result<Arc<dyn Any + Send + Sync>, HostError> {
-    let mut out = LvOpaqueOut { ptr: null_mut(), drop: None };
-    let mut cctx = HostCallContext {
-        host: None,
-        module: module_raw(module.get()),
-        op_ctx: None,
-        op_waker: None,
-        last_error: None,
-    };
-    let ctx_ptr = &mut cctx as *mut HostCallContext as *mut LvContext;
-    let status = dispatch(
-        ctx_ptr,
-        LV_HOST_OP_TRANSFER,
-        type_id,
-        op_id,
-        state.ptr,
-        null_mut(),
-        std::ptr::null(),
-        0,
-        &mut out as *mut LvOpaqueOut as *mut c_void,
-    );
-    if status != LV_OK {
-        if let Some(drop_fn) = out.drop {
-            if !out.ptr.is_null() {
-                drop_fn(out.ptr);
-            }
-        }
-        return Err(context_error(&mut cctx, "plugin transfer failed".to_string()));
-    }
-    let Some(drop_fn) = out.drop else {
-        if !out.ptr.is_null() {
-            return Err(HostError::host("plugin transfer returned payload without drop callback"));
-        }
-        return Err(HostError::host("plugin transfer returned no payload"));
-    };
-    if out.ptr.is_null() {
-        return Err(HostError::host("plugin transfer returned a null payload"));
-    }
-    Ok(Arc::new(PluginHostPayload { ptr: out.ptr, drop: drop_fn }))
-}
-
-fn dispatch_restore(
-    module: ModuleRef,
-    dispatch: LvHostTypeDispatchFn,
-    type_id: u64,
-    op_id: u64,
-    state_drop: LvStateDropFn,
-    payload: &dyn Any,
-) -> Result<PluginHostState, HostError> {
-    let Some(payload) = payload.downcast_ref::<PluginHostPayload>() else {
-        return Err(HostError::host("host transfer payload has an unexpected type"));
-    };
-    let mut out = LvStateOut { ptr: null_mut() };
-    let mut cctx = HostCallContext {
-        host: None,
-        module: module_raw(module.get()),
-        op_ctx: None,
-        op_waker: None,
-        last_error: None,
-    };
-    let ctx_ptr = &mut cctx as *mut HostCallContext as *mut LvContext;
-    let status = dispatch(
-        ctx_ptr,
-        LV_HOST_OP_RESTORE,
-        type_id,
-        op_id,
-        payload.ptr,
-        null_mut(),
-        std::ptr::null(),
-        0,
-        &mut out as *mut LvStateOut as *mut c_void,
-    );
-    if status != LV_OK {
-        return Err(context_error(&mut cctx, "plugin restore failed".to_string()));
-    }
-    if out.ptr.is_null() {
-        return Err(HostError::host("plugin restore returned a null state"));
-    }
-    Ok(PluginHostState::new(out.ptr, state_drop, type_id, module.get().module_id))
 }
 
 // ---------------------------------------------------------------------------
