@@ -1,5 +1,6 @@
 use levitas_core::Number;
 use levitas_core::ops::{BinaryOp, UnaryOp};
+use levitas_diagnostics::Span;
 
 #[derive(Debug, Clone)]
 pub enum FormattedPart {
@@ -13,10 +14,59 @@ pub struct Expr {
     pub kind: ExprKind,
 }
 
-/// One formal parameter: `name` or `name = default` (SPEC §3, §6.3).
+/// A type expression (SPEC §3, §4.13): named/qualified types with optional
+/// generic arguments, `T?` optionals, and function types. Types are erased
+/// before runtime, but the syntax tree preserves them for the checker and
+/// formatter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Type {
+    pub line: usize,
+    pub span: Span,
+    pub kind: TypeKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeKind {
+    Named { path: Vec<String>, args: Vec<Type> },
+    Optional(Box<Type>),
+    Function { params: Vec<FnTypeParam>, ret: Box<Type>, is_async: bool },
+}
+
+/// One parameter in a function type: `name: Type` or `name: Type = ...`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FnTypeParam {
+    pub line: usize,
+    pub name: String,
+    pub ty: Type,
+    /// True for `= ...` (optional/defaultable parameter in a function type).
+    pub optional: bool,
+}
+
+/// One generic parameter: `T` or `T: Eq + Ord`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeParam {
+    pub line: usize,
+    pub span: Span,
+    pub name: String,
+    pub constraints: Vec<String>,
+}
+
+/// A record/enum field: `name: Type` (the type is `None` only for legacy
+/// untyped declarations accepted for 0.1.x compatibility).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypedField {
+    pub line: usize,
+    pub name: String,
+    pub ty: Option<Type>,
+}
+
+/// One formal parameter: `name`, `name: Type`, `name = default`, or
+/// `name: Type = default` (SPEC §3, §6.3).
 #[derive(Debug, Clone)]
 pub struct Param {
+    pub line: usize,
     pub name: String,
+    pub ty: Option<Type>,
     pub default: Option<Box<Expr>>,
 }
 
@@ -48,7 +98,17 @@ pub enum ExprKind {
     /// place (SPEC 7.1/5.5), so a parenthesized receiver is a temporary.
     Paren(Box<Expr>),
     IfExpr { cond: Box<Expr>, then_expr: Box<Expr>, else_expr: Box<Expr> },
-    Function { name: Option<String>, params: Vec<Param>, body: Vec<Stmt>, is_async: bool },
+    Function {
+        name: Option<String>,
+        type_params: Vec<TypeParam>,
+        params: Vec<Param>,
+        return_type: Option<Box<Type>>,
+        body: Vec<Stmt>,
+        is_async: bool,
+    },
+    /// `value is Type` (SPEC §3.3, §4.13): type-test expression at comparison
+    /// precedence, non-associative with comparisons.
+    TypeTest { value: Box<Expr>, ty: Box<Type> },
     // Construction literal Head { field: value, ... }: head is the dotted
     // path as an expression; field initializers keep source order
     // (validation and storage order are the runtime's job, spec 3.3/4.10/4.11).
@@ -73,6 +133,8 @@ pub enum MatchBody {
 pub enum Pattern {
     Wildcard,
     Binding(String),
+    /// `name: Type` typed match binding pattern (SPEC §3, §4.13).
+    TypedBinding { name: String, ty: Type },
     NoneLit,
     BoolLit(bool),
     NumberLit(Number),
@@ -93,12 +155,21 @@ pub struct Stmt {
 pub enum StmtKind {
     Expr(Expr),
     Assign { target: Box<Expr>, op: AssignOp, value: Expr },
+    /// `name: Type = expr` typed local/top-level binding (SPEC §3).
+    TypedBinding { name: String, ty: Box<Type>, value: Expr },
     If { cond: Expr, then_body: Vec<Stmt>, else_body: Vec<Stmt> },
     While { cond: Expr, body: Vec<Stmt> },
     For { pattern: Box<Expr>, iter: Expr, body: Vec<Stmt> },
-    FnDef { name: String, params: Vec<Param>, body: Vec<Stmt>, is_async: bool },
-    EnumDecl { name: String, variants: Vec<EnumVariantDecl> },
-    RecordDecl { name: String, fields: Vec<String> },
+    FnDef {
+        name: String,
+        type_params: Vec<TypeParam>,
+        params: Vec<Param>,
+        return_type: Option<Box<Type>>,
+        body: Vec<Stmt>,
+        is_async: bool,
+    },
+    EnumDecl { name: String, type_params: Vec<TypeParam>, variants: Vec<EnumVariantDecl> },
+    RecordDecl { name: String, type_params: Vec<TypeParam>, fields: Vec<TypedField> },
     Return(Option<Expr>),
     Break,
     Continue,
@@ -111,9 +182,9 @@ pub enum StmtKind {
 #[derive(Debug, Clone)]
 pub struct EnumVariantDecl {
     pub name: String,
-    // Declared field names in declaration order; empty for a nullary
+    // Declared fields in declaration order; empty for a nullary
     // variant and for a zero-field variant (both are the same value).
-    pub fields: Vec<String>,
+    pub fields: Vec<TypedField>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

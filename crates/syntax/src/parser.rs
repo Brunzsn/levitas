@@ -462,8 +462,41 @@ impl Parser {
                 let expr = self.parse_expr()?;
                 Ok(Stmt { line, kind: StmtKind::Throw(expr) })
             }
+            TokTag::Ident if self.is_typed_binding_ahead() => self.parse_typed_binding(line),
             _ => self.parse_expr_or_assign_stmt(line),
         }
+    }
+
+    fn type_can_start_at(&self, mut i: usize) -> bool {
+        while matches!(self.tokens.get(i).map(|t| &t.kind), Some(TokenKind::Newline)) {
+            i += 1;
+        }
+        matches!(
+            self.tokens.get(i).map(|t| &t.kind),
+            Some(TokenKind::Ident(_) | TokenKind::NoneLit | TokenKind::AsyncKw | TokenKind::LParen)
+        )
+    }
+
+    fn is_typed_binding_ahead(&self) -> bool {
+        matches!(self.tokens.get(self.pos).map(|t| &t.kind), Some(TokenKind::Ident(_)))
+            && matches!(self.tokens.get(self.pos + 1).map(|t| &t.kind), Some(TokenKind::Colon))
+            && self.type_can_start_at(self.pos + 2)
+    }
+
+    /// `IDENT ':' type '=' expr` (SPEC §3): explicit annotation on a local or
+    /// top-level binding.
+    fn parse_typed_binding(&mut self, line: usize) -> PResult<Stmt> {
+        let name = match self.advance().kind {
+            TokenKind::Ident(name) => name,
+            _ => unreachable!(),
+        };
+        self.expect(&TokenKind::Colon, "':'")?;
+        self.skip_newlines();
+        let ty = self.parse_type()?;
+        self.expect(&TokenKind::Assign, "'='")?;
+        self.skip_newlines();
+        let value = self.parse_expr()?;
+        Ok(Stmt { line, kind: StmtKind::TypedBinding { name, ty: Box::new(ty), value } })
     }
 
     fn parse_expr_or_assign_stmt(&mut self, line: usize) -> PResult<Stmt> {
@@ -500,7 +533,346 @@ impl Parser {
         }
     }
 
-    /// enum Name { Variant, Variant { fields }, ... } — top level only
+    fn parse_ident_type_name(&mut self, what: &str) -> PResult<Token> {
+        if matches!(self.peek().kind, TokenKind::Ident(_)) {
+            Ok(self.advance())
+        } else {
+            Err(self.error(format!("expected {}, found {}", what, describe(&self.peek().kind))))
+        }
+    }
+
+    /// `type := type_atom '?'?` (SPEC §3). Type positions keep spans because
+    /// the formatter uses them to tell generic angle brackets from comparisons.
+    fn parse_type(&mut self) -> PResult<Type> {
+        self.skip_newlines();
+        let start_line = self.peek().line;
+        let start = self.peek().span.start;
+        let mut ty = self.parse_type_atom()?;
+        if self.check(&TokenKind::Question) {
+            let question = self.advance();
+            ty = Type {
+                line: start_line,
+                span: Span::new(start, question.span.end),
+                kind: TypeKind::Optional(Box::new(ty)),
+            };
+        }
+        Ok(ty)
+    }
+
+    fn parse_type_atom(&mut self) -> PResult<Type> {
+        self.skip_newlines();
+        match self.peek().kind {
+            TokenKind::AsyncKw => {
+                let async_tok = self.advance();
+                self.skip_newlines();
+                self.expect(&TokenKind::LParen, "'('")?;
+                let (params, _) = self.parse_fn_type_params_after_lparen()?;
+                self.skip_newlines();
+                if !self.check(&TokenKind::TypeArrow) {
+                    return Err(self.error(format!(
+                        "expected '->' in function type, found {}",
+                        describe(&self.peek().kind)
+                    )));
+                }
+                self.bump(); // '->'
+                self.skip_newlines();
+                let ret = self.parse_type()?;
+                let end = ret.span.end;
+                Ok(Type {
+                    line: async_tok.line,
+                    span: Span::new(async_tok.span.start, end),
+                    kind: TypeKind::Function { params, ret: Box::new(ret), is_async: true },
+                })
+            }
+            TokenKind::LParen => {
+                let open = self.advance();
+                let (params, _) = self.parse_fn_type_params_after_lparen()?;
+                self.skip_newlines();
+                if !self.check(&TokenKind::TypeArrow) {
+                    return Err(self.error(format!(
+                        "expected '->' in function type, found {}",
+                        describe(&self.peek().kind)
+                    )));
+                }
+                self.bump(); // '->'
+                self.skip_newlines();
+                let ret = self.parse_type()?;
+                let end = ret.span.end;
+                Ok(Type {
+                    line: open.line,
+                    span: Span::new(open.span.start, end),
+                    kind: TypeKind::Function { params, ret: Box::new(ret), is_async: false },
+                })
+            }
+            TokenKind::Ident(_) | TokenKind::NoneLit => {
+                let first = self.advance();
+                let line = first.line;
+                let start = first.span.start;
+                let mut end = first.span.end;
+                let mut path = vec![match first.kind {
+                    TokenKind::Ident(name) => name,
+                    TokenKind::NoneLit => "none".to_string(),
+                    _ => unreachable!(),
+                }];
+                let bare_none = matches!(path[0].as_str(), "none");
+                while self.eat(&TokenKind::Dot) {
+                    self.skip_newlines();
+                    let seg = self.parse_ident_type_name("type name after '.'")?;
+                    end = seg.span.end;
+                    if let TokenKind::Ident(name) = seg.kind {
+                        path.push(name);
+                    }
+                }
+                let mut args = Vec::new();
+                if self.check(&TokenKind::Lt) && self.type_args_follow() {
+                    if path.len() == 1 && matches!(path[0].as_str(), "never" | "any") {
+                        return Err(self.error(format!(
+                            "built-in type '{}' does not take type arguments",
+                            path[0]
+                        )));
+                    }
+                    if path.len() == 1 && bare_none && path[0] == "none" {
+                        return Err(self.error("built-in type 'none' does not take type arguments"));
+                    }
+                    let (parsed, args_end) = self.parse_type_args()?;
+                    args = parsed;
+                    end = args_end;
+                }
+                Ok(Type {
+                    line,
+                    span: Span::new(start, end),
+                    kind: TypeKind::Named { path, args },
+                })
+            }
+            _ => Err(self.error(format!("expected type, found {}", describe(&self.peek().kind)))),
+        }
+    }
+
+    /// Whether the token after the current '<' can start a type argument (or
+    /// immediately closes an empty list, which parse_type_args rejects). This
+    /// keeps `x is int < 2` at comparison precedence instead of starting a
+    /// malformed generic type argument list.
+    fn type_args_follow(&self) -> bool {
+        let mut i = self.pos + 1;
+        while matches!(self.tokens.get(i).map(|t| &t.kind), Some(TokenKind::Newline)) {
+            i += 1;
+        }
+        matches!(
+            self.tokens.get(i).map(|t| &t.kind),
+            Some(
+                TokenKind::Ident(_)
+                    | TokenKind::NoneLit
+                    | TokenKind::AsyncKw
+                    | TokenKind::LParen
+                    | TokenKind::Gt
+                    | TokenKind::Shr
+                    | TokenKind::GtEq
+            )
+        )
+    }
+
+    fn parse_type_args(&mut self) -> PResult<(Vec<Type>, usize)> {
+        self.skip_newlines();
+        self.expect(&TokenKind::Lt, "'<'")?;
+        let mut args = Vec::new();
+        self.skip_newlines();
+        if self.at_type_gt() {
+            return Err(self.error("expected type argument after '<'"));
+        }
+        loop {
+            let ty = self.parse_type()?;
+            args.push(ty);
+            self.skip_newlines();
+            if self.eat(&TokenKind::Comma) {
+                self.skip_newlines();
+                if self.at_type_gt() {
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+        self.skip_newlines();
+        let end = self.expect_type_gt()?;
+        Ok((args, end))
+    }
+
+    /// Parse the parameter list of a function type after its opening '('.
+    fn parse_fn_type_params_after_lparen(&mut self) -> PResult<(Vec<FnTypeParam>, usize)> {
+        let mut params = Vec::new();
+        self.skip_newlines();
+        if !self.check(&TokenKind::RParen) {
+            loop {
+                self.skip_newlines();
+                let name_tok = self.parse_ident_type_name("parameter name in function type")?;
+                let line = name_tok.line;
+                let name = match name_tok.kind {
+                    TokenKind::Ident(name) => name,
+                    _ => unreachable!(),
+                };
+                self.skip_newlines();
+                self.expect(&TokenKind::Colon, "':'")?;
+                self.skip_newlines();
+                let ty = self.parse_type()?;
+                self.skip_newlines();
+                let optional = if self.eat(&TokenKind::Assign) {
+                    self.skip_newlines();
+                    if !self.check(&TokenKind::Ellipsis) {
+                        return Err(self.error(format!(
+                            "expected '...' after '=' in function type parameter, found {}",
+                            describe(&self.peek().kind)
+                        )));
+                    }
+                    self.bump();
+                    true
+                } else {
+                    false
+                };
+                params.push(FnTypeParam { line, name, ty, optional });
+                self.skip_newlines();
+                if self.eat(&TokenKind::Comma) {
+                    self.skip_newlines();
+                    if self.check(&TokenKind::RParen) {
+                        break;
+                    }
+                    continue;
+                }
+                break;
+            }
+        }
+        self.skip_newlines();
+        if !self.check(&TokenKind::RParen) {
+            return Err(self.error(format!(
+                "expected ')' in function type, found {}",
+                describe(&self.peek().kind)
+            )));
+        }
+        let close = self.advance();
+        Ok((params, close.span.end))
+    }
+
+    /// Generic parameter list `<T: Eq + Ord, U>` on declarations (SPEC §3).
+    fn parse_type_params(&mut self) -> PResult<Vec<TypeParam>> {
+        self.skip_newlines();
+        self.expect(&TokenKind::Lt, "'<'")?;
+        let mut params = Vec::new();
+        self.skip_newlines();
+        if self.at_type_gt() {
+            return Err(self.error("expected type parameter name after '<'"));
+        }
+        loop {
+            self.skip_newlines();
+            let name_tok = self.parse_ident_type_name("type parameter name")?;
+            let line = name_tok.line;
+            let start = name_tok.span.start;
+            let mut end = name_tok.span.end;
+            let name = match name_tok.kind {
+                TokenKind::Ident(name) => name,
+                _ => unreachable!(),
+            };
+            let mut constraints = Vec::new();
+            if self.eat(&TokenKind::Colon) {
+                self.skip_newlines();
+                loop {
+                    let constraint = self.parse_ident_type_name("constraint name")?;
+                    end = constraint.span.end;
+                    if let TokenKind::Ident(c) = constraint.kind {
+                        constraints.push(c);
+                    }
+                    self.skip_newlines();
+                    if self.eat(&TokenKind::Plus) {
+                        self.skip_newlines();
+                        continue;
+                    }
+                    break;
+                }
+            }
+            params.push(TypeParam {
+                line,
+                span: Span::new(start, end),
+                name,
+                constraints,
+            });
+            self.skip_newlines();
+            if self.eat(&TokenKind::Comma) {
+                self.skip_newlines();
+                if self.at_type_gt() {
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+        self.skip_newlines();
+        self.expect_type_gt()?;
+        Ok(params)
+    }
+
+    fn at_type_gt(&self) -> bool {
+        matches!(self.peek().kind, TokenKind::Gt | TokenKind::Shr | TokenKind::GtEq)
+    }
+
+    /// Consume one type-closing '>'. A lexed '>>' or '>=' is split in place:
+    /// the first '>' closes the current generic list and the remainder stays
+    /// available as the next token for an enclosing list or following '='.
+    fn expect_type_gt(&mut self) -> PResult<usize> {
+        self.skip_newlines();
+        match self.peek().kind {
+            TokenKind::Gt => {
+                let tok = self.advance();
+                Ok(tok.span.end)
+            }
+            TokenKind::Shr | TokenKind::GtEq => {
+                let tok = &mut self.tokens[self.pos];
+                let consumed_end = tok.span.start + 1;
+                let was_shr = matches!(&tok.kind, TokenKind::Shr);
+                tok.kind = if was_shr { TokenKind::Gt } else { TokenKind::Assign };
+                tok.col += 1;
+                tok.span.start += 1;
+                Ok(consumed_end)
+            }
+            _ => Err(self.error(format!(
+                "expected '>', found {}",
+                describe(&self.peek().kind)
+            ))),
+        }
+    }
+
+    /// Consume a lambda/arm `=>`. A preceding generic type ending in `>`
+    /// immediately followed by `=>` lexes `>=` + `>`; splitting the `>=`
+    /// leaves an adjacent `=` and `>`, which together are this arrow.
+    fn expect_arrow(&mut self) -> PResult<()> {
+        if self.suppress_newlines > 0 {
+            self.skip_newlines();
+        }
+        if self.check(&TokenKind::Arrow) {
+            self.bump();
+            return Ok(());
+        }
+        if self.check(&TokenKind::Assign) {
+            let assign_end = self.peek().span.end;
+            if let Some(next) = self.tokens.get(self.pos + 1) {
+                if matches!(next.kind, TokenKind::Gt) && next.span.start == assign_end {
+                    self.bump();
+                    self.bump();
+                    return Ok(());
+                }
+            }
+        }
+        Err(self.error(format!("expected '=>', found {}", describe(&self.peek().kind))))
+    }
+
+    fn parse_optional_return_type(&mut self) -> PResult<Option<Type>> {
+        if !self.lookahead(&TokenKind::TypeArrow) {
+            return Ok(None);
+        }
+        self.skip_newlines();
+        self.bump(); // '->'
+        self.skip_newlines();
+        Ok(Some(self.parse_type()?))
+    }
+
+    /// enum Name<T> { Variant { fields }, ... } — top level only
     /// (enforced by the caller via parse_statement's top_level flag).
     fn parse_enum_decl(&mut self, line: usize) -> PResult<Stmt> {
         self.bump(); // 'enum'
@@ -508,6 +880,12 @@ impl Parser {
         let name = match self.advance().kind {
             TokenKind::Ident(name) => name,
             other => return Err(self.error(format!("expected enum name after 'enum', found {}", describe(&other)))),
+        };
+        self.skip_newlines();
+        let type_params = if self.check(&TokenKind::Lt) {
+            self.parse_type_params()?
+        } else {
+            Vec::new()
         };
         self.skip_newlines();
         self.expect(&TokenKind::LBrace, "'{'")?;
@@ -526,7 +904,7 @@ impl Parser {
             if !seen_variants.insert(vname.clone()) {
                 return Err(self.error(format!("duplicate variant '{}' in enum {}", vname, name)));
             }
-            let mut fields: Vec<String> = Vec::new();
+            let mut fields: Vec<TypedField> = Vec::new();
             let mut seen_fields: HashSet<String> = HashSet::new();
             self.skip_newlines();
             if self.eat(&TokenKind::LBrace) {
@@ -534,6 +912,7 @@ impl Parser {
                 if !self.check(&TokenKind::RBrace) {
                     loop {
                         self.skip_newlines();
+                        let field_line = self.peek().line;
                         let field = match self.advance().kind {
                             TokenKind::Ident(f) => f,
                             other => return Err(self.error(format!("expected field name, found {}", describe(&other)))),
@@ -541,7 +920,13 @@ impl Parser {
                         if !seen_fields.insert(field.clone()) {
                             return Err(self.error(format!("duplicate field '{}' in variant {}.{}", field, name, vname)));
                         }
-                        fields.push(field);
+                        let ty = if self.eat(&TokenKind::Colon) {
+                            self.skip_newlines();
+                            Some(self.parse_type()?)
+                        } else {
+                            None
+                        };
+                        fields.push(TypedField { line: field_line, name: field, ty });
                         self.skip_newlines();
                         if !self.eat(&TokenKind::Comma) { break; }
                         self.skip_newlines();
@@ -559,7 +944,7 @@ impl Parser {
         }
         self.skip_newlines();
         self.expect(&TokenKind::RBrace, "'}'")?;
-        Ok(Stmt { line, kind: StmtKind::EnumDecl { name, variants } })
+        Ok(Stmt { line, kind: StmtKind::EnumDecl { name, type_params, variants } })
     }
 
     fn parse_dotted_name(&mut self) -> PResult<Vec<String>> {
@@ -646,10 +1031,16 @@ impl Parser {
             _ => unreachable!(),
         };
         self.skip_newlines();
+        let type_params = if self.check(&TokenKind::Lt) {
+            self.parse_type_params()?
+        } else {
+            Vec::new()
+        };
+        self.skip_newlines();
         self.expect(&TokenKind::LBrace, "'{'")?;
         self.suppress_newlines += 1;
         self.skip_newlines();
-        let mut fields: Vec<String> = Vec::new();
+        let mut fields: Vec<TypedField> = Vec::new();
         let mut seen_fields: HashSet<String> = HashSet::new();
         if !self.check(&TokenKind::RBrace) {
             loop {
@@ -658,6 +1049,7 @@ impl Parser {
                     let other = describe(&self.peek().kind);
                     return Err(self.error(format!("expected field name in record {}, found {}", name, other)));
                 }
+                let field_line = self.peek().line;
                 let field = match self.advance().kind {
                     TokenKind::Ident(name) => name,
                     _ => unreachable!(),
@@ -665,7 +1057,13 @@ impl Parser {
                 if !seen_fields.insert(field.clone()) {
                     return Err(self.error_at(&self.tokens[self.pos - 1], format!("duplicate field '{}' in record {}", field, name)));
                 }
-                fields.push(field);
+                let ty = if self.eat(&TokenKind::Colon) {
+                    self.skip_newlines();
+                    Some(self.parse_type()?)
+                } else {
+                    None
+                };
+                fields.push(TypedField { line: field_line, name: field, ty });
                 if !self.eat(&TokenKind::Comma) { break; }
                 self.skip_newlines();
                 if self.check(&TokenKind::RBrace) { break; }
@@ -674,7 +1072,7 @@ impl Parser {
         self.skip_newlines();
         self.expect(&TokenKind::RBrace, "'}'")?;
         self.suppress_newlines -= 1;
-        Ok(Stmt { line, kind: StmtKind::RecordDecl { name, fields } })
+        Ok(Stmt { line, kind: StmtKind::RecordDecl { name, type_params, fields } })
     }
 
     fn is_construct_ahead(&self) -> bool {
@@ -771,13 +1169,23 @@ impl Parser {
             other => return Err(self.error(format!("expected function name after 'function', found {}", describe(&other)))),
         };
         // Note: advance() already moved past; error line uses following token, acceptable.
+        self.skip_newlines();
+        let type_params = if self.check(&TokenKind::Lt) {
+            self.parse_type_params()?
+        } else {
+            Vec::new()
+        };
         let params = self.parse_params()?;
+        let return_type = self.parse_optional_return_type()?.map(Box::new);
         let saved_await = self.await_context;
         self.await_context = if is_async { AwaitContext::Allowed } else { AwaitContext::SyncFunction };
         let parsed_body = self.parse_braced_block();
         self.await_context = saved_await;
         let body = parsed_body?;
-        Ok(Stmt { line, kind: StmtKind::FnDef { name, params, body, is_async } })
+        Ok(Stmt {
+            line,
+            kind: StmtKind::FnDef { name, type_params, params, return_type, body, is_async },
+        })
     }
 
     fn is_named_function_start(&self) -> bool {
@@ -816,6 +1224,12 @@ impl Parser {
                         is_eof: false,
                     });
                 }
+                let ty = if self.eat(&TokenKind::Colon) {
+                    self.skip_newlines();
+                    Some(self.parse_type()?)
+                } else {
+                    None
+                };
                 let default = if self.eat(&TokenKind::Assign) {
                     seen_default = true;
                     self.skip_newlines();
@@ -838,7 +1252,7 @@ impl Parser {
                     }
                     None
                 };
-                params.push(Param { name, default });
+                params.push(Param { line: name_line, name, ty, default });
                 if !self.eat(&TokenKind::Comma) { break; }
                 self.skip_newlines();
                 if self.check(&TokenKind::RParen) { break; }
@@ -898,10 +1312,21 @@ impl Parser {
         self.await_context = saved_await;
         let body_expr = parsed_body?;
         let body = vec![Stmt { line, kind: StmtKind::Return(Some(body_expr)) }];
-        Ok(Expr { line, kind: ExprKind::Function { name: None, params, body, is_async } })
+        Ok(Expr {
+            line,
+            kind: ExprKind::Function {
+                name: None,
+                type_params: Vec::new(),
+                params,
+                return_type: None,
+                body,
+                is_async,
+            },
+        })
     }
 
-    /// Function expression: `function [name](params) { body }` (name optional).
+    /// Function expression: `function [name]<type_params>(params) -> R { body }`
+    /// (name/type params/return type optional; SPEC §3).
     fn parse_function_expr(&mut self, line: usize, is_async: bool) -> PResult<Expr> {
         self.bump(); // 'function'
         self.skip_newlines();
@@ -913,13 +1338,22 @@ impl Parser {
         } else {
             None
         };
+        let type_params = if self.check(&TokenKind::Lt) {
+            self.parse_type_params()?
+        } else {
+            Vec::new()
+        };
         let params = self.parse_params()?;
+        let return_type = self.parse_optional_return_type()?.map(Box::new);
         let saved_await = self.await_context;
         self.await_context = if is_async { AwaitContext::Allowed } else { AwaitContext::SyncFunction };
         let parsed_body = self.parse_braced_block();
         self.await_context = saved_await;
         let body = parsed_body?;
-        Ok(Expr { line, kind: ExprKind::Function { name, params, body, is_async } })
+        Ok(Expr {
+            line,
+            kind: ExprKind::Function { name, type_params, params, return_type, body, is_async },
+        })
     }
 
     /// Async primary: 'async function ...' or an async arrow lambda.
@@ -934,16 +1368,17 @@ impl Parser {
                 if !self.guard_no_lambda
                     && matches!(self.tokens.get(self.pos + 1).map(|t| &t.kind), Some(TokenKind::Arrow)) =>
             {
+                let param_line = self.peek().line;
                 let name = match self.advance().kind {
                     TokenKind::Ident(name) => name,
                     _ => unreachable!(),
                 };
                 self.bump(); // =>
-                self.parse_arrow_function(line, vec![Param { name, default: None }], true)
+                self.parse_arrow_function(line, vec![Param { line: param_line, name, ty: None, default: None }], true)
             }
             TokTag::LParen if !self.guard_no_lambda && self.is_arrow_ahead() => {
                 let params = self.parse_params()?;
-                self.expect(&TokenKind::Arrow, "'=>'")?;
+                self.expect_arrow()?;
                 self.parse_arrow_function(line, params, true)
             }
             _ => {
@@ -966,7 +1401,7 @@ impl Parser {
             TokenKind::Eof | TokenKind::RBrace | TokenKind::Else | TokenKind::Elif | TokenKind::Semi | TokenKind::Newline => false,
             // `if` and `function` are allowed here: `return if cond { a } else { b }`
             // is an if-expression and `return function() { ... }` a function value.
-            TokenKind::While | TokenKind::For | TokenKind::Return | TokenKind::Break | TokenKind::Continue | TokenKind::Try | TokenKind::Catch | TokenKind::Finally | TokenKind::Throw | TokenKind::ImportKw | TokenKind::FromKw | TokenKind::AsKw => false,
+            TokenKind::While | TokenKind::For | TokenKind::Return | TokenKind::Break | TokenKind::Continue | TokenKind::Try | TokenKind::Catch | TokenKind::Finally | TokenKind::Throw | TokenKind::ImportKw | TokenKind::FromKw | TokenKind::AsKw | TokenKind::IsKw => false,
 
             _ => true,
         }
@@ -1031,6 +1466,18 @@ impl Parser {
             // A comparison operator at the start of a new line does not continue.
             return Ok(left);
         }
+        if self.check(&TokenKind::IsKw) {
+            let line = self.peek().line;
+            self.bump();
+            self.skip_newlines();
+            let ty = self.parse_type()?;
+            if self.chained_comparison_ahead() {
+                return Err(self.error(
+                    "comparison operators cannot be chained; use parentheses to group comparisons",
+                ));
+            }
+            return Ok(Expr { line, kind: ExprKind::TypeTest { value: Box::new(left), ty: Box::new(ty) } });
+        }
         let Some(op) = self.comparison_op() else { return Ok(left) };
         let line = self.peek().line;
         self.bump();
@@ -1047,17 +1494,27 @@ impl Parser {
     /// Consumes intervening newlines (landing on the operator) only when one
     /// is found, so the chained error points at the second operator even
     /// across lines, while a non-operator next line still ends the statement.
+    fn is_comparison_token(kind: &TokenKind) -> bool {
+        matches!(
+            kind,
+            TokenKind::EqEq
+                | TokenKind::NotEq
+                | TokenKind::Lt
+                | TokenKind::LtEq
+                | TokenKind::Gt
+                | TokenKind::GtEq
+                | TokenKind::In
+                | TokenKind::IsKw
+        )
+    }
     fn chained_comparison_ahead(&mut self) -> bool {
         if self.suppress_newlines > 0 {
             self.skip_newlines();
-            return self.comparison_op().is_some();
+            return Self::is_comparison_token(&self.peek().kind);
         }
         let mut i = self.pos;
         while matches!(self.tokens.get(i).map(|t| &t.kind), Some(TokenKind::Newline)) { i += 1; }
-        let found = matches!(
-            self.tokens.get(i).map(|t| &t.kind),
-            Some(TokenKind::EqEq | TokenKind::NotEq | TokenKind::Lt | TokenKind::LtEq | TokenKind::Gt | TokenKind::GtEq | TokenKind::In)
-        );
+        let found = self.tokens.get(i).map(|t| Self::is_comparison_token(&t.kind)).unwrap_or(false);
         if found { self.pos = i; }
         found
     }
@@ -1352,7 +1809,7 @@ impl Parser {
                 Some(guard?)
             } else { None };
             self.skip_newlines();
-            self.expect(&TokenKind::Arrow, "'=>'")?;
+            self.expect_arrow()?;
             self.skip_newlines();
             // A brace immediately after the arrow opens a block arm body,
             // not a map literal; parenthesize a map arm body.
@@ -1404,6 +1861,19 @@ impl Parser {
                         TokenKind::Ident(n) => segs.push(n),
                         other => return Err(self.error(format!("expected name after '.', found {}", describe(&other)))),
                     }
+                }
+                if segs.len() == 1
+                    && self.check(&TokenKind::Colon)
+                    && self.type_can_start_at(self.pos + 1)
+                {
+                    let name = segs.pop().expect("single segment");
+                    self.bump(); // ':'
+                    self.skip_newlines();
+                    let ty = self.parse_type()?;
+                    if name != "_" {
+                        self.register_pattern_binding(bindings, &name)?;
+                    }
+                    return Ok(Pattern::TypedBinding { name, ty });
                 }
                 if segs.len() == 1 && segs[0] == "_" {
                     return Ok(Pattern::Wildcard);
@@ -1580,7 +2050,7 @@ impl Parser {
                 if !self.guard_no_lambda && matches!(self.tokens.get(self.pos + 1).map(|t| &t.kind), Some(TokenKind::Arrow)) {
                     let name = match self.advance().kind { TokenKind::Ident(name) => name, _ => unreachable!() };
                     self.bump(); // =>
-                    self.parse_arrow_function(line, vec![Param { name, default: None }], false)
+                    self.parse_arrow_function(line, vec![Param { line, name, ty: None, default: None }], false)
                 } else if !suppressed && self.is_construct_ahead() {
                     let name = match self.advance().kind { TokenKind::Ident(name) => name, _ => unreachable!() };
                     self.parse_construct(line, name)
@@ -1595,7 +2065,7 @@ impl Parser {
                 // arm's arrow is not a lambda parameter list (D1).
                 if !self.guard_no_lambda && self.is_arrow_ahead() {
                     let params = self.parse_params()?;
-                    self.expect(&TokenKind::Arrow, "'=>'")?;
+                    self.expect_arrow()?;
                     self.parse_arrow_function(line, params, false)
                 } else {
                     self.bump();

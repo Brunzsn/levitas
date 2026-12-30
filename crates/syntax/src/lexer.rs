@@ -51,11 +51,15 @@ pub enum TokenKind {
     AndKw,
     OrKw,
     NotKw,
+    IsKw,
     ImportKw,
     FromKw,
     AsKw,
     Assign,
     Arrow,
+    TypeArrow,
+    Question,
+    Ellipsis,
     PlusEq,
     MinusEq,
     StarEq,
@@ -175,9 +179,13 @@ pub fn describe(kind: &TokenKind) -> String {
         TokenKind::FalseLit => "'false'".to_string(),
         TokenKind::NoneLit => "'none'".to_string(),
         TokenKind::Arrow => "'=>'".to_string(),
+        TokenKind::TypeArrow => "'->'".to_string(),
+        TokenKind::Question => "'?'".to_string(),
+        TokenKind::Ellipsis => "'...'".to_string(),
         TokenKind::AndKw => "'and'".to_string(),
         TokenKind::OrKw => "'or'".to_string(),
         TokenKind::NotKw => "'not'".to_string(),
+        TokenKind::IsKw => "'is'".to_string(),
         TokenKind::ImportKw => "'import'".to_string(),
         TokenKind::FromKw => "'from'".to_string(),
         TokenKind::AsKw => "'as'".to_string(),
@@ -873,9 +881,21 @@ impl Lexer<'_> {
             b':' => { self.bump_ascii(); TokenKind::Colon }
             b';' => { self.bump_ascii(); TokenKind::Semi }
             b'.' if self.byte_at(self.pos + 1).map(|c| c.is_ascii_digit()).unwrap_or(false) => TokenKind::Number(match self.lex_number() { Ok(n) => n, Err(msg) => return Err(self.error_from(line, col, start_pos, msg, false)) }),
+            b'.' if self.byte_at(self.pos + 1) == Some(b'.') && self.byte_at(self.pos + 2) == Some(b'.') => {
+                self.bump_ascii();
+                self.bump_ascii();
+                self.bump_ascii();
+                TokenKind::Ellipsis
+            }
             b'.' => { self.bump_ascii(); TokenKind::Dot }
+            b'?' => { self.bump_ascii(); TokenKind::Question }
             b'+' => { self.bump_ascii(); if self.peek_byte() == Some(b'=') { self.bump_ascii(); TokenKind::PlusEq } else { TokenKind::Plus } }
-            b'-' => { self.bump_ascii(); if self.peek_byte() == Some(b'=') { self.bump_ascii(); TokenKind::MinusEq } else { TokenKind::Minus } }
+            b'-' => {
+                self.bump_ascii();
+                if self.peek_byte() == Some(b'=') { self.bump_ascii(); TokenKind::MinusEq }
+                else if self.peek_byte() == Some(b'>') { self.bump_ascii(); TokenKind::TypeArrow }
+                else { TokenKind::Minus }
+            }
             b'%' => { self.bump_ascii(); if self.peek_byte() == Some(b'=') { self.bump_ascii(); TokenKind::PercentEq } else { TokenKind::Percent } }
             b'*' => {
                 self.bump_ascii();
@@ -935,6 +955,7 @@ impl Lexer<'_> {
                     "and" => TokenKind::AndKw,
                     "or" => TokenKind::OrKw,
                     "not" => TokenKind::NotKw,
+                    "is" => TokenKind::IsKw,
                     "import" => TokenKind::ImportKw,
                     "from" => TokenKind::FromKw,
                     "as" => TokenKind::AsKw,
@@ -1247,5 +1268,86 @@ mod tests {
         let lexed = lex_with_trivia(source).expect("lex with trivia");
         let trivia: Vec<_> = lexed.trivia.iter().map(|t| t.kind).collect();
         assert_eq!(trivia, vec![TriviaKind::Whitespace]);
+    }
+
+    #[test]
+    fn type_syntax_tokens_lex_distinctly() {
+        assert_eq!(
+            kinds("-> ? ... is"),
+            vec![
+                TokenKind::TypeArrow,
+                TokenKind::Question,
+                TokenKind::Ellipsis,
+                TokenKind::IsKw,
+                TokenKind::Eof,
+            ]
+        );
+        assert_eq!(describe(&TokenKind::TypeArrow), "'->'");
+        assert_eq!(describe(&TokenKind::Question), "'?'");
+        assert_eq!(describe(&TokenKind::Ellipsis), "'...'");
+        assert_eq!(describe(&TokenKind::IsKw), "'is'");
+    }
+
+    #[test]
+    fn arrows_and_question_do_not_break_existing_operators() {
+        assert_eq!(
+            kinds("=> -> -= - > ?"),
+            vec![
+                TokenKind::Arrow,
+                TokenKind::TypeArrow,
+                TokenKind::MinusEq,
+                TokenKind::Minus,
+                TokenKind::Gt,
+                TokenKind::Question,
+                TokenKind::Eof,
+            ]
+        );
+        assert_eq!(
+            kinds("a--b"),
+            vec![
+                TokenKind::Ident("a".to_string()),
+                TokenKind::Minus,
+                TokenKind::Minus,
+                TokenKind::Ident("b".to_string()),
+                TokenKind::Eof,
+            ]
+        );
+        assert_eq!(
+            kinds("a->b"),
+            vec![
+                TokenKind::Ident("a".to_string()),
+                TokenKind::TypeArrow,
+                TokenKind::Ident("b".to_string()),
+                TokenKind::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn ellipsis_and_numbers_and_dots_lex_unambiguously() {
+        assert_eq!(
+            kinds("... . .5 1. 1..."),
+            vec![
+                TokenKind::Ellipsis,
+                TokenKind::Dot,
+                TokenKind::Number(Number::Float(0.5)),
+                TokenKind::Number(Number::Int(1)),
+                TokenKind::Dot,
+                TokenKind::Number(Number::Int(1)),
+                TokenKind::Ellipsis,
+                TokenKind::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn is_is_a_keyword_but_identifiers_containing_it_are_not() {
+        let tokens = lex("is").expect("lex");
+        assert_eq!(tokens[0].kind, TokenKind::IsKw);
+        assert_eq!((tokens[0].line, tokens[0].col), (1, 1));
+        for source in ["isx", "myis", "is_", "island", "is1", "_is"] {
+            let tokens = lex(source).expect("lex");
+            assert_eq!(tokens[0].kind, TokenKind::Ident(source.to_string()), "{source}");
+        }
     }
 }

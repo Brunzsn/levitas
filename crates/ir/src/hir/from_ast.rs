@@ -649,6 +649,9 @@ impl<'a> FunctionLowerer<'a> {
             StmtKind::Assign { target, op, value } => {
                 self.lower_assign(region, target, *op, value, stmt.line)?;
             }
+            StmtKind::TypedBinding { name, value, .. } => {
+                self.lower_typed_binding(region, name, value, stmt.line)?;
+            }
             StmtKind::If {
                 cond,
                 then_body,
@@ -701,6 +704,7 @@ impl<'a> FunctionLowerer<'a> {
                 params,
                 body,
                 is_async,
+                ..
             } => {
                 let node_ptr = stmt as *const Stmt as usize;
                 let child_id = self.lower_nested_function(
@@ -720,13 +724,16 @@ impl<'a> FunctionLowerer<'a> {
                 let target = self.resolve_value_target(name, stmt.line)?;
                 self.bind_target_value(region, target, closure.operand, stmt.line);
             }
-            StmtKind::EnumDecl { name, variants } => {
+            StmtKind::EnumDecl { name, variants, .. } => {
                 let decl = EnumTypeVal::new(
                     name.clone(),
                     variants
                         .iter()
                         .map(|variant| {
-                            EnumVariantVal::new(variant.name.clone(), variant.fields.clone())
+                            EnumVariantVal::new(
+                                variant.name.clone(),
+                                variant.fields.iter().map(|field| field.name.clone()).collect(),
+                            )
                         })
                         .collect(),
                 );
@@ -735,8 +742,11 @@ impl<'a> FunctionLowerer<'a> {
                 let target = self.resolve_value_target(name, stmt.line)?;
                 self.bind_target_value(region, target, value.operand, stmt.line);
             }
-            StmtKind::RecordDecl { name, fields } => {
-                let decl = RecordTypeVal::new(name.clone(), fields.clone());
+            StmtKind::RecordDecl { name, fields, .. } => {
+                let decl = RecordTypeVal::new(
+                    name.clone(),
+                    fields.iter().map(|field| field.name.clone()).collect(),
+                );
                 let value = self.const_operand_with_inst(
                     region,
                     Value::RecordType(Rc::new(decl)),
@@ -934,6 +944,21 @@ impl<'a> FunctionLowerer<'a> {
             iter: iter.operand,
             body,
         });
+        Ok(())
+    }
+
+    fn lower_typed_binding(
+        &mut self,
+        region: &mut Region,
+        name: &str,
+        value: &Expr,
+        line: usize,
+    ) -> LowerResult<()> {
+        // Type annotations are erased before runtime in this wave: a typed
+        // binding lowers exactly like a plain assignment.
+        let rhs = self.lower_expr(region, value)?;
+        let binding = self.resolve_value_target(name, line)?;
+        self.bind_target_value(region, binding, rhs.operand, line);
         Ok(())
     }
 
@@ -1256,6 +1281,7 @@ impl<'a> FunctionLowerer<'a> {
                 params,
                 body,
                 is_async,
+                ..
             } => {
                 let node_ptr = expr as *const Expr as usize;
                 let child_id = self.lower_nested_function(
@@ -1288,6 +1314,14 @@ impl<'a> FunctionLowerer<'a> {
                 .ok_or_else(|| {
                     LowerError::new(line, "match", "match expression did not produce a value")
                 }),
+            ExprKind::TypeTest { value, .. } => {
+                let _ = value;
+                Err(LowerError::new(
+                    line,
+                    "type-test",
+                    "type-test expressions ('is') are not supported at runtime yet",
+                ))
+            }
         }
     }
 
@@ -1738,6 +1772,13 @@ impl<'a> FunctionLowerer<'a> {
         match pattern {
             AstPattern::Wildcard => Ok(Pattern::Wildcard),
             AstPattern::Binding(name) => Ok(Pattern::Bind(self.resolve_value_target(name, line)?)),
+            AstPattern::TypedBinding { name, .. } => {
+                if name == "_" {
+                    Ok(Pattern::Wildcard)
+                } else {
+                    Ok(Pattern::Bind(self.resolve_value_target(name, line)?))
+                }
+            }
             AstPattern::NoneLit => {
                 let id = self.intern_const(Value::None);
                 Ok(Pattern::Literal(id))

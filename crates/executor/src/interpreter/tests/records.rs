@@ -1,5 +1,12 @@
 use super::*;
 
+#[test]
+fn typed_syntax_annotations_are_erased_at_runtime() {
+    let src = "record Point { x: int, y: int }\nenum Shape { Circle { radius: float }, Empty }\nfunction add(a: int, b: int) -> int {\n  local: int = a + b\n  return local\n}\nfunction describe(shape: Shape) -> string {\n  label: string = match shape {\n    Shape.Circle { radius } => \"circle\"\n    Shape.Empty => \"empty\"\n  }\n  return label\n}\np: Point? = Point { x: 1, y: 2 }\n";
+    assert_eq!(repr_of(&format!("{src}add(p.x, p.y)")), "3");
+    assert_eq!(repr_of(&format!("{src}describe(Shape.Circle {{ radius: 2.0 }})")), "\"circle\"");
+    assert_eq!(repr_of(&format!("{src}describe(Shape.Empty)")), "\"empty\"");
+}
 
 #[test]
 fn record_declaration_and_construction() {
