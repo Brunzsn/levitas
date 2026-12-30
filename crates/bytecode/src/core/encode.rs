@@ -7,7 +7,7 @@ use crate::core_isa::{CoreOp, OperandKind, OperandSlot};
 use levitas_lir::{
     self as lir, verify_lir_function, LFunction, LirHandlerAction, LirInst, LirOperand, LirVerifyError,
 };
-use levitas_ir::{CaptureSource, PatternHeadRoot};
+use levitas_ir::{CaptureSource, PatternHeadRoot, TypeTestDesc};
 
 /// Failure while encoding verified LIR into a `CoreProto`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -899,10 +899,63 @@ fn map_place(place: &lir::PlaceDesc) -> CorePlace {
     }
 }
 
+fn map_pattern_root(root: &PatternHeadRoot) -> CorePatternHeadRoot {
+    match root {
+        PatternHeadRoot::Slot(slot) => {
+            CorePatternHeadRoot::Slot(map_slot_ref(lir::LirSlotRef::from(*slot)))
+        }
+        PatternHeadRoot::Const(constant) => CorePatternHeadRoot::Const(constant.0),
+        PatternHeadRoot::Undefined(name) => CorePatternHeadRoot::Undefined(name.0),
+    }
+}
+
+fn map_type_test_desc(desc: &TypeTestDesc) -> CoreTypeTestDesc {
+    match desc {
+        TypeTestDesc::Any => CoreTypeTestDesc::Any,
+        TypeTestDesc::Never => CoreTypeTestDesc::Never,
+        TypeTestDesc::None => CoreTypeTestDesc::None,
+        TypeTestDesc::Bool => CoreTypeTestDesc::Bool,
+        TypeTestDesc::Int => CoreTypeTestDesc::Int,
+        TypeTestDesc::Float => CoreTypeTestDesc::Float,
+        TypeTestDesc::String => CoreTypeTestDesc::String,
+        TypeTestDesc::Bytes => CoreTypeTestDesc::Bytes,
+        TypeTestDesc::Error => CoreTypeTestDesc::Error,
+        TypeTestDesc::Function { is_async } => {
+            CoreTypeTestDesc::Function { is_async: *is_async }
+        }
+        TypeTestDesc::List(t) => CoreTypeTestDesc::List(Box::new(map_type_test_desc(t))),
+        TypeTestDesc::Map(k, v) => CoreTypeTestDesc::Map(
+            Box::new(map_type_test_desc(k)),
+            Box::new(map_type_test_desc(v)),
+        ),
+        TypeTestDesc::Task(t) => CoreTypeTestDesc::Task(Box::new(map_type_test_desc(t))),
+        TypeTestDesc::Channel(t) => {
+            CoreTypeTestDesc::Channel(Box::new(map_type_test_desc(t)))
+        }
+        TypeTestDesc::Cell(t) => CoreTypeTestDesc::Cell(Box::new(map_type_test_desc(t))),
+        TypeTestDesc::Iterator(t) => {
+            CoreTypeTestDesc::Iterator(Box::new(map_type_test_desc(t)))
+        }
+        TypeTestDesc::Optional(t) => {
+            CoreTypeTestDesc::Optional(Box::new(map_type_test_desc(t)))
+        }
+        TypeTestDesc::Host(name) => CoreTypeTestDesc::Host(name.0),
+        TypeTestDesc::Nominal { root, head } => CoreTypeTestDesc::Nominal {
+            root: map_pattern_root(root),
+            head: head.iter().map(|name| name.0).collect(),
+        },
+    }
+}
+
 fn map_pattern(pattern: &lir::PatternDesc) -> CorePattern {
     match pattern {
         lir::PatternDesc::Wildcard => CorePattern::Wildcard,
         lir::PatternDesc::Bind(target) => CorePattern::Bind(map_binding_target(*target)),
+        lir::PatternDesc::TypedBind { target, ty } => CorePattern::TypedBind {
+            target: map_binding_target(*target),
+            ty: map_type_test_desc(ty),
+        },
+        lir::PatternDesc::TypeTest(ty) => CorePattern::TypeTest(map_type_test_desc(ty)),
         lir::PatternDesc::Literal(constant) => CorePattern::Literal(constant.0),
         lir::PatternDesc::List(items) => {
             CorePattern::List(items.iter().map(map_pattern).collect())
@@ -914,13 +967,7 @@ fn map_pattern(pattern: &lir::PatternDesc) -> CorePattern {
             fields,
             resolved_head,
         } => CorePattern::Variant {
-            root: match root {
-                PatternHeadRoot::Slot(slot) => {
-                    CorePatternHeadRoot::Slot(map_slot_ref(lir::LirSlotRef::from(*slot)))
-                }
-                PatternHeadRoot::Const(constant) => CorePatternHeadRoot::Const(constant.0),
-                PatternHeadRoot::Undefined(name) => CorePatternHeadRoot::Undefined(name.0),
-            },
+            root: map_pattern_root(root),
             head: head.iter().map(|name| name.0).collect(),
             variant: variant.0,
             fields: fields

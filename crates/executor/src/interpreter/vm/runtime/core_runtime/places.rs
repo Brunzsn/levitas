@@ -7,6 +7,7 @@ use super::*;
 use crate::interpreter::vm::bytecode::core::CoreSlotRef;
 use crate::interpreter::vm::bytecode::IMPORT_SLOT_NONE;
 use levitas_core::value::EnumTypeVal;
+use levitas_core::Number;
 
 /// Compact reference to a root binding's diagnostic name, resolved lazily on
 /// error paths so hot place/method paths never clone a name String.
@@ -855,6 +856,53 @@ impl Interpreter {
         }
     }
 
+    fn core_pattern_root_value(
+        &mut self,
+        fi: usize,
+        proto: &CoreProto,
+        root: &CorePatternHeadRoot,
+        line: usize,
+    ) -> IResult<Value> {
+        match root {
+            CorePatternHeadRoot::Slot(slot) => {
+                self.core_pattern_slot_value(fi, proto, slot, line)
+            }
+            CorePatternHeadRoot::Const(id) => Ok(core_const(proto, *id, line)?.clone()),
+            CorePatternHeadRoot::Undefined(name_idx) => {
+                let name = proto
+                    .names
+                    .get(*name_idx as usize)
+                    .map(|s| s.as_str())
+                    .unwrap_or("<name>");
+                Err(err_kind(
+                    line,
+                    "undefined",
+                    format!("undefined variable '{}'", name),
+                ))
+            }
+        }
+    }
+
+    fn core_pattern_path_value(
+        &mut self,
+        fi: usize,
+        proto: &CoreProto,
+        root: &CorePatternHeadRoot,
+        head_segments: &[u32],
+        line: usize,
+    ) -> IResult<Value> {
+        let mut current = self.core_pattern_root_value(fi, proto, root, line)?;
+        for &segment in head_segments.iter().skip(1) {
+            let name = proto
+                .names
+                .get(segment as usize)
+                .map(|s| s.as_str())
+                .unwrap_or("<attr>");
+            current = self.vm_attr_lookup(current, name, line)?;
+        }
+        Ok(current)
+    }
+
     fn core_pattern_head_decl(
         &mut self,
         fi: usize,
@@ -873,31 +921,7 @@ impl Interpreter {
         }
         // Fallback for hand-built protos without a pre-resolved head operand:
         // resolve the root and walk the remaining head path attributes.
-        let mut current = match root {
-            CorePatternHeadRoot::Slot(slot) => self.core_pattern_slot_value(fi, proto, slot, line)?,
-            CorePatternHeadRoot::Const(id) => core_const(proto, *id, line)?.clone(),
-            CorePatternHeadRoot::Undefined(name_idx) => {
-                let name = proto
-                    .names
-                    .get(*name_idx as usize)
-                    .map(|s| s.as_str())
-                    .unwrap_or("<name>");
-                return Err(err_kind(
-                    line,
-                    "undefined",
-                    format!("undefined variable '{}'", name),
-                ));
-            }
-        };
-        // `head` includes the root name segment first; skip it.
-        for &segment in head_segments.iter().skip(1) {
-            let name = proto
-                .names
-                .get(segment as usize)
-                .map(|s| s.as_str())
-                .unwrap_or("<attr>");
-            current = self.vm_attr_lookup(current, name, line)?;
-        }
+        let current = self.core_pattern_path_value(fi, proto, root, head_segments, line)?;
         match current {
             Value::EnumType(decl) => Ok(decl),
             _ => Err(err_kind(line, "type", "internal error: unresolved enum head")),
@@ -931,6 +955,103 @@ impl Interpreter {
         Ok(Rc::ptr_eq(&decl, expected))
     }
 
+    pub(in crate::interpreter) fn core_type_test_matches(
+        &mut self,
+        fi: usize,
+        proto: &CoreProto,
+        desc: &CoreTypeTestDesc,
+        value: &Value,
+        line: usize,
+    ) -> IResult<bool> {
+        match desc {
+            CoreTypeTestDesc::Any => Ok(true),
+            CoreTypeTestDesc::Never => Ok(false),
+            CoreTypeTestDesc::None => Ok(matches!(value, Value::None)),
+            CoreTypeTestDesc::Bool => Ok(matches!(value, Value::Bool(_))),
+            CoreTypeTestDesc::Int => Ok(matches!(value, Value::Number(Number::Int(_)))),
+            CoreTypeTestDesc::Float => Ok(matches!(value, Value::Number(Number::Float(_)))),
+            CoreTypeTestDesc::String => Ok(matches!(value, Value::Str(_))),
+            CoreTypeTestDesc::Bytes => Ok(matches!(value, Value::Bytes(_))),
+            CoreTypeTestDesc::Error => Ok(matches!(value, Value::Error(_))),
+            CoreTypeTestDesc::Function { is_async } => Ok(match value {
+                Value::VmFunction(func) => self.core_is_async_function(func) == *is_async,
+                Value::NativeFunction(nf) => nf.is_async() == *is_async,
+                Value::Builtin(_) | Value::BuiltinRef(_) => !*is_async,
+                _ => false,
+            }),
+            CoreTypeTestDesc::List(inner) => match value {
+                Value::List(items) => {
+                    for item in items.iter() {
+                        if !self.core_type_test_matches(fi, proto, inner, item, line)? {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                }
+                _ => Ok(false),
+            },
+            CoreTypeTestDesc::Map(k_desc, v_desc) => match value {
+                Value::Map(pairs) => {
+                    for (key, val) in pairs.iter() {
+                        if !self.core_type_test_matches(fi, proto, k_desc, key, line)? {
+                            return Ok(false);
+                        }
+                        if !self.core_type_test_matches(fi, proto, v_desc, val, line)? {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                }
+                _ => Ok(false),
+            },
+            CoreTypeTestDesc::Task(_) => Ok(matches!(value, Value::Task(_))),
+            CoreTypeTestDesc::Channel(_) => Ok(matches!(value, Value::Channel(_))),
+            CoreTypeTestDesc::Cell(_) => Ok(matches!(value, Value::Cell(_))),
+            CoreTypeTestDesc::Iterator(_) => Ok(match value {
+                Value::Host(host) => host.descriptor().is_iterator(),
+                _ => false,
+            }),
+            CoreTypeTestDesc::Optional(inner) => match value {
+                Value::None => Ok(true),
+                other => self.core_type_test_matches(fi, proto, inner, other, line),
+            },
+            CoreTypeTestDesc::Host(name_idx) => {
+                let expected = proto
+                    .names
+                    .get(*name_idx as usize)
+                    .map(|s| s.as_str())
+                    .unwrap_or("");
+                Ok(match value {
+                    Value::Host(host) => host.type_name() == expected,
+                    _ => false,
+                })
+            }
+            CoreTypeTestDesc::Nominal { root, head } => {
+                let head_value =
+                    self.core_pattern_path_value(fi, proto, root, head, line)?;
+                match head_value {
+                    Value::RecordType(rt) => Ok(match value {
+                        Value::Record(rec) => Rc::ptr_eq(&rec.typ, &rt),
+                        _ => false,
+                    }),
+                    Value::EnumType(decl) => Ok(match value {
+                        Value::EnumValue(ev) => Rc::ptr_eq(ev.enum_type(), &decl),
+                        _ => false,
+                    }),
+                    other => Err(err_kind(
+                        line,
+                        "type",
+                        format!(
+                            "type test head must be a record or enum type, got {} (type {})",
+                            other.repr(),
+                            other.type_name()
+                        ),
+                    )),
+                }
+            }
+        }
+    }
+
     pub(in crate::interpreter) fn core_pattern_matches(
         &mut self,
         fi: usize,
@@ -943,6 +1064,12 @@ impl Interpreter {
             CorePattern::Wildcard => Ok(true),
             CorePattern::Literal(id) => Ok(core_const(proto, *id, line)? == value),
             CorePattern::Bind(_) => Ok(true),
+            CorePattern::TypeTest(desc) => {
+                self.core_type_test_matches(fi, proto, desc, value, line)
+            }
+            CorePattern::TypedBind { ty, .. } => {
+                self.core_type_test_matches(fi, proto, ty, value, line)
+            }
             CorePattern::List(_) => Ok(false),
             CorePattern::Variant {
                 root,
@@ -1041,6 +1168,13 @@ impl Interpreter {
         match desc {
             CorePattern::Wildcard => Ok(()),
             CorePattern::Bind(target) => {
+                self.core_assign_binding_value(fi, proto, target, value.clone(), line)
+            }
+            CorePattern::TypeTest(_) => Ok(()),
+            CorePattern::TypedBind { target, ty } => {
+                if !self.core_type_test_matches(fi, proto, ty, value, line)? {
+                    return Err(err_kind(line, "value", "invalid destructuring pattern"));
+                }
                 self.core_assign_binding_value(fi, proto, target, value.clone(), line)
             }
             CorePattern::Literal(id) => {

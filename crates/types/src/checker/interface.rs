@@ -30,6 +30,22 @@ pub(crate) struct PendingFn {
 }
 
 #[derive(Debug, Clone)]
+enum PendingTypeDecl {
+    Record {
+        name: String,
+        line: usize,
+        type_param_defs: Vec<TypeParamDef>,
+        fields: Vec<TypedField>,
+    },
+    Enum {
+        name: String,
+        line: usize,
+        type_param_defs: Vec<TypeParamDef>,
+        variants: Vec<EnumVariantDecl>,
+    },
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct ModuleCheckOutput {
     pub interface: ModuleInterface,
     pub own_bindings: Vec<String>,
@@ -45,6 +61,37 @@ impl<'w> Checker<'w> {
         self.set_module(input, ModuleKind::Source);
         self.register_import_bindings(&imports);
         self.module.own_names = collect_bindings(&stmts);
+        let mut pending_types: Vec<PendingTypeDecl> = Vec::new();
+        for stmt in &stmts {
+            match &stmt.kind {
+                StmtKind::RecordDecl { name, type_params, fields } => {
+                    let defs = self.parse_type_params_defs(type_params);
+                    self.collect_type_placeholder(
+                        PendingTypeDecl::Record {
+                            name: name.clone(),
+                            line: stmt.line,
+                            type_param_defs: defs,
+                            fields: fields.clone(),
+                        },
+                        &mut pending_types,
+                    );
+                }
+                StmtKind::EnumDecl { name, type_params, variants } => {
+                    let defs = self.parse_type_params_defs(type_params);
+                    self.collect_type_placeholder(
+                        PendingTypeDecl::Enum {
+                            name: name.clone(),
+                            line: stmt.line,
+                            type_param_defs: defs,
+                            variants: variants.clone(),
+                        },
+                        &mut pending_types,
+                    );
+                }
+                _ => {}
+            }
+        }
+        self.resolve_pending_types(&pending_types);
         let mut pending: Vec<PendingFn> = Vec::new();
         self.predeclare_top_stmts(&stmts, true, &mut pending);
         self.detect_recursive_unannotated(&pending);
@@ -67,9 +114,13 @@ impl<'w> Checker<'w> {
             .filter(|n| !import_set.contains(n))
             .collect();
         own_bindings.sort();
-        let mut import_bindings = self.module.import_bindings.clone();
-        import_bindings.sort();
-        import_bindings.dedup();
+        let mut import_bindings = Vec::new();
+        let mut import_seen = HashSet::new();
+        for b in &self.module.import_bindings {
+            if import_seen.insert(b.clone()) {
+                import_bindings.push(b.clone());
+            }
+        }
         let mut namespace_imports: Vec<(String, usize)> = self
             .module
             .namespaces
@@ -134,28 +185,252 @@ impl<'w> Checker<'w> {
         }
     }
 
+    fn parse_type_params_defs(&mut self, params: &[TypeParam]) -> Vec<TypeParamDef> {
+        let mut defs = Vec::new();
+        let mut seen = HashSet::new();
+        for p in params {
+            let site = self.site_type_param(p);
+            if !seen.insert(p.name.clone()) {
+                self.error_at(site, format!("duplicate type parameter '{}'", p.name));
+                continue;
+            }
+            let mut constraints = Constraints::NONE;
+            for c in &p.constraints {
+                match c.as_str() {
+                    "Eq" => constraints = constraints.union(Constraints::EQ),
+                    "Ord" => constraints = constraints.union(Constraints::ORD),
+                    "Key" => constraints = constraints.union(Constraints::KEY),
+                    other => {
+                        self.error_at(
+                            site,
+                            format!(
+                                "unknown generic constraint '{}' (expected Eq, Ord, or Key)",
+                                other
+                            ),
+                        );
+                    }
+                }
+            }
+            defs.push(self.world.alloc_type_param(&p.name, constraints));
+        }
+        defs
+    }
+
+    fn collect_type_placeholder(&mut self, decl: PendingTypeDecl, pending: &mut Vec<PendingTypeDecl>) {
+        let (name, line) = match &decl {
+            PendingTypeDecl::Record { name, line, .. } => (name.clone(), *line),
+            PendingTypeDecl::Enum { name, line, .. } => (name.clone(), *line),
+        };
+        if self.module.own_types.contains_key(&name)
+            || self.is_reserved_type_name(&name)
+            || self.module.globals.get(&name).is_some_and(|g| {
+                matches!(
+                    g.kind,
+                    GlobalKind::OwnValue
+                        | GlobalKind::OwnFunction
+                        | GlobalKind::OwnInferred
+                        | GlobalKind::ImportValue
+                        | GlobalKind::ImportNamespace
+                        | GlobalKind::ImportType
+                )
+            })
+        {
+            self.error_at(Site::line(line), format!("duplicate type declaration '{}'", name));
+            return;
+        }
+        let export = match &decl {
+            PendingTypeDecl::Record { type_param_defs, .. } => {
+                let id = self.world.add_record(RecordDecl {
+                    id: 0,
+                    name: name.clone(),
+                    type_params: type_param_defs.clone(),
+                    fields: Vec::new(),
+                });
+                TypeExport::Record(id, name.clone())
+            }
+            PendingTypeDecl::Enum { type_param_defs, .. } => {
+                let id = self.world.add_enum(EnumDecl {
+                    id: 0,
+                    name: name.clone(),
+                    type_params: type_param_defs.clone(),
+                    variants: Vec::new(),
+                });
+                TypeExport::Enum(id, name.clone())
+            }
+        };
+        self.module.own_types.insert(name.clone(), export.clone());
+        self.module.globals.insert(
+            name.clone(),
+            super::GlobalBinding {
+                ty: Ty::Any,
+                kind: GlobalKind::TypeName,
+                type_export: Some(export),
+                namespace_id: None,
+                namespace_display: None,
+                namespace_boundary: false,
+                annotated: true,
+                line,
+            },
+        );
+        pending.push(decl);
+    }
+
+    fn resolve_pending_types(&mut self, pending: &[PendingTypeDecl]) {
+        for decl in pending {
+            match decl {
+                PendingTypeDecl::Record { name, line, type_param_defs, fields } => {
+                    let mut scope = HashMap::new();
+                    let mut def_scope = HashMap::new();
+                    for d in type_param_defs {
+                        scope.insert(
+                            d.name.clone(),
+                            Ty::GenericParam {
+                                id: d.id,
+                                name: d.name.clone(),
+                                constraints: d.constraints,
+                            },
+                        );
+                        def_scope.insert(d.name.clone(), d.clone());
+                    }
+                    self.module.type_scopes.push(scope);
+                    self.module.type_param_scopes.push(def_scope);
+                    let Some(TypeExport::Record(id, _)) = self.module.own_types.get(name).cloned()
+                    else {
+                        self.module.type_scopes.pop();
+                        self.module.type_param_scopes.pop();
+                        continue;
+                    };
+                    let mut seen = HashSet::new();
+                    let mut resolved = Vec::new();
+                    for f in fields {
+                        let site = self.site_line(f.line);
+                        if !seen.insert(f.name.clone()) {
+                            self.error_at(
+                                site,
+                                format!("duplicate field '{}' in record {}", f.name, name),
+                            );
+                        }
+                        let ty = match &f.ty {
+                            Some(t) => {
+                                self.resolve_type(t, super::types::TypeMode::Annotation)
+                            }
+                            None => {
+                                self.error_at(
+                                    site,
+                                    format!(
+                                        "record field '{}' must have an explicit type annotation",
+                                        f.name
+                                    ),
+                                );
+                                Ty::Any
+                            }
+                        };
+                        resolved.push(FieldDef { name: f.name.clone(), ty, line: f.line });
+                    }
+                    self.world.records[id as usize].fields = resolved;
+                    let _ = line;
+                    self.module.type_scopes.pop();
+                    self.module.type_param_scopes.pop();
+                }
+                PendingTypeDecl::Enum { name, line, type_param_defs, variants } => {
+                    let mut scope = HashMap::new();
+                    let mut def_scope = HashMap::new();
+                    for d in type_param_defs {
+                        scope.insert(
+                            d.name.clone(),
+                            Ty::GenericParam {
+                                id: d.id,
+                                name: d.name.clone(),
+                                constraints: d.constraints,
+                            },
+                        );
+                        def_scope.insert(d.name.clone(), d.clone());
+                    }
+                    self.module.type_scopes.push(scope);
+                    self.module.type_param_scopes.push(def_scope);
+                    let Some(TypeExport::Enum(id, _)) = self.module.own_types.get(name).cloned()
+                    else {
+                        self.module.type_scopes.pop();
+                        self.module.type_param_scopes.pop();
+                        continue;
+                    };
+                    if variants.is_empty() {
+                        self.error_at(
+                            Site::line(*line),
+                            "enum declaration must declare at least one variant",
+                        );
+                    }
+                    let mut seen_variants = HashSet::new();
+                    let mut resolved_variants = Vec::new();
+                    for v in variants {
+                        if !seen_variants.insert(v.name.clone()) {
+                            self.error_at(
+                                Site::line(*line),
+                                format!("duplicate variant '{}' in enum {}", v.name, name),
+                            );
+                        }
+                        let mut seen_fields = HashSet::new();
+                        let mut fields = Vec::new();
+                        for f in &v.fields {
+                            let site = self.site_line(f.line);
+                            if !seen_fields.insert(f.name.clone()) {
+                                self.error_at(
+                                    site,
+                                    format!(
+                                        "duplicate field '{}' in variant '{}'",
+                                        f.name, v.name
+                                    ),
+                                );
+                            }
+                            let ty = match &f.ty {
+                                Some(t) => {
+                                    self.resolve_type(t, super::types::TypeMode::Annotation)
+                                }
+                                None => {
+                                    self.error_at(
+                                        site,
+                                        format!(
+                                            "enum payload field '{}' must have an explicit type annotation",
+                                            f.name
+                                        ),
+                                    );
+                                    Ty::Any
+                                }
+                            };
+                            fields.push(FieldDef { name: f.name.clone(), ty, line: f.line });
+                        }
+                        resolved_variants.push(VariantDef {
+                            name: v.name.clone(),
+                            fields,
+                            line: v.fields.first().map(|f| f.line).unwrap_or(*line),
+                        });
+                    }
+                    self.world.enums[id as usize].variants = resolved_variants;
+                    self.module.type_scopes.pop();
+                    self.module.type_param_scopes.pop();
+                }
+            }
+        }
+    }
+
     fn predeclare_top_stmts(&mut self, stmts: &[Stmt], direct_top: bool, pending: &mut Vec<PendingFn>) {
         for stmt in stmts {
             match &stmt.kind {
-                StmtKind::RecordDecl { name, type_params, fields } => {
+                StmtKind::RecordDecl { name, .. } => {
                     if !direct_top {
                         self.error_at(
                             Site::line(stmt.line),
                             format!("record '{}' must be declared at module top level", name),
                         );
-                        continue;
                     }
-                    self.declare_record(name, type_params, fields, stmt.line);
                 }
-                StmtKind::EnumDecl { name, type_params, variants } => {
+                StmtKind::EnumDecl { name, .. } => {
                     if !direct_top {
                         self.error_at(
                             Site::line(stmt.line),
                             format!("enum '{}' must be declared at module top level", name),
                         );
-                        continue;
                     }
-                    self.declare_enum(name, type_params, variants, stmt.line);
                 }
                 StmtKind::FnDef { name, type_params, params, return_type, body, is_async, .. } => {
                     self.predeclare_top_fn(

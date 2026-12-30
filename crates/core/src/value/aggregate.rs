@@ -616,3 +616,36 @@ impl DoubleEndedIterator for EnumFieldIter<'_> {
 impl ExactSizeIterator for EnumFieldIter<'_> {}
 
 
+
+
+thread_local! {
+    /// Canonical prelude record declarations shared by every module compiled
+    /// or executed on this thread: Pair, IteratorStep, and RecvResult are
+    /// compiler-known nominal records, so their runtime descriptors must be
+    /// pointer-equal across module functions and type tests.
+    static PRELUDE_RECORD_TYPES: RefCell<FastHashMap<&'static str, Rc<RecordTypeVal>>> =
+        RefCell::new(FastHashMap::default());
+}
+
+/// Return the canonical shared declaration for a compiler-known prelude
+/// record, creating it once per thread on first use.
+pub fn prelude_record_type(name: &str) -> Option<Rc<RecordTypeVal>> {
+    let (key, fields): (&'static str, &[&str]) = match name {
+        "Pair" => ("Pair", &["first", "second"]),
+        "IteratorStep" => ("IteratorStep", &["done", "value"]),
+        "RecvResult" => ("RecvResult", &["done", "value"]),
+        _ => return None,
+    };
+    PRELUDE_RECORD_TYPES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(existing) = cache.get(key) {
+            return Some(existing.clone());
+        }
+        let ty = Rc::new(RecordTypeVal::new(
+            key,
+            fields.iter().map(|f| (*f).to_string()).collect(),
+        ));
+        cache.insert(key, ty.clone());
+        Some(ty)
+    })
+}

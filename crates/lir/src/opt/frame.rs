@@ -33,6 +33,9 @@ pub(crate) fn mark_compact_pattern(used: &mut BTreeSet<Register>, local_count: R
         PatternDesc::Bind(LirBindingTarget::Register(reg)) => {
             mark_compact_reg(used, local_count, *reg);
         }
+        PatternDesc::TypedBind { target: LirBindingTarget::Register(reg), .. } => {
+            mark_compact_reg(used, local_count, *reg);
+        }
         PatternDesc::List(items) => {
             for item in items {
                 mark_compact_pattern(used, local_count, item);
@@ -46,7 +49,11 @@ pub(crate) fn mark_compact_pattern(used: &mut BTreeSet<Register>, local_count: R
                 mark_compact_pattern(used, local_count, field);
             }
         }
-        PatternDesc::Wildcard | PatternDesc::Bind(_) | PatternDesc::Literal(_) => {}
+        PatternDesc::Wildcard
+        | PatternDesc::Bind(_)
+        | PatternDesc::TypedBind { .. }
+        | PatternDesc::TypeTest(_)
+        | PatternDesc::Literal(_) => {}
     }
 }
 
@@ -400,6 +407,9 @@ pub(crate) fn remap_pattern(pattern: &mut PatternDesc, map_slot: impl Fn(u32) ->
         PatternDesc::Bind(LirBindingTarget::Register(reg)) => {
             *reg = map_slot(*reg as u32);
         }
+        PatternDesc::TypedBind { target: LirBindingTarget::Register(reg), .. } => {
+            *reg = map_slot(*reg as u32);
+        }
         PatternDesc::List(items) => {
             for item in items {
                 remap_pattern(item, map_slot);
@@ -413,7 +423,11 @@ pub(crate) fn remap_pattern(pattern: &mut PatternDesc, map_slot: impl Fn(u32) ->
                 remap_pattern(field, map_slot);
             }
         }
-        PatternDesc::Wildcard | PatternDesc::Bind(_) | PatternDesc::Literal(_) => {}
+        PatternDesc::Wildcard
+        | PatternDesc::Bind(_)
+        | PatternDesc::TypedBind { .. }
+        | PatternDesc::TypeTest(_)
+        | PatternDesc::Literal(_) => {}
     }
 }
 

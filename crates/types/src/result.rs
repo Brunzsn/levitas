@@ -66,7 +66,8 @@ pub struct CheckedModule {
     /// Sorted own top-level binding names (excluding imports), matching the
     /// runtime's module-global slot layout.
     pub own_bindings: Vec<String>,
-    /// Sorted import binding names.
+    /// Import binding names in runtime binding order (source declaration
+    /// order, deduplicated), matching the dense import-slot layout.
     pub import_bindings: Vec<String>,
     /// Namespace import binding name -> dependency graph module id.
     pub namespace_imports: Vec<(String, usize)>,

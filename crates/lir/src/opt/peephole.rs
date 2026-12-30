@@ -1123,7 +1123,11 @@ fn rewrite_place_desc(place: &mut PlaceDesc, from: Register, to: Register) -> us
 
 fn pattern_desc_uses_reg(pattern: &PatternDesc, reg: Register) -> usize {
     match pattern {
-        PatternDesc::Wildcard | PatternDesc::Bind(_) | PatternDesc::Literal(_) => 0,
+        PatternDesc::Wildcard
+        | PatternDesc::Bind(_)
+        | PatternDesc::TypedBind { .. }
+        | PatternDesc::TypeTest(_)
+        | PatternDesc::Literal(_) => 0,
         PatternDesc::List(items) => items
             .iter()
             .map(|item| pattern_desc_uses_reg(item, reg))
@@ -1144,7 +1148,11 @@ fn pattern_desc_uses_reg(pattern: &PatternDesc, reg: Register) -> usize {
 
 fn rewrite_pattern_desc(pattern: &mut PatternDesc, from: Register, to: Register) -> usize {
     match pattern {
-        PatternDesc::Wildcard | PatternDesc::Bind(_) | PatternDesc::Literal(_) => 0,
+        PatternDesc::Wildcard
+        | PatternDesc::Bind(_)
+        | PatternDesc::TypedBind { .. }
+        | PatternDesc::TypeTest(_)
+        | PatternDesc::Literal(_) => 0,
         PatternDesc::List(items) => items
             .iter_mut()
             .map(|item| rewrite_pattern_desc(item, from, to))
@@ -1230,7 +1238,11 @@ fn visit_place_read_regs(place: &PlaceDesc, visit: &mut impl FnMut(Register)) {
 
 fn visit_pattern_read_regs(pattern: &PatternDesc, visit: &mut impl FnMut(Register)) {
     match pattern {
-        PatternDesc::Wildcard | PatternDesc::Bind(_) | PatternDesc::Literal(_) => {}
+        PatternDesc::Wildcard
+        | PatternDesc::Bind(_)
+        | PatternDesc::TypedBind { .. }
+        | PatternDesc::TypeTest(_)
+        | PatternDesc::Literal(_) => {}
         PatternDesc::List(items) => {
             for item in items {
                 visit_pattern_read_regs(item, visit);
@@ -1277,6 +1289,7 @@ fn visit_construct_read_regs(desc: &ConstructDesc, visit: &mut impl FnMut(Regist
 fn pattern_binds_register(pattern: &PatternDesc, reg: u16) -> bool {
     match pattern {
         PatternDesc::Bind(LirBindingTarget::Register(target)) => *target == reg,
+        PatternDesc::TypedBind { target: LirBindingTarget::Register(target), .. } => *target == reg,
         PatternDesc::List(items) => items.iter().any(|item| pattern_binds_register(item, reg)),
         PatternDesc::Variant { fields, .. } => fields
             .iter()

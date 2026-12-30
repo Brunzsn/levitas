@@ -216,10 +216,55 @@ fn validate_tables(function: &CFunction, errors: &mut Vec<VerifyError>) {
     }
 }
 
+fn validate_type_test_desc(
+    desc: &TypeTestDesc,
+    function: &CFunction,
+    errors: &mut Vec<VerifyError>,
+) {
+    match desc {
+        TypeTestDesc::Any
+        | TypeTestDesc::Never
+        | TypeTestDesc::None
+        | TypeTestDesc::Bool
+        | TypeTestDesc::Int
+        | TypeTestDesc::Float
+        | TypeTestDesc::String
+        | TypeTestDesc::Bytes
+        | TypeTestDesc::Error
+        | TypeTestDesc::Function { .. } => {}
+        TypeTestDesc::List(inner)
+        | TypeTestDesc::Task(inner)
+        | TypeTestDesc::Channel(inner)
+        | TypeTestDesc::Cell(inner)
+        | TypeTestDesc::Iterator(inner)
+        | TypeTestDesc::Optional(inner) => validate_type_test_desc(inner, function, errors),
+        TypeTestDesc::Map(k, v) => {
+            validate_type_test_desc(k, function, errors);
+            validate_type_test_desc(v, function, errors);
+        }
+        TypeTestDesc::Host(name) => validate_name(*name, function, errors),
+        TypeTestDesc::Nominal { root, head } => {
+            match root {
+                PatternHeadRoot::Slot(slot) => validate_slot_ref(*slot, function, errors),
+                PatternHeadRoot::Const(id) => validate_const(*id, function, errors),
+                PatternHeadRoot::Undefined(name) => validate_name(*name, function, errors),
+            }
+            for &name in head {
+                validate_name(name, function, errors);
+            }
+        }
+    }
+}
+
 fn validate_pattern(pattern: &Pattern, function: &CFunction, errors: &mut Vec<VerifyError>) {
     match pattern {
         Pattern::Wildcard => {}
         Pattern::Bind(target) => validate_value_target(*target, function, errors),
+        Pattern::TypedBind { target, ty } => {
+            validate_value_target(*target, function, errors);
+            validate_type_test_desc(ty, function, errors);
+        }
+        Pattern::TypeTest(ty) => validate_type_test_desc(ty, function, errors),
         Pattern::Literal(id) => validate_const(*id, function, errors),
         Pattern::List(items) => {
             for item in items {

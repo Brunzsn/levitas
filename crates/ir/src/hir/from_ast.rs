@@ -52,7 +52,7 @@ use super::super::{
     CaptureIdx, CaptureSource, ConstId, ConstructHead, ExportSlot, FormatPart, FunctionId,
     GlobalSlot, ImportSlot, Line, LocalDecl, LocalId, MethodReceiver, NameId, Operand,
     ParamDecl, ParamDefault, Pattern, PatternHeadRoot, PatternId, Place, PlaceSegment,
-    SliceBounds, SlotRef, ValueClass, ValueId, ValueTarget,
+    SliceBounds, SlotRef, TypeTestDesc, ValueClass, ValueId, ValueTarget,
 };
 use super::{
     BindTarget, EnumerateBind, HirFunction, HirInst, HirInstKind, HirMatchArm, HirMatchGuard,
@@ -62,11 +62,11 @@ use crate::{ModuleContext, RootOptions};
 use levitas_analysis::bindings::collect_function_locals_ref_sorted;
 use levitas_core::Number;
 use levitas_core::ops::{BinaryOp, MethodFlags, MethodId, UnaryOp, apply_binary, apply_unary};
-use levitas_core::value::{EnumTypeVal, EnumVariantVal, RecordTypeVal, Value, validate_map_key};
+use levitas_core::value::{prelude_record_type, EnumTypeVal, EnumVariantVal, RecordTypeVal, Value, validate_map_key};
 use levitas_stdlib::builtin_static;
 use levitas_syntax::ast::{
     AssignOp, CallArg, Expr, ExprKind, FormattedPart, MatchArm, MatchBody, Param,
-    Pattern as AstPattern, Stmt, StmtKind,
+    Pattern as AstPattern, Stmt, StmtKind, Type as AstType, TypeKind,
 };
 use levitas_stdlib::BuiltinId;
 use std::collections::{HashMap, HashSet};
@@ -1314,12 +1314,18 @@ impl<'a> FunctionLowerer<'a> {
                 .ok_or_else(|| {
                     LowerError::new(line, "match", "match expression did not produce a value")
                 }),
-            ExprKind::TypeTest { value, .. } => {
-                let _ = value;
-                Err(LowerError::new(
+            ExprKind::TypeTest { value, ty } => {
+                let value = self.lower_expr(region, value)?;
+                let desc = self.lower_type_test_desc(ty);
+                let pattern = self.push_pattern(Pattern::TypeTest(desc));
+                Ok(self.emit_value(
+                    region,
+                    HirInstKind::TestPattern {
+                        pattern,
+                        value: value.operand,
+                    },
                     line,
-                    "type-test",
-                    "type-test expressions ('is') are not supported at runtime yet",
+                    ValueClass::Scalar,
                 ))
             }
         }
@@ -1599,7 +1605,20 @@ impl<'a> FunctionLowerer<'a> {
         let is_dotted = !matches!(head.kind, ExprKind::Var(_))
             && collect_dotted_path(head, &mut segs)
             && segs.len() >= 2;
-        let head = if is_dotted {
+        let prelude_head = if !is_dotted {
+            let stripped = strip_parens(head);
+            if let ExprKind::Var(name) = &stripped.kind {
+                self.prelude_record_const(name)
+                    .map(|id| ConstructHead::Value(Operand::Const(id)))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let head = if let Some(head) = prelude_head {
+            head
+        } else if is_dotted {
             let root = segs[0].to_string();
             let prefix_len = segs.len() - 1;
             let mut current = self.emit_load_var(region, &root, line)?;
@@ -1768,15 +1787,130 @@ impl<'a> FunctionLowerer<'a> {
         }
     }
 
+    fn resolve_type_path_root(&mut self, name: &str) -> PatternHeadRoot {
+        // Type positions resolve through imports/globals, never through
+        // value-level locals or captures that happen to share the name.
+        if self.module.imports.contains(name) {
+            let slot = ImportSlot(self.module.import_slot(name).unwrap_or(IMPORT_SLOT_NONE));
+            let name = self.intern_name(name);
+            return PatternHeadRoot::Slot(SlotRef::Import { slot, name });
+        }
+        if let Some(&slot) = self.module.globals.get(name) {
+            return PatternHeadRoot::Slot(SlotRef::Global(GlobalSlot(slot)));
+        }
+        let name = self.intern_name(name);
+        if self.module.dynamic {
+            PatternHeadRoot::Slot(SlotRef::Name(name))
+        } else {
+            PatternHeadRoot::Undefined(name)
+        }
+    }
+
+    fn prelude_record_const(&mut self, name: &str) -> Option<ConstId> {
+        // A module may still bind a legacy/runtime declaration with a prelude
+        // name (or a local/import may shadow it); only use the canonical
+        // compiler-known prelude descriptor when nothing in scope binds it.
+        if self.scope().local_slot(name).is_some()
+            || self.scope().capture_map.contains_key(name)
+            || self.module.imports.contains(name)
+            || self.module.globals.contains_key(name)
+        {
+            return None;
+        }
+        let ty = prelude_record_type(name)?;
+        Some(self.intern_const(Value::RecordType(ty)))
+    }
+
+    fn lower_type_test_desc(&mut self, ty: &AstType) -> TypeTestDesc {
+        match &ty.kind {
+            TypeKind::Optional(inner) => {
+                TypeTestDesc::Optional(Box::new(self.lower_type_test_desc(inner)))
+            }
+            TypeKind::Function { is_async, .. } => TypeTestDesc::Function {
+                is_async: *is_async,
+            },
+            TypeKind::Named { path, args } => {
+                if path.len() == 1 {
+                    let name = path[0].as_str();
+                    match name {
+                        "any" => return TypeTestDesc::Any,
+                        "never" => return TypeTestDesc::Never,
+                        "none" => return TypeTestDesc::None,
+                        "bool" => return TypeTestDesc::Bool,
+                        "int" => return TypeTestDesc::Int,
+                        "float" => return TypeTestDesc::Float,
+                        "string" => return TypeTestDesc::String,
+                        "bytes" => return TypeTestDesc::Bytes,
+                        "error" => return TypeTestDesc::Error,
+                        "list" | "cell" | "task" | "channel" | "iterator" | "map" => {
+                            let lowered: Vec<TypeTestDesc> = args
+                                .iter()
+                                .map(|a| self.lower_type_test_desc(a))
+                                .collect();
+                            return match name {
+                                "list" => TypeTestDesc::List(Box::new(
+                                    lowered.first().cloned().unwrap_or(TypeTestDesc::Any),
+                                )),
+                                "cell" => TypeTestDesc::Cell(Box::new(
+                                    lowered.first().cloned().unwrap_or(TypeTestDesc::Any),
+                                )),
+                                "task" => TypeTestDesc::Task(Box::new(
+                                    lowered.first().cloned().unwrap_or(TypeTestDesc::Any),
+                                )),
+                                "channel" => TypeTestDesc::Channel(Box::new(
+                                    lowered.first().cloned().unwrap_or(TypeTestDesc::Any),
+                                )),
+                                "iterator" => TypeTestDesc::Iterator(Box::new(
+                                    lowered.first().cloned().unwrap_or(TypeTestDesc::Any),
+                                )),
+                                _ => TypeTestDesc::Map(
+                                    Box::new(lowered.first().cloned().unwrap_or(TypeTestDesc::Any)),
+                                    Box::new(lowered.get(1).cloned().unwrap_or(TypeTestDesc::Any)),
+                                ),
+                            };
+                        }
+                        "file" | "process" | "process_input" | "process_output" => {
+                            let name = self.intern_name(name);
+                            return TypeTestDesc::Host(name);
+                        }
+                        _ => {}
+                    }
+                }
+                if path.len() == 1 {
+                    if let Some(id) = self.prelude_record_const(&path[0]) {
+                        let head_name = self.intern_name(&path[0]);
+                        return TypeTestDesc::Nominal {
+                            root: PatternHeadRoot::Const(id),
+                            head: vec![head_name],
+                        };
+                    }
+                }
+                let root_name = path
+                    .first()
+                    .map(|s| s.as_str())
+                    .unwrap_or("");
+                let root = self.resolve_type_path_root(root_name);
+                let head = path.iter().map(|s| self.intern_name(s)).collect();
+                TypeTestDesc::Nominal { root, head }
+            }
+        }
+    }
+
     fn lower_match_pattern(&mut self, pattern: &AstPattern, line: usize) -> LowerResult<Pattern> {
         match pattern {
             AstPattern::Wildcard => Ok(Pattern::Wildcard),
             AstPattern::Binding(name) => Ok(Pattern::Bind(self.resolve_value_target(name, line)?)),
-            AstPattern::TypedBinding { .. } => Err(LowerError::new(
-                line,
-                "pattern",
-                "typed match patterns are not supported at runtime yet",
-            )),
+            AstPattern::TypedBinding { name, ty } => {
+                let desc = self.lower_type_test_desc(ty);
+                if name == "_" {
+                    Ok(Pattern::TypeTest(desc))
+                } else {
+                    Ok(Pattern::TypedBind {
+                        target: self.resolve_value_target(name, line)?,
+                        ty: desc,
+                    })
+                }
+            }
             AstPattern::NoneLit => {
                 let id = self.intern_const(Value::None);
                 Ok(Pattern::Literal(id))

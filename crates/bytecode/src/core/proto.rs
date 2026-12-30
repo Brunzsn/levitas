@@ -172,11 +172,43 @@ pub enum CorePatternHeadRoot {
     Undefined(u32),
 }
 
+/// Static type-test descriptor embedded in pattern descriptors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoreTypeTestDesc {
+    Any,
+    Never,
+    None,
+    Bool,
+    Int,
+    Float,
+    String,
+    Bytes,
+    Error,
+    Function { is_async: bool },
+    List(Box<CoreTypeTestDesc>),
+    Map(Box<CoreTypeTestDesc>, Box<CoreTypeTestDesc>),
+    Task(Box<CoreTypeTestDesc>),
+    Channel(Box<CoreTypeTestDesc>),
+    Cell(Box<CoreTypeTestDesc>),
+    Iterator(Box<CoreTypeTestDesc>),
+    Optional(Box<CoreTypeTestDesc>),
+    Host(u32),
+    Nominal {
+        root: CorePatternHeadRoot,
+        head: Vec<u32>,
+    },
+}
+
 /// Pattern descriptor side-table entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CorePattern {
     Wildcard,
     Bind(CoreBindingTarget),
+    TypedBind {
+        target: CoreBindingTarget,
+        ty: CoreTypeTestDesc,
+    },
+    TypeTest(CoreTypeTestDesc),
     Literal(u32),
     List(Vec<CorePattern>),
     Variant {

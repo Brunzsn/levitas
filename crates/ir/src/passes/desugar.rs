@@ -1611,9 +1611,14 @@ fn scan_region_values(region: &Region, max: &mut Option<u32>) {
 
 fn scan_pattern_locals(pattern: &Pattern, max: &mut Option<u16>) {
     match pattern {
-        Pattern::Wildcard | Pattern::Literal(_) => {}
+        Pattern::Wildcard | Pattern::Literal(_) | Pattern::TypeTest(_) => {}
         Pattern::Bind(ValueTarget::Local(local)) => update_local_max(max, *local),
         Pattern::Bind(_) => {}
+        Pattern::TypedBind { target, .. } => {
+            if let ValueTarget::Local(local) = target {
+                update_local_max(max, *local);
+            }
+        }
         Pattern::List(items) => {
             for item in items {
                 scan_pattern_locals(item, max);

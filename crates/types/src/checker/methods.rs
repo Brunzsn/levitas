@@ -16,6 +16,12 @@ impl<'w> Checker<'w> {
         let site = Site::line(line);
         let recv_ty_raw = self.check_expr(receiver, None);
         let mut recv = self.resolve(&recv_ty_raw);
+        if matches!(recv, Ty::Never) {
+            for arg in args {
+                self.check_expr(&arg.expr, None);
+            }
+            return Ty::Never;
+        }
         if let Ty::Var(_) = recv {
             // Infer an otherwise-unannotated receiver when the method name
             // uniquely identifies its receiver type.
@@ -183,11 +189,38 @@ impl<'w> Checker<'w> {
         }
     }
 
+    fn binding_type_for_name(&self, name: &str) -> Option<Ty> {
+        if let Some(func) = self.funcs.last() {
+            if let Some(info) = func.locals.get(name) {
+                return Some(self.resolve(&info.ty));
+            }
+            for frame in &func.captures {
+                if let Some(binding) = frame.bindings.get(name) {
+                    return Some(self.resolve(&binding.ty));
+                }
+            }
+        }
+        self.module.globals.get(name).map(|b| self.resolve(&b.ty))
+    }
+
     fn check_cow_mutation(&mut self, receiver: &Expr, line: usize) {
         let Some((root, first_field)) = place_root(receiver) else {
             return; // temporary receiver: mutation discarded
         };
         let site = Site::line(line);
+        if let Some(ty) = self.binding_type_for_name(&root) {
+            if let Ty::Module { name, .. } = ty {
+                if let Some(field) = first_field {
+                    self.error_at(
+                        site,
+                        format!("module '{}' is read-only: cannot mutate '.{}'", name, field),
+                    );
+                } else {
+                    self.error_at(site, format!("module '{}' is read-only", name));
+                }
+                return;
+            }
+        }
         if let Some(func) = self.funcs.last() {
             if func.locals.contains_key(&root) {
                 return;

@@ -5,7 +5,8 @@ use crate::diag::TypeDiagnostic;
 use crate::result::{
     CheckOptions, CheckResult, CheckedModule, ImportBindingInfo, ModuleKind,
 };
-use crate::ty::{ModuleInterface, TypeExport};
+use crate::ty::{FuncType, ModuleInterface, ParamSig, Ty, VariadicParam};
+use levitas_plugin_loader::{library_filename, PluginExportKind, PluginModule};
 use crate::world::World;
 use levitas_diagnostics::Span;
 use levitas_syntax::ast::{Expr, ExprKind, FormattedPart, MatchBody, Stmt, StmtKind};
@@ -124,7 +125,7 @@ impl Loader {
             if let Some(found) = find_manifest_upward(&start) {
                 return found;
             }
-            return start;
+            return std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         }
         std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
     }
@@ -180,13 +181,13 @@ impl Loader {
         let stmts = match levitas_syntax::parse_source(&source) {
             Ok(s) => s,
             Err(e) => {
-                self.error_span(
+                self.diagnostics.push(TypeDiagnostic::syntax(
                     Some(display_path.clone()),
                     e.line,
                     e.col,
-                    e.span,
+                    Some(e.span),
                     e.message,
-                );
+                ));
                 self.load_failed = true;
                 return None;
             }
@@ -263,13 +264,13 @@ impl Loader {
         let stmts = match levitas_syntax::parse_source(&source) {
             Ok(s) => s,
             Err(e) => {
-                self.error_span(
+                self.diagnostics.push(TypeDiagnostic::syntax(
                     Some(display_path.to_string()),
                     e.line,
                     e.col,
-                    e.span,
+                    Some(e.span),
                     e.message,
-                );
+                ));
                 self.load_failed = true;
                 return None;
             }
@@ -308,12 +309,13 @@ impl Loader {
         let mut nested: Vec<usize> = Vec::new();
         collect_nested_imports(&stmts, true, &mut nested);
         for line in nested {
-            self.error(
+            self.diagnostics.push(TypeDiagnostic::syntax(
                 Some(display_path.to_string()),
                 line,
                 1,
+                None,
                 "import declarations are allowed only at module top level",
-            );
+            ));
             self.validation_failed = true;
         }
         let mut resolved = Vec::new();
@@ -411,29 +413,68 @@ impl Loader {
                             return Some((id, m.namespace_id, m.display.clone()));
                         }
                         if self.options.dynamic_plugins {
-                            let interface = ModuleInterface::any_boundary(dotted.to_string());
-                            let namespace_id = self.world.alloc_module_id();
-                            self.world.register_interface(namespace_id, interface.clone());
-                            let id = self.push_module(ModuleData {
-                                id: 0,
-                                namespace_id,
-                                dotted: dotted.to_string(),
-                                display: dotted.to_string(),
-                                path: None,
-                                path_display: None,
-                                source: String::new(),
-                                stmts: Vec::new(),
-                                kind: ModuleKind::DynamicPlugin,
-                                resolved_imports: Vec::new(),
-                                interface,
-                                own_bindings: Vec::new(),
-                                import_bindings: Vec::new(),
-                                namespace_imports: Vec::new(),
-                                export_names: Vec::new(),
-                            });
-                            self.plugin_cache.insert(dotted.to_string(), id);
-                            self.order.push(id);
-                            return Some((id, namespace_id, dotted.to_string()));
+                            let plugin_path =
+                                self.root.join("src").join(library_filename(dotted));
+                            if plugin_path.is_file() {
+                                match PluginModule::load(&plugin_path, dotted) {
+                                    Ok(plugin) => {
+                                        let interface =
+                                            plugin_module_interface(dotted, &plugin);
+                                        let mut export_names: Vec<String> = interface
+                                            .exports
+                                            .keys()
+                                            .cloned()
+                                            .collect();
+                                        export_names.sort();
+                                        let namespace_id = self.world.alloc_module_id();
+                                        self.world
+                                            .register_interface(namespace_id, interface.clone());
+                                        let id = self.push_module(ModuleData {
+                                            id: 0,
+                                            namespace_id,
+                                            dotted: dotted.to_string(),
+                                            display: dotted.to_string(),
+                                            path: Some(plugin_path),
+                                            path_display: Some(mapped_display.clone()),
+                                            source: String::new(),
+                                            stmts: Vec::new(),
+                                            kind: ModuleKind::DynamicPlugin,
+                                            resolved_imports: Vec::new(),
+                                            interface,
+                                            own_bindings: Vec::new(),
+                                            import_bindings: Vec::new(),
+                                            namespace_imports: Vec::new(),
+                                            export_names,
+                                        });
+                                        self.plugin_cache.insert(dotted.to_string(), id);
+                                        self.order.push(id);
+                                        return Some((id, namespace_id, dotted.to_string()));
+                                    }
+                                    Err(err) => {
+                                        self.error(
+                                            importer_path,
+                                            importer_line,
+                                            1,
+                                            err.message(),
+                                        );
+                                        self.load_failed = true;
+                                        return None;
+                                    }
+                                }
+                            }
+                            self.error(
+                                importer_path,
+                                importer_line,
+                                1,
+                                format!(
+                                    "module '{}' not found (expected {} or {})",
+                                    dotted,
+                                    mapped_display,
+                                    plugin_path.display()
+                                ),
+                            );
+                            self.load_failed = true;
+                            return None;
                         }
                         self.error(
                             importer_path,
@@ -577,16 +618,21 @@ impl Loader {
                     .collect();
                 own.sort();
                 m.own_bindings = own;
-                let mut ib: Vec<String> = m
-                    .resolved_imports
-                    .iter()
-                    .flat_map(|d| match &d.kind {
+                let mut ib: Vec<String> = Vec::new();
+                let mut seen_ib = HashSet::new();
+                for d in &m.resolved_imports {
+                    let bindings: Vec<String> = match &d.kind {
                         ImportSpecKind::Namespace { binding } => vec![binding.clone()],
-                        ImportSpecKind::From { items } => items.iter().map(|(_, b)| b.clone()).collect(),
-                    })
-                    .collect();
-                ib.sort();
-                ib.dedup();
+                        ImportSpecKind::From { items } => {
+                            items.iter().map(|(_, b)| b.clone()).collect()
+                        }
+                    };
+                    for b in bindings {
+                        if seen_ib.insert(b.clone()) {
+                            ib.push(b);
+                        }
+                    }
+                }
                 m.import_bindings = ib;
                 m.namespace_imports = m
                     .resolved_imports
@@ -644,7 +690,9 @@ impl Loader {
             let mut export_names = m.export_names.clone();
             if export_names.is_empty() {
                 export_names.extend(interface.exports.keys().cloned());
-                export_names.extend(interface.types.keys().cloned());
+                if m.kind == ModuleKind::Source {
+                    export_names.extend(interface.types.keys().cloned());
+                }
                 export_names.sort();
                 export_names.dedup();
             }
@@ -663,8 +711,14 @@ impl Loader {
                 export_names,
             });
         }
+        let mut diagnostics = self.diagnostics.clone();
+        diagnostics.sort_by(|a, b| {
+            let pa = a.path.as_deref().unwrap_or("");
+            let pb = b.path.as_deref().unwrap_or("");
+            (pa, a.line, a.col).cmp(&(pb, b.line, b.col))
+        });
         CheckResult {
-            diagnostics: self.diagnostics.clone(),
+            diagnostics,
             modules,
             entry_ids,
         }
@@ -695,7 +749,7 @@ pub fn check_source(source: &str, options: &CheckOptions) -> CheckResult {
     let stmts = match levitas_syntax::parse_source(source) {
         Ok(s) => s,
         Err(e) => {
-            loader.diagnostics.push(TypeDiagnostic::error(
+            loader.diagnostics.push(TypeDiagnostic::syntax(
                 None,
                 e.line,
                 e.col,
@@ -786,7 +840,8 @@ fn collect_nested_imports(stmts: &[Stmt], direct_top: bool, out: &mut Vec<usize>
                 collect_nested_imports_expr(cond, out);
                 collect_nested_imports(body, false, out);
             }
-            StmtKind::For { iter, body, .. } => {
+            StmtKind::For { pattern, iter, body } => {
+                collect_nested_imports_expr(pattern, out);
                 collect_nested_imports_expr(iter, out);
                 collect_nested_imports(body, false, out);
             }
@@ -807,7 +862,10 @@ fn collect_nested_imports(stmts: &[Stmt], direct_top: bool, out: &mut Vec<usize>
                 }
                 collect_nested_imports(body, false, out);
             }
-            StmtKind::Assign { value, .. } => collect_nested_imports_expr(value, out),
+            StmtKind::Assign { target, value, .. } => {
+                collect_nested_imports_expr(target, out);
+                collect_nested_imports_expr(value, out);
+            }
             StmtKind::TypedBinding { value, .. } => collect_nested_imports_expr(value, out),
             StmtKind::Expr(e) => collect_nested_imports_expr(e, out),
             StmtKind::Return(Some(e)) => collect_nested_imports_expr(e, out),
@@ -893,6 +951,93 @@ fn collect_nested_imports_expr(expr: &Expr, out: &mut Vec<usize>) {
             }
         }
         _ => {}
+    }
+}
+
+fn plugin_export_signature(
+    info: &levitas_plugin_loader::PluginExportInfo,
+) -> FuncType {
+    let is_async = info.kind == PluginExportKind::AsyncFunction;
+    let mut params = Vec::new();
+    let mut variadic = None;
+    let min = match info.arity {
+        levitas_core::host::Arity::Exact(n) => n,
+        levitas_core::host::Arity::Range(min, _) => min,
+        levitas_core::host::Arity::Any => 0,
+    };
+    if !info.params.is_empty() {
+        for (index, name) in info.params.iter().enumerate() {
+            params.push(ParamSig {
+                name: Some(name.clone()),
+                ty: Ty::Any,
+                optional: index >= min,
+            });
+        }
+    } else {
+        match info.arity {
+            levitas_core::host::Arity::Exact(n) => {
+                for _ in 0..n {
+                    params.push(ParamSig {
+                        name: None,
+                        ty: Ty::Any,
+                        optional: false,
+                    });
+                }
+            }
+            levitas_core::host::Arity::Range(min, Some(max)) => {
+                for index in 0..max {
+                    params.push(ParamSig {
+                        name: None,
+                        ty: Ty::Any,
+                        optional: index >= min,
+                    });
+                }
+            }
+            levitas_core::host::Arity::Range(min, None) => {
+                variadic = Some(VariadicParam {
+                    name: None,
+                    ty: Ty::Any,
+                    min,
+                });
+            }
+            levitas_core::host::Arity::Any => {
+                variadic = Some(VariadicParam {
+                    name: None,
+                    ty: Ty::Any,
+                    min: 0,
+                });
+            }
+        }
+    }
+    FuncType {
+        params,
+        ret: Ty::Any,
+        is_async,
+        variadic,
+        allow_keywords: !info.params.is_empty(),
+        name: Some(info.name.clone()),
+    }
+}
+
+fn plugin_module_interface(dotted: &str, plugin: &PluginModule) -> ModuleInterface {
+    let mut exports = std::collections::BTreeMap::new();
+    for info in plugin.exports() {
+        if info.name.starts_with('_') {
+            continue;
+        }
+        let ty = match info.kind {
+            PluginExportKind::Function | PluginExportKind::AsyncFunction => {
+                Ty::function(plugin_export_signature(&info))
+            }
+            PluginExportKind::Constant => Ty::Any,
+        };
+        exports.insert(info.name, ty);
+    }
+    ModuleInterface {
+        name: dotted.to_string(),
+        exports,
+        types: std::collections::BTreeMap::new(),
+        boundary_any: false,
     }
 }
 

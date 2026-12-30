@@ -174,6 +174,16 @@ impl FlowState {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct CompletionFrame {
+    pub flows: Vec<FlowState>,
+    pub has_catch: bool,
+    pub has_finally: bool,
+    pub in_catch: bool,
+    pub loop_depth: usize,
+    pub pending_breaks: Vec<FlowState>,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct FunctionState {
     pub name: Option<String>,
     pub return_ty: Ty,
@@ -184,6 +194,9 @@ pub(crate) struct FunctionState {
     pub captures: Vec<CaptureFrame>,
     pub flow: FlowState,
     pub loop_depth: usize,
+    pub has_return: bool,
+    pub loop_breaks: Vec<Vec<FlowState>>,
+    pub completion_frames: Vec<CompletionFrame>,
     pub allow_await: bool,
     pub signature_annotated: bool,
     pub generic_params: HashMap<String, Ty>,
@@ -254,8 +267,11 @@ pub(crate) struct Checker<'w> {
     pub funcs: Vec<FunctionState>,
     pub top_flow: FlowState,
     pub top_loop_depth: usize,
+    pub top_loop_breaks: Vec<Vec<FlowState>>,
+    pub top_completion_frames: Vec<CompletionFrame>,
     pub var_start: usize,
     pub checking_module_id: usize,
+    pub never_results: usize,
 }
 
 impl<'w> Checker<'w> {
@@ -286,8 +302,11 @@ impl<'w> Checker<'w> {
             funcs: Vec::new(),
             top_flow: FlowState::new(),
             top_loop_depth: 0,
+            top_loop_breaks: Vec::new(),
+            top_completion_frames: Vec::new(),
             var_start: 0,
             checking_module_id: 0,
+            never_results: 0,
         }
     }
 
@@ -314,6 +333,8 @@ impl<'w> Checker<'w> {
         self.funcs.clear();
         self.top_flow = FlowState::new();
         self.top_loop_depth = 0;
+        self.top_loop_breaks.clear();
+        self.top_completion_frames.clear();
         self.var_start = self.solver.vars.len();
         self.checking_module_id = input.id;
     }
@@ -404,7 +425,19 @@ impl<'w> Checker<'w> {
                 let message = "cannot use value of type any here; narrow it first with 'is' or match";
                 let diag = TypeDiagnostic::error(path, site.line, site.col, site.span, message)
                     .with_type_notes(&expected.to_string(), &found.to_string());
-                self.diagnostics.push(diag);
+                // Expected-type propagation can report the same boundary use
+                // at both the inner expression and the enclosing expression;
+                // keep one diagnostic per exact site/notes pair.
+                let duplicate = self.diagnostics.iter().any(|existing| {
+                    existing.path == diag.path
+                        && existing.line == diag.line
+                        && existing.col == diag.col
+                        && existing.span == diag.span
+                        && existing.message == diag.message
+                });
+                if !duplicate {
+                    self.diagnostics.push(diag);
+                }
             }
             UnifyError::Occurs => {
                 self.diagnostics.push(TypeDiagnostic::error(
@@ -610,15 +643,208 @@ impl<'w> Checker<'w> {
 
     pub fn enter_loop(&mut self) {
         match self.funcs.last_mut() {
-            Some(f) => f.loop_depth += 1,
-            None => self.top_loop_depth += 1,
+            Some(f) => {
+                f.loop_depth += 1;
+                f.loop_breaks.push(Vec::new());
+            }
+            None => {
+                self.top_loop_depth += 1;
+                self.top_loop_breaks.push(Vec::new());
+            }
         }
     }
 
-    pub fn leave_loop(&mut self) {
+    pub fn leave_loop(&mut self) -> Vec<FlowState> {
         match self.funcs.last_mut() {
-            Some(f) => f.loop_depth = f.loop_depth.saturating_sub(1),
-            None => self.top_loop_depth = self.top_loop_depth.saturating_sub(1),
+            Some(f) => {
+                f.loop_depth = f.loop_depth.saturating_sub(1);
+                f.loop_breaks.pop().unwrap_or_default()
+            }
+            None => {
+                self.top_loop_depth = self.top_loop_depth.saturating_sub(1);
+                self.top_loop_breaks.pop().unwrap_or_default()
+            }
+        }
+    }
+
+    pub fn record_loop_break(&mut self, flow: FlowState) {
+        self.record_loop_break_at_depth(flow, self.loop_depth());
+    }
+
+    pub fn record_loop_break_at_depth(&mut self, flow: FlowState, depth: usize) {
+        if !flow.reachable {
+            return;
+        }
+        match self.funcs.last_mut() {
+            Some(f) => {
+                for frame in f.completion_frames.iter_mut().rev() {
+                    if frame.has_finally && frame.loop_depth == depth {
+                        frame.pending_breaks.push(flow.clone());
+                        frame.flows.push(flow);
+                        return;
+                    }
+                }
+                if let Some(top) = f.loop_breaks.last_mut() {
+                    top.push(flow);
+                }
+            }
+            None => {
+                for frame in self.top_completion_frames.iter_mut().rev() {
+                    if frame.has_finally && frame.loop_depth == depth {
+                        frame.pending_breaks.push(flow.clone());
+                        frame.flows.push(flow);
+                        return;
+                    }
+                }
+                if let Some(top) = self.top_loop_breaks.last_mut() {
+                    top.push(flow);
+                }
+            }
+        }
+    }
+
+    fn route_break_exit(&mut self, flow: FlowState, depth: usize) {
+        self.record_loop_break_at_depth(flow, depth);
+    }
+
+    pub fn push_completion_frame(&mut self, has_catch: bool, has_finally: bool) {
+        let frame = CompletionFrame {
+            flows: Vec::new(),
+            has_catch,
+            has_finally,
+            in_catch: false,
+            loop_depth: self.loop_depth(),
+            pending_breaks: Vec::new(),
+        };
+        match self.funcs.last_mut() {
+            Some(f) => f.completion_frames.push(frame),
+            None => self.top_completion_frames.push(frame),
+        }
+    }
+
+    pub fn set_completion_in_catch(&mut self, value: bool) {
+        match self.funcs.last_mut() {
+            Some(f) => {
+                if let Some(frame) = f.completion_frames.last_mut() {
+                    frame.in_catch = value;
+                }
+            }
+            None => {
+                if let Some(frame) = self.top_completion_frames.last_mut() {
+                    frame.in_catch = value;
+                }
+            }
+        }
+    }
+
+    pub fn pop_completion_frame(&mut self) -> CompletionFrame {
+        match self.funcs.last_mut() {
+            Some(f) => f
+                .completion_frames
+                .pop()
+                .unwrap_or(CompletionFrame {
+                    flows: Vec::new(),
+                    has_catch: false,
+                    has_finally: false,
+                    in_catch: false,
+                    loop_depth: 0,
+                    pending_breaks: Vec::new(),
+                }),
+            None => self
+                .top_completion_frames
+                .pop()
+                .unwrap_or(CompletionFrame {
+                    flows: Vec::new(),
+                    has_catch: false,
+                    has_finally: false,
+                    in_catch: false,
+                    loop_depth: 0,
+                    pending_breaks: Vec::new(),
+                }),
+        }
+    }
+
+    pub fn record_return_throw_completion(&mut self, is_throw: bool) {
+        let flow = self.current_flow();
+        if !flow.reachable {
+            return;
+        }
+        match self.funcs.last_mut() {
+            Some(f) => {
+                if is_throw {
+                    // Iterate from innermost outward. A throw in a try body
+                    // is caught by that frame's catch; a throw in a catch body
+                    // (or a try-finally without catch) carries the flow into
+                    // the finally/completion path and continues outward.
+                    for frame in f.completion_frames.iter_mut().rev() {
+                        if frame.has_catch && !frame.in_catch {
+                            break;
+                        }
+                        frame.flows.push(flow.clone());
+                        if frame.has_catch && !frame.in_catch {
+                            break;
+                        }
+                    }
+                } else {
+                    for frame in f.completion_frames.iter_mut() {
+                        frame.flows.push(flow.clone());
+                    }
+                }
+            }
+            None => {
+                if is_throw {
+                    for frame in self.top_completion_frames.iter_mut().rev() {
+                        if frame.has_catch && !frame.in_catch {
+                            break;
+                        }
+                        frame.flows.push(flow.clone());
+                        if frame.has_catch && !frame.in_catch {
+                            break;
+                        }
+                    }
+                } else {
+                    for frame in self.top_completion_frames.iter_mut() {
+                        frame.flows.push(flow.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn record_break_continue_completion(&mut self, _is_continue: bool) {
+        let flow = self.current_flow();
+        if !flow.reachable {
+            return;
+        }
+        let depth = self.loop_depth();
+        match self.funcs.last_mut() {
+            Some(f) => {
+                for frame in f.completion_frames.iter_mut() {
+                    if frame.loop_depth == depth {
+                        frame.flows.push(flow.clone());
+                    }
+                }
+            }
+            None => {
+                for frame in self.top_completion_frames.iter_mut() {
+                    if frame.loop_depth == depth {
+                        frame.flows.push(flow.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn rebind_var_checked(&mut self, id: u32, new_ty: &Ty, site: Site) -> bool {
+        if let Some(var) = self.solver.vars.get_mut(id as usize) {
+            var.binding = None;
+        }
+        match crate::solve::assign(new_ty, &Ty::Var(id), &mut self.solver, self.world) {
+            Ok(()) => true,
+            Err(err) => {
+                self.emit_type_error(site, err);
+                false
+            }
         }
     }
 

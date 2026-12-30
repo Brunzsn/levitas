@@ -8,3 +8,4 @@ description = "Static type checker and compile gate for Levitas"
 levitas-core.workspace = true
 levitas-diagnostics.workspace = true
 levitas-syntax.workspace = true
+levitas-plugin-loader.workspace = true

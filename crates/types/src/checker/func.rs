@@ -13,6 +13,7 @@ use std::rc::Rc;
 
 impl<'w> Checker<'w> {
     pub(crate) fn check_pending_function(&mut self, p: &PendingFn) {
+        let never_saved = self.never_results;
         let locals = collect_function_locals(Some(&p.name), &p.params, &p.body);
         let mut local_map: HashMap<String, LocalInfo> = HashMap::new();
         for name in locals {
@@ -55,6 +56,12 @@ impl<'w> Checker<'w> {
         // Parameter default expressions are checked in the function frame
         // with earlier parameters already bound and later parameters/locals
         // still unassigned (SPEC §6.3/§6.4).
+        self.module.type_scopes.push(p.type_param_map.clone());
+        let mut def_scope = HashMap::new();
+        for d in &p.type_param_defs {
+            def_scope.insert(d.name.clone(), d.clone());
+        }
+        self.module.type_param_scopes.push(def_scope);
         let defaults = p.params.iter().enumerate().map(|(i, prm)| (i, prm.default.clone())).collect::<Vec<_>>();
         let mut state = FunctionState {
             name: Some(p.name.clone()),
@@ -69,6 +76,9 @@ impl<'w> Checker<'w> {
             captures: Vec::new(),
             flow: FlowState::new(),
             loop_depth: 0,
+            has_return: false,
+            loop_breaks: Vec::new(),
+            completion_frames: Vec::new(),
             allow_await: p.is_async,
             signature_annotated: p.all_params_annotated && p.ret_annotated,
             generic_params: p.type_param_map.clone(),
@@ -99,12 +109,6 @@ impl<'w> Checker<'w> {
         }
         state.flow = flow;
         self.funcs.push(state);
-        self.module.type_scopes.push(p.type_param_map.clone());
-        let mut def_scope = HashMap::new();
-        for d in &p.type_param_defs {
-            def_scope.insert(d.name.clone(), d.clone());
-        }
-        self.module.type_param_scopes.push(def_scope);
 
         self.check_stmts(&p.body);
         self.finish_function_return();
@@ -112,6 +116,7 @@ impl<'w> Checker<'w> {
         self.module.type_scopes.pop();
         self.module.type_param_scopes.pop();
         self.funcs.pop();
+        self.never_results = never_saved;
     }
 
     /// Check a function expression / lambda / local function definition.
@@ -125,7 +130,9 @@ impl<'w> Checker<'w> {
         is_async: bool,
         line: usize,
         expected: Option<&Ty>,
+        context_return: Option<&Ty>,
     ) -> Ty {
+        let never_saved = self.never_results;
         let expected_resolved = expected.map(|t| self.resolve(t));
         let expected_fn: Option<FuncType> = match &expected_resolved {
             Some(Ty::Function(sig)) if sig.is_async == is_async => Some((**sig).clone()),
@@ -177,6 +184,8 @@ impl<'w> Checker<'w> {
                 if let Some(sig) = &expected_fn {
                     all_annotated = false;
                     sig.ret.clone()
+                } else if let Some(ctx_ret) = context_return {
+                    self.resolve(ctx_ret)
                 } else {
                     let site = Site::line(line);
                     let subject = match name {
@@ -290,7 +299,9 @@ impl<'w> Checker<'w> {
         let mut state = FunctionState {
             name: name.map(|s| s.to_string()),
             return_ty: ret_ty.clone(),
-            return_inferred: return_type.is_none() && expected_fn.is_none(),
+            return_inferred: return_type.is_none()
+                && expected_fn.is_none()
+                && context_return.is_none(),
             return_var_id: match ret_ty {
                 Ty::Var(id) => Some(id),
                 _ => None,
@@ -300,6 +311,9 @@ impl<'w> Checker<'w> {
             captures: capture_frames,
             flow: FlowState::new(),
             loop_depth: 0,
+            has_return: false,
+            loop_breaks: Vec::new(),
+            completion_frames: Vec::new(),
             allow_await: is_async,
             signature_annotated: all_annotated && ret_annotated,
             generic_params: type_param_map.clone(),
@@ -329,48 +343,46 @@ impl<'w> Checker<'w> {
         }
         state.flow = flow;
         self.funcs.push(state);
-        self.module.type_scopes.push(type_param_map.clone());
-        let mut def_scope = HashMap::new();
-        for d in &defs {
-            def_scope.insert(d.name.clone(), d.clone());
-        }
-        self.module.type_param_scopes.push(def_scope);
         self.check_stmts(body);
         self.finish_function_return();
         self.module.type_scopes.pop();
         self.module.type_param_scopes.pop();
         self.funcs.pop();
+        self.never_results = never_saved;
         let _ = type_param_map;
         function_ty
     }
 
     pub(crate) fn finish_function_return(&mut self) {
         let Some(f) = self.funcs.last() else { return };
-        if !f.flow.reachable {
-            return;
-        }
-        let Some(end_line) = self.function_end_line() else { return };
-        let site = Site::line(end_line);
+        let reachable = f.flow.reachable;
         let return_ty = f.return_ty.clone();
         let return_inferred = f.return_inferred;
         let return_var_id = f.return_var_id;
+        let has_return = f.has_return;
         let fname = f.name.clone();
+        let Some(end_line) = self.function_end_line() else { return };
+        let site = Site::line(end_line);
+        if !reachable {
+            if return_inferred && !has_return {
+                if let Some(id) = return_var_id {
+                    if matches!(self.resolve(&Ty::Var(id)), Ty::Var(_)) {
+                        let _ = self.require_assign(&Ty::Never, &return_ty, site);
+                    }
+                }
+            }
+            return;
+        }
         let resolved = self.resolve(&return_ty);
         match &resolved {
             Ty::None | Ty::Optional(_) | Ty::Any => {}
             Ty::Var(_) => {
-                // Still-unresolved inference variable: falling off the end
-                // contributes `none` to the inferred return type.
-                if let Ty::Var(id) = return_ty {
-                    self.solver.vars[id as usize].binding = Some(Ty::None);
-                } else {
-                    let _ = self.check_assign_silent(&Ty::None, &return_ty);
-                }
+                let _ = self.require_assign(&Ty::None, &return_ty, site);
             }
             Ty::Never => {
                 if let Some(id) = return_var_id {
                     if return_inferred {
-                        self.solver.vars[id as usize].binding = Some(Ty::None);
+                        let _ = self.rebind_var_checked(id, &Ty::None, site);
                     } else {
                         self.error_at(
                             site,
@@ -393,11 +405,13 @@ impl<'w> Checker<'w> {
             _ => {
                 if return_inferred {
                     if let Some(id) = return_var_id {
-                        // Widen the inferred return type to Optional(T) because
-                        // this path implicitly returns none.
-                        self.solver.vars[id as usize].binding = Some(Ty::optional(resolved.clone()));
+                        let _ = self.rebind_var_checked(
+                            id,
+                            &Ty::optional(resolved.clone()),
+                            site,
+                        );
                     } else {
-                        let _ = self.check_assign_silent(&Ty::None, &return_ty);
+                        let _ = self.require_assign(&Ty::None, &return_ty, site);
                     }
                 } else {
                     self.error_at(

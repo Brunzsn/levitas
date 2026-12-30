@@ -443,6 +443,45 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn check_type_test_desc(&mut self, context: &'static str, desc: &TypeTestDesc) {
+        match desc {
+            TypeTestDesc::Any
+            | TypeTestDesc::Never
+            | TypeTestDesc::None
+            | TypeTestDesc::Bool
+            | TypeTestDesc::Int
+            | TypeTestDesc::Float
+            | TypeTestDesc::String
+            | TypeTestDesc::Bytes
+            | TypeTestDesc::Error
+            | TypeTestDesc::Function { .. } => {}
+            TypeTestDesc::List(inner)
+            | TypeTestDesc::Task(inner)
+            | TypeTestDesc::Channel(inner)
+            | TypeTestDesc::Cell(inner)
+            | TypeTestDesc::Iterator(inner)
+            | TypeTestDesc::Optional(inner) => self.check_type_test_desc(context, inner),
+            TypeTestDesc::Map(k, v) => {
+                self.check_type_test_desc(context, k);
+                self.check_type_test_desc(context, v);
+            }
+            TypeTestDesc::Host(name) => self.check_name(context, *name),
+            TypeTestDesc::Nominal { root, head } => {
+                match root {
+                    PatternHeadRoot::Slot(slot) => {
+                        let slot = LirSlotRef::from(*slot);
+                        self.check_slot_ref(context, slot);
+                    }
+                    PatternHeadRoot::Const(id) => self.check_const(context, *id),
+                    PatternHeadRoot::Undefined(name) => self.check_name(context, *name),
+                }
+                for name in head {
+                    self.check_name(context, *name);
+                }
+            }
+        }
+    }
+
     fn check_pattern(&mut self, context: &'static str, pattern: &PatternDesc) {
         match pattern {
             PatternDesc::Wildcard => {}
@@ -450,6 +489,12 @@ impl<'a> Checker<'a> {
                 let target = *target;
                 self.check_binding_target(context, target)
             }
+            PatternDesc::TypedBind { target, ty } => {
+                let target = *target;
+                self.check_binding_target(context, target);
+                self.check_type_test_desc(context, ty);
+            }
+            PatternDesc::TypeTest(ty) => self.check_type_test_desc(context, ty),
             PatternDesc::Literal(id) => self.check_const(context, *id),
             PatternDesc::List(items) => {
                 for item in items {

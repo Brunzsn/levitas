@@ -360,11 +360,45 @@ pub enum PatternHeadRoot {
     Undefined(NameId),
 }
 
+/// Static type-test descriptor embedded in pattern side tables (SPEC
+/// §4.13.4/§6.6): recursive tests for primitives, containers, optionals,
+/// nominal record/enum type paths, and host types.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeTestDesc {
+    Any,
+    Never,
+    None,
+    Bool,
+    Int,
+    Float,
+    String,
+    Bytes,
+    Error,
+    Function { is_async: bool },
+    List(Box<TypeTestDesc>),
+    Map(Box<TypeTestDesc>, Box<TypeTestDesc>),
+    Task(Box<TypeTestDesc>),
+    Channel(Box<TypeTestDesc>),
+    Cell(Box<TypeTestDesc>),
+    Iterator(Box<TypeTestDesc>),
+    Optional(Box<TypeTestDesc>),
+    Host(NameId),
+    Nominal {
+        root: PatternHeadRoot,
+        head: Vec<NameId>,
+    },
+}
+
 /// Structural pattern descriptor, shared by HIR and SSA tables.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pattern {
     Wildcard,
     Bind(ValueTarget),
+    TypedBind {
+        target: ValueTarget,
+        ty: TypeTestDesc,
+    },
+    TypeTest(TypeTestDesc),
     Literal(ConstId),
     List(Vec<Pattern>),
     Variant {

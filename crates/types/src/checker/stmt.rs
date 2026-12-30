@@ -1,3 +1,4 @@
+use super::pattern::BindingOrigin;
 use super::{Checker, FlowState, GlobalBinding, GlobalKind, LookupKind, Site};
 use crate::diag::TypeDiagnostic;
 use crate::ty::{HostKind, Ty, TypeExport};
@@ -75,8 +76,7 @@ impl<'w> Checker<'w> {
             return true;
         }
         if let Ty::Var(_) = t {
-            let _ = crate::solve::assign(&Ty::Bool, ty, &mut self.solver, self.world);
-            return true;
+            return self.require_assign(&Ty::Bool, ty, site);
         }
         if self.reject_any(&t, site, Some("bool")) {
             return false;
@@ -113,6 +113,7 @@ impl<'w> Checker<'w> {
             StmtKind::If { cond, then_body, else_body } => {
                 let cty = self.check_expr(cond, None);
                 self.require_bool_condition(&cty, Site::line(cond.line), "if condition");
+                let cond_never = matches!(self.resolve(&cty), Ty::Never);
                 let saved = self.current_flow();
                 let true_flow = self.refine_condition(cond, true, &saved);
                 self.set_current_flow(true_flow);
@@ -122,45 +123,80 @@ impl<'w> Checker<'w> {
                 self.set_current_flow(false_flow);
                 self.check_stmts(else_body);
                 let else_exit = self.current_flow();
-                let merged = self.merge_flows(&then_exit, &else_exit);
+                let mut merged = self.merge_flows(&then_exit, &else_exit);
+                if cond_never {
+                    merged.reachable = false;
+                }
                 self.set_current_flow(merged);
             }
             StmtKind::While { cond, body } => {
                 let cty = self.check_expr(cond, None);
                 self.require_bool_condition(&cty, Site::line(cond.line), "while condition");
+                let cond_never = matches!(self.resolve(&cty), Ty::Never);
                 let saved = self.current_flow();
                 let true_flow = self.refine_condition(cond, true, &saved);
                 self.set_current_flow(true_flow);
                 self.enter_loop();
                 self.check_stmts(body);
-                self.leave_loop();
-                let has_break = stmts_contain_break(body);
-                if is_literal_true(cond) && !has_break {
+                let breaks = self.leave_loop();
+                let mut after: Option<FlowState> = None;
+                if !is_literal_true(cond) && !cond_never {
+                    let false_flow = self.refine_condition(cond, false, &saved);
+                    if false_flow.reachable {
+                        after = Some(false_flow);
+                    }
+                }
+                if !cond_never {
+                    for bf in breaks {
+                        if bf.reachable {
+                            after = Some(match after {
+                                Some(existing) => self.merge_flows(&existing, &bf),
+                                None => bf,
+                            });
+                        }
+                    }
+                }
+                self.set_current_flow(after.unwrap_or_else(|| {
                     let mut flow = saved.clone();
                     flow.reachable = false;
-                    self.set_current_flow(flow);
-                } else if has_break {
-                    let mut flow = saved.clone();
-                    flow.reachable = saved.reachable;
-                    self.set_current_flow(flow);
-                } else {
-                    let false_flow = self.refine_condition(cond, false, &saved);
-                    self.set_current_flow(false_flow);
-                }
+                    flow
+                }));
             }
             StmtKind::For { pattern, iter, body } => {
                 let it_ty = self.check_expr(iter, None);
+                if matches!(self.resolve(&it_ty), Ty::Never) {
+                    self.enter_loop();
+                    self.check_stmts(body);
+                    let _ = self.leave_loop();
+                    self.mark_flow_unreachable();
+                    return;
+                }
                 let elem = self.iterable_element_type(&it_ty, Site::line(iter.line));
                 let saved = self.current_flow();
                 let mut flow = saved.clone();
+                if !flow.reachable {
+                    flow.assigned.clear();
+                }
                 self.set_current_flow(flow.clone());
                 self.enter_loop();
-                self.bind_expr_pattern(pattern, &elem, &mut flow, Site::line(stmt.line));
+                self.bind_expr_pattern(pattern, &elem, &mut flow, Site::line(stmt.line), BindingOrigin::Loop);
                 self.set_current_flow(flow);
                 self.check_stmts(body);
-                self.leave_loop();
-                let mut after = saved;
-                self.set_current_flow(after);
+                let breaks = self.leave_loop();
+                let mut after: Option<FlowState> = if saved.reachable { Some(saved.clone()) } else { None };
+                for bf in breaks {
+                    if bf.reachable {
+                        after = Some(match after {
+                            Some(existing) => self.merge_flows(&existing, &bf),
+                            None => bf,
+                        });
+                    }
+                }
+                self.set_current_flow(after.unwrap_or_else(|| {
+                    let mut flow = saved.clone();
+                    flow.reachable = false;
+                    flow
+                }));
             }
             StmtKind::FnDef { name, type_params, params, return_type, body, is_async, .. } => {
                 if self.in_function() {
@@ -172,6 +208,7 @@ impl<'w> Checker<'w> {
                         body,
                         *is_async,
                         stmt.line,
+                        None,
                         None,
                     );
                     let existing = self.funcs.last().and_then(|f| {
@@ -232,15 +269,23 @@ impl<'w> Checker<'w> {
                     .map(|f| f.return_ty.clone())
                     .unwrap_or(Ty::None);
                 let ret_site = expr.as_ref().map(|e| Site::line(e.line)).unwrap_or(site);
-                match expr {
+                let value_never = match expr {
                     Some(e) => {
-                        self.check_expr(e, Some(&return_ty));
+                        let ty = self.check_expr(e, Some(&return_ty));
+                        matches!(self.resolve(&ty), Ty::Never)
                     }
                     None => {
                         if !matches!(self.resolve(&return_ty), Ty::Never) {
                             self.require_assign(&Ty::None, &return_ty, ret_site);
                         }
+                        false
                     }
+                };
+                if !value_never {
+                    if let Some(f) = self.funcs.last_mut() {
+                        f.has_return = true;
+                    }
+                    self.record_return_throw_completion(false);
                 }
                 self.mark_flow_unreachable();
             }
@@ -248,11 +293,17 @@ impl<'w> Checker<'w> {
                 if self.loop_depth() == 0 {
                     self.error_at(site, "'break' outside a loop");
                 }
+                if self.loop_depth() > 0 {
+                    self.record_loop_break(self.current_flow());
+                }
                 self.mark_flow_unreachable();
             }
             StmtKind::Continue => {
                 if self.loop_depth() == 0 {
                     self.error_at(site, "'continue' outside a loop");
+                }
+                if self.loop_depth() > 0 {
+                    self.record_break_continue_completion(true);
                 }
                 self.mark_flow_unreachable();
             }
@@ -262,6 +313,10 @@ impl<'w> Checker<'w> {
             StmtKind::Throw(expr) => {
                 let ty = self.check_expr(expr, None);
                 let r = self.resolve(&ty);
+                if matches!(r, Ty::Never) {
+                    self.mark_flow_unreachable();
+                    return;
+                }
                 if self.reject_any(&r, site, Some("error or string")) {
                     // fallthrough to mark unreachable
                 } else if !matches!(r, Ty::Error | Ty::String | Ty::Never) {
@@ -277,6 +332,7 @@ impl<'w> Checker<'w> {
                     d.notes.push(format!("found type: {}", r));
                     self.diagnostics.push(d);
                 }
+                self.record_return_throw_completion(true);
                 self.mark_flow_unreachable();
             }
             StmtKind::Import { .. } | StmtKind::FromImport { .. } => {
@@ -305,13 +361,15 @@ impl<'w> Checker<'w> {
             Ty::String => Ty::String,
             Ty::Bytes => Ty::Int,
             Ty::Iterator(e) => self.resolve(&e),
-            Ty::Var(id) => {
+            Ty::Var(_) => {
                 let elem = self.fresh_var(
                     crate::ty::Constraints::NONE,
                     "cannot infer element type of iterated value; add a type annotation",
                     site,
                 );
-                self.solver.vars[id as usize].binding = Some(Ty::list(elem.clone()));
+                if !self.require_assign(&Ty::list(elem.clone()), ty, site) {
+                    return Ty::Never;
+                }
                 self.resolve(&elem)
             }
             other => {
@@ -419,7 +477,7 @@ impl<'w> Checker<'w> {
         if matches!(target.kind, ExprKind::List(_)) && op == AssignOp::Set {
             let rhs_ty = self.check_expr(value, None);
             let mut flow = self.current_flow();
-            self.bind_expr_pattern(target, &rhs_ty, &mut flow, site);
+            self.bind_expr_pattern(target, &rhs_ty, &mut flow, site, BindingOrigin::Destructure);
             self.set_current_flow(flow);
             if matches!(self.resolve(&rhs_ty), Ty::Never) {
                 self.mark_flow_unreachable();
@@ -488,16 +546,25 @@ impl<'w> Checker<'w> {
             }
             _ => {
                 let binop = op.binary().expect("compound assign has binary op");
+                let mut compound_never = false;
                 if let Some(place_ty) = &info.ty {
                     if matches!(self.resolve(place_ty), Ty::Never) {
-                        self.check_expr(value, None);
+                        let rhs = self.check_expr(value, None);
+                        compound_never = matches!(self.resolve(&rhs), Ty::Never);
                     } else {
                         let rhs_ty = self.check_expr(value, None);
                         let result = self.binary_arith(binop, place_ty, &rhs_ty, site, Some(place_ty));
+                        if matches!(self.resolve(&result), Ty::Never) {
+                            compound_never = true;
+                        }
                         self.require_assign(&result, place_ty, site);
                     }
                 } else {
-                    self.check_expr(value, None);
+                    let rhs = self.check_expr(value, None);
+                    compound_never = matches!(self.resolve(&rhs), Ty::Never);
+                }
+                if compound_never {
+                    self.mark_flow_unreachable();
                 }
                 if !info.readonly_error {
                     match &info.root {
@@ -707,6 +774,26 @@ impl<'w> Checker<'w> {
         let t = self.resolve(cur_ty);
         match t {
             Ty::Module { id, name, boundary } => {
+                if !readonly {
+                    if field.starts_with('_') {
+                        self.error_at(site, format!("name '{}' in module '{}' is private", field, name));
+                    } else if is_last {
+                        self.error_at(
+                            site,
+                            format!("module '{}' is read-only: cannot assign '.{}'", name, field),
+                        );
+                    } else {
+                        self.error_at(
+                            site,
+                            format!("module '{}' is read-only: cannot mutate '.{}'", name, field),
+                        );
+                    }
+                    return Ty::Never;
+                }
+                if field.starts_with('_') {
+                    self.error_at(site, format!("name '{}' in module '{}' is private", field, name));
+                    return Ty::Never;
+                }
                 if boundary {
                     return Ty::Any;
                 }
@@ -857,31 +944,70 @@ impl<'w> Checker<'w> {
     ) {
         let site = Site::line(line);
         let base = self.current_flow();
+        let has_catch = catch_body.is_some();
+        let has_finally = finally_body.is_some();
+        self.push_completion_frame(has_catch, has_finally);
         self.set_current_flow(base.clone());
         self.check_stmts(try_body);
         let try_exit = self.current_flow();
         let normal_exit = if let Some(cbody) = catch_body {
+            self.set_completion_in_catch(true);
             let mut catch_flow = base.clone();
             if let Some(name) = catch_binding {
-                self.bind_pattern_name(name, &Ty::Error, &mut catch_flow, site);
+                self.bind_pattern_name(name, &Ty::Error, &mut catch_flow, site, BindingOrigin::Catch);
             }
             self.set_current_flow(catch_flow);
             self.check_stmts(cbody);
             let catch_exit = self.current_flow();
+            self.set_completion_in_catch(false);
             self.merge_flows(&try_exit, &catch_exit)
         } else {
             try_exit
         };
+        let completion = self.pop_completion_frame();
         if let Some(fbody) = finally_body {
-            let finally_flow = base.clone();
-            self.set_current_flow(finally_flow);
+            let mut entry: Option<FlowState> = None;
+            if normal_exit.reachable {
+                entry = Some(normal_exit.clone());
+            }
+            for flow in completion.flows {
+                if !flow.reachable {
+                    continue;
+                }
+                entry = Some(match entry {
+                    Some(existing) => self.merge_flows(&existing, &flow),
+                    None => flow,
+                });
+            }
+            let entry_reachable = entry.is_some();
+            let finally_entry = entry.unwrap_or_else(|| base.clone());
+            self.set_current_flow(finally_entry);
             self.check_stmts(fbody);
             let finally_exit = self.current_flow();
+            if finally_exit.reachable {
+                for break_flow in completion.pending_breaks {
+                    let mut out = finally_exit.clone();
+                    out.reachable = true;
+                    out.assigned = break_flow
+                        .assigned
+                        .union(&finally_exit.assigned)
+                        .cloned()
+                        .collect();
+                    for (k, v) in &break_flow.refined {
+                        if let Some(v2) = finally_exit.refined.get(k) {
+                            if self.resolve(v) == self.resolve(v2) {
+                                out.refined.insert(k.clone(), self.resolve(v));
+                            }
+                        }
+                    }
+                    self.route_break_exit(out, completion.loop_depth);
+                }
+            }
             if !finally_exit.reachable {
                 let mut out = finally_exit;
                 out.reachable = false;
                 self.set_current_flow(out);
-            } else if normal_exit.reachable {
+            } else if normal_exit.reachable && entry_reachable {
                 let mut out = FlowState::new();
                 out.assigned = normal_exit
                     .assigned
@@ -905,6 +1031,7 @@ impl<'w> Checker<'w> {
             self.set_current_flow(normal_exit);
         }
     }
+
 }
 
 fn decompose_place(expr: &Expr, segs: &mut Vec<PlaceSeg>) -> Option<String> {

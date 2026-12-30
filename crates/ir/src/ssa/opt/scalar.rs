@@ -351,8 +351,15 @@ fn infer_self_slot(function: &CFunction) -> Option<LocalId> {
 
 fn exclude_pattern_locals(pattern: &Pattern, excluded: &mut [bool]) {
     match pattern {
-        Pattern::Wildcard | Pattern::Literal(_) => {}
+        Pattern::Wildcard | Pattern::Literal(_) | Pattern::TypeTest(_) => {}
         Pattern::Bind(target) => {
+            if let ValueTarget::Local(local) = target {
+                if let Some(flag) = excluded.get_mut(local.index()) {
+                    *flag = true;
+                }
+            }
+        }
+        Pattern::TypedBind { target, .. } => {
             if let ValueTarget::Local(local) = target {
                 if let Some(flag) = excluded.get_mut(local.index()) {
                     *flag = true;

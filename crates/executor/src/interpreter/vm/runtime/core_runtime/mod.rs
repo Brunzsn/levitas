@@ -18,7 +18,7 @@ use super::*;
 use crate::interpreter::vm::bytecode::core::{
     CoreAssignDesc, CoreBindingTarget, CoreCaptureSource, CoreConstructDesc, CoreConstructHead,
     CoreExceptionHandler, CoreFormatPart, CorePattern, CorePatternHeadRoot, CorePlace,
-    CorePlaceSegment, CoreProto, CoreValue,
+    CorePlaceSegment, CoreProto, CoreTypeTestDesc, CoreValue,
 };
 use crate::interpreter::vm::bytecode::core_isa::CoreOp;
 use crate::interpreter::vm::bytecode::core::{

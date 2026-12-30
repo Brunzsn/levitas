@@ -223,10 +223,52 @@ impl<'a> LirCtx<'a> {
         text
     }
 
+    fn fmt_type_test_desc(&self, desc: &TypeTestDesc) -> String {
+        match desc {
+            TypeTestDesc::Any => "any".to_string(),
+            TypeTestDesc::Never => "never".to_string(),
+            TypeTestDesc::None => "none".to_string(),
+            TypeTestDesc::Bool => "bool".to_string(),
+            TypeTestDesc::Int => "int".to_string(),
+            TypeTestDesc::Float => "float".to_string(),
+            TypeTestDesc::String => "string".to_string(),
+            TypeTestDesc::Bytes => "bytes".to_string(),
+            TypeTestDesc::Error => "error".to_string(),
+            TypeTestDesc::Function { is_async } => {
+                if *is_async { "async function".to_string() } else { "function".to_string() }
+            }
+            TypeTestDesc::List(t) => format!("list<{}>", self.fmt_type_test_desc(t)),
+            TypeTestDesc::Map(k, v) => format!(
+                "map<{}, {}>",
+                self.fmt_type_test_desc(k),
+                self.fmt_type_test_desc(v)
+            ),
+            TypeTestDesc::Task(t) => format!("task<{}>", self.fmt_type_test_desc(t)),
+            TypeTestDesc::Channel(t) => format!("channel<{}>", self.fmt_type_test_desc(t)),
+            TypeTestDesc::Cell(t) => format!("cell<{}>", self.fmt_type_test_desc(t)),
+            TypeTestDesc::Iterator(t) => format!("iterator<{}>", self.fmt_type_test_desc(t)),
+            TypeTestDesc::Optional(t) => format!("{}?", self.fmt_type_test_desc(t)),
+            TypeTestDesc::Host(name) => self.tables.name_ref(*name).to_string(),
+            TypeTestDesc::Nominal { root, head } => {
+                let names: Vec<String> = head
+                    .iter()
+                    .map(|name| self.tables.name_ref(*name).to_string())
+                    .collect();
+                format!("{}:[{}]", self.tables.pattern_head_root(*root), names.join("."))
+            }
+        }
+    }
+
     fn fmt_pattern_desc(&self, pattern: &PatternDesc) -> String {
         match pattern {
             PatternDesc::Wildcard => "_".to_string(),
             PatternDesc::Bind(target) => format!("bind({})", self.fmt_binding_target(*target)),
+            PatternDesc::TypedBind { target, ty } => format!(
+                "typed_bind({}, {})",
+                self.fmt_binding_target(*target),
+                self.fmt_type_test_desc(ty)
+            ),
+            PatternDesc::TypeTest(ty) => format!("type_test({})", self.fmt_type_test_desc(ty)),
             PatternDesc::Literal(id) => format!("lit {}", self.tables.const_ref(*id)),
             PatternDesc::List(items) => {
                 let rendered: Vec<String> = items

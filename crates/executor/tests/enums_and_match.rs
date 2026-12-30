@@ -1223,22 +1223,24 @@ fn wide_enum_variant_access_and_match_48() {
 }
 
 #[test]
-fn typed_patterns_and_type_tests_do_not_lower_silently() {
-    for source in [
-        "match 42 { v: string => v }",
-        "enum E { V { x } }\ne = E.V { x: 42 }\nmatch e { E.V { x: s: string } => s }",
-        "match 42 { _: string => 1 }",
-    ] {
-        let message = err(source);
-        assert!(
-            message.contains("typed match patterns are not supported at runtime yet"),
-            "source {source:?}: {message}"
-        );
-    }
-    let message = err("print(1 is int)");
-    assert!(
-        message.contains("type-test expressions ('is') are not supported at runtime yet"),
-        "{message}"
+fn typed_patterns_and_type_tests_lower_and_execute() {
+    assert_eq!(ok("match 42 { v: int => v }").repr(), "42");
+    assert_eq!(
+        ok("enum E { V { x } }\ne = E.V { x: 42 }\nmatch e { E.V { x: s: int } => s }").repr(),
+        "42"
     );
+    assert_eq!(ok("match 42 { _: int => 1 }").repr(), "1");
+    assert_eq!(
+        ok("[1 is int, 1.0 is float, \"x\" is int, 1 is string, none is string?]").repr(),
+        "[true, true, false, false, true]"
+    );
+    assert_eq!(
+        ok("enum E { A, B }\ne = E.B\n[e is E, 1 is E]").repr(),
+        "[true, false]"
+    );
+    assert_eq!(ok("p = Pair { first: 1, second: \"a\" }\n[p is Pair<int, string>, p.first, p.second]").repr(), "[true, 1, \"a\"]");
+    assert!(err("match 42 { v: string => v }").contains("no match"));
+    assert!(err("match 42 { _: string => 1 }").contains("no match"));
+    assert_eq!(ok("1 is string").repr(), "false");
 }
 

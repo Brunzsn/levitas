@@ -1,9 +1,19 @@
 use levitas_diagnostics::{Severity, Span};
 
+/// Presentation style for a diagnostic. Lex/parse errors render as
+/// `PATH: line:col: MESSAGE` (SPEC §11.1/§12.2); compile/type/load errors
+/// render with the `PATH: line:col: error: MESSAGE` wrapper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiagnosticStyle {
+    Compile,
+    Syntax,
+}
+
 /// One compile-gate diagnostic with optional source path, line/column,
 /// byte span, and secondary notes (for example expected/found types).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeDiagnostic {
+    pub style: DiagnosticStyle,
     pub severity: Severity,
     pub path: Option<String>,
     pub line: usize,
@@ -22,6 +32,26 @@ impl TypeDiagnostic {
         message: impl Into<String>,
     ) -> Self {
         TypeDiagnostic {
+            style: DiagnosticStyle::Compile,
+            severity: Severity::Error,
+            path,
+            line: line.max(1),
+            col: col.max(1),
+            span,
+            message: message.into(),
+            notes: Vec::new(),
+        }
+    }
+
+    pub fn syntax(
+        path: Option<String>,
+        line: usize,
+        col: usize,
+        span: Option<Span>,
+        message: impl Into<String>,
+    ) -> Self {
+        TypeDiagnostic {
+            style: DiagnosticStyle::Syntax,
             severity: Severity::Error,
             path,
             line: line.max(1),
@@ -40,6 +70,7 @@ impl TypeDiagnostic {
         message: impl Into<String>,
     ) -> Self {
         TypeDiagnostic {
+            style: DiagnosticStyle::Compile,
             severity: Severity::Warning,
             path,
             line: line.max(1),
@@ -65,17 +96,24 @@ impl TypeDiagnostic {
         self.severity.is_error()
     }
 
-    /// Render as `PATH:LINE:COL: severity: MESSAGE` (SPEC §12.1).
+    /// Render in the SPEC §11.1 format: compile/type/load diagnostics use
+    /// `PATH: line:col: error: MESSAGE`; lex/parse diagnostics use
+    /// `PATH: line:col: MESSAGE` without the compile-error wrapper.
     pub fn render(&self) -> String {
         let path = self.path.as_deref().unwrap_or("<source>");
-        format!(
-            "{}:{}:{}: {}: {}",
-            path,
-            self.line,
-            self.col,
-            self.severity.as_str(),
-            self.message
-        )
+        match self.style {
+            DiagnosticStyle::Syntax => {
+                format!("{}: {}:{}: {}", path, self.line, self.col, self.message)
+            }
+            DiagnosticStyle::Compile => format!(
+                "{}: {}:{}: {}: {}",
+                path,
+                self.line,
+                self.col,
+                self.severity.as_str(),
+                self.message
+            ),
+        }
     }
 
     /// Render the diagnostic followed by indented notes.

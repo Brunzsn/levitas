@@ -47,7 +47,7 @@ fn sig(name: &str, params: Vec<ParamSig>, ret: Ty) -> FuncType {
         ret,
         is_async: false,
         variadic: None,
-        allow_keywords: true,
+        allow_keywords: false,
         name: Some(name.to_string()),
     }
 }
@@ -408,53 +408,6 @@ pub fn build_catalog(world: &mut World) -> Catalog {
         );
     }
 
-    // std.test
-    {
-        let body_ty = Ty::function(FuncType {
-            params: Vec::new(),
-            ret: Ty::None,
-            is_async: false,
-            variadic: None,
-            allow_keywords: true,
-            name: None,
-        });
-        let test_fn = Ty::function(sig(
-            "test",
-            vec![req("name", Ty::String), req("body", body_ty)],
-            Ty::None,
-        ));
-        let assert_fn = Ty::function(sig(
-            "assert",
-            vec![req("condition", Ty::Bool)],
-            Ty::None,
-        ));
-        let (tdef, t) = tp(world, "T", Constraints::EQ);
-        let assert_eq = generic_fn(
-            world,
-            "assert_eq",
-            vec![tdef],
-            sig(
-                "assert_eq",
-                vec![req("actual", t.clone()), req("expected", t)],
-                Ty::None,
-            ),
-            None,
-        );
-        catalog.modules.insert(
-            "std.test".to_string(),
-            ModuleInterface {
-                name: "std.test".to_string(),
-                exports: BTreeMap::from([
-                    ("test".to_string(), test_fn),
-                    ("assert".to_string(), assert_fn),
-                    ("assert_eq".to_string(), assert_eq),
-                ]),
-                types: BTreeMap::new(),
-                boundary_any: false,
-            },
-        );
-    }
-
     // std.env
     {
         let get = overload(
@@ -602,7 +555,7 @@ pub fn build_catalog(world: &mut World) -> Catalog {
             ret: Ty::String,
             is_async: false,
             variadic: Some(VariadicParam { name: Some("rest".into()), ty: Ty::String, min: 0 }),
-            allow_keywords: true,
+            allow_keywords: false,
             name: Some("join".to_string()),
         };
         exports.insert("join".into(), Ty::function(join_sig));
@@ -686,7 +639,7 @@ pub fn build_catalog(world: &mut World) -> Catalog {
             ret: Ty::None,
             is_async: false,
             variadic: Some(VariadicParam { name: Some("args".into()), ty: Ty::Any, min: 0 }),
-            allow_keywords: true,
+            allow_keywords: false,
             name: Some("stderr".to_string()),
         };
         exports.insert("stderr".into(), Ty::function(stderr_sig));

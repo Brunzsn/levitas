@@ -16,10 +16,26 @@ impl<'w> Checker<'w> {
         line: usize,
         expected: Option<&Ty>,
     ) -> Ty {
+        let never_before = self.never_results;
+        let result = self.check_call_expr_inner(callee, args, line, expected);
+        if self.never_results > never_before {
+            Ty::Never
+        } else {
+            result
+        }
+    }
+
+    fn check_call_expr_inner(
+        &mut self,
+        callee: &Expr,
+        args: &[CallArg],
+        line: usize,
+        expected: Option<&Ty>,
+    ) -> Ty {
         let site = Site::line(line);
         if let ExprKind::Get(base, method) = &callee.kind {
             if let ExprKind::Var(ns_name) = &base.kind {
-                if self.module.namespaces.contains_key(ns_name) {
+                if self.visible_namespace(ns_name).is_some() {
                     return self.check_namespace_attr_call(ns_name, method, args, line, expected);
                 }
             }
@@ -28,6 +44,25 @@ impl<'w> Checker<'w> {
         let callee_ty = self.check_expr(callee, None);
         let label = callable_label(callee);
         self.check_call_value(&callee_ty, args, line, expected, label.as_deref())
+    }
+
+    pub(crate) fn visible_namespace(&self, name: &str) -> Option<super::NamespaceImport> {
+        if let Some(func) = self.funcs.last() {
+            if func.locals.contains_key(name) {
+                return None;
+            }
+            for frame in &func.captures {
+                if frame.bindings.contains_key(name) {
+                    return None;
+                }
+            }
+        }
+        match self.module.globals.get(name) {
+            Some(binding) if binding.kind == GlobalKind::ImportNamespace => {
+                self.module.namespaces.get(name).cloned()
+            }
+            _ => None,
+        }
     }
 
     fn check_namespace_attr_call(
@@ -128,6 +163,12 @@ impl<'w> Checker<'w> {
                     return self.check_builtin_call(kind, o, args, line, expected);
                 }
                 self.resolve_overload_call(o, args, line, expected, label)
+            }
+            Ty::Never => {
+                for arg in args {
+                    self.check_expr(&arg.expr, None);
+                }
+                Ty::Never
             }
             Ty::Any => {
                 self.reject_any(&ty, site, Some("callable function"));
@@ -235,7 +276,7 @@ impl<'w> Checker<'w> {
                     bound[pos_idx] = true;
                 } else if let Some(rest) = &sig.variadic {
                     let expected = rest.ty.clone();
-                    self.check_call_arg(arg, &expected);
+                    self.check_call_arg_strict(arg, &expected);
                     extra_variadic += 1;
                 } else {
                     let n = args.iter().filter(|a| a.keyword.is_none()).count();
@@ -303,9 +344,22 @@ impl<'w> Checker<'w> {
     pub(crate) fn check_call_arg(&mut self, arg: &CallArg, expected: &Ty) {
         let exp_resolved = self.resolve(expected);
         let allow_any = matches!(exp_resolved, Ty::Any);
+        self.check_call_arg_inner(arg, expected, allow_any);
+    }
+
+    pub(crate) fn check_call_arg_strict(&mut self, arg: &CallArg, expected: &Ty) {
+        self.check_call_arg_inner(arg, expected, false);
+    }
+
+    fn check_call_arg_inner(&mut self, arg: &CallArg, expected: &Ty, allow_any: bool) {
+        let diag_before = self.diagnostics.len();
         let actual = self.check_expr(&arg.expr, Some(expected));
         let actual_resolved = self.resolve(&actual);
-        if !allow_any && matches!(actual_resolved, Ty::Any) {
+        if !allow_any
+            && matches!(actual_resolved, Ty::Any)
+            && self.diagnostics.len() == diag_before
+        {
+            let exp_resolved = self.resolve(expected);
             self.reject_any(
                 &actual_resolved,
                 Site::line(arg.expr.line),
@@ -698,11 +752,15 @@ impl<'w> Checker<'w> {
         g: &GenericFnInfo,
         args: &[CallArg],
         line: usize,
-        _expected: Option<&Ty>,
+        expected: Option<&Ty>,
         label: Option<&str>,
     ) -> Ty {
         let site = Site::line(line);
         let name = label.unwrap_or(&g.name);
+        let expected_task_inner: Option<Ty> = expected.and_then(|e| match self.resolve(e) {
+            Ty::Task(inner) => Some(self.resolve(&inner)),
+            _ => None,
+        });
         if args.iter().any(|a| a.keyword.is_some()) {
             for arg in args {
                 self.check_expr(&arg.expr, None);
@@ -714,7 +772,30 @@ impl<'w> Checker<'w> {
             self.error_at(site, format!("{}() requires a callable argument", name));
             return Ty::Never;
         }
-        let first_ty = self.check_expr(&args[0].expr, None);
+        let first_expr = strip_parens_expr(&args[0].expr);
+        let first_ty = if let ExprKind::Function {
+            name,
+            type_params,
+            params,
+            return_type,
+            body,
+            is_async,
+        } = &first_expr.kind
+        {
+            self.check_function_literal(
+                name.as_deref(),
+                type_params,
+                params,
+                return_type.as_deref(),
+                body,
+                *is_async,
+                first_expr.line,
+                None,
+                expected_task_inner.as_ref(),
+            )
+        } else {
+            self.check_expr(&args[0].expr, None)
+        };
         let first = self.resolve(&first_ty);
         if self.reject_any(&first, Site::line(args[0].expr.line), Some("callable")) {
             for arg in args.iter().skip(1) {
@@ -848,6 +929,13 @@ impl<'w> Checker<'w> {
             SpecialFn::Builtin(_) => Ty::task(ret),
         }
     }
+}
+
+fn strip_parens_expr(mut expr: &Expr) -> &Expr {
+    while let ExprKind::Paren(inner) = &expr.kind {
+        expr = inner;
+    }
+    expr
 }
 
 fn callable_label(expr: &Expr) -> Option<String> {

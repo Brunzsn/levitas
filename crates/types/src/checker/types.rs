@@ -161,7 +161,9 @@ impl<'w> Checker<'w> {
                     let allow_arg_any = mode == TypeMode::Boundary;
                     let k = self.resolve_type_ctx(&args[0], mode, allow_arg_any);
                     let v = self.resolve_type_ctx(&args[1], mode, allow_arg_any);
-                    self.check_constraints_at(&k, Constraints::KEY, site);
+                    if !(mode == TypeMode::Boundary && matches!(self.resolve(&k), Ty::Any)) {
+                        self.check_constraints_at(&k, Constraints::KEY, site);
+                    }
                     return Ty::map(k, v);
                 }
                 _ => {}

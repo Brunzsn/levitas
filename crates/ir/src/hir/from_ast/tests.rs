@@ -1282,27 +1282,51 @@ fn resolves_dynamic_and_undefined_names_and_import_assignment() {
 }
 
 #[test]
-fn explicit_type_test_lowering_is_an_error() {
-    let err = try_lower_source("x = 1 is int\n").expect_err("type-test lowering must error");
-    assert!(
-        err.message.contains("type-test expressions ('is') are not supported at runtime yet"),
-        "{err}"
-    );
-    assert_eq!(err.line, 1);
+fn explicit_type_test_lowering_emits_test_pattern_descriptor() {
+    let function = try_lower_source("x = 1 is int\n").expect("type-test lowering");
+    assert!(insts_in(&function.body).iter().any(|inst| matches!(
+        inst.kind,
+        HirInstKind::TestPattern { .. }
+    )));
+    assert!(function
+        .patterns
+        .iter()
+        .any(|p| matches!(p, Pattern::TypeTest(TypeTestDesc::Int))));
+    let prelude = try_lower_source("x = 1 is Pair<int, string>\n").expect("prelude type-test");
+    assert!(prelude.patterns.iter().any(|p| matches!(
+        p,
+        Pattern::TypeTest(TypeTestDesc::Nominal { root: PatternHeadRoot::Const(_), .. })
+    )));
 }
 
 #[test]
-fn typed_match_patterns_lowering_is_an_error_not_an_unconditional_bind() {
-    let sources = [
-        "match 42 { v: string => v }\n",
-        "enum E { V { x } }\ne = E.V { x: 42 }\nmatch e { E.V { x: s: string } => s }\n",
-        "match 42 { _: string => 1 }\n",
-    ];
-    for source in sources {
-        let err = try_lower_source(source).expect_err("typed pattern lowering must error");
-        assert!(
-            err.message.contains("typed match patterns are not supported at runtime yet"),
-            "source {source:?}: {err}"
-        );
+fn typed_match_patterns_lower_to_type_tests_and_binds() {
+    let function = try_lower_source("match 42 { v: int => v }\n").expect("typed pattern lower");
+    assert!(function.patterns.iter().any(|p| matches!(
+        p,
+        Pattern::TypedBind {
+            target: ValueTarget::Global(_),
+            ty: TypeTestDesc::Int,
+        }
+    )));
+    let nested = try_lower_source(
+        "enum E { V { x } }\ne = E.V { x: 42 }\nmatch e { E.V { x: s: int } => s }\n",
+    )
+    .expect("nested typed pattern lower");
+    fn contains_typed_bind(pattern: &Pattern) -> bool {
+        match pattern {
+            Pattern::TypedBind { ty: TypeTestDesc::Int, .. } => true,
+            Pattern::List(items) => items.iter().any(contains_typed_bind),
+            Pattern::Variant { fields, .. } => {
+                fields.iter().any(|(_, p)| contains_typed_bind(p))
+            }
+            _ => false,
+        }
     }
+    assert!(nested.patterns.iter().any(contains_typed_bind));
+    let wildcard = try_lower_source("match 42 { _: string => 1 }\n").expect("typed wildcard lower");
+    assert!(wildcard
+        .patterns
+        .iter()
+        .any(|p| matches!(p, Pattern::TypeTest(TypeTestDesc::String))));
 }

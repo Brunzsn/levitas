@@ -692,11 +692,90 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn check_type_test_desc(
+        &mut self,
+        table: &'static str,
+        index: usize,
+        desc: &CoreTypeTestDesc,
+    ) {
+        let proto = self.proto;
+        match desc {
+            CoreTypeTestDesc::Any
+            | CoreTypeTestDesc::Never
+            | CoreTypeTestDesc::None
+            | CoreTypeTestDesc::Bool
+            | CoreTypeTestDesc::Int
+            | CoreTypeTestDesc::Float
+            | CoreTypeTestDesc::String
+            | CoreTypeTestDesc::Bytes
+            | CoreTypeTestDesc::Error
+            | CoreTypeTestDesc::Function { .. } => {}
+            CoreTypeTestDesc::List(inner)
+            | CoreTypeTestDesc::Task(inner)
+            | CoreTypeTestDesc::Channel(inner)
+            | CoreTypeTestDesc::Cell(inner)
+            | CoreTypeTestDesc::Iterator(inner)
+            | CoreTypeTestDesc::Optional(inner) => {
+                self.check_type_test_desc(table, index, inner)
+            }
+            CoreTypeTestDesc::Map(k, v) => {
+                self.check_type_test_desc(table, index, k);
+                self.check_type_test_desc(table, index, v);
+            }
+            CoreTypeTestDesc::Host(name) => {
+                if *name as usize >= proto.names.len() {
+                    self.push(VerifyError::InvalidDescriptor {
+                        table,
+                        index,
+                        reason: "type-test host name is out of range",
+                    });
+                }
+            }
+            CoreTypeTestDesc::Nominal { root, head } => {
+                match *root {
+                    CorePatternHeadRoot::Slot(slot) => self.check_slot_ref(table, index, slot),
+                    CorePatternHeadRoot::Const(constant) => {
+                        if constant as usize >= proto.constants.len() {
+                            self.push(VerifyError::InvalidDescriptor {
+                                table,
+                                index,
+                                reason: "type-test head constant is out of range",
+                            });
+                        }
+                    }
+                    CorePatternHeadRoot::Undefined(name) => {
+                        if name as usize >= proto.names.len() {
+                            self.push(VerifyError::InvalidDescriptor {
+                                table,
+                                index,
+                                reason: "type-test head undefined name is out of range",
+                            });
+                        }
+                    }
+                }
+                for name in head {
+                    if *name as usize >= proto.names.len() {
+                        self.push(VerifyError::InvalidDescriptor {
+                            table,
+                            index,
+                            reason: "type-test head name is out of range",
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     fn check_pattern(&mut self, table: &'static str, index: usize, pattern: &CorePattern) {
         let proto = self.proto;
         match pattern {
             CorePattern::Wildcard => {}
             CorePattern::Bind(target) => self.check_binding_target(table, index, *target),
+            CorePattern::TypedBind { target, ty } => {
+                self.check_binding_target(table, index, *target);
+                self.check_type_test_desc(table, index, ty);
+            }
+            CorePattern::TypeTest(ty) => self.check_type_test_desc(table, index, ty),
             CorePattern::Literal(constant) => {
                 if *constant as usize >= proto.constants.len() {
                     self.push(VerifyError::InvalidDescriptor {

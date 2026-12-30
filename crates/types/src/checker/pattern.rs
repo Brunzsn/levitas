@@ -7,6 +7,15 @@ use levitas_core::Number;
 use levitas_syntax::ast::{Pattern, Type as AstType};
 use std::collections::HashSet;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BindingOrigin {
+    Destructure,
+    Loop,
+    MatchPlain,
+    MatchTyped,
+    Catch,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct PatternSummary {
     pub narrow: Option<Ty>,
@@ -140,6 +149,7 @@ impl<'w> Checker<'w> {
         ty: &Ty,
         flow: &mut FlowState,
         site: Site,
+        origin: BindingOrigin,
     ) -> bool {
         if name == "_" {
             return true;
@@ -201,6 +211,10 @@ impl<'w> Checker<'w> {
                         if !matches!(resolved, Ty::Var(_)) {
                             if let Some(b) = self.module.globals.get_mut(name) {
                                 b.ty = resolved;
+                                if origin == BindingOrigin::MatchTyped {
+                                    b.kind = super::GlobalKind::OwnValue;
+                                    b.annotated = true;
+                                }
                             }
                         }
                     }
@@ -211,19 +225,51 @@ impl<'w> Checker<'w> {
             }
         }
         let resolved = self.resolve(ty);
-        self.module.globals.insert(
-            name.to_string(),
-            super::GlobalBinding {
-                ty: resolved,
-                kind: super::GlobalKind::OwnInferred,
-                type_export: None,
-                namespace_id: None,
-                namespace_display: None,
-                namespace_boundary: false,
-                annotated: false,
-                line: site.line,
-            },
-        );
+        if origin == BindingOrigin::MatchTyped {
+            self.module.globals.insert(
+                name.to_string(),
+                super::GlobalBinding {
+                    ty: resolved,
+                    kind: super::GlobalKind::OwnValue,
+                    type_export: None,
+                    namespace_id: None,
+                    namespace_display: None,
+                    namespace_boundary: false,
+                    annotated: true,
+                    line: site.line,
+                },
+            );
+        } else {
+            if !name.starts_with('_')
+                && matches!(origin, BindingOrigin::MatchPlain | BindingOrigin::Catch)
+            {
+                self.error_at(
+                    site,
+                    format!(
+                        "exported top-level binding '{}' from {} requires an explicit type annotation",
+                        name,
+                        if origin == BindingOrigin::Catch {
+                            "catch pattern"
+                        } else {
+                            "match pattern"
+                        }
+                    ),
+                );
+            }
+            self.module.globals.insert(
+                name.to_string(),
+                super::GlobalBinding {
+                    ty: resolved,
+                    kind: super::GlobalKind::OwnInferred,
+                    type_export: None,
+                    namespace_id: None,
+                    namespace_display: None,
+                    namespace_boundary: false,
+                    annotated: false,
+                    line: site.line,
+                },
+            );
+        }
         flow.assigned.insert(name.to_string());
         flow.refined.remove(name);
         true
@@ -237,11 +283,12 @@ impl<'w> Checker<'w> {
         value_ty: &Ty,
         flow: &mut FlowState,
         site: Site,
+        origin: BindingOrigin,
     ) -> bool {
         use levitas_syntax::ast::ExprKind;
         match &pattern.kind {
-            ExprKind::Paren(inner) => self.bind_expr_pattern(inner, value_ty, flow, site),
-            ExprKind::Var(name) => self.bind_pattern_name(name, value_ty, flow, site),
+            ExprKind::Paren(inner) => self.bind_expr_pattern(inner, value_ty, flow, site, origin),
+            ExprKind::Var(name) => self.bind_pattern_name(name, value_ty, flow, site, origin),
             ExprKind::List(items) => {
                 let list_elem = self.list_element_for_pattern(value_ty, site);
                 let Some(elem) = list_elem else { return false };
@@ -249,10 +296,10 @@ impl<'w> Checker<'w> {
                 for item in items {
                     match &item.kind {
                         ExprKind::Var(_) | ExprKind::Paren(_) => {
-                            ok &= self.bind_expr_pattern(item, &elem, flow, Site::line(item.line));
+                            ok &= self.bind_expr_pattern(item, &elem, flow, Site::line(item.line), origin);
                         }
                         ExprKind::List(_) => {
-                            ok &= self.bind_expr_pattern(item, &elem, flow, Site::line(item.line));
+                            ok &= self.bind_expr_pattern(item, &elem, flow, Site::line(item.line), origin);
                         }
                         _ => {
                             self.error_at(Site::line(item.line), "invalid destructuring pattern");
@@ -277,14 +324,15 @@ impl<'w> Checker<'w> {
                 self.error_at(site, "cannot destructure a value of type any; narrow it first with 'is' or match");
                 None
             }
-            Ty::Var(id) => {
+            Ty::Var(_) => {
                 let elem = self.fresh_var(
                     Constraints::NONE,
                     "cannot infer type of destructured list elements; add a type annotation",
                     site,
                 );
-                let list_ty = Ty::list(elem.clone());
-                self.solver.vars[id as usize].binding = Some(list_ty);
+                if !self.require_assign(&Ty::list(elem.clone()), value_ty, site) {
+                    return None;
+                }
                 Some(self.resolve(&elem))
             }
             other => {
@@ -315,7 +363,7 @@ impl<'w> Checker<'w> {
                 summary.covers_none = true;
                 summary.covers_present = true;
                 summary.narrow = Some(s.clone());
-                self.bind_pattern_name(name, &s, flow, site);
+                self.bind_pattern_name(name, &s, flow, site, BindingOrigin::MatchPlain);
             }
             Pattern::TypedBinding { name, ty } => {
                 let target = self.resolve_type(ty, super::types::TypeMode::Boundary);
@@ -349,7 +397,7 @@ impl<'w> Checker<'w> {
                     }
                 }
                 if name != "_" {
-                    self.bind_pattern_name(name, &target, flow, site);
+                    self.bind_pattern_name(name, &target, flow, site, BindingOrigin::MatchTyped);
                     flow.refined.insert(name.clone(), target.clone());
                 }
             }
@@ -502,10 +550,12 @@ impl<'w> Checker<'w> {
                 }
                 summary.enum_variant = Some((enum_id, variant.clone(), variant_irrefutable));
                 let single_variant_enum = decl.variants.len() == 1;
-                if single_variant_enum && variant_irrefutable && !matches!(s, Ty::Any) {
+                if matches!(s, Ty::Enum(..)) && single_variant_enum && variant_irrefutable {
                     summary.is_irrefutable = true;
                     summary.covers_present = true;
                 } else if matches!(s, Ty::Optional(_)) && variant_irrefutable && single_variant_enum {
+                    // Covers only the present-value case; never is_irrefutable
+                    // and never covers the `none` case.
                     summary.covers_present = true;
                 }
             }

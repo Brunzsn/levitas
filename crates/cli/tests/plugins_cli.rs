@@ -181,3 +181,135 @@ fn cli_plugin_async_exports_and_host_types_work_end_to_end() {
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains("module 'lvtestplugin' not found"), "{}", stderr(&out));
 }
+
+#[test]
+fn cli_check_probes_validates_metadata_privacy_and_reports_plugin_load_errors() {
+    let project = TempProject::new("plugin_check");
+    project.write("levitas.toml", "");
+    install_fixture(&project, "lvtestplugin");
+    let main = project.write(
+        "main.lv",
+        r#"
+import lvtestplugin
+async function run() -> none {
+    x = lvtestplugin.add(1, 2)
+    y = lvtestplugin.add(a=1, b=2)
+    z = lvtestplugin.greet(name="ada")
+    r = await lvtestplugin.async_double(21)
+    v = lvtestplugin.VERSION
+    print(x is int, y is int, z is string, r is int, v is string)
+}
+"#,
+    );
+    let out = run_cli_in(
+        &["check", "--root", project.dir.to_str().expect("root"), main.to_str().expect("main")],
+        &project.dir,
+        None,
+    );
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(stdout(&out), "");
+
+    // Metadata arity/keyword names are enforced statically.
+    let bad_arity = project.write(
+        "bad_arity.lv",
+        "import lvtestplugin\nfunction f() -> none { x = lvtestplugin.add(1) }\n",
+    );
+    let out = run_cli_in(
+        &["check", "--root", project.dir.to_str().expect("root"), bad_arity.to_str().expect("path")],
+        &project.dir,
+        None,
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("missing required argument"), "{}", stderr(&out));
+
+    let bad_kw = project.write(
+        "bad_kw.lv",
+        "import lvtestplugin\nfunction f() -> none { x = lvtestplugin.sum_list(xs=[1]) }\n",
+    );
+    let out = run_cli_in(
+        &["check", "--root", project.dir.to_str().expect("root"), bad_kw.to_str().expect("path")],
+        &project.dir,
+        None,
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("does not accept keyword arguments"),
+        "{}",
+        stderr(&out)
+    );
+
+    // Private plugin exports and missing names are rejected.
+    let private = project.write(
+        "private.lv",
+        "import lvtestplugin\nfunction f() -> none { x = lvtestplugin._hidden() }\n",
+    );
+    let out = run_cli_in(
+        &["check", "--root", project.dir.to_str().expect("root"), private.to_str().expect("path")],
+        &project.dir,
+        None,
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("is private"), "{}", stderr(&out));
+
+    let from_private = project.write(
+        "from_private.lv",
+        "from lvtestplugin import _hidden\n",
+    );
+    let out = run_cli_in(
+        &["check", "--root", project.dir.to_str().expect("root"), from_private.to_str().expect("path")],
+        &project.dir,
+        None,
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("is private"), "{}", stderr(&out));
+
+    let missing = project.write(
+        "missing.lv",
+        "import lvtestplugin\nfunction f() -> none { x = lvtestplugin.nope() }\n",
+    );
+    let out = run_cli_in(
+        &["check", "--root", project.dir.to_str().expect("root"), missing.to_str().expect("path")],
+        &project.dir,
+        None,
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("no exported name"), "{}", stderr(&out));
+
+    // --no-plugins fails before probing even when the library is installed.
+    let out = run_cli_in(
+        &["check", "--no-plugins", "--root", project.dir.to_str().expect("root"), main.to_str().expect("main")],
+        &project.dir,
+        None,
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("dynamic plugin loading disabled"), "{}", stderr(&out));
+
+    // Load-time validation failures surface from the check gate.
+    let corrupt = TempProject::new("plugin_check_corrupt");
+    corrupt.write("levitas.toml", "");
+    corrupt.write("main.lv", "import lvtestplugin\nfunction f() -> none { }\n");
+    corrupt.write(&format!("src/{}", library_filename("lvtestplugin")), "definitely not a library");
+    let out = run_cli_in(
+        &["check", "--root", corrupt.dir.to_str().expect("root"), "main.lv"],
+        &corrupt.dir,
+        None,
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("cannot load native module 'lvtestplugin'"), "{}", stderr(&out));
+
+    let mismatch = TempProject::new("plugin_check_mismatch");
+    mismatch.write("levitas.toml", "");
+    mismatch.write("main.lv", "import other\nfunction f() -> none { }\n");
+    write_fixture_bytes(&mismatch, &format!("src/{}", library_filename("other")));
+    let out = run_cli_in(
+        &["check", "--root", mismatch.dir.to_str().expect("root"), "main.lv"],
+        &mismatch.dir,
+        None,
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("descriptor declares module name 'lvtestplugin'"),
+        "{}",
+        stderr(&out)
+    );
+}

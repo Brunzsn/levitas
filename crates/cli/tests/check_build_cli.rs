@@ -51,7 +51,7 @@ fn check_reports_diagnostics_with_location_and_notes_and_exits_1() {
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(stdout(&out), "");
     let err = stderr(&out);
-    assert!(err.contains(":2:"), "{err}");
+    assert!(err.contains("bad.lv: 2:"), "{err}");
     assert!(err.contains("error:"), "{err}");
     assert!(err.contains("expected type: int"), "{err}");
     assert!(err.contains("found type: string"), "{err}");
@@ -60,7 +60,9 @@ fn check_reports_diagnostics_with_location_and_notes_and_exits_1() {
     let syntax = project.write("syntax.lv", "function {\n");
     let out = run_cli(&["check", syntax.to_str().unwrap()], None);
     assert_eq!(out.status.code(), Some(1));
-    assert!(stderr(&out).contains("syntax.lv:"));
+    let syntax_err = stderr(&out);
+    assert!(syntax_err.contains("syntax.lv: 1:"), "{syntax_err}");
+    assert!(!syntax_err.contains(": error:"), "parse errors have no error wrapper: {syntax_err}");
 }
 
 #[test]
@@ -87,9 +89,12 @@ fn check_project_plugin_policy_and_error_paths() {
         "main.lv",
         "import myplugin\nfunction f() -> none { x = myplugin.thing\n print(x is int) }\n",
     );
-    let out = run_cli(&["check", plugin.to_str().unwrap()], None);
-    assert!(out.status.success(), "stderr={}", stderr(&out));
-    let out = run_cli(&["check", "--no-plugins", plugin.to_str().unwrap()], None);
+    // With a plugin policy enabled but no matching library/source, the import
+    // is a load-time module-not-found error, never an implicit any boundary.
+    let out = run_cli_in(&["check", plugin.to_str().unwrap()], &project.dir, None);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("module 'myplugin' not found"), "{}", stderr(&out));
+    let out = run_cli_in(&["check", "--no-plugins", plugin.to_str().unwrap()], &project.dir, None);
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains("dynamic plugin loading disabled"), "{}", stderr(&out));
 }
@@ -168,4 +173,101 @@ fn check_and_build_accept_double_dash_paths() {
     assert!(out.status.success(), "stderr={}", stderr(&out));
     let out = run_cli(&["build", "--", file.to_str().unwrap()], None);
     assert!(out.status.success(), "stderr={}", stderr(&out));
+}
+
+#[test]
+fn check_and_build_compile_type_tests_typed_patterns_and_prelude_records() {
+    let project = TempProject::new("type_tests_build");
+    let file = project.write(
+        "main.lv",
+        r#"
+record Point { x: int }
+enum Shape { Dot, Line { len: int } }
+function describe(shape: Shape) -> int {
+    return match shape {
+        Shape.Dot => 0
+        Shape.Line { len } => len
+    }
+}
+function main() -> none {
+    p = Point { x: 1 }
+    pair = Pair { first: "a", second: 2 }
+    ok: bool = (p is Point) and (pair is Pair<string, int>)
+    s: Shape = Shape.Line { len: 3 }
+    n: int = describe(s)
+    print(ok, pair.first, n)
+}
+"#,
+    );
+    let out = run_cli(&["build", file.to_str().unwrap()], None);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    let out = run_cli(&["check", file.to_str().unwrap()], None);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+}
+
+#[test]
+fn check_explicit_file_without_manifest_uses_cwd_for_imports() {
+    let project = TempProject::new("cwd_root");
+    project.write("lib.lv", "value: int = 7\n");
+    project.write("sub/main.lv", "from lib import value\nfunction main() -> none { print(value) }\n");
+    let out = run_cli_in(&["check", "sub/main.lv"], &project.dir, None);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(stdout(&out), "");
+}
+
+#[test]
+fn run_executes_type_tests_typed_patterns_and_prelude_records() {
+    let project = TempProject::new("run_type_tests");
+    let file = project.write(
+        "main.lv",
+        r#"
+from std.json import parse
+record Point { x: int }
+p = Point { x: 1 }
+pair = Pair { first: "a", second: 2 }
+print(p is Point, pair is Pair<string, int>, p is Pair<string, int>)
+raw = parse("42")
+print(raw is int, raw is float, raw is string)
+if raw is int {
+    print(raw + 1)
+}
+n = match raw {
+    v: int => v
+    _ => 0
+}
+print(n)
+raw2 = parse("[1, 2]")
+if raw2 is list<int> {
+    print(raw2.length())
+}
+if raw2 is list<string> {
+    print("bad")
+} else {
+    print("ok")
+}
+"#,
+    );
+    let out = run_cli(&["run", file.to_str().unwrap()], None);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        "true true false\ntrue false false\n43\n42\n2\nok\n"
+    );
+}
+
+#[test]
+fn run_type_tests_resolve_imported_nominal_types() {
+    let project = TempProject::new("run_import_type_test");
+    project.write("levitas.toml", "");
+    project.write(
+        "lib.lv",
+        "record Point { x: int }\nfunction make() -> Point { return Point { x: 1 } }\n",
+    );
+    project.write(
+        "main.lv",
+        "import lib\nfrom lib import Point\np = lib.Point { x: 2 }\nq = lib.make()\nprint(p is lib.Point, q is Point, q is lib.Point)\n",
+    );
+    let out = run_cli_in(&["run", "main.lv"], &project.dir, None);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(stdout(&out), "true true true\n");
 }

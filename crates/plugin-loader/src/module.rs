@@ -78,8 +78,26 @@ pub enum PluginExport {
     },
 }
 
+/// Public export kind metadata reported by a loaded plugin module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginExportKind {
+    Function,
+    AsyncFunction,
+    Constant,
+}
+
+/// Public metadata for one declared plugin export (name, kind, arity, and
+/// declared parameter names for keyword argument binding).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginExportInfo {
+    pub name: String,
+    pub kind: PluginExportKind,
+    pub arity: Arity,
+    pub params: Vec<String>,
+}
+
 #[derive(Clone, Copy)]
-pub(crate) enum PluginExportKind {
+pub(crate) enum PluginExportImplKind {
     Function(LvNativeFn),
     AsyncFunction(LvAsyncNativeFn),
     Constant(LvConstFn),
@@ -89,7 +107,7 @@ pub(crate) struct PluginExportDef {
     pub(crate) name: String,
     pub(crate) arity: Arity,
     pub(crate) params: Vec<String>,
-    pub(crate) kind: PluginExportKind,
+    pub(crate) kind: PluginExportImplKind,
 }
 
 pub(crate) struct HostMethodDef {
@@ -605,7 +623,7 @@ impl PluginModule {
                             name: export_name,
                             arity,
                             params,
-                            kind: PluginExportKind::Function(func),
+                            kind: PluginExportImplKind::Function(func),
                         });
                     }
                     LV_EXPORT_ASYNC_FUNCTION => {
@@ -624,7 +642,7 @@ impl PluginModule {
                             name: export_name,
                             arity,
                             params,
-                            kind: PluginExportKind::AsyncFunction(func),
+                            kind: PluginExportImplKind::AsyncFunction(func),
                         });
                     }
                     LV_EXPORT_CONSTANT => {
@@ -641,7 +659,7 @@ impl PluginModule {
                             name: export_name,
                             arity: Arity::Any,
                             params: Vec::new(),
-                            kind: PluginExportKind::Constant(maker),
+                            kind: PluginExportImplKind::Constant(maker),
                         });
                     }
                     other => {
@@ -727,6 +745,39 @@ impl PluginModule {
         self.inner.exports.iter().map(|export| export.name.clone()).collect()
     }
 
+    /// Typed export metadata in declaration order (used by the compile gate to
+    /// build checked native-module interfaces without executing plugin code).
+    pub fn exports(&self) -> Vec<PluginExportInfo> {
+        self.inner
+            .exports
+            .iter()
+            .map(|export| PluginExportInfo {
+                name: export.name.clone(),
+                kind: match export.kind {
+                    PluginExportImplKind::Function(_) => PluginExportKind::Function,
+                    PluginExportImplKind::AsyncFunction(_) => PluginExportKind::AsyncFunction,
+                    PluginExportImplKind::Constant(_) => PluginExportKind::Constant,
+                },
+                arity: export.arity,
+                params: export.params.clone(),
+            })
+            .collect()
+    }
+
+    /// Declared host type names in declaration order.
+    pub fn host_type_names(&self) -> Vec<String> {
+        self.inner
+            .host_types
+            .get()
+            .map(|types| {
+                types
+                    .iter()
+                    .map(|runtime| runtime.template.name().to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Materialize this module's exports once for one interpreter/isolate.
     pub fn instantiate(
         &self,
@@ -736,7 +787,7 @@ impl PluginModule {
         for export in &self.inner.exports {
             let qualified = format!("{}.{}", self.inner.name, export.name);
             match export.kind {
-                PluginExportKind::Function(func) => {
+                PluginExportImplKind::Function(func) => {
                     let module: Arc<PluginModuleInner> = self.inner.clone();
                     let qualified_for_closure = qualified.clone();
                     let closure = NativeClosure::new(move |ctx, args| {
@@ -755,7 +806,7 @@ impl PluginModule {
                         closure,
                     });
                 }
-                PluginExportKind::AsyncFunction(func) => {
+                PluginExportImplKind::AsyncFunction(func) => {
                     let module: Arc<PluginModuleInner> = self.inner.clone();
                     let qualified_for_closure = qualified.clone();
                     let closure = NativeAsyncClosure::new(move |ctx, args| {
@@ -774,7 +825,7 @@ impl PluginModule {
                         closure,
                     });
                 }
-                PluginExportKind::Constant(maker) => {
+                PluginExportImplKind::Constant(maker) => {
                     let value =
                         host::invoke_const_export(maker, &qualified, self.inner.clone(), host_ctx)?;
                     out.push(PluginExport::Constant { name: export.name.clone(), value });

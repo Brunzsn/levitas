@@ -297,7 +297,7 @@ fn unify_function(
     solver: &mut Solver,
     world: &World,
 ) -> Result<(), UnifyError> {
-    if a.is_async != b.is_async {
+    if a.is_async != b.is_async || a.allow_keywords != b.allow_keywords {
         return Err(UnifyError::Mismatch(
             Ty::Function(std::rc::Rc::new(b.clone())),
             Ty::Function(std::rc::Rc::new(a.clone())),
@@ -315,6 +315,14 @@ fn unify_function(
                 Ty::Function(std::rc::Rc::new(b.clone())),
                 Ty::Function(std::rc::Rc::new(a.clone())),
             ));
+        }
+        if let (Some(na), Some(nb)) = (&pa.name, &pb.name) {
+            if na != nb {
+                return Err(UnifyError::Mismatch(
+                    Ty::Function(std::rc::Rc::new(b.clone())),
+                    Ty::Function(std::rc::Rc::new(a.clone())),
+                ));
+            }
         }
         unify_inner(&pa.ty, &pb.ty, solver, world).map_err(|_| {
             UnifyError::Mismatch(
@@ -499,9 +507,23 @@ fn assign_inner_non_var(
             if f1.is_async != f2.is_async || f1.params.len() != f2.params.len() {
                 return Err(UnifyError::Mismatch(e, a));
             }
+            // Callers calling through the expected type may use keyword
+            // arguments only when the actual callable accepts keywords.
+            if f2.allow_keywords && !f1.allow_keywords {
+                return Err(UnifyError::Mismatch(e, a));
+            }
             for (pa, pb) in f1.params.iter().zip(f2.params.iter()) {
                 if pa.optional != pb.optional {
                     return Err(UnifyError::Mismatch(e, a));
+                }
+                match (&pa.name, &pb.name) {
+                    (Some(an), Some(en)) if an != en => {
+                        return Err(UnifyError::Mismatch(e, a));
+                    }
+                    (None, Some(_)) if f2.allow_keywords => {
+                        return Err(UnifyError::Mismatch(e, a));
+                    }
+                    _ => {}
                 }
                 unify_inner(&pa.ty, &pb.ty, solver, world)
                     .map_err(|_| UnifyError::Mismatch(e.clone(), a.clone()))?;

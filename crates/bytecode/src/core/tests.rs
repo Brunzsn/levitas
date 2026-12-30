@@ -380,6 +380,7 @@ fn any_pattern_literal_or_bind(patterns: &[CorePattern]) -> bool {
     fn visit(pattern: &CorePattern) -> bool {
         match pattern {
             CorePattern::Wildcard | CorePattern::Bind(_) | CorePattern::Literal(_) => true,
+            CorePattern::TypedBind { .. } | CorePattern::TypeTest(_) => false,
             CorePattern::List(items) => items.iter().any(visit),
             CorePattern::Variant { fields, .. } => fields.iter().any(|(_, field)| visit(field)),
         }

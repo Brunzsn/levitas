@@ -159,6 +159,11 @@ impl LirBindingTarget {
 pub enum PatternDesc {
     Wildcard,
     Bind(LirBindingTarget),
+    TypedBind {
+        target: LirBindingTarget,
+        ty: TypeTestDesc,
+    },
+    TypeTest(TypeTestDesc),
     Literal(ConstId),
     List(Vec<PatternDesc>),
     Variant {

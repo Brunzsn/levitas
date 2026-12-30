@@ -14,7 +14,11 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 pub(crate) fn visit_pattern_operands(pattern: &Pattern, visit: &mut impl FnMut(Operand)) {
     match pattern {
-        Pattern::Wildcard | Pattern::Bind(_) | Pattern::Literal(_) => {}
+        Pattern::Wildcard
+        | Pattern::Bind(_)
+        | Pattern::TypedBind { .. }
+        | Pattern::TypeTest(_)
+        | Pattern::Literal(_) => {}
         Pattern::List(items) => {
             for item in items {
                 visit_pattern_operands(item, visit);
@@ -708,6 +712,11 @@ pub(crate) fn convert_pattern(
     Ok(match pattern {
         Pattern::Wildcard => PatternDesc::Wildcard,
         Pattern::Bind(target) => PatternDesc::Bind(LirBindingTarget::from_value_target(*target)),
+        Pattern::TypedBind { target, ty } => PatternDesc::TypedBind {
+            target: LirBindingTarget::from_value_target(*target),
+            ty: ty.clone(),
+        },
+        Pattern::TypeTest(ty) => PatternDesc::TypeTest(ty.clone()),
         Pattern::Literal(id) => PatternDesc::Literal(*id),
         Pattern::List(items) => {
             let mut out = Vec::with_capacity(items.len());

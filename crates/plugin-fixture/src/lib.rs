@@ -70,6 +70,10 @@ fn version(_ctx: &mut Context) -> NativeResult {
     Ok(Value::str("1.2.3"))
 }
 
+fn hidden(_ctx: &mut Context, _args: &[Value]) -> NativeResult {
+    Ok(Value::int(7))
+}
+
 // ---- async exports ---------------------------------------------------------
 
 struct ThreadValueOp {
@@ -454,6 +458,7 @@ export_module! {
         "make_isolate" => arity::range(1, None) => make_isolate,
         "read_input" => arity::any() => read_input,
         "host_ref_counter" => arity::exact(1) => host_ref_counter,
+        "_hidden" => arity::exact(0) => hidden,
     },
     async_functions = {
         "async_double" => arity::exact(1) => async_double(x),
