@@ -102,6 +102,7 @@ levitas-diagnostics.workspace = true
 levitas-executor = { workspace = true, default-features = false }
 levitas-lint = { workspace = true, optional = true, default-features = false }
 levitas-syntax.workspace = true
+levitas-types.workspace = true
 levitas-fmt = { workspace = true, optional = true }
 levitas-test = { workspace = true, optional = true, default-features = false }
 levitas-repl = { workspace = true, optional = true, default-features = false }

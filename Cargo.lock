@@ -325,6 +325,7 @@ dependencies = [
  "levitas-repl",
  "levitas-syntax",
  "levitas-test",
+ "levitas-types",
 ]
 
 [[package]]
@@ -546,6 +547,15 @@ version = "0.1.0"
 dependencies = [
  "levitas-core",
  "levitas-executor",
+ "levitas-syntax",
+]
+
+[[package]]
+name = "levitas-types"
+version = "0.1.0"
+dependencies = [
+ "levitas-core",
+ "levitas-diagnostics",
  "levitas-syntax",
 ]
 

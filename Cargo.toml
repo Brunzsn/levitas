@@ -21,6 +21,7 @@ members = [
     "crates/repl",
     "crates/stdlib",
     "crates/syntax",
+    "crates/types",
     "crates/test",
     "crates/levitas-std/*",
     "lang-bench",
@@ -40,6 +41,7 @@ levitas-plugin-test-support = { path = "crates/plugin-test-support" }
 levitas-core = { path = "crates/core" }
 levitas-diagnostics = { path = "crates/diagnostics" }
 levitas-syntax = { path = "crates/syntax" }
+levitas-types = { path = "crates/types" }
 levitas-stdlib = { path = "crates/stdlib" }
 levitas-std-math = { path = "crates/levitas-std/math" }
 levitas-std-json = { path = "crates/levitas-std/json" }

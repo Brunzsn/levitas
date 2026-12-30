@@ -1,0 +1,10 @@
+[package]
+name = "levitas-types"
+version.workspace = true
+edition.workspace = true
+description = "Static type checker and compile gate for Levitas"
+
+[dependencies]
+levitas-core.workspace = true
+levitas-diagnostics.workspace = true
+levitas-syntax.workspace = true

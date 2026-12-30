@@ -1,0 +1,1971 @@
+use super::pattern::PatternSummary;
+use super::{
+    Checker, FlowState, GlobalKind, ImportDeclSpec, LookupKind, Site, VarLookup,
+};
+use crate::diag::TypeDiagnostic;
+use crate::solve::{UnifyError};
+use crate::ty::{
+    BuiltinKind, Constraints, FuncType, HostKind, ParamSig, Ty, TypeExport,
+};
+use levitas_core::ops::{BinaryOp, UnaryOp};
+use levitas_core::Number;
+use levitas_syntax::ast::{
+    Expr, ExprKind, FormattedPart, MatchArm, MatchBody,
+};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+#[derive(Debug, Clone)]
+pub(crate) enum ConstructTarget {
+    Record(u32, String, crate::ty::RecordDecl),
+    EnumVariant(u32, String, crate::ty::EnumDecl, usize),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ArmCheck {
+    pub summary: PatternSummary,
+    pub guarded: bool,
+    pub arm_line: usize,
+    pub arm_ty: Ty,
+}
+
+impl<'w> Checker<'w> {
+    pub(crate) fn check_expr(&mut self, expr: &Expr, expected: Option<&Ty>) -> Ty {
+        let ty = self.check_expr_inner(expr, expected);
+        let site = Site::line(expr.line);
+        if let Some(exp) = expected {
+            // `check_expr_inner` already pushed expected types into most
+            // constructs; the final assignability check is authoritative.
+            self.require_assign(&ty, exp, site);
+        }
+        self.resolve(&ty)
+    }
+
+    fn check_expr_inner(&mut self, expr: &Expr, expected: Option<&Ty>) -> Ty {
+        let site = Site::line(expr.line);
+        match &expr.kind {
+            ExprKind::NoneLit => Ty::None,
+            ExprKind::BoolLit(_) => Ty::Bool,
+            ExprKind::NumberLit(Number::Int(_)) => Ty::Int,
+            ExprKind::NumberLit(Number::Float(_)) => Ty::Float,
+            ExprKind::StrLit(_) => Ty::String,
+            ExprKind::BytesLit(_) => Ty::Bytes,
+            ExprKind::FormattedString(parts) => {
+                for part in parts {
+                    if let FormattedPart::Expr(e) = part {
+                        let t = self.check_expr(e, None);
+                        self.reject_any(&t, Site::line(e.line), Some("string"));
+                    }
+                }
+                Ty::String
+            }
+            ExprKind::Paren(inner) => self.check_expr_inner(inner, expected),
+            ExprKind::Var(name) => match self.resolve_var(name, site) {
+                VarLookup::Value(v) => v.ty,
+                VarLookup::TypeName { export, .. } | VarLookup::TypePathHead { export } => {
+                    let display = match export {
+                        TypeExport::Record(_, n) | TypeExport::Enum(_, n) => n,
+                    };
+                    self.error_at(
+                        site,
+                        format!("'{}' is a type name, not a value", display),
+                    );
+                    Ty::Never
+                }
+                VarLookup::NotFound => {
+                    self.error_at(site, format!("undefined name '{}'", name));
+                    Ty::Never
+                }
+            },
+            ExprKind::List(items) => self.check_list(items, expr.line, expected),
+            ExprKind::Map(pairs) => self.check_map(pairs, expr.line, expected),
+            ExprKind::Unary(op, operand) => self.check_unary(*op, operand, expr.line, expected),
+            ExprKind::Binary(op, left, right) => {
+                self.check_binary(*op, left, right, expr.line, expected)
+            }
+            ExprKind::Call(callee, args) => {
+                self.check_call_expr(callee, args, expr.line, expected)
+            }
+            ExprKind::Index(base, key) => self.check_index(base, key, expr.line),
+            ExprKind::Slice { object, start, stop, step } => {
+                self.check_slice(object, start.as_deref(), stop.as_deref(), step.as_deref(), expr.line)
+            }
+            ExprKind::Get(base, field) => self.check_get(base, field, expr.line),
+            ExprKind::IfExpr { cond, then_expr, else_expr } => {
+                self.check_if_expr(cond, then_expr, else_expr, expr.line, expected)
+            }
+            ExprKind::Function { name, type_params, params, return_type, body, is_async } => {
+                self.check_function_literal(
+                    name.as_deref(),
+                    type_params,
+                    params,
+                    return_type.as_deref(),
+                    body,
+                    *is_async,
+                    expr.line,
+                    expected,
+                )
+            }
+            ExprKind::TypeTest { value, ty } => {
+                let value_ty = self.check_expr(value, None);
+                let target = self.resolve_type(ty, super::types::TypeMode::Boundary);
+                let site_ty = self.site_type(ty);
+                self.validate_type_test(&value_ty, &target, site_ty);
+                Ty::Bool
+            }
+            ExprKind::Construct { head, fields } => {
+                self.check_construct(head, fields, expr.line)
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                self.check_match(scrutinee, arms, expr.line, expected)
+            }
+        }
+    }
+
+    pub(crate) fn resolve_var(&mut self, name: &str, site: Site) -> VarLookup {
+        if let Some(func) = self.funcs.last() {
+            if let Some(info) = func.locals.get(name) {
+                if !func.flow.assigned.contains(name) {
+                    self.error_at(
+                        site,
+                        format!("local variable '{}' is used before assignment", name),
+                    );
+                    return VarLookup::Value(super::ResolvedValue {
+                        ty: Ty::Never,
+                        kind: LookupKind::Local,
+                        name: name.to_string(),
+                    });
+                }
+                let base = info.ty.clone();
+                let ty = self.effective_ty(name, &base);
+                return VarLookup::Value(super::ResolvedValue {
+                    ty,
+                    kind: LookupKind::Local,
+                    name: name.to_string(),
+                });
+            }
+            for frame in &func.captures {
+                if let Some(binding) = frame.bindings.get(name) {
+                    if !binding.available {
+                        self.error_at(
+                            site,
+                            format!("local variable '{}' is used before assignment", name),
+                        );
+                        return VarLookup::Value(super::ResolvedValue {
+                            ty: Ty::Never,
+                            kind: LookupKind::Capture,
+                            name: name.to_string(),
+                        });
+                    }
+                    let base = self.resolve(&binding.ty);
+                    let ty = self.effective_ty(name, &base);
+                    return VarLookup::Value(super::ResolvedValue {
+                        ty,
+                        kind: LookupKind::Capture,
+                        name: name.to_string(),
+                    });
+                }
+            }
+        }
+        if let Some(binding) = self.module.globals.get(name).cloned() {
+            match binding.kind {
+                GlobalKind::OwnValue | GlobalKind::OwnFunction | GlobalKind::OwnInferred => {
+                    let ty = self.effective_ty(name, &binding.ty);
+                    return VarLookup::Value(super::ResolvedValue {
+                        ty,
+                        kind: LookupKind::GlobalOwn,
+                        name: name.to_string(),
+                    });
+                }
+                GlobalKind::ImportValue => {
+                    let ty = self.effective_ty(name, &binding.ty);
+                    return VarLookup::Value(super::ResolvedValue {
+                        ty,
+                        kind: LookupKind::GlobalImport,
+                        name: name.to_string(),
+                    });
+                }
+                GlobalKind::ImportNamespace => {
+                    let ns_id = binding.namespace_id.unwrap_or(0);
+                    let display = binding.namespace_display.clone().unwrap_or_default();
+                    return VarLookup::Value(super::ResolvedValue {
+                        ty: Ty::Module {
+                            id: ns_id,
+                            name: display,
+                            boundary: binding.namespace_boundary,
+                        },
+                        kind: LookupKind::NamespaceImport,
+                        name: name.to_string(),
+                    });
+                }
+                GlobalKind::TypeName => {
+                    if let Some(export) = binding.type_export.clone() {
+                        return VarLookup::TypeName { export, via_namespace: None };
+                    }
+                }
+                GlobalKind::ImportType => {
+                    if let Some(export) = binding.type_export.clone() {
+                        return VarLookup::TypeName { export, via_namespace: None };
+                    }
+                }
+            }
+        }
+        if let Some(ty) = self.world.catalog.builtins.get(name).cloned() {
+            return VarLookup::Value(super::ResolvedValue {
+                ty,
+                kind: LookupKind::Builtin,
+                name: name.to_string(),
+            });
+        }
+        VarLookup::NotFound
+    }
+
+    fn expected_list_elem(&self, expected: Option<&Ty>) -> Option<Ty> {
+        let exp = expected.map(|t| self.resolve(t))?;
+        match exp {
+            Ty::List(e) => Some(self.resolve(&e)),
+            Ty::Optional(inner) => match self.resolve(&inner) {
+                Ty::List(e) => Some(self.resolve(&e)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn check_list(&mut self, items: &[Expr], line: usize, expected: Option<&Ty>) -> Ty {
+        let site = Site::line(line);
+        let elem = if let Some(e) = self.expected_list_elem(expected) {
+            e
+        } else {
+            self.fresh_var(
+                Constraints::NONE,
+                "cannot infer type of empty list or list element; add a type annotation",
+                site,
+            )
+        };
+        for item in items {
+            let it = self.check_expr(item, Some(&elem));
+            // The expected-type check already reported mismatches; when elem
+            // is still a variable this binds it.
+            let _ = it;
+        }
+        Ty::list(elem)
+    }
+
+    fn expected_map_kv(&self, expected: Option<&Ty>) -> Option<(Ty, Ty)> {
+        let exp = expected.map(|t| self.resolve(t))?;
+        match exp {
+            Ty::Map(k, v) => Some((self.resolve(&k), self.resolve(&v))),
+            Ty::Optional(inner) => match self.resolve(&inner) {
+                Ty::Map(k, v) => Some((self.resolve(&k), self.resolve(&v))),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn check_map(&mut self, pairs: &[(Expr, Expr)], line: usize, expected: Option<&Ty>) -> Ty {
+        let site = Site::line(line);
+        let (k, v) = if let Some(kv) = self.expected_map_kv(expected) {
+            kv
+        } else {
+            let k = self.fresh_var(
+                Constraints::KEY,
+                "cannot infer key type of empty map; add a type annotation",
+                site,
+            );
+            let v = self.fresh_var(
+                Constraints::NONE,
+                "cannot infer value type of empty map; add a type annotation",
+                site,
+            );
+            (k, v)
+        };
+        for (key, value) in pairs {
+            self.check_expr(key, Some(&k));
+            self.check_expr(value, Some(&v));
+        }
+        self.check_constraints_at(&k, Constraints::KEY, site);
+        Ty::map(k, v)
+    }
+
+    fn check_unary(
+        &mut self,
+        op: UnaryOp,
+        operand: &Expr,
+        line: usize,
+        expected: Option<&Ty>,
+    ) -> Ty {
+        let site = Site::line(line);
+        match op {
+            UnaryOp::Neg => {
+                let t = self.check_expr(operand, None);
+                let r = self.resolve(&t);
+                if self.reject_any(&r, site, Some("int or float")) {
+                    return Ty::Never;
+                }
+                match r {
+                    Ty::Int => Ty::Int,
+                    Ty::Float => Ty::Float,
+                    Ty::Var(_) => {
+                        let exp = expected.map(|e| self.resolve(e));
+                        match exp {
+                            Some(Ty::Int) => {
+                                self.require_assign(&Ty::Int, &t, site);
+                                Ty::Int
+                            }
+                            Some(Ty::Float) => {
+                                self.require_assign(&Ty::Float, &t, site);
+                                Ty::Float
+                            }
+                            _ => {
+                                self.error_at(
+                                    site,
+                                    "cannot infer type of operand for unary '-'; add a type annotation",
+                                );
+                                Ty::Never
+                            }
+                        }
+                    }
+                    other => {
+                        self.invalid_unary("-", &other, site);
+                        Ty::Never
+                    }
+                }
+            }
+            UnaryOp::Not => {
+                let t = self.check_expr(operand, Some(&Ty::Bool));
+                if self.resolve(&t) == Ty::Any {
+                    return Ty::Never;
+                }
+                if !matches!(self.resolve(&t), Ty::Bool) {
+                    // check_expr(expected) emitted the mismatch; recover.
+                }
+                Ty::Bool
+            }
+            UnaryOp::BitNot => {
+                let t = self.check_expr(operand, Some(&Ty::Int));
+                if self.resolve(&t) == Ty::Any {
+                    return Ty::Never;
+                }
+                Ty::Int
+            }
+            UnaryOp::Await => {
+                if self.in_function() && !self.allow_await() {
+                    self.error_at(site, "'await' outside an async function");
+                    return Ty::Never;
+                }
+                let t = self.check_expr(operand, None);
+                let r = self.resolve(&t);
+                if self.reject_any(&r, site, Some("task")) {
+                    return Ty::Never;
+                }
+                match r {
+                    Ty::Task(inner) => self.resolve(&inner),
+                    Ty::Var(id) => {
+                        let inner = self.fresh_var(
+                            Constraints::NONE,
+                            "cannot infer awaited task result type; add a type annotation",
+                            site,
+                        );
+                        self.solver.vars[id as usize].binding = Some(Ty::task(inner.clone()));
+                        self.resolve(&inner)
+                    }
+                    other => {
+                        self.error_at(site, format!("await expects a task, got {}", other));
+                        Ty::Never
+                    }
+                }
+            }
+        }
+    }
+
+    fn invalid_unary(&mut self, op: &str, operand: &Ty, site: Site) {
+        let path = self.path_string();
+        let mut d = TypeDiagnostic::error(
+            path,
+            site.line,
+            site.col,
+            site.span,
+            format!("operator '{}' cannot be applied to {}", op, operand),
+        );
+        d.notes.push(format!("operand type: {}", operand));
+        self.diagnostics.push(d);
+    }
+
+    pub(crate) fn reject_any(&mut self, ty: &Ty, site: Site, expected: Option<&str>) -> bool {
+        let r = self.resolve(ty);
+        if r == Ty::Any {
+            let path = self.path_string();
+            let mut d = TypeDiagnostic::error(
+                path,
+                site.line,
+                site.col,
+                site.span,
+                "cannot use value of type any here; narrow it first with 'is' or match",
+            );
+            d.notes.push("found type: any".to_string());
+            if let Some(exp) = expected {
+                d.notes.push(format!("expected type: {}", exp));
+            }
+            self.diagnostics.push(d);
+            return true;
+        }
+        false
+    }
+
+    fn check_binary(
+        &mut self,
+        op: BinaryOp,
+        left: &Expr,
+        right: &Expr,
+        line: usize,
+        expected: Option<&Ty>,
+    ) -> Ty {
+        let site = Site::line(line);
+        match op {
+            BinaryOp::And | BinaryOp::Or => {
+                let lty = self.check_expr(left, Some(&Ty::Bool));
+                if self.resolve(&lty) == Ty::Any {
+                    return Ty::Never;
+                }
+                let saved = self.current_flow();
+                let rhs_flow = if op == BinaryOp::And {
+                    self.refine_condition(left, true, &saved)
+                } else {
+                    self.refine_condition(left, false, &saved)
+                };
+                self.set_current_flow(rhs_flow);
+                let rty = self.check_expr(right, Some(&Ty::Bool));
+                self.set_current_flow(saved);
+                if self.resolve(&rty) == Ty::Any {
+                    return Ty::Never;
+                }
+                Ty::Bool
+            }
+            BinaryOp::Eq | BinaryOp::NotEq => {
+                // A variable declared `T?` may still be compared with
+                // `none` after earlier flow narrowing has refined it to `T`.
+                let none_left = matches!(left.kind, ExprKind::NoneLit);
+                let none_right = matches!(right.kind, ExprKind::NoneLit);
+                if none_left != none_right {
+                    let other = if none_left { right } else { left };
+                    if let Some(v) = simple_var_name(other) {
+                        if let Some(decl) = self.binding_declared_type(v) {
+                            if matches!(self.resolve(&decl), Ty::Optional(_)) {
+                                let actual = self.check_expr(other, None);
+                                if self.reject_any(&actual, site, None) {
+                                    return Ty::Bool;
+                                }
+                                let eq_ty = match self.resolve(&actual) {
+                                    Ty::Optional(inner) => self.resolve(&inner),
+                                    t => t,
+                                };
+                                self.check_constraints_at(&eq_ty, Constraints::EQ, site);
+                                return Ty::Bool;
+                            }
+                        }
+                    }
+                }
+                let lty = self.check_expr(left, None);
+                let rty = self.check_expr(right, None);
+                self.check_equality(&lty, &rty, site, op);
+                Ty::Bool
+            }
+            BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
+                let lty = self.check_expr(left, None);
+                let rty = self.check_expr(right, None);
+                self.check_ordering(&lty, &rty, site, op);
+                Ty::Bool
+            }
+            BinaryOp::In => {
+                let lty = self.check_expr(left, None);
+                let rty = self.check_expr(right, None);
+                self.check_membership(&lty, &rty, site)
+            }
+            _ => {
+                let lty = self.check_expr(left, None);
+                let rty = self.check_expr(right, None);
+                self.binary_arith(op, &lty, &rty, site, expected)
+            }
+        }
+    }
+
+    fn check_equality(&mut self, lty: &Ty, rty: &Ty, site: Site, _op: BinaryOp) {
+        let l = self.resolve(lty);
+        let r = self.resolve(rty);
+        if self.reject_any(&l, site, None) || self.reject_any(&r, site, None) {
+            return;
+        }
+        let mut trial = self.solver.clone();
+        match crate::solve::unify(&l, &r, &mut trial, self.world) {
+            Ok(unified) => {
+                self.solver = trial;
+                let unified = self.resolve(&unified);
+                if unified == Ty::Any {
+                    return;
+                }
+                self.check_constraints_at(&unified, Constraints::EQ, site);
+                return;
+            }
+            Err(UnifyError::Constraint(bad, c)) => {
+                self.emit_type_error(site, UnifyError::Constraint(bad, c));
+                return;
+            }
+            Err(_) => {}
+        }
+        // Optional widening: `T` matches `T?` and `none` matches any optional.
+        let widen = match (&l, &r) {
+            (Ty::None, Ty::Optional(_)) | (Ty::Optional(_), Ty::None) => Some(if matches!(l, Ty::None) { r.clone() } else { l.clone() }),
+            (Ty::None, _) | (_, Ty::None) => None,
+            (Ty::Optional(_), _) => {
+                let Ty::Optional(inner) = &l else { unreachable!() };
+                let mut trial = self.solver.clone();
+                match crate::solve::unify(inner, &r, &mut trial, self.world) {
+                    Ok(t) => {
+                        self.solver = trial;
+                        Some(Ty::optional(t))
+                    }
+                    Err(e) => {
+                        let _ = e;
+                        None
+                    }
+                }
+            }
+            (_, Ty::Optional(_)) => {
+                let Ty::Optional(inner) = &r else { unreachable!() };
+                let mut trial = self.solver.clone();
+                match crate::solve::unify(&l, inner, &mut trial, self.world) {
+                    Ok(t) => {
+                        self.solver = trial;
+                        Some(Ty::optional(t))
+                    }
+                    Err(_) => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(t) = widen {
+            let t = self.resolve(&t);
+            self.check_constraints_at(&t, Constraints::EQ, site);
+            return;
+        }
+        self.emit_type_error(site, UnifyError::Mismatch(r.clone(), l.clone()));
+    }
+
+    fn check_ordering(&mut self, lty: &Ty, rty: &Ty, site: Site, op: BinaryOp) {
+        let l = self.resolve(lty);
+        let r = self.resolve(rty);
+        if self.reject_any(&l, site, None) || self.reject_any(&r, site, None) {
+            return;
+        }
+        let mut trial = self.solver.clone();
+        match crate::solve::unify(&l, &r, &mut trial, self.world) {
+            Ok(unified) => {
+                self.solver = trial;
+                let unified = self.resolve(&unified);
+                self.check_constraints_at(&unified, Constraints::ORD, site);
+                return;
+            }
+            Err(UnifyError::Constraint(bad, c)) => {
+                self.emit_type_error(site, UnifyError::Constraint(bad, c));
+                return;
+            }
+            Err(_) => {}
+        }
+        if is_numeric_pair(&l, &r) {
+            let path = self.path_string();
+            let mut d = TypeDiagnostic::error(
+                path,
+                site.line,
+                site.col,
+                site.span,
+                "cannot mix int and float; use float(...) or integer(...)",
+            );
+            d.notes.push(format!("expected type: {}", l));
+            d.notes.push(format!("found type: {}", r));
+            d.notes.push(format!("operator: {}", op_symbol(op)));
+            self.diagnostics.push(d);
+        } else {
+            self.emit_type_error(site, UnifyError::Mismatch(r.clone(), l.clone()));
+        }
+    }
+
+    fn check_membership(&mut self, lty: &Ty, rty: &Ty, site: Site) -> Ty {
+        let l = self.resolve(lty);
+        let r = self.resolve(rty);
+        if self.reject_any(&l, site, Some("element or key")) || self.reject_any(&r, site, Some("container")) {
+            return Ty::Bool;
+        }
+        match r {
+            Ty::List(elem) => {
+                let elem = self.resolve(&elem);
+                self.check_constraints_at(&elem, Constraints::EQ, site);
+                self.require_assign(&l, &elem, site);
+            }
+            Ty::Map(k, _) => {
+                self.require_assign(&l, &k, site);
+            }
+            Ty::String => {
+                self.require_assign(&l, &Ty::String, site);
+            }
+            Ty::Bytes => {
+                if !matches!(l, Ty::Int | Ty::Bytes | Ty::Never) {
+                    self.emit_type_error(site, UnifyError::Mismatch(Ty::Bytes, l));
+                }
+            }
+            Ty::Var(_) => {
+                self.error_at(
+                    site,
+                    "cannot infer type of right operand of 'in'; add a type annotation",
+                );
+            }
+            other => {
+                let path = self.path_string();
+                let mut d = TypeDiagnostic::error(
+                    path,
+                    site.line,
+                    site.col,
+                    site.span,
+                    format!("operator 'in' cannot be applied when right operand has type {}", other),
+                );
+                d.notes.push("right operand must be list, map, string, or bytes".to_string());
+                self.diagnostics.push(d);
+            }
+        }
+        Ty::Bool
+    }
+
+    pub(crate) fn binary_arith(
+        &mut self,
+        op: BinaryOp,
+        lty: &Ty,
+        rty: &Ty,
+        site: Site,
+        expected: Option<&Ty>,
+    ) -> Ty {
+        let l = self.resolve(lty);
+        let r = self.resolve(rty);
+        if self.reject_any(&l, site, Some("concrete numeric/container type"))
+            || self.reject_any(&r, site, Some("concrete numeric/container type"))
+        {
+            return Ty::Never;
+        }
+        match op {
+            BinaryOp::Add => {
+                let (l, r) = self.infer_add_operands(&l, &r, site);
+                match (&l, &r) {
+                    (Ty::Int, Ty::Int) => Ty::Int,
+                    (Ty::Float, Ty::Float) => Ty::Float,
+                    (Ty::String, Ty::String) => Ty::String,
+                    (Ty::Bytes, Ty::Bytes) => Ty::Bytes,
+                    (Ty::List(a), Ty::List(b)) => {
+                        let mut trial = self.solver.clone();
+                        match crate::solve::unify(a, b, &mut trial, self.world) {
+                            Ok(t) => {
+                                self.solver = trial;
+                                Ty::list(self.resolve(&t))
+                            }
+                            Err(err) => {
+                                self.emit_type_error(site, err);
+                                Ty::list(self.resolve(a))
+                            }
+                        }
+                    }
+                    (Ty::Var(_), Ty::Var(_)) if l == r => l,
+                    (Ty::Var(_), _) => {
+                        // Supported same-type types inferred from the known side.
+                        if is_addable(&r) || matches!(r, Ty::Var(_)) {
+                            self.require_assign(&r, &l, site);
+                            r
+                        } else {
+                            self.invalid_binary(op, &l, &r, site);
+                            Ty::Never
+                        }
+                    }
+                    (_, Ty::Var(_)) => {
+                        if is_addable(&l) || matches!(l, Ty::Var(_)) {
+                            self.require_assign(&l, &r, site);
+                            l
+                        } else {
+                            self.invalid_binary(op, &l, &r, site);
+                            Ty::Never
+                        }
+                    }
+                    _ => {
+                        self.numeric_or_invalid(op, &l, &r, site);
+                        Ty::Never
+                    }
+                }
+            }
+            BinaryOp::Sub | BinaryOp::Rem => {
+                let (l2, r2) = self.infer_numeric_same(&l, &r, site);
+                match (&l2, &r2) {
+                    (Ty::Int, Ty::Int) => Ty::Int,
+                    (Ty::Float, Ty::Float) => Ty::Float,
+                    (Ty::Var(_), Ty::Var(_)) => l2,
+                    _ => {
+                        self.numeric_or_invalid(op, &l2, &r2, site);
+                        Ty::Never
+                    }
+                }
+            }
+            BinaryOp::Div | BinaryOp::Pow => {
+                let (l2, r2) = self.infer_numeric_same(&l, &r, site);
+                match (&l2, &r2) {
+                    (Ty::Int, Ty::Int) | (Ty::Float, Ty::Float) => Ty::Float,
+                    (Ty::Var(_), Ty::Var(_)) => Ty::Float,
+                    _ => {
+                        self.numeric_or_invalid(op, &l2, &r2, site);
+                        Ty::Never
+                    }
+                }
+            }
+            BinaryOp::Mul => self.mul_result(&l, &r, site, expected),
+            BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor | BinaryOp::Shl | BinaryOp::Shr => {
+                if matches!(l, Ty::Var(_)) {
+                    self.require_assign(&Ty::Int, &l, site);
+                }
+                if matches!(r, Ty::Var(_)) {
+                    self.require_assign(&Ty::Int, &r, site);
+                }
+                let l2 = self.resolve(&l);
+                let r2 = self.resolve(&r);
+                match (&l2, &r2) {
+                    (Ty::Int, Ty::Int) => Ty::Int,
+                    (Ty::Var(_), _) | (_, Ty::Var(_)) => Ty::Int,
+                    _ => {
+                        self.invalid_binary(op, &l2, &r2, site);
+                        Ty::Never
+                    }
+                }
+            }
+            _ => Ty::Never,
+        }
+    }
+
+    fn bind_numeric_same(&mut self, l: &Ty, r: &Ty, site: Site) -> bool {
+        match (l, r) {
+            (Ty::Var(_), Ty::Var(_)) => {
+                let _ = self.require_unify(l, r, site);
+                true
+            }
+            (Ty::Var(_), Ty::Int) | (Ty::Var(_), Ty::Float) => {
+                self.require_assign(r, l, site);
+                true
+            }
+            (Ty::Int, Ty::Var(_)) | (Ty::Float, Ty::Var(_)) => {
+                self.require_assign(l, r, site);
+                true
+            }
+            (Ty::Int | Ty::Float, Ty::Int | Ty::Float) => true,
+            _ => false,
+        }
+    }
+
+    fn infer_numeric_same(&mut self, l: &Ty, r: &Ty, site: Site) -> (Ty, Ty) {
+        let a = self.resolve(l);
+        let b = self.resolve(r);
+        match (&a, &b) {
+            (Ty::Var(_), Ty::Int | Ty::Float) => {
+                self.require_assign(&b, &a, site);
+                (b.clone(), b)
+            }
+            (Ty::Int | Ty::Float, Ty::Var(_)) => {
+                self.require_assign(&a, &b, site);
+                (a.clone(), a)
+            }
+            (Ty::Var(_), Ty::Var(_)) => {
+                let _ = self.require_unify(&a, &b, site);
+                (self.resolve(&a), self.resolve(&b))
+            }
+            _ => (a, b),
+        }
+    }
+
+    fn infer_add_operands(&mut self, l: &Ty, r: &Ty, site: Site) -> (Ty, Ty) {
+        match (l, r) {
+            (Ty::Var(_), c) if is_addable(c) => {
+                self.require_assign(c, l, site);
+                (self.resolve(c), c.clone())
+            }
+            (c, Ty::Var(_)) if is_addable(c) => {
+                self.require_assign(c, r, site);
+                (c.clone(), self.resolve(c))
+            }
+            (Ty::Var(_), Ty::Var(_)) => {
+                self.require_unify(l, r, site);
+                (self.resolve(l), self.resolve(r))
+            }
+            _ => (l.clone(), r.clone()),
+        }
+    }
+
+    fn mul_result(&mut self, l: &Ty, r: &Ty, site: Site, expected: Option<&Ty>) -> Ty {
+        let exp = expected.map(|e| self.resolve(e));
+        match (l, r) {
+            (Ty::Var(_), Ty::Var(_)) => {
+                match exp {
+                    Some(Ty::Int) => {
+                        self.require_assign(&Ty::Int, l, site);
+                        self.require_assign(&Ty::Int, r, site);
+                        Ty::Int
+                    }
+                    Some(Ty::Float) => {
+                        self.require_assign(&Ty::Float, l, site);
+                        self.require_assign(&Ty::Float, r, site);
+                        Ty::Float
+                    }
+                    _ => {
+                        self.error_at(
+                            site,
+                            "cannot infer operand types for operator '*'; add a type annotation",
+                        );
+                        Ty::Never
+                    }
+                }
+            }
+            (Ty::Var(_), Ty::Int) => {
+                // int * int, string/list/bytes * int, or int * int; expected
+                // context can disambiguate the left operand.
+                match exp {
+                    Some(Ty::Int) => {
+                        self.require_assign(&Ty::Int, l, site);
+                        Ty::Int
+                    }
+                    Some(Ty::Float) => {
+                        self.invalid_binary(BinaryOp::Mul, l, r, site);
+                        Ty::Never
+                    }
+                    Some(Ty::String) => {
+                        self.require_assign(&Ty::String, l, site);
+                        Ty::String
+                    }
+                    Some(Ty::Bytes) => {
+                        self.require_assign(&Ty::Bytes, l, site);
+                        Ty::Bytes
+                    }
+                    Some(Ty::List(e)) => {
+                        self.require_assign(&Ty::list(self.resolve(e.as_ref())), l, site);
+                        self.resolve(e.as_ref())
+                    }
+                    _ => {
+                        self.error_at(
+                            site,
+                            "cannot infer type of operand for operator '*'; add a type annotation",
+                        );
+                        Ty::Never
+                    }
+                }
+            }
+            (Ty::Var(_), Ty::Float) => {
+                self.require_assign(&Ty::Float, l, site);
+                Ty::Float
+            }
+            (Ty::Var(_), Ty::String) => {
+                self.require_assign(&Ty::Int, l, site);
+                Ty::String
+            }
+            (Ty::Var(_), Ty::Bytes) => {
+                self.require_assign(&Ty::Int, l, site);
+                Ty::Bytes
+            }
+            (Ty::Var(_), Ty::List(e)) => {
+                self.require_assign(&Ty::Int, l, site);
+                Ty::list(self.resolve(e))
+            }
+            (Ty::Int, Ty::Var(_)) => match exp {
+                Some(Ty::Int) => {
+                    self.require_assign(&Ty::Int, r, site);
+                    Ty::Int
+                }
+                Some(Ty::Float) => {
+                    self.invalid_binary(BinaryOp::Mul, l, r, site);
+                    Ty::Never
+                }
+                Some(Ty::String) => {
+                    self.require_assign(&Ty::String, r, site);
+                    Ty::String
+                }
+                Some(Ty::Bytes) => {
+                    self.require_assign(&Ty::Bytes, r, site);
+                    Ty::Bytes
+                }
+                Some(Ty::List(e)) => {
+                    self.require_assign(&Ty::list(self.resolve(e.as_ref())), r, site);
+                    Ty::list(self.resolve(e.as_ref()))
+                }
+                _ => {
+                    self.error_at(
+                        site,
+                        "cannot infer type of operand for operator '*'; add a type annotation",
+                    );
+                    Ty::Never
+                }
+            },
+            (Ty::Float, Ty::Var(_)) => {
+                self.require_assign(&Ty::Float, r, site);
+                Ty::Float
+            }
+            (Ty::String, Ty::Var(_)) => {
+                self.require_assign(&Ty::Int, r, site);
+                Ty::String
+            }
+            (Ty::Bytes, Ty::Var(_)) => {
+                self.require_assign(&Ty::Int, r, site);
+                Ty::Bytes
+            }
+            (Ty::List(e), Ty::Var(_)) => {
+                self.require_assign(&Ty::Int, r, site);
+                Ty::list(self.resolve(e))
+            }
+            (Ty::Int, Ty::Int) => Ty::Int,
+            (Ty::Float, Ty::Float) => Ty::Float,
+            (Ty::String, Ty::Int) | (Ty::Int, Ty::String) => Ty::String,
+            (Ty::Bytes, Ty::Int) | (Ty::Int, Ty::Bytes) => Ty::Bytes,
+            (Ty::List(e), Ty::Int) | (Ty::Int, Ty::List(e)) => Ty::list(self.resolve(e)),
+            (a, b) if is_numeric_pair(a, b) => {
+                self.numeric_or_invalid(BinaryOp::Mul, a, b, site);
+                Ty::Never
+            }
+            (a, b) => {
+                self.invalid_binary(BinaryOp::Mul, a, b, site);
+                Ty::Never
+            }
+        }
+    }
+
+    fn numeric_or_invalid(&mut self, op: BinaryOp, l: &Ty, r: &Ty, site: Site) {
+        if is_numeric_pair(l, r) {
+            let path = self.path_string();
+            let mut d = TypeDiagnostic::error(
+                path,
+                site.line,
+                site.col,
+                site.span,
+                "cannot mix int and float; use float(...) or integer(...)",
+            );
+            d.notes.push(format!("expected type: {}", l));
+            d.notes.push(format!("found type: {}", r));
+            d.notes.push(format!("operator: {}", op_symbol(op)));
+            self.diagnostics.push(d);
+        } else if matches!(l, Ty::Var(_) | Ty::Float | Ty::Int)
+            && matches!(r, Ty::Var(_) | Ty::Float | Ty::Int)
+        {
+            // Unresolved variable paired with an integer for Div/Pow etc.
+            if matches!(l, Ty::Var(_)) {
+                self.require_assign(r, l, site);
+            } else if matches!(r, Ty::Var(_)) {
+                self.require_assign(l, r, site);
+            }
+        } else {
+            self.invalid_binary(op, l, r, site);
+        }
+    }
+
+    fn invalid_binary(&mut self, op: BinaryOp, l: &Ty, r: &Ty, site: Site) {
+        let path = self.path_string();
+        let mut d = TypeDiagnostic::error(
+            path,
+            site.line,
+            site.col,
+            site.span,
+            format!(
+                "operator '{}' cannot be applied to {} and {}",
+                op_symbol(op),
+                l,
+                r
+            ),
+        );
+        d.notes.push(format!("left operand type: {}", l));
+        d.notes.push(format!("right operand type: {}", r));
+        self.diagnostics.push(d);
+    }
+
+    fn check_index(&mut self, base: &Expr, key: &Expr, line: usize) -> Ty {
+        let site = Site::line(line);
+        let base_ty = self.check_expr(base, None);
+        let b = self.resolve(&base_ty);
+        if self.reject_any(&b, site, Some("list, map, string, or bytes")) {
+            return Ty::Never;
+        }
+        match b {
+            Ty::List(elem) => {
+                self.check_expr(key, Some(&Ty::Int));
+                self.resolve(&elem)
+            }
+            Ty::String => {
+                self.check_expr(key, Some(&Ty::Int));
+                Ty::String
+            }
+            Ty::Bytes => {
+                self.check_expr(key, Some(&Ty::Int));
+                Ty::Int
+            }
+            Ty::Map(k, v) => {
+                self.check_expr(key, Some(&k));
+                self.resolve(&v)
+            }
+            other => {
+                self.error_at(
+                    site,
+                    format!("cannot index value of type {}", other),
+                );
+                let _ = self.check_expr(key, None);
+                Ty::Never
+            }
+        }
+    }
+
+    fn check_slice(
+        &mut self,
+        object: &Expr,
+        start: Option<&Expr>,
+        stop: Option<&Expr>,
+        step: Option<&Expr>,
+        line: usize,
+    ) -> Ty {
+        let site = Site::line(line);
+        let obj_ty = self.check_expr(object, None);
+        let o = self.resolve(&obj_ty);
+        if self.reject_any(&o, site, Some("list, string, or bytes")) {
+            return Ty::Never;
+        }
+        let result = match &o {
+            Ty::List(_) | Ty::String | Ty::Bytes => o.clone(),
+            other => {
+                self.error_at(site, format!("cannot slice value of type {}", other));
+                Ty::Never
+            }
+        };
+        for part in [start, stop, step].into_iter().flatten() {
+            self.check_expr(part, Some(&Ty::Int));
+        }
+        result
+    }
+
+    pub(crate) fn check_get(&mut self, base: &Expr, field: &str, line: usize) -> Ty {
+        let site = Site::line(line);
+        // Enum variant path: `Color.Red` or `ns.Color.Red`.
+        if let Some(export) = self.try_expr_as_type_export(base, false) {
+            return self.enum_path_value(export, field, site);
+        }
+        let base_ty = self.check_expr(base, None);
+        self.get_attr_on_ty(&base_ty, field, site)
+    }
+
+    pub(crate) fn get_attr_on_ty(&mut self, base_ty: &Ty, field: &str, site: Site) -> Ty {
+        let b = self.resolve(base_ty);
+        if self.reject_any(&b, site, Some("record, map, host, error, or module")) {
+            return Ty::Never;
+        }
+        match b {
+            Ty::Module { id, name, boundary } => {
+                if boundary {
+                    return Ty::Any;
+                }
+                let Some(interface) = self.world.interface(id).cloned() else {
+                    self.error_at(site, format!("module '{}' has no exported name '{}'", name, field));
+                    return Ty::Never;
+                };
+                if let Some(ty) = interface.exports.get(field) {
+                    return ty.clone();
+                }
+                if field.starts_with('_') {
+                    self.error_at(site, format!("name '{}' in module '{}' is private", field, name));
+                } else if interface.types.contains_key(field) {
+                    self.error_at(site, format!("'{}' in module '{}' is a type, not a value", field, name));
+                } else {
+                    self.error_at(site, format!("module '{}' has no exported name '{}'", name, field));
+                }
+                Ty::Never
+            }
+            Ty::Map(k, v) => {
+                if matches!(self.resolve(&k), Ty::String) {
+                    self.resolve(&v)
+                } else {
+                    self.error_at(
+                        site,
+                        format!("maps with non-string key type {} do not support attribute access '.{}'", self.resolve(&k), field),
+                    );
+                    Ty::Never
+                }
+            }
+            Ty::Record(id, name, args) => {
+                let fields = self.world.record_field_types(id, &args).unwrap_or_default();
+                if let Some(f) = fields.iter().find(|f| f.name == field) {
+                    f.ty.clone()
+                } else {
+                    self.error_at(site, format!("record '{}' has no field '{}'", name, field));
+                    Ty::Never
+                }
+            }
+            Ty::Enum(_, name, _) => {
+                self.error_at(
+                    site,
+                    format!(
+                        "cannot access '.{}' on enum {} (match the value to extract its fields)",
+                        field, name
+                    ),
+                );
+                Ty::Never
+            }
+            Ty::Error => match field {
+                "message" | "kind" => Ty::String,
+                _ => {
+                    self.error_at(site, format!("error has no property '{}'", field));
+                    Ty::Never
+                }
+            },
+            Ty::Host(kind) => self.host_property(kind, field, site),
+            Ty::Optional(_) => {
+                self.error_at(
+                    site,
+                    format!("cannot access attribute '.{}' on optional value; narrow it first with 'is' or match", field),
+                );
+                Ty::Never
+            }
+            other => {
+                self.error_at(site, format!("value of type {} has no attribute '{}'", other, field));
+                Ty::Never
+            }
+        }
+    }
+
+    pub(crate) fn host_property(&mut self, kind: HostKind, field: &str, site: Site) -> Ty {
+        match kind {
+            HostKind::File => match field {
+                "path" => Ty::String,
+                _ => {
+                    self.error_at(site, format!("file has no property '{}'", field));
+                    Ty::Never
+                }
+            },
+            HostKind::Process => match field {
+                "pid" => Ty::Int,
+                "stdin" => Ty::optional(Ty::Host(HostKind::ProcessInput)),
+                "stdout" | "stderr" => Ty::optional(Ty::Host(HostKind::ProcessOutput)),
+                _ => {
+                    self.error_at(site, format!("process has no property '{}'", field));
+                    Ty::Never
+                }
+            },
+            HostKind::ProcessInput | HostKind::ProcessOutput => {
+                self.error_at(site, format!("{} has no property '{}'", kind.name(), field));
+                Ty::Never
+            }
+        }
+    }
+
+    pub(crate) fn enum_path_value(&mut self, export: TypeExport, field: &str, site: Site) -> Ty {
+        match export {
+            TypeExport::Record(_, name) => {
+                self.error_at(site, format!("record type '{}' has no variant '{}'", name, field));
+                Ty::Never
+            }
+            TypeExport::Enum(id, name) => {
+                let Some(decl) = self.world.enum_decl(id).cloned() else {
+                    self.error_at(site, format!("unknown enum type '{}'", name));
+                    return Ty::Never;
+                };
+                let Some(variant) = decl.variants.iter().find(|v| v.name == field) else {
+                    self.error_at(site, format!("enum '{}' has no variant '{}'", name, field));
+                    return Ty::Never;
+                };
+                if !variant.fields.is_empty() {
+                    self.error_at(
+                        site,
+                        format!(
+                            "variant '{}.{}' has payload fields and must be constructed with '{{ ... }}'",
+                            name, field
+                        ),
+                    );
+                    return Ty::Never;
+                }
+                let args = decl
+                    .type_params
+                    .iter()
+                    .map(|p| {
+                        self.fresh_var(
+                            p.constraints,
+                            format!(
+                                "cannot infer type argument '{}' for enum '{}'; add a type annotation",
+                                p.name, name
+                            ),
+                            site,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                Ty::Enum(id, name, args)
+            }
+        }
+    }
+
+    pub(crate) fn try_expr_as_type_export(
+        &mut self,
+        expr: &Expr,
+        emit: bool,
+    ) -> Option<TypeExport> {
+        match &expr.kind {
+            ExprKind::Paren(inner) => self.try_expr_as_type_export(inner, emit),
+            ExprKind::Var(name) => {
+                if let Some(t) = self.module.own_types.get(name).cloned() {
+                    return Some(t);
+                }
+                if let Some(t) = self.module.imported_types.get(name).cloned() {
+                    return Some(t);
+                }
+                self.world.prelude_type(name)
+            }
+            ExprKind::Get(base, name) => {
+                let ExprKind::Var(ns_binding) = &base.kind else { return None };
+                let Some(ns) = self.module.namespaces.get(ns_binding).cloned() else { return None };
+                let Some(interface) = self.world.interface(ns.namespace_id).cloned() else { return None };
+                if interface.boundary_any {
+                    if emit {
+                        self.error_at(
+                            Site::line(expr.line),
+                            format!("module '{}' is an untyped dynamic plugin boundary", ns.display),
+                        );
+                    }
+                    return None;
+                }
+                if let Some(t) = interface.types.get(name).cloned() {
+                    return Some(t);
+                }
+                if emit {
+                    if name.starts_with('_') {
+                        self.error_at(
+                            Site::line(expr.line),
+                            format!("name '{}' in module '{}' is private", name, ns.display),
+                        );
+                    } else if interface.exports.contains_key(name) {
+                        self.error_at(
+                            Site::line(expr.line),
+                            format!("'{}' in module '{}' is a value, not a type", name, ns.display),
+                        );
+                    } else {
+                        self.error_at(
+                            Site::line(expr.line),
+                            format!("module '{}' has no exported name '{}'", ns.display, name),
+                        );
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn resolve_construct_target(&mut self, head: &Expr, site: Site) -> Option<ConstructTarget> {
+        match &head.kind {
+            ExprKind::Paren(inner) => self.resolve_construct_target(inner, site),
+            ExprKind::Var(_) => {
+                let Some(export) = self.try_expr_as_type_export(head, true) else {
+                    self.error_at(site, "construction head must name a record or enum type");
+                    return None;
+                };
+                match export {
+                    TypeExport::Record(id, name) => {
+                        let decl = self.world.record(id).cloned()?;
+                        Some(ConstructTarget::Record(id, name, decl))
+                    }
+                    TypeExport::Enum(id, name) => {
+                        self.error_at(site, format!("enum '{}' requires a variant name in construction", name));
+                        None
+                    }
+                }
+            }
+            ExprKind::Get(base, name) => {
+                if let Some(export) = self.try_expr_as_type_export(base, false) {
+                    match export {
+                        TypeExport::Enum(id, enum_name) => {
+                            let decl = self.world.enum_decl(id).cloned()?;
+                            let Some(idx) = decl.variants.iter().position(|v| &v.name == name) else {
+                                self.error_at(
+                                    site,
+                                    format!("enum '{}' has no variant '{}'", enum_name, name),
+                                );
+                                return None;
+                            };
+                            return Some(ConstructTarget::EnumVariant(id, enum_name, decl, idx));
+                        }
+                        TypeExport::Record(_, rec_name) => {
+                            self.error_at(site, format!("record '{}' cannot be constructed with a variant", rec_name));
+                            return None;
+                        }
+                    }
+                }
+                if let ExprKind::Var(ns_binding) = &base.kind {
+                    if let Some(ns) = self.module.namespaces.get(ns_binding).cloned() {
+                        if let Some(interface) = self.world.interface(ns.namespace_id).cloned() {
+                            if interface.boundary_any {
+                                self.error_at(site, format!("module '{}' is an untyped dynamic plugin boundary", ns.display));
+                                return None;
+                            }
+                            if let Some(export) = interface.types.get(name).cloned() {
+                                match export {
+                                    TypeExport::Record(id, rec_name) => {
+                                        let decl = self.world.record(id).cloned()?;
+                                        return Some(ConstructTarget::Record(id, rec_name, decl));
+                                    }
+                                    TypeExport::Enum(_, enum_name) => {
+                                        self.error_at(site, format!("enum '{}' requires a variant name in construction", enum_name));
+                                        return None;
+                                    }
+                                }
+                            }
+                            if name.starts_with('_') {
+                                self.error_at(site, format!("name '{}' in module '{}' is private", name, ns.display));
+                            } else if interface.exports.contains_key(name) {
+                                self.error_at(site, format!("'{}' in module '{}' is a value, not a type", name, ns.display));
+                            } else {
+                                self.error_at(site, format!("module '{}' has no exported name '{}'", ns.display, name));
+                            }
+                            return None;
+                        }
+                    }
+                }
+                self.error_at(site, "unknown record or enum type in construction");
+                None
+            }
+            _ => {
+                self.error_at(site, "invalid construction head");
+                None
+            }
+        }
+    }
+
+    fn check_construct(
+        &mut self,
+        head: &Expr,
+        fields: &[(String, Expr)],
+        line: usize,
+    ) -> Ty {
+        let site = Site::line(line);
+        let Some(target) = self.resolve_construct_target(head, site) else {
+            for (_, value) in fields {
+                self.check_expr(value, None);
+            }
+            return Ty::Never;
+        };
+        match target {
+            ConstructTarget::Record(id, name, decl) => {
+                let args = decl
+                    .type_params
+                    .iter()
+                    .map(|p| {
+                        self.fresh_var(
+                            p.constraints,
+                            format!(
+                                "cannot infer type argument '{}' for record '{}'; add a type annotation",
+                                p.name, name
+                            ),
+                            site,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let field_defs = crate::world::substitute_fields(&decl.type_params, &decl.fields, &args);
+                let mut seen = HashSet::new();
+                for (fname, value) in fields {
+                    if !seen.insert(fname.clone()) {
+                        self.error_at(site, format!("duplicate field '{}' in construction of record '{}'", fname, name));
+                    }
+                    if let Some(def) = field_defs.iter().find(|f| &f.name == fname) {
+                        self.check_expr(value, Some(&def.ty));
+                    } else {
+                        self.error_at(site, format!("record '{}' has no field '{}'", name, fname));
+                        self.check_expr(value, None);
+                    }
+                }
+                for def in &field_defs {
+                    if !seen.contains(&def.name) {
+                        self.error_at(
+                            site,
+                            format!("missing field '{}' in construction of record '{}'", def.name, name),
+                        );
+                    }
+                }
+                Ty::Record(id, name, args)
+            }
+            ConstructTarget::EnumVariant(id, name, decl, idx) => {
+                let args = decl
+                    .type_params
+                    .iter()
+                    .map(|p| {
+                        self.fresh_var(
+                            p.constraints,
+                            format!(
+                                "cannot infer type argument '{}' for enum '{}'; add a type annotation",
+                                p.name, name
+                            ),
+                            site,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let variant = &decl.variants[idx];
+                let field_defs = crate::world::substitute_fields(&decl.type_params, &variant.fields, &args);
+                let mut seen = HashSet::new();
+                for (fname, value) in fields {
+                    if !seen.insert(fname.clone()) {
+                        self.error_at(
+                            site,
+                            format!(
+                                "duplicate field '{}' in construction of variant '{}.{}'",
+                                fname, name, variant.name
+                            ),
+                        );
+                    }
+                    if let Some(def) = field_defs.iter().find(|f| &f.name == fname) {
+                        self.check_expr(value, Some(&def.ty));
+                    } else {
+                        self.error_at(
+                            site,
+                            format!("variant '{}.{}' has no field '{}'", name, variant.name, fname),
+                        );
+                        self.check_expr(value, None);
+                    }
+                }
+                for def in &field_defs {
+                    if !seen.contains(&def.name) {
+                        self.error_at(
+                            site,
+                            format!(
+                                "missing field '{}' in construction of variant '{}.{}'",
+                                def.name, name, variant.name
+                            ),
+                        );
+                    }
+                }
+                Ty::Enum(id, name, args)
+            }
+        }
+    }
+
+    fn check_if_expr(
+        &mut self,
+        cond: &Expr,
+        then_expr: &Expr,
+        else_expr: &Expr,
+        line: usize,
+        expected: Option<&Ty>,
+    ) -> Ty {
+        let site = Site::line(line);
+        let cond_ty = self.check_expr(cond, None);
+        self.require_bool_condition(&cond_ty, Site::line(cond.line), "if condition");
+        // If the expected type is still an unbound inference variable, do not
+        // push it into both branch expressions: the first branch would bind
+        // the shared variable and reject the second branch before branch
+        // unification can join the two branch types.
+        let branch_expected = match expected {
+            Some(e) if !matches!(self.resolve(e), Ty::Var(_)) => expected,
+            _ => None,
+        };
+        let saved = self.current_flow();
+        let true_flow = self.refine_condition(cond, true, &saved);
+        self.set_current_flow(true_flow);
+        let then_ty = self.check_expr(then_expr, branch_expected);
+        let then_exit = self.current_flow();
+        let else_flow = self.refine_condition(cond, false, &saved);
+        self.set_current_flow(else_flow);
+        let else_ty = self.check_expr(else_expr, branch_expected);
+        let else_exit = self.current_flow();
+        let merged = self.merge_flows(&then_exit, &else_exit);
+        self.set_current_flow(merged);
+        let result = self.join(&then_ty, &else_ty, site);
+        self.resolve(&result)
+    }
+
+    pub(crate) fn check_match(
+        &mut self,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+        line: usize,
+        expected: Option<&Ty>,
+    ) -> Ty {
+        let site = Site::line(line);
+        let scrutinee_ty = self.check_expr(scrutinee, None);
+        let s = self.resolve(&scrutinee_ty);
+        let base_flow = self.current_flow();
+        let arm_expected = match expected {
+            Some(e) if !matches!(self.resolve(e), Ty::Var(_)) => expected,
+            _ => None,
+        };
+        let scrutinee_var = simple_var_name(scrutinee).map(|s| s.to_string());
+        let mut results: Vec<Ty> = Vec::new();
+        let mut arm_checks: Vec<ArmCheck> = Vec::new();
+        let mut arm_exits: Vec<FlowState> = Vec::new();
+        let mut remaining = s.clone();
+        let mut total_covered = false;
+        if arms.is_empty() {
+            self.error_at(site, "match expression must have at least one arm");
+            return Ty::Never;
+        }
+        for arm in arms {
+            let arm_line = match_body_line(&arm.body).unwrap_or(line);
+            let arm_site = Site::line(arm_line);
+            if total_covered {
+                self.warning_at(arm_site, "unreachable match arm");
+            }
+            let arm_flow_in = base_flow.clone();
+            let mut flow = arm_flow_in;
+            let summary = self.bind_match_pattern(&arm.pattern, &remaining, &mut flow, arm_site);
+            let narrowed = summary.narrow.clone().unwrap_or_else(|| remaining.clone());
+            if let Some(name) = &scrutinee_var {
+                flow.refined.insert(name.clone(), narrowed.clone());
+            }
+            self.set_current_flow(flow);
+            if let Some(guard) = &arm.guard {
+                let guard_ty = self.check_expr(guard, None);
+                self.require_bool_condition(&guard_ty, Site::line(guard.line), "match guard");
+            }
+            let arm_ty = match &arm.body {
+                MatchBody::Expr(e) => self.check_expr(e, arm_expected),
+                MatchBody::Block(stmts) => {
+                    self.check_stmts(stmts);
+                    Ty::None
+                }
+            };
+            let exit_flow = self.current_flow();
+            let guarded = arm.guard.is_some();
+            if !guarded && remaining.is_optional() && !total_covered {
+                let is_total = summary.is_irrefutable
+                    || (summary.covers_none && summary.covers_present);
+                if is_total {
+                    total_covered = true;
+                } else if summary.covers_none && !summary.covers_present {
+                    if let Ty::Optional(inner) = self.resolve(&remaining) {
+                        remaining = self.resolve(&inner);
+                    }
+                } else if summary.covers_present && !summary.covers_none {
+                    remaining = Ty::None;
+                }
+            } else if !guarded && summary.is_irrefutable {
+                total_covered = true;
+            }
+            let arm_type_resolved = self.resolve(&arm_ty);
+            results.push(arm_type_resolved);
+            arm_checks.push(ArmCheck { summary, guarded, arm_line, arm_ty });
+            arm_exits.push(exit_flow);
+        }
+        self.check_match_exhaustiveness(&s, &arm_checks, site);
+        let mut merged = arm_exits[0].clone();
+        for exit in arm_exits.iter().skip(1) {
+            merged = self.merge_flows(&merged, exit);
+        }
+        self.set_current_flow(merged);
+        let mut result = results[0].clone();
+        for (i, t) in results.iter().enumerate().skip(1) {
+            result = self.join(&result, t, Site::line(arm_checks[i].arm_line));
+        }
+        self.resolve(&result)
+    }
+
+    fn check_match_exhaustiveness(
+        &mut self,
+        scrutinee_ty: &Ty,
+        arms: &[ArmCheck],
+        site: Site,
+    ) {
+        let s = self.resolve(scrutinee_ty);
+        let mut covered_all = false;
+        let mut covered_none = false;
+        let mut covered_present = false;
+        let mut bool_true = false;
+        let mut bool_false = false;
+        let mut enum_variants: HashSet<String> = HashSet::new();
+        let mut inner_enum_variants: HashSet<String> = HashSet::new();
+        let mut all_id: Option<u32> = None;
+        for arm in arms {
+            if arm.guarded {
+                continue;
+            }
+            let summary = &arm.summary;
+            if summary.is_irrefutable {
+                covered_all = true;
+                covered_none = true;
+                covered_present = true;
+                bool_true = true;
+                bool_false = true;
+                break;
+            }
+            if summary.literal_none || summary.covers_none {
+                covered_none = true;
+            }
+            if summary.covers_present {
+                covered_present = true;
+            }
+            if let Some(b) = summary.bool_literal {
+                if b {
+                    bool_true = true;
+                } else {
+                    bool_false = true;
+                }
+            }
+            if let Some((id, variant, irrefutable)) = &summary.enum_variant {
+                if *irrefutable {
+                    if let Ty::Enum(outer, _, _) = &s {
+                        if outer == id {
+                            enum_variants.insert(variant.clone());
+                            all_id = Some(*id);
+                        }
+                    }
+                    if let Ty::Optional(inner) = &s {
+                        if let Ty::Enum(outer, _, _) = self.resolve(inner) {
+                            if outer == *id {
+                                inner_enum_variants.insert(variant.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let _ = all_id;
+        match s {
+            Ty::Any => {
+                if !covered_all {
+                    self.error_at(
+                        site,
+                        "non-exhaustive match on value of type any: add a wildcard or binding arm",
+                    );
+                }
+            }
+            Ty::Enum(id, name, _) => {
+                if !covered_all {
+                    if let Some(decl) = self.world.enum_decl(id).cloned() {
+                        let missing: Vec<String> = decl
+                            .variants
+                            .iter()
+                            .filter(|v| !enum_variants.contains(&v.name))
+                            .map(|v| v.name.clone())
+                            .collect();
+                        if !missing.is_empty() {
+                            let path = self.path_string();
+                            let mut d = TypeDiagnostic::error(
+                                path,
+                                site.line,
+                                site.col,
+                                site.span,
+                                format!(
+                                    "non-exhaustive match on enum {}: missing variant(s) {}",
+                                    name,
+                                    missing.join(", ")
+                                ),
+                            );
+                            for m in &missing {
+                                d.notes.push(format!("missing: {}.{}", name, m));
+                            }
+                            self.diagnostics.push(d);
+                        }
+                    }
+                }
+            }
+            Ty::Optional(inner) => {
+                let inner = self.resolve(&inner);
+                if !covered_all {
+                    let bool_covered = matches!(inner, Ty::Bool) && bool_true && bool_false;
+                    let enum_covered = match &inner {
+                        Ty::Enum(id, _, _) => self
+                            .world
+                            .enum_decl(*id)
+                            .map(|d| {
+                                d.variants
+                                    .iter()
+                                    .all(|v| inner_enum_variants.contains(&v.name))
+                            })
+                            .unwrap_or(false),
+                        _ => false,
+                    };
+                    let present = covered_present || bool_covered || enum_covered;
+                    if !(covered_none && present) {
+                        let mut missing = Vec::new();
+                        if !covered_none {
+                            missing.push("none");
+                        }
+                        if !present {
+                            missing.push("present value");
+                        }
+                        self.error_at(
+                            site,
+                            format!(
+                                "non-exhaustive match on optional type {}: missing {}",
+                                self.resolve(scrutinee_ty),
+                                missing.join(" and ")
+                            ),
+                        );
+                    }
+                }
+            }
+            Ty::Bool => {
+                if !covered_all && !(bool_true && bool_false) {
+                    self.error_at(site, "non-exhaustive match on bool: missing true/false case");
+                }
+            }
+            Ty::None => {
+                if !covered_all && !covered_none {
+                    self.error_at(site, "non-exhaustive match on none");
+                }
+            }
+            other => {
+                if !covered_all {
+                    self.error_at(
+                        site,
+                        format!(
+                            "non-exhaustive match on value of type {}: add a wildcard or binding arm",
+                            other
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    pub(crate) fn merge_flows(&self, a: &FlowState, b: &FlowState) -> FlowState {
+        if !a.reachable && !b.reachable {
+            let mut out = FlowState::unreachable();
+            out.assigned = a.assigned.intersection(&b.assigned).cloned().collect();
+            return out;
+        }
+        if !a.reachable {
+            return b.clone();
+        }
+        if !b.reachable {
+            return a.clone();
+        }
+        let mut out = FlowState::new();
+        out.assigned = a.assigned.intersection(&b.assigned).cloned().collect();
+        for (k, v) in &a.refined {
+            if let Some(v2) = b.refined.get(k) {
+                let r1 = self.resolve(v);
+                let r2 = self.resolve(v2);
+                if r1 == r2 {
+                    out.refined.insert(k.clone(), r1);
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn binding_declared_type(&self, name: &str) -> Option<Ty> {
+        if let Some(func) = self.funcs.last() {
+            if let Some(info) = func.locals.get(name) {
+                return Some(self.resolve(&info.ty));
+            }
+            for frame in &func.captures {
+                if let Some(binding) = frame.bindings.get(name) {
+                    if binding.available {
+                        return Some(self.resolve(&binding.ty));
+                    }
+                }
+            }
+        }
+        let binding = self.module.globals.get(name)?;
+        match binding.kind {
+            GlobalKind::OwnValue
+            | GlobalKind::OwnFunction
+            | GlobalKind::OwnInferred
+            | GlobalKind::ImportValue => Some(self.resolve(&binding.ty)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn binding_type_under(&self, name: &str, base: &FlowState) -> Option<Ty> {
+        if let Some(func) = self.funcs.last() {
+            if let Some(info) = func.locals.get(name) {
+                if !base.assigned.contains(name) {
+                    return None;
+                }
+                let base_ty = base.refined.get(name).cloned().unwrap_or_else(|| info.ty.clone());
+                return Some(self.resolve(&base_ty));
+            }
+            for frame in &func.captures {
+                if let Some(binding) = frame.bindings.get(name) {
+                    if !binding.available {
+                        return None;
+                    }
+                    let base_ty = base.refined.get(name).cloned().unwrap_or_else(|| binding.ty.clone());
+                    return Some(self.resolve(&base_ty));
+                }
+            }
+        }
+        let binding = self.module.globals.get(name)?;
+        match binding.kind {
+            GlobalKind::OwnValue
+            | GlobalKind::OwnFunction
+            | GlobalKind::OwnInferred
+            | GlobalKind::ImportValue => {
+                let base_ty = base.refined.get(name).cloned().unwrap_or_else(|| binding.ty.clone());
+                Some(self.resolve(&base_ty))
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn refine_condition(&mut self, cond: &Expr, truth: bool, base: &FlowState) -> FlowState {
+        let mut flow = base.clone();
+        match &cond.kind {
+            ExprKind::Paren(inner) => self.refine_condition(inner, truth, base),
+            ExprKind::Unary(UnaryOp::Not, inner) => self.refine_condition(inner, !truth, base),
+            ExprKind::Binary(BinaryOp::And, l, r) => {
+                if truth {
+                    let f1 = self.refine_condition(l, true, base);
+                    self.refine_condition(r, true, &f1)
+                } else {
+                    flow
+                }
+            }
+            ExprKind::Binary(BinaryOp::Or, l, r) => {
+                if !truth {
+                    let f1 = self.refine_condition(l, false, base);
+                    self.refine_condition(r, false, &f1)
+                } else {
+                    flow
+                }
+            }
+            ExprKind::Binary(BinaryOp::Eq | BinaryOp::NotEq, l, r) => {
+                let is_eq = matches!(cond.kind, ExprKind::Binary(BinaryOp::Eq, _, _));
+                let var_and_none: Option<String> = if let (Some(v), Some(is_none)) = (simple_var_name(l), is_none_lit(r)) {
+                    if is_none { Some(v.to_string()) } else { None }
+                } else if let (Some(v), Some(is_none)) = (simple_var_name(r), is_none_lit(l)) {
+                    if is_none { Some(v.to_string()) } else { None }
+                } else {
+                    None
+                };
+                if let Some(var) = var_and_none {
+                    let is_none_branch = truth == is_eq;
+                    if let Some(eff) = self.binding_type_under(&var, base) {
+                        match eff {
+                            Ty::Optional(inner) => {
+                                if is_none_branch {
+                                    flow.refined.insert(var, Ty::None);
+                                } else {
+                                    flow.refined.insert(var, self.resolve(&inner));
+                                }
+                            }
+                            Ty::None => {
+                                if !is_none_branch {
+                                    flow.reachable = false;
+                                }
+                            }
+                            Ty::Any => {}
+                            _ => {}
+                        }
+                    }
+                }
+                flow
+            }
+            ExprKind::TypeTest { value, ty } => {
+                let Some(var) = simple_var_name(value).map(|s| s.to_string()) else {
+                    return flow;
+                };
+                let before = self.diagnostics.len();
+                let target = self.resolve_type(ty, super::types::TypeMode::Boundary);
+                self.diagnostics.truncate(before);
+                let target = self.resolve(&target);
+                let Some(eff) = self.binding_type_under(&var, base) else {
+                    return flow;
+                };
+                if truth {
+                    flow.refined.insert(var, target);
+                } else {
+                    match &eff {
+                        Ty::Optional(inner) => {
+                            if matches!(target, Ty::None) {
+                                flow.refined.insert(var, self.resolve(inner));
+                            } else if matches!(target, Ty::Optional(_)) {
+                                // `T? is T?` is always true.
+                                flow.reachable = false;
+                            } else if self.types_compatible_public(inner, &target) {
+                                flow.refined.insert(var, Ty::None);
+                            }
+                        }
+                        Ty::None => {
+                            if matches!(target, Ty::None) {
+                                flow.reachable = false;
+                            }
+                        }
+                        Ty::Any => {}
+                        _ => {
+                            if self.types_compatible_public(&eff, &target) {
+                                flow.reachable = false;
+                            }
+                        }
+                    }
+                }
+                flow
+            }
+            ExprKind::Var(name) => {
+                // Condition must already be bool; no variable truthiness.
+                let _ = name;
+                flow
+            }
+            _ => flow,
+        }
+    }
+
+    fn types_compatible_public(&mut self, a: &Ty, b: &Ty) -> bool {
+        let a = self.resolve(a);
+        let b = self.resolve(b);
+        if a == b {
+            return true;
+        }
+        let mut trial = self.solver.clone();
+        crate::solve::unify(&a, &b, &mut trial, self.world).is_ok()
+    }
+}
+
+fn is_numeric_pair(a: &Ty, b: &Ty) -> bool {
+    matches!((a, b), (Ty::Int, Ty::Float) | (Ty::Float, Ty::Int))
+}
+
+fn is_addable(t: &Ty) -> bool {
+    matches!(t, Ty::Int | Ty::Float | Ty::String | Ty::Bytes | Ty::List(_))
+}
+
+fn op_symbol(op: BinaryOp) -> &'static str {
+    match op {
+        BinaryOp::Add => "+",
+        BinaryOp::Sub => "-",
+        BinaryOp::Mul => "*",
+        BinaryOp::Div => "/",
+        BinaryOp::Rem => "%",
+        BinaryOp::Pow => "**",
+        BinaryOp::BitAnd => "&",
+        BinaryOp::BitOr => "|",
+        BinaryOp::BitXor => "^",
+        BinaryOp::Shl => "<<",
+        BinaryOp::Shr => ">>",
+        BinaryOp::Eq => "==",
+        BinaryOp::NotEq => "!=",
+        BinaryOp::Lt => "<",
+        BinaryOp::LtEq => "<=",
+        BinaryOp::Gt => ">",
+        BinaryOp::GtEq => ">=",
+        BinaryOp::In => "in",
+        BinaryOp::And => "and",
+        BinaryOp::Or => "or",
+    }
+}
+
+pub(crate) fn simple_var_name(expr: &Expr) -> Option<&str> {
+    match &expr.kind {
+        ExprKind::Var(name) if name != "_" => Some(name),
+        ExprKind::Paren(inner) => simple_var_name(inner),
+        _ => None,
+    }
+}
+
+fn is_none_lit(expr: &Expr) -> Option<bool> {
+    match &expr.kind {
+        ExprKind::NoneLit => Some(true),
+        ExprKind::Paren(inner) => is_none_lit(inner),
+        _ => Some(false),
+    }
+}
+
+fn match_body_line(body: &MatchBody) -> Option<usize> {
+    match body {
+        MatchBody::Expr(e) => Some(e.line),
+        MatchBody::Block(stmts) => stmts.first().map(|s| s.line),
+    }
+}

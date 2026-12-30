@@ -1,0 +1,591 @@
+use crate::ty::{Constraints, FuncType, HostKind, Ty};
+use crate::world::{concrete_satisfies, subst_ty, World};
+use levitas_diagnostics::Span;
+use std::collections::HashSet;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnifyError {
+    Mismatch(Ty, Ty),
+    Constraint(Ty, Constraints),
+    AnyUse(Ty, Ty),
+    Occurs,
+}
+
+#[derive(Debug, Clone)]
+pub struct VarOrigin {
+    pub module_id: usize,
+    pub path: Option<String>,
+    pub line: usize,
+    pub col: usize,
+    pub span: Option<Span>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct VarInfo {
+    pub binding: Option<Ty>,
+    pub constraints: Constraints,
+    pub origin: VarOrigin,
+    pub reported: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Solver {
+    pub vars: Vec<VarInfo>,
+}
+
+impl Solver {
+    pub fn fresh_var(&mut self, constraints: Constraints, origin: VarOrigin) -> Ty {
+        let id = self.vars.len() as u32;
+        self.vars.push(VarInfo { binding: None, constraints, origin, reported: false });
+        Ty::Var(id)
+    }
+}
+
+pub fn deref(solver: &Solver, ty: &Ty) -> Ty {
+    let mut cur = ty.clone();
+    let mut guard = 0;
+    while let Ty::Var(id) = cur {
+        guard += 1;
+        if guard > 10_000 {
+            return Ty::Var(id);
+        }
+        match solver.vars.get(id as usize).and_then(|v| v.binding.clone()) {
+            Some(next) => cur = next,
+            None => return Ty::Var(id),
+        }
+    }
+    cur
+}
+
+pub fn deref_deep(solver: &Solver, ty: &Ty) -> Ty {
+    let ty = deref(solver, ty);
+    match ty {
+        Ty::List(t) => Ty::list(deref_deep(solver, &t)),
+        Ty::Map(k, v) => Ty::map(deref_deep(solver, &k), deref_deep(solver, &v)),
+        Ty::Task(t) => Ty::task(deref_deep(solver, &t)),
+        Ty::Channel(t) => Ty::channel(deref_deep(solver, &t)),
+        Ty::Cell(t) => Ty::cell(deref_deep(solver, &t)),
+        Ty::Iterator(t) => Ty::iterator(deref_deep(solver, &t)),
+        Ty::Optional(t) => Ty::optional(deref_deep(solver, &t)),
+        Ty::Record(id, name, args) => {
+            Ty::Record(id, name, args.iter().map(|a| deref_deep(solver, a)).collect())
+        }
+        Ty::Enum(id, name, args) => {
+            Ty::Enum(id, name, args.iter().map(|a| deref_deep(solver, a)).collect())
+        }
+        Ty::Function(sig) => {
+            let mut next = (*sig).clone();
+            for p in &mut next.params {
+                p.ty = deref_deep(solver, &p.ty);
+            }
+            if let Some(rest) = &mut next.variadic {
+                rest.ty = deref_deep(solver, &rest.ty);
+            }
+            next.ret = deref_deep(solver, &next.ret);
+            Ty::Function(std::rc::Rc::new(next))
+        }
+        other => other,
+    }
+}
+
+fn occurs(var: u32, ty: &Ty, solver: &Solver) -> bool {
+    let ty = deref(solver, ty);
+    match ty {
+        Ty::Var(id) => id == var,
+        Ty::List(t)
+        | Ty::Task(t)
+        | Ty::Channel(t)
+        | Ty::Cell(t)
+        | Ty::Iterator(t)
+        | Ty::Optional(t) => occurs(var, &t, solver),
+        Ty::Map(k, v) => occurs(var, &k, solver) || occurs(var, &v, solver),
+        Ty::Record(_, _, args) | Ty::Enum(_, _, args) => {
+            args.iter().any(|a| occurs(var, a, solver))
+        }
+        Ty::Function(sig) => {
+            sig.params.iter().any(|p| occurs(var, &p.ty, solver))
+                || sig.variadic.as_ref().is_some_and(|r| occurs(var, &r.ty, solver))
+                || occurs(var, &sig.ret, solver)
+        }
+        _ => false,
+    }
+}
+
+fn constraint_bit(c: Constraints) -> u8 {
+    if c == Constraints::EQ {
+        0
+    } else if c == Constraints::ORD {
+        1
+    } else {
+        2
+    }
+}
+
+fn check_one_constraint(
+    ty: &Ty,
+    constraint: Constraints,
+    solver: &mut Solver,
+    world: &World,
+    visited: &mut HashSet<(u8, u32, u8)>,
+) -> Result<(), (Ty, Constraints)> {
+    let ty = deref(solver, ty);
+    match &ty {
+        Ty::Var(id) => {
+            solver.vars[*id as usize].constraints =
+                solver.vars[*id as usize].constraints.union(constraint);
+            Ok(())
+        }
+        Ty::Never => Ok(()),
+        Ty::Any => Err((Ty::Any, constraint)),
+        Ty::String | Ty::Bytes | Ty::Int | Ty::Float => Ok(()),
+        Ty::None | Ty::Bool | Ty::Error => {
+            if constraint == Constraints::ORD {
+                Err((ty.clone(), constraint))
+            } else {
+                Ok(())
+            }
+        }
+        Ty::List(inner) | Ty::Optional(inner) => {
+            if constraint == Constraints::ORD {
+                Err((ty.clone(), constraint))
+            } else {
+                check_one_constraint(inner, constraint, solver, world, visited)
+            }
+        }
+        Ty::Map(k, v) => {
+            if constraint == Constraints::ORD {
+                Err((ty.clone(), constraint))
+            } else {
+                check_one_constraint(k, constraint, solver, world, visited)?;
+                check_one_constraint(v, constraint, solver, world, visited)
+            }
+        }
+        Ty::Task(_) | Ty::Channel(_) | Ty::Cell(_) | Ty::Host(_) | Ty::Module { .. } => {
+            if constraint == Constraints::ORD {
+                Err((ty.clone(), constraint))
+            } else {
+                Ok(())
+            }
+        }
+        Ty::Iterator(inner) => {
+            if constraint == Constraints::ORD {
+                Err((ty.clone(), constraint))
+            } else {
+                check_one_constraint(inner, constraint, solver, world, visited)
+            }
+        }
+        Ty::Function(_) | Ty::GenericFn(_) | Ty::Overload(_) => {
+            if constraint == Constraints::ORD || constraint == Constraints::KEY {
+                Err((ty.clone(), constraint))
+            } else {
+                Ok(())
+            }
+        }
+        Ty::GenericParam { constraints, .. } => {
+            if constraints.contains(constraint) {
+                Ok(())
+            } else {
+                Err((ty.clone(), constraint))
+            }
+        }
+        Ty::Record(id, _, args) => {
+            if constraint == Constraints::ORD {
+                return Err((ty.clone(), constraint));
+            }
+            let key = (0, *id, constraint_bit(constraint));
+            if !visited.insert(key) {
+                return Ok(());
+            }
+            let Some(decl) = world.record(*id) else {
+                return Err((ty.clone(), constraint));
+            };
+            let fields = world.record_field_types(*id, args).unwrap_or_default();
+            let _ = decl;
+            for f in &fields {
+                check_one_constraint(&f.ty, constraint, solver, world, visited)?;
+            }
+            Ok(())
+        }
+        Ty::Enum(id, _, args) => {
+            if constraint == Constraints::ORD {
+                return Err((ty.clone(), constraint));
+            }
+            let key = (1, *id, constraint_bit(constraint));
+            if !visited.insert(key) {
+                return Ok(());
+            }
+            let Some(decl) = world.enum_decl(*id) else {
+                return Err((ty.clone(), constraint));
+            };
+            for v in &decl.variants {
+                let fields = crate::world::substitute_fields(&decl.type_params, &v.fields, args);
+                for f in &fields {
+                    check_one_constraint(&f.ty, constraint, solver, world, visited)?;
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+pub fn check_constraints(
+    ty: &Ty,
+    constraints: Constraints,
+    solver: &mut Solver,
+    world: &World,
+) -> Result<(), (Ty, Constraints)> {
+    if constraints.is_empty() {
+        return Ok(());
+    }
+    let mut visited = HashSet::new();
+    for bit in [Constraints::EQ, Constraints::ORD, Constraints::KEY] {
+        if constraints.contains(bit) {
+            // If ty is a variable, attach all remaining constraints to it at
+            // once to avoid partially constraining it before binding.
+            let resolved = deref(solver, ty);
+            if let Ty::Var(id) = resolved {
+                let merged = solver.vars[id as usize].constraints.union(constraints);
+                solver.vars[id as usize].constraints = merged;
+                return Ok(());
+            }
+            visited.clear();
+            check_one_constraint(&resolved, bit, solver, world, &mut visited)?;
+        }
+    }
+    Ok(())
+}
+
+fn bind_var(
+    id: u32,
+    ty: Ty,
+    solver: &mut Solver,
+    world: &World,
+) -> Result<Ty, UnifyError> {
+    let ty = deref(solver, &ty);
+    if let Ty::Var(other) = ty {
+        if other == id {
+            return Ok(Ty::Var(id));
+        }
+        // Merge constraints onto the surviving variable.
+        let constraints = solver.vars[id as usize].constraints;
+        solver.vars[other as usize].constraints =
+            solver.vars[other as usize].constraints.union(constraints);
+        solver.vars[id as usize].binding = Some(Ty::Var(other));
+        return Ok(Ty::Var(other));
+    }
+    if occurs(id, &ty, solver) {
+        return Err(UnifyError::Occurs);
+    }
+    if ty == Ty::Any && !solver.vars[id as usize].constraints.is_empty() {
+        return Err(UnifyError::Constraint(Ty::Any, solver.vars[id as usize].constraints));
+    }
+    let constraints = solver.vars[id as usize].constraints;
+    if let Err((bad, c)) = check_constraints(&ty, constraints, solver, world) {
+        // Bind anyway to prevent cascading diagnostics from repeating the
+        // same constraint failure on later uses of this type variable.
+        solver.vars[id as usize].binding = Some(ty.clone());
+        return Err(UnifyError::Constraint(bad, c));
+    }
+    solver.vars[id as usize].binding = Some(ty.clone());
+    Ok(deref(solver, &ty))
+}
+
+fn unify_function(
+    a: &FuncType,
+    b: &FuncType,
+    solver: &mut Solver,
+    world: &World,
+) -> Result<(), UnifyError> {
+    if a.is_async != b.is_async {
+        return Err(UnifyError::Mismatch(
+            Ty::Function(std::rc::Rc::new(b.clone())),
+            Ty::Function(std::rc::Rc::new(a.clone())),
+        ));
+    }
+    if a.params.len() != b.params.len() {
+        return Err(UnifyError::Mismatch(
+            Ty::Function(std::rc::Rc::new(b.clone())),
+            Ty::Function(std::rc::Rc::new(a.clone())),
+        ));
+    }
+    for (pa, pb) in a.params.iter().zip(b.params.iter()) {
+        if pa.optional != pb.optional {
+            return Err(UnifyError::Mismatch(
+                Ty::Function(std::rc::Rc::new(b.clone())),
+                Ty::Function(std::rc::Rc::new(a.clone())),
+            ));
+        }
+        unify_inner(&pa.ty, &pb.ty, solver, world).map_err(|_| {
+            UnifyError::Mismatch(
+                Ty::Function(std::rc::Rc::new(b.clone())),
+                Ty::Function(std::rc::Rc::new(a.clone())),
+            )
+        })?;
+    }
+    match (&a.variadic, &b.variadic) {
+        (None, None) => {}
+        (Some(ra), Some(rb)) if ra.min == rb.min => {
+            unify_inner(&ra.ty, &rb.ty, solver, world).map_err(|_| {
+                UnifyError::Mismatch(
+                    Ty::Function(std::rc::Rc::new(b.clone())),
+                    Ty::Function(std::rc::Rc::new(a.clone())),
+                )
+            })?;
+        }
+        _ => {
+            return Err(UnifyError::Mismatch(
+                Ty::Function(std::rc::Rc::new(b.clone())),
+                Ty::Function(std::rc::Rc::new(a.clone())),
+            ));
+        }
+    }
+    unify_inner(&a.ret, &b.ret, solver, world).map_err(|_| {
+        UnifyError::Mismatch(
+            Ty::Function(std::rc::Rc::new(b.clone())),
+            Ty::Function(std::rc::Rc::new(a.clone())),
+        )
+    })?;
+    Ok(())
+}
+
+pub fn unify(
+    a: &Ty,
+    b: &Ty,
+    solver: &mut Solver,
+    world: &World,
+) -> Result<Ty, UnifyError> {
+    unify_inner(a, b, solver, world)
+}
+
+fn unify_inner(
+    a: &Ty,
+    b: &Ty,
+    solver: &mut Solver,
+    world: &World,
+) -> Result<Ty, UnifyError> {
+    let a = deref(solver, a);
+    let b = deref(solver, b);
+    match (&a, &b) {
+        (Ty::Var(x), Ty::Var(y)) if x == y => Ok(Ty::Var(*x)),
+        (Ty::Var(x), _) => bind_var(*x, b.clone(), solver, world),
+        (_, Ty::Var(y)) => bind_var(*y, a.clone(), solver, world),
+        (Ty::None, Ty::None)
+        | (Ty::Bool, Ty::Bool)
+        | (Ty::Int, Ty::Int)
+        | (Ty::Float, Ty::Float)
+        | (Ty::String, Ty::String)
+        | (Ty::Bytes, Ty::Bytes)
+        | (Ty::Error, Ty::Error)
+        | (Ty::Never, Ty::Never)
+        | (Ty::Any, Ty::Any) => Ok(a),
+        (Ty::Host(h1), Ty::Host(h2)) if h1 == h2 => Ok(a),
+        (Ty::GenericParam { id: i1, .. }, Ty::GenericParam { id: i2, .. }) if i1 == i2 => Ok(a),
+        (
+            Ty::Module { id: i1, .. },
+            Ty::Module { id: i2, boundary: b2, .. },
+        ) if i1 == i2 && matches!(&a, Ty::Module { boundary: b1, .. } if b1 == b2) => Ok(a),
+        (Ty::List(x), Ty::List(y)) => Ok(Ty::list(unify_inner(x, y, solver, world)?)),
+        (Ty::Map(k1, v1), Ty::Map(k2, v2)) => Ok(Ty::map(
+            unify_inner(k1, k2, solver, world)?,
+            unify_inner(v1, v2, solver, world)?,
+        )),
+        (Ty::Task(x), Ty::Task(y)) => Ok(Ty::task(unify_inner(x, y, solver, world)?)),
+        (Ty::Channel(x), Ty::Channel(y)) => {
+            Ok(Ty::channel(unify_inner(x, y, solver, world)?))
+        }
+        (Ty::Cell(x), Ty::Cell(y)) => Ok(Ty::cell(unify_inner(x, y, solver, world)?)),
+        (Ty::Iterator(x), Ty::Iterator(y)) => {
+            Ok(Ty::iterator(unify_inner(x, y, solver, world)?))
+        }
+        (Ty::Optional(x), Ty::Optional(y)) => {
+            Ok(Ty::optional(unify_inner(x, y, solver, world)?))
+        }
+        (Ty::Record(i1, n1, args1), Ty::Record(i2, _, args2)) if i1 == i2 => {
+            if args1.len() != args2.len() {
+                return Err(UnifyError::Mismatch(b, a));
+            }
+            let mut args = Vec::with_capacity(args1.len());
+            for (x, y) in args1.iter().zip(args2.iter()) {
+                args.push(unify_inner(x, y, solver, world)?);
+            }
+            Ok(Ty::Record(*i1, n1.clone(), args))
+        }
+        (Ty::Enum(i1, n1, args1), Ty::Enum(i2, _, args2)) if i1 == i2 => {
+            if args1.len() != args2.len() {
+                return Err(UnifyError::Mismatch(b, a));
+            }
+            let mut args = Vec::with_capacity(args1.len());
+            for (x, y) in args1.iter().zip(args2.iter()) {
+                args.push(unify_inner(x, y, solver, world)?);
+            }
+            Ok(Ty::Enum(*i1, n1.clone(), args))
+        }
+        (Ty::Function(f1), Ty::Function(f2)) => {
+            if std::rc::Rc::ptr_eq(f1, f2) {
+                return Ok(a);
+            }
+            unify_function(f1, f2, solver, world)?;
+            Ok(b)
+        }
+        (Ty::GenericFn(g1), Ty::GenericFn(g2)) if g1.id == g2.id => Ok(a),
+        (Ty::Overload(o1), Ty::Overload(o2)) if o1.id == o2.id => Ok(a),
+        _ => Err(UnifyError::Mismatch(b, a)),
+    }
+}
+
+fn assign_inner(
+    actual: &Ty,
+    expected: &Ty,
+    solver: &mut Solver,
+    world: &World,
+) -> Result<(), UnifyError> {
+    let a = deref(solver, actual);
+    let e = deref(solver, expected);
+    if matches!(a, Ty::Never) {
+        if let Ty::Var(ve) = e {
+            let _ = bind_var(ve, Ty::Never, solver, world);
+        }
+        return Ok(());
+    }
+    if matches!(e, Ty::Any) {
+        return Ok(());
+    }
+    match (&a, &e) {
+        (Ty::Var(va), Ty::Var(ve)) if va == ve => Ok(()),
+        (Ty::Var(va), _) => {
+            bind_var(*va, e.clone(), solver, world)?;
+            Ok(())
+        }
+        (_, Ty::Var(ve)) => {
+            bind_var(*ve, a.clone(), solver, world)?;
+            Ok(())
+        }
+        (Ty::Any, _) => Err(UnifyError::AnyUse(e, a)),
+        _ => assign_inner_non_var(&a, &e, solver, world),
+    }
+}
+
+fn assign_inner_non_var(
+    a: &Ty,
+    e: &Ty,
+    solver: &mut Solver,
+    world: &World,
+) -> Result<(), UnifyError> {
+    let a = a.clone();
+    let e = e.clone();
+    match (&a, &e) {
+        (Ty::None, Ty::None) | (Ty::None, Ty::Optional(_)) => Ok(()),
+        (_, Ty::Optional(inner)) => {
+            if matches!(a, Ty::Optional(_)) {
+                if let Ty::Optional(ai) = &a {
+                    assign_inner(ai, inner, solver, world).map_err(|err| map_assign_err(err, &a, &e))
+                } else {
+                    Ok(())
+                }
+            } else {
+                assign_inner(&a, inner, solver, world).map_err(|err| map_assign_err(err, &a, &e))
+            }
+        }
+        (Ty::Optional(_), _) => Err(UnifyError::Mismatch(e, a)),
+        (Ty::List(x), Ty::List(y)) => {
+            assign_inner(x, y, solver, world).map_err(|err| map_assign_err(err, &a, &e))
+        }
+        (Ty::Map(k1, v1), Ty::Map(k2, v2)) => {
+            assign_inner(k1, k2, solver, world).map_err(|err| map_assign_err(err, &a, &e))?;
+            assign_inner(v1, v2, solver, world).map_err(|err| map_assign_err(err, &a, &e))
+        }
+        (Ty::Function(f1), Ty::Function(f2)) => {
+            if f1.is_async != f2.is_async || f1.params.len() != f2.params.len() {
+                return Err(UnifyError::Mismatch(e, a));
+            }
+            for (pa, pb) in f1.params.iter().zip(f2.params.iter()) {
+                if pa.optional != pb.optional {
+                    return Err(UnifyError::Mismatch(e, a));
+                }
+                unify_inner(&pa.ty, &pb.ty, solver, world)
+                    .map_err(|_| UnifyError::Mismatch(e.clone(), a.clone()))?;
+            }
+            match (&f1.variadic, &f2.variadic) {
+                (None, None) => {}
+                (Some(r1), Some(r2)) if r1.min == r2.min => {
+                    unify_inner(&r1.ty, &r2.ty, solver, world)
+                        .map_err(|_| UnifyError::Mismatch(e.clone(), a.clone()))?;
+                }
+                _ => return Err(UnifyError::Mismatch(e, a)),
+            }
+            assign_inner(&f1.ret, &f2.ret, solver, world)
+                .map_err(|err| map_assign_err(err, &a, &e))?;
+            Ok(())
+        }
+        _ => {
+            // Strict same-type unification for nominal/container-invariant types.
+            unify_inner(&a, &e, solver, world).map(|_| ())
+        }
+    }
+}
+
+fn map_assign_err(err: UnifyError, actual: &Ty, expected: &Ty) -> UnifyError {
+    match err {
+        UnifyError::Mismatch(_, _) => UnifyError::Mismatch(expected.clone(), actual.clone()),
+        other => other,
+    }
+}
+
+pub fn assign(
+    actual: &Ty,
+    expected: &Ty,
+    solver: &mut Solver,
+    world: &World,
+) -> Result<(), UnifyError> {
+    assign_inner(actual, expected, solver, world)
+}
+
+pub fn join_types(
+    a: &Ty,
+    b: &Ty,
+    solver: &mut Solver,
+    world: &World,
+) -> Result<Ty, UnifyError> {
+    let a = deref(solver, a);
+    let b = deref(solver, b);
+    if matches!(a, Ty::Never) {
+        return Ok(b);
+    }
+    if matches!(b, Ty::Never) {
+        return Ok(a);
+    }
+    if matches!(a, Ty::Any) && matches!(b, Ty::Any) {
+        return Ok(Ty::Any);
+    }
+    if matches!(a, Ty::Any) || matches!(b, Ty::Any) {
+        let any = if matches!(a, Ty::Any) { a.clone() } else { b.clone() };
+        let other = if matches!(a, Ty::Any) { b.clone() } else { a.clone() };
+        let expected = Ty::optional(other.clone());
+        return Err(UnifyError::AnyUse(expected, any));
+    }
+    match (&a, &b) {
+        (Ty::None, Ty::None) => Ok(Ty::None),
+        (Ty::None, Ty::Optional(_)) | (Ty::Optional(_), Ty::None) => Ok(if matches!(a, Ty::Optional(_)) { a } else { b }),
+        (Ty::None, _) => Ok(Ty::optional(b)),
+        (_, Ty::None) => Ok(Ty::optional(a)),
+        (Ty::Optional(ia), Ty::Optional(ib)) => {
+            match unify_inner(ia, ib, solver, world) {
+                Ok(t) => Ok(Ty::optional(t)),
+                Err(UnifyError::Mismatch(_, _)) => Err(UnifyError::Mismatch(b, a)),
+                Err(e) => Err(e),
+            }
+        }
+        (Ty::Optional(ia), _) => match unify_inner(ia, &b, solver, world) {
+            Ok(t) => Ok(Ty::optional(t)),
+            Err(UnifyError::Mismatch(_, _)) => Err(UnifyError::Mismatch(b, a)),
+            Err(e) => Err(e),
+        },
+        (_, Ty::Optional(ib)) => match unify_inner(&a, ib, solver, world) {
+            Ok(t) => Ok(Ty::optional(t)),
+            Err(UnifyError::Mismatch(_, _)) => Err(UnifyError::Mismatch(a, b)),
+            Err(e) => Err(e),
+        },
+        _ => unify_inner(&a, &b, solver, world),
+    }
+}

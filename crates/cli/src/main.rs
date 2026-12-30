@@ -44,6 +44,8 @@ fn run() -> i32 {
                 0
             }
         }
+        "check" => cmd_check(&args[1..]),
+        "build" => cmd_build(&args[1..]),
         "run" => cmd_run(&args[1..]),
         #[cfg(feature = "repl")]
         "repl" => cmd_repl(&args[1..]),
@@ -75,6 +77,8 @@ fn print_help() {
     println!("Usage:");
     #[cfg(feature = "repl")]
     println!("  lv                                   start the interactive REPL");
+    println!("  lv check [--root DIR] [--no-plugins] [paths...]");
+    println!("  lv build [--root DIR] [--no-plugins] [paths...]");
     println!("  lv run [--root DIR] [--no-plugins] [--] <file.lv> [args...]");
     println!("  lv <file.lv> [args...]               shorthand for 'lv run <file.lv> [args...]'");
     #[cfg(feature = "repl")]
@@ -98,7 +102,7 @@ fn unavailable_command(name: &str) -> i32 {
 
 fn usage_error() {
     eprintln!(
-        "usage: lv [run|repl|lint|test|fmt|disasm] ... | --help | --version"
+        "usage: lv [check|build|run|repl|lint|test|fmt|disasm] ... | --help | --version"
     );
 }
 
@@ -155,6 +159,8 @@ fn run_file(path: &Path, script_args: Vec<String>, root_override: Option<PathBuf
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Command {
     Run,
+    Check,
+    Build,
     Repl,
     Disasm,
     Lint,
@@ -192,7 +198,7 @@ impl Default for ParsedCommand {
 
 fn parse_command_args(command: Command, rest: &[String]) -> Result<ParsedCommand, i32> {
     let mut parsed = ParsedCommand::default();
-    let takes_paths = matches!(command, Command::Disasm | Command::Lint | Command::Test | Command::Fmt);
+    let takes_paths = matches!(command, Command::Disasm | Command::Lint | Command::Test | Command::Fmt | Command::Check | Command::Build);
     let mut i = 0;
     while i < rest.len() {
         let arg = rest[i].as_str();
@@ -204,7 +210,7 @@ fn parse_command_args(command: Command, rest: &[String]) -> Result<ParsedCommand
                 };
                 parsed.root = Some(PathBuf::from(value));
             }
-            "--no-plugins" if matches!(command, Command::Run | Command::Repl | Command::Test) => {
+            "--no-plugins" if matches!(command, Command::Run | Command::Repl | Command::Test | Command::Check | Command::Build) => {
                 parsed.plugins_enabled = false;
             }
             "--deny-warnings" if command == Command::Lint => parsed.deny_warnings = true,
@@ -257,6 +263,150 @@ fn parse_command_args(command: Command, rest: &[String]) -> Result<ParsedCommand
         i += 1;
     }
     Ok(parsed)
+}
+
+fn resolve_tool_root(explicit: Option<PathBuf>, paths: &[String]) -> PathBuf {
+    if let Some(root) = explicit {
+        return root;
+    }
+    if let Some(first) = paths.first() {
+        let path = PathBuf::from(first);
+        let abs = if path.is_absolute() {
+            path
+        } else {
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(path)
+        };
+        let mut dir = if abs.is_dir() { abs.clone() } else { abs.parent().unwrap_or(std::path::Path::new(".")).to_path_buf() };
+        loop {
+            if dir.join("levitas.toml").is_file() {
+                return dir;
+            }
+            let Some(parent) = dir.parent() else { break };
+            if parent == dir {
+                break;
+            }
+            dir = parent.to_path_buf();
+        }
+    }
+    resolve_root(None)
+}
+
+fn print_type_diagnostics(result: &levitas_types::CheckResult) {
+    for diagnostic in &result.diagnostics {
+        eprintln!("{}", diagnostic.render_with_notes());
+    }
+}
+
+fn cmd_check(rest: &[String]) -> i32 {
+    let parsed = match parse_command_args(Command::Check, rest) {
+        Ok(parsed) => parsed,
+        Err(code) => return code,
+    };
+    let root = resolve_tool_root(parsed.root, &parsed.paths);
+    let files = match gather_files(&parsed.paths, &root, false) {
+        Ok(files) => files,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return 2;
+        }
+    };
+    let options = levitas_types::CheckOptions::new()
+        .root(root)
+        .dynamic_plugins(parsed.plugins_enabled);
+    let result = levitas_types::check_files(&files, &options);
+    print_type_diagnostics(&result);
+    if result.has_errors() { 1 } else { 0 }
+}
+
+fn cmd_build(rest: &[String]) -> i32 {
+    let parsed = match parse_command_args(Command::Build, rest) {
+        Ok(parsed) => parsed,
+        Err(code) => return code,
+    };
+    let root = resolve_tool_root(parsed.root, &parsed.paths);
+    let files = match gather_files(&parsed.paths, &root, false) {
+        Ok(files) => files,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return 2;
+        }
+    };
+    let options = levitas_types::CheckOptions::new()
+        .root(root)
+        .dynamic_plugins(parsed.plugins_enabled);
+    let result = levitas_types::check_files(&files, &options);
+    print_type_diagnostics(&result);
+    if result.has_errors() {
+        return 1;
+    }
+    // Full front end plus HIR -> SSA -> LIR -> verified CoreProto pipeline.
+    // No artifacts are written in this pivot release (SPEC §12.1).
+    for module in &result.modules {
+        if module.kind != levitas_types::ModuleKind::Source {
+            continue;
+        }
+        let globals: std::collections::HashMap<String, u16> = module
+            .own_bindings
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.clone(), i as u16))
+            .collect();
+        let import_slots: std::collections::HashMap<String, u16> = module
+            .import_bindings
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.clone(), i as u16))
+            .collect();
+        let imports: std::collections::HashSet<String> =
+            module.import_bindings.iter().cloned().collect();
+        let mut namespace_imports: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for (binding, dep) in &module.namespace_imports {
+            namespace_imports.insert(binding.clone(), *dep);
+        }
+        let mut module_export_slots: std::collections::HashMap<usize, std::collections::HashMap<String, u16>> =
+            std::collections::HashMap::new();
+        for (_, dep) in &module.namespace_imports {
+            if let Some(dep_module) = result.modules.get(*dep) {
+                let slots: std::collections::HashMap<String, u16> = dep_module
+                    .export_names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| (n.clone(), i as u16))
+                    .collect();
+                module_export_slots.insert(*dep, slots);
+            }
+        }
+        let ctx = levitas_executor::vm::ModuleContext {
+            globals,
+            imports,
+            import_slots,
+            namespace_imports,
+            module_export_slots,
+            dynamic: false,
+            mutable_globals: false,
+        };
+        let options = levitas_executor::vm::RootOptions::default();
+        if let Err(error) = levitas_executor::vm::ir::compile::compile_program_at(
+            &module.stmts,
+            &ctx,
+            options,
+            0,
+        ) {
+            let display = module
+                .path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<source>".to_string());
+            eprintln!(
+                "{}:1:1: error: internal compile error: {}",
+                display,
+                error.msg()
+            );
+            return 1;
+        }
+    }
+    0
 }
 
 fn cmd_run(rest: &[String]) -> i32 {

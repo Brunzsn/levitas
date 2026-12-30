@@ -1,0 +1,1484 @@
+#![forbid(unsafe_code)]
+
+use levitas_types::{check_file, check_files, check_source, CheckOptions, CheckResult, ModuleKind};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+struct TempProject {
+    dir: PathBuf,
+}
+
+impl TempProject {
+    fn new(name: &str) -> Self {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "levitas-types-test-{}-{}-{}",
+            std::process::id(),
+            name,
+            n
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        TempProject { dir }
+    }
+
+    fn write(&self, rel: &str, content: &str) -> PathBuf {
+        let path = self.dir.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create parent");
+        }
+        std::fs::write(&path, content).expect("write file");
+        path
+    }
+
+    fn root(&self) -> PathBuf {
+        self.dir.clone()
+    }
+}
+
+impl Drop for TempProject {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn check_ok(source: &str) -> CheckResult {
+    let result = check_source(source, &CheckOptions::default());
+    assert!(
+        !result.has_errors(),
+        "expected clean check, got diagnostics:\n{}",
+        result
+            .diagnostics
+            .iter()
+            .map(|d| d.render_with_notes())
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    result
+}
+
+fn check_err(source: &str) -> CheckResult {
+    let result = check_source(source, &CheckOptions::default());
+    assert!(
+        result.has_errors(),
+        "expected compile error, but check passed"
+    );
+    result
+}
+
+fn assert_error_contains(result: &CheckResult, needle: &str) {
+    let all = result
+        .diagnostics
+        .iter()
+        .map(|d| format!("{} {}", d.message, d.notes.join(" ")))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        result.has_errors() && all.to_lowercase().contains(&needle.to_lowercase()),
+        "expected diagnostic containing {:?}, got:\n{}",
+        needle,
+        result
+            .diagnostics
+            .iter()
+            .map(|d| d.render_with_notes())
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
+
+fn err_contains(source: &str, needle: &str) -> CheckResult {
+    let result = check_err(source);
+    assert_error_contains(&result, needle);
+    result
+}
+
+fn project_check_ok(project: &TempProject, entry: &Path) -> CheckResult {
+    let options = CheckOptions::new().root(project.root());
+    let result = check_file(entry, &options);
+    assert!(
+        !result.has_errors(),
+        "expected clean project check, got:\n{}",
+        result
+            .diagnostics
+            .iter()
+            .map(|d| d.render_with_notes())
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    result
+}
+
+fn project_check_err(project: &TempProject, entry: &Path) -> CheckResult {
+    let options = CheckOptions::new().root(project.root());
+    let result = check_file(entry, &options);
+    assert!(result.has_errors(), "expected project compile error");
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Annotations and contracts
+// ---------------------------------------------------------------------------
+
+#[test]
+fn annotated_program_passes_and_records_interface() {
+    let result = check_ok(
+        r#"
+record Point { x: int, y: int }
+enum Color { Red, Blue }
+function add(a: int, b: int = 2) -> int { return a + b }
+value: int = 3
+function main() -> none {
+    p: Point = Point { x: 1, y: 2 }
+    c: Color = Color.Red
+    print(add(1), p.x, c, value)
+}
+"#,
+    );
+    let entry = result.entry_interfaces()[0];
+    assert!(entry.exports.contains_key("add"));
+    assert!(entry.exports.contains_key("value"));
+    assert!(entry.types.contains_key("Point"));
+    assert!(entry.types.contains_key("Color"));
+}
+
+#[test]
+fn exported_contracts_require_annotations() {
+    err_contains("function f(x) -> int { return 1 }", "exported function");
+    err_contains("function f(x: int) { return 1 }", "return type annotation");
+    err_contains("x = 1\n", "explicit type annotation");
+    err_contains("record P { x: int, y }\n", "explicit type annotation");
+    err_contains("enum E { A { v } }\n", "explicit type annotation");
+    check_ok("_private = 1\n_x: int = 2\n");
+    check_ok("function _private(x) -> int { return x + 1 }\n");
+}
+
+#[test]
+fn top_level_pattern_bindings_infer_and_export() {
+    let project = TempProject::new("top_infer");
+    project.write("levitas.toml", "");
+    let lib = project.write(
+        "lib.lv",
+        r#"
+[a, b] = [1, 2]
+for k in ({"x": 1}) { }
+match 3 {
+    3 => print("three")
+    v => print(v)
+}
+record Box { value: string }
+"#,
+    );
+    project.write(
+        "main.lv",
+        r#"
+from lib import a, b, k, v, Box
+function main() -> none {
+    s: string = v
+    print(a, b, k, s)
+}
+"#,
+    );
+    let result = project_check_ok(&project, &lib);
+    let lib_module = result.modules.iter().find(|m| m.dotted == "lib").unwrap();
+    assert!(lib_module.interface.exports.contains_key("a"));
+    assert!(lib_module.interface.exports.contains_key("k"));
+    assert!(lib_module.interface.exports.contains_key("v"));
+}
+
+// ---------------------------------------------------------------------------
+// Static numeric/boolean operators
+// ---------------------------------------------------------------------------
+
+#[test]
+fn split_number_operators_type_cleanly() {
+    check_ok(
+        r#"
+function f() -> none {
+    a: int = 1
+    b: int = 2
+    c: float = 1.0
+    d: float = 2.0
+    i: int = a + b - a * b % b
+    bits: int = -a + ~b + (a & b) + (a | b) + (a ^ b) + (a << 1) + (b >> 1)
+    f1: float = c + d - c * d % d
+    f2: float = a / b
+    f3: float = c / d
+    f4: float = a ** b
+    f5: float = c ** d
+    print(i, bits, f1, f2, f3, f4, f5)
+}
+"#,
+    );
+}
+
+#[test]
+fn split_number_operators_reject_mixing_and_wrong_operands() {
+    err_contains("function f() -> none { x = 1 + 1.0\n print(x) }", "cannot mix int and float");
+    err_contains("function f() -> none { x = 1 - 1.0\n print(x) }", "cannot mix int and float");
+    err_contains("function f() -> none { x = 1 % 1.0\n print(x) }", "cannot mix int and float");
+    err_contains("function f() -> none { x = 1 / 1.0\n print(x) }", "cannot mix int and float");
+    err_contains("function f() -> none { x = 1 ** 1.0\n print(x) }", "cannot mix int and float");
+    err_contains("function f() -> none { x = 1 < 1.0\n print(x) }", "cannot mix int and float");
+    err_contains("function f() -> none { x = 1 == 1.0\n print(x) }", "type mismatch");
+    err_contains("function f() -> none { x = 1 & 1.0\n print(x) }", "cannot be applied");
+    err_contains("function f() -> none { x = ~1.0\n print(x) }", "type mismatch");
+    err_contains("function f() -> none { x = -\"a\"\n print(x) }", "cannot be applied");
+    err_contains("function f() -> none { x: int = 1 / 2\n print(x) }", "type mismatch");
+}
+
+#[test]
+fn boolean_operators_require_bool_conditions() {
+    err_contains("function f() -> none { if 1 { } }", "must be bool");
+    err_contains("function f() -> none { while \"x\" { break } }", "must be bool");
+    err_contains("function f() -> none { x = 1 and true\n print(x) }", "expected bool");
+    err_contains("function f() -> none { x = true or 2\n print(x) }", "expected bool");
+    err_contains("function f() -> none { x = not 1\n print(x) }", "expected bool");
+    err_contains("function f() -> none { x = if 1 { true } else { false }\n print(x) }", "must be bool");
+    err_contains("enum E { A }\nfunction f(e: E) -> int { return match e { E.A if 1 => 0 } }", "must be bool");
+}
+
+// ---------------------------------------------------------------------------
+// Containers, operators, indexing, slicing, membership
+// ---------------------------------------------------------------------------
+
+#[test]
+fn container_operators_and_indexing_pass() {
+    check_ok(
+        r#"
+function main() -> none {
+    xs: list<int> = [1, 2, 3]
+    ys = xs + [4]
+    zs = [0] * 3
+    rev = 3 * xs
+    ss = "ab" + "cd"
+    s2 = "x" * 3
+    s3 = 3 * "x"
+    bs = b"a" + b"b"
+    b2 = b"a" * 2
+    l2: list<int> = xs[1:3]
+    l3: list<int> = xs[::-1]
+    s4: string = ss[0:2]
+    b3: bytes = bs[1:]
+    first: int = l2[0]
+    ch: string = s4[0]
+    byte: int = b3[0]
+    m: map<string, int> = {"a": 1}
+    mv: int = m["a"]
+    has_a: bool = "a" in m
+    has_x: bool = 1 in xs
+    sub: bool = "a" in ss
+    b_has: bool = 97 in bs
+    b_sub: bool = b"a" in bs
+    print(ys, zs, rev, ss, s2, s3, bs, b2, l3, first, ch, byte, mv, has_a, has_x, sub, b_has, b_sub)
+}
+"#,
+    );
+}
+
+#[test]
+fn container_misuse_is_rejected() {
+    err_contains("function f() -> none { xs: list<int> = [1]\n s = \"a\" in xs\n }", "expected int");
+    err_contains("function f() -> none { xs: list<int> = [1]\n s = xs[\"a\"]\n }", "expected int");
+    err_contains("function f() -> none { s = \"abc\"[0.0]\n }", "expected int");
+    err_contains("function f() -> none { s = [1][0:1:1.0]\n }", "expected int");
+    err_contains("function f() -> none { s = 1 in 2\n }", "right operand");
+    err_contains("function f() -> none { s = \"a\" in b\"ab\"\n }", "expected");
+    err_contains("function f() -> none { xs: list<int> = [1]\n s = xs * \"a\"\n }", "cannot be applied");
+    err_contains("function f() -> none { xs: list<int> = [1]\n ys: list<string> = [\"a\"]\n z = xs + ys\n }", "type mismatch");
+    err_contains("function f() -> none { x = 1[0]\n }", "cannot index");
+    err_contains("function f() -> none { x = 1[0:1]\n }", "cannot slice");
+}
+
+#[test]
+fn empty_collection_inference_uses_context_or_later_uses() {
+    check_ok(
+        r#"
+function f() -> int {
+    xs = []
+    xs.append(1)
+    ys: list<string> = []
+    m = {}
+    m["a"] = 2
+    n: map<string, int> = {}
+    return xs[0] + m["a"]
+}
+"#,
+    );
+    let r = check_err("function f() -> none { xs = []\n m = {}\n }");
+    assert_error_contains(&r, "cannot infer");
+    err_contains("function f() -> none { g = (x) => x\n }", "cannot infer");
+}
+
+// ---------------------------------------------------------------------------
+// Functions, defaults, keyword args, lambdas, function types, recursion
+// ---------------------------------------------------------------------------
+
+#[test]
+fn defaults_and_keyword_calls_typecheck() {
+    check_ok(
+        r#"
+function f(a: int, b: int = a + 1, c: int = 3) -> int {
+    return a + b + c
+}
+function main() -> none {
+    print(f(1), f(1, 5), f(1, c=9), f(c=9, a=1), f(a=1, c=9))
+}
+"#,
+    );
+    err_contains("function f(a: int, b: int = 2) -> int { return a + b }\nfunction main() -> none { print(f()) }", "missing required");
+    err_contains("function f(a: int, b: int = 2) -> int { return a + b }\nfunction main() -> none { print(f(1,2,3)) }", "expects at most");
+    err_contains("function f(a: int, b: int = 2) -> int { return a + b }\nfunction main() -> none { print(f(1, c=2)) }", "unexpected keyword");
+    err_contains("function f(a: int, b: int = 2) -> int { return a + b }\nfunction main() -> none { print(f(1, a=2)) }", "multiple values");
+    err_contains("function f(a: int) -> int { return a }\nfunction main() -> none { print(f(\"x\")) }", "expected int");
+    err_contains("function f(a: int, b: int = 2) -> int { return a + b }\nfunction main() -> none { print(f(1, a=2, a=3)) }", "duplicate keyword");
+}
+
+#[test]
+fn defaults_are_typed_and_cannot_read_uninitialized_locals_or_later_params() {
+    err_contains("function f(a: int = b, b: int = 2) -> int { return a }", "used before assignment");
+    err_contains("function f(a: int = x) -> int { x = 1\n return a + x }", "used before assignment");
+    err_contains("function f(a: int = \"x\") -> int { return a }", "expected int");
+    check_ok("function f(a: int, b: int = a + 1) -> int { return a + b }\nfunction main() -> none { print(f(1)) }");
+}
+
+#[test]
+fn lambdas_infer_from_expected_context_and_preserve_parameter_contracts() {
+    check_ok(
+        r#"
+function use(f: (x: int, y: int) -> int) -> int {
+    return f(1, 2) + f(x=3, y=4)
+}
+function optional_type(f: (x: int, y: int = ...) -> int) -> int {
+    return f(1) + f(1, y=2)
+}
+function main() -> none {
+    f: (x: int, y: int) -> int = (a: int, b: int) => a + b
+    print(use((a, b) => a + b))
+    print(optional_type((x: int, y: int = 3) => x + y))
+    add = (x: int, y: int = 1) => x + y
+    print(add(1), add(1, y=2), add(x=2))
+}
+"#,
+    );
+    err_contains("function main() -> none { f: (x: int) -> int = (y: int) => \"no\"\n print(f(1)) }", "type mismatch");
+    err_contains(
+        "function use(f: (x: int) -> int) -> none { print(f(1)) }\nfunction main() -> none { use((x: int) => \"no\") }",
+        "type mismatch",
+    );
+    err_contains(
+        "function main() -> none { f: (x: int, y: int = ...) -> int = (x: int) => x\n print(f(1)) }",
+        "type mismatch",
+    );
+}
+
+#[test]
+fn calling_non_callables_and_recursive_signatures() {
+    err_contains("function f() -> none { x = 1\n x() }", "cannot call");
+    err_contains("function _f(x) { return _f(x) }", "recursive function");
+    err_contains("function _g(x) { return _h(x) }\nfunction _h(x) { return _g(x) }", "recursive function");
+    check_ok("function _f(x: int) -> int { return _f(x) }\nfunction _g(x: int) -> int { return _h(x) }\nfunction _h(x: int) -> int { return _g(x) }");
+    check_ok(
+        r#"
+function outer() -> int {
+    function fact(n: int) -> int {
+        if n <= 1 { return 1 }
+        return n * fact(n - 1)
+    }
+    return fact(5)
+}
+function main() -> none { print(outer()) }
+"#,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Generics and constraints
+// ---------------------------------------------------------------------------
+
+#[test]
+fn generic_functions_records_and_enums_instantiate() {
+    check_ok(
+        r#"
+record Box<T: Eq> { value: T }
+enum Maybe<T> {
+    Nothing,
+    Just { value: T },
+}
+function id<T>(x: T) -> T { return x }
+function first<A, B>(p: Pair<A, B>) -> A { return p.first }
+function main() -> none {
+    b: Box<int> = Box { value: 1 }
+    y: int = id(2)
+    p = Pair { first: "a", second: 1 }
+    s: string = first(p)
+    m: Maybe<int> = Maybe.Just { value: 3 }
+    print(b.value, y, s)
+    n = match m {
+        Maybe.Nothing => 0
+        Maybe.Just { value } => value
+    }
+    print(n)
+}
+"#,
+    );
+    check_ok("record Box<T: Eq> { value: T }\nfunction f() -> Box<list<int>> { return Box { value: [1] } }");
+    err_contains("record Box<T> { value: T }\nfunction f() -> none { b: Box = Box { value: 1 }\n }", "expects 1 type argument");
+    err_contains("record Box<T> { value: T }\nfunction f() -> none { b: Box<int, string> = Box { value: 1 }\n }", "expects 1 type argument");
+    err_contains("function f<T: Bogus>(x: T) -> T { return x }", "unknown generic constraint");
+    check_ok("function f<T: Eq>(x: T) -> T { return x }\nfunction main() -> none { print(f(1)) }");
+}
+
+#[test]
+fn generic_constraints_are_checked_and_propagated() {
+    check_ok(
+        r#"
+record R { x: int }
+function eq<T: Eq>(a: T, b: T) -> bool { return a == b }
+function ord<T: Ord>(a: T, b: T) -> bool { return a < b }
+function key<T: Key>(v: T) -> map<T, int> {
+    m: map<T, int> = {}
+    return m
+}
+function main() -> none {
+    print(eq(1, 2), eq(1.0, 2.0), ord("a", "b"), ord(1.0, 2.0))
+    n = key("a")
+    r = R { x: 1 }
+    print(eq(r, R { x: 2 }))
+    print(eq([1], [2]))
+    print(eq(Pair { first: 1, second: "a" }, Pair { first: 1, second: "a" }))
+    print(min(1, 2), max("a", "b"))
+}
+"#,
+    );
+    err_contains(
+        "record R { f: (x: int) -> int }\nfunction key<T: Key>(x: T) -> none { }\nfunction main() -> none { key(R { f: (x: int) => x }) }",
+        "does not satisfy Key",
+    );
+    err_contains("function bad<T>(x: T) -> bool { return x == x }", "does not satisfy Eq");
+    err_contains("function bad<T>(x: T, y: T) -> bool { return x < y }", "does not satisfy Ord");
+    err_contains("function main() -> none { print(min(true, false)) }", "does not satisfy Ord");
+    err_contains("function main() -> none { m: map<(x: int) -> int, int> = {}\n }", "does not satisfy Key");
+    err_contains("function main() -> none { print(min(1, 2.0)) }", "type mismatch");
+    err_contains("function main() -> none { print(1 == 1.0) }", "type mismatch");
+    err_contains("function main() -> none { xs: list<int> = [1]\n print(xs.remove(\"a\")) }", "expected int");
+    check_ok("function main() -> none { xs: list<string> = [\"a\"]\n xs.sort()\n }");
+}
+
+// ---------------------------------------------------------------------------
+// Optionals, narrowing, type tests, any
+// ---------------------------------------------------------------------------
+
+#[test]
+fn optional_widening_and_narrowing_flow() {
+    check_ok(
+        r#"
+function f(x: int?) -> int {
+    if x == none { return 0 }
+    return x + 1
+}
+function g(x: string?) -> int {
+    if x != none and x.length() > 0 {
+        return x.length()
+    }
+    return 0
+}
+function h(x: int?) -> int {
+    if x is int { return x + 1 }
+    return 0
+}
+function opt() -> int? { return none }
+function wid() -> int? { return 1 }
+function main() -> none {
+    a: int? = none
+    b: int? = 2
+    print(f(none), f(b), g("ab"), h(b), opt(), wid())
+}
+"#,
+    );
+    err_contains("function f(x: int?) -> int { return x + 1 }", "cannot be applied");
+    err_contains("function f(x: int?) -> none { y: int = x\n }", "type mismatch");
+    err_contains("function f() -> none { x: int = 1\n if x is string { print(x) }\n }", "impossible type test");
+    err_contains("function f() -> none { x: int? = 1\n if x is string { print(x) }\n }", "impossible type test");
+    err_contains("function f() -> none { x: string = \"a\"\n if x is list<int> { } }", "impossible type test");
+    err_contains("function f(x: int?) -> none { if x == none { } else { x = none\n print(x + 1) } }", "cannot be applied");
+}
+
+#[test]
+fn type_test_and_optional_narrowing_across_if_else_short_circuit() {
+    check_ok(
+        r#"
+function f(x: int?) -> string {
+    if x is none {
+        return "none"
+    } else {
+        return string(x + 1)
+    }
+}
+function g(x: int?) -> int {
+    if x == none or x > 10 {
+        return 0
+    }
+    return x
+}
+function main() -> none { print(f(none), f(1), g(none), g(5)) }
+"#,
+    );
+}
+
+#[test]
+fn any_is_boundary_only_and_requires_narrowing() {
+    check_ok(
+        r#"
+from std.json import parse, stringify
+function ok() -> none {
+    raw = parse("{}")
+    print(stringify(raw))
+    if raw is map<string, any> {
+        v = raw["x"]
+        if v is int { print(v + 1) }
+        if v is list<any> {
+            w = v[0]
+            if w is string { print(w.upper()) }
+        }
+    }
+    match raw {
+        lv: list<any> => print(lv.length())
+        mv: map<string, any> => print(mv.length())
+        _ => print("other")
+    }
+}
+"#,
+    );
+    err_contains("from std.json import parse\nfunction f() -> none { raw = parse(\"1\")\n x: int = raw\n }", "narrow it");
+    err_contains("from std.json import parse\nfunction f() -> none { raw = parse(\"1\")\n print(raw + 1)\n }", "narrow it");
+    err_contains("from std.json import parse\nfunction f() -> none { raw = parse(\"1\")\n raw.foo()\n }", "narrow it");
+    err_contains("from std.json import parse\nfunction f() -> none { raw = parse(\"1\")\n raw[0]\n }", "narrow it");
+    err_contains("function f() -> none { x: any = 1\n }", "cannot use 'any'");
+    err_contains("function f() -> none { xs: list<any> = []\n }", "cannot use 'any'");
+    err_contains("from std.json import parse\nfunction f() -> none { raw = parse(\"1\")\n print(raw) }", "narrow it");
+    check_ok("from std.json import stringify\nfunction f() -> none { x = 1\n y = stringify(x)\n }");
+}
+
+// ---------------------------------------------------------------------------
+// Matching and exhaustiveness
+// ---------------------------------------------------------------------------
+
+#[test]
+fn match_exhaustiveness_and_pattern_typing() {
+    check_ok(
+        r#"
+enum E { A, B { x: int }, C { y: string } }
+record R { x: int, y: string }
+function f(e: E) -> int {
+    return match e {
+        E.A => 0
+        E.B { x } if x > 0 => x
+        E.B { x: 0 } => 1
+        E.B => 2
+        E.C { y } => y.length()
+    }
+}
+function opt(x: int?) -> int {
+    return match x {
+        none => 0
+        v => v + 1
+    }
+}
+function block_arm(x: bool) -> int? {
+    return match x {
+        true => 1
+        false => { print("no") }
+    }
+}
+function single(e: E) -> int {
+    return match e { E.A => 1
+ _ => 0 }
+}
+function main() -> none { print(f(E.A), opt(none), block_arm(true)) }
+"#,
+    );
+    err_contains("enum E { A, B }\nfunction f(e: E) -> int { return match e { E.A => 1 } }", "non-exhaustive");
+    err_contains("enum E { A, B }\nfunction f(e: E) -> int { return match e { E.A => 1\n E.B if true => 2 } }", "non-exhaustive");
+    err_contains("function f(x: int?) -> int { return match x { none => 0 } }", "non-exhaustive");
+    err_contains("function f(x: bool) -> int { return match x { true => 1 } }", "non-exhaustive");
+    err_contains("from std.json import parse\nfunction f() -> int { raw = parse(\"1\")\n return match raw { v: int => v } }", "non-exhaustive");
+    err_contains("function f() -> int { return match 1 { 1 => 1 } }", "non-exhaustive");
+    err_contains("enum E { A }\nfunction f(e: E) -> none { match e { E.Nope => {} } }", "no variant");
+    err_contains("enum E { A { x: int } }\nfunction f(e: E) -> none { match e { E.A { nope } => {} } }", "no field");
+    err_contains("record R { x: int }\nfunction f(r: R) -> none { match r { 1 => {} } }", "cannot match");
+    let r = check_ok("enum E { A }\nfunction f(e: E) -> int { return match e { _ => 0\n E.A => 1 } }");
+    assert!(r.diagnostics.iter().any(|d| !d.is_error()));
+    check_ok("enum E { A { x: int } }\nfunction f(e: E) -> int { return match e { E.A { x } => x } }");
+    err_contains(
+        "enum E { A { x: int }, B { x: string } }\nfunction f(e: E) -> int { return match e { E.A { x } => x\n E.B { x } => 0 } }",
+        "type mismatch",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Definite assignment / flow / control errors
+// ---------------------------------------------------------------------------
+
+#[test]
+fn definite_assignment_across_branches_loops_and_defaults() {
+    check_ok(
+        r#"
+function f(c: bool, xs: list<int>) -> int {
+    y = 0
+    if c { x = 1 } else { x = 2 }
+    y += x
+    for z in xs { y += z }
+    x = 9
+    y += x
+    return y
+}
+function g(c: bool) -> int {
+    x = 0
+    while c {
+        x += 1
+        break
+    }
+    return x
+}
+"#,
+    );
+    err_contains("function f(c: bool) -> int { if c { x = 1 }\n return x }", "used before assignment");
+    err_contains("function f(c: bool) -> int { while c { y = x\n x = 1 }\n return 0 }", "used before assignment");
+    err_contains("function f(xs: list<int>) -> int { for z in xs {}\n return z }", "used before assignment");
+    err_contains("function f() -> int { x: int? = none\n return x + 1 }", "cannot be applied");
+}
+
+#[test]
+fn return_paths_and_control_context() {
+    check_ok(
+        r#"
+function a(c: bool) -> int {
+    if c { return 1 }
+    return 2
+}
+function b(c: bool) -> int {
+    if c { return 1 } else { return 2 }
+}
+function infinite() -> int {
+    while true { return 1 }
+}
+function exits() -> int { exit(3) }
+function throws() -> int { throw "boom" }
+function opt(c: bool) -> int? {
+    if c { return 1 }
+}
+function main() -> none { print(a(true), b(false), infinite(), exits(), throws(), opt(false)) }
+"#,
+    );
+    err_contains("function f() -> int { if true { return 1 } }", "missing return");
+    err_contains("function f(c: bool) -> string { if c { return \"a\" }\n return 2 }", "type mismatch");
+    err_contains("function f() -> int { return }", "type mismatch");
+    err_contains("function f() -> none { return 1 }", "type mismatch");
+    err_contains("return 1\n", "'return' outside a function");
+    err_contains("break\n", "'break' outside a loop");
+    err_contains("continue\n", "'continue' outside a loop");
+    err_contains("function f() -> none { break }", "'break' outside a loop");
+    err_contains("function f() -> none { throw 3 }", "throw expects");
+    check_ok("function f() -> none { throw \"x\" }");
+    check_ok("function f(e: error) -> none { throw e }");
+}
+
+#[test]
+fn try_catch_finally_typing_and_flow() {
+    check_ok(
+        r#"
+function f() -> int {
+    x = 0
+    try {
+        x = 1
+        throw "no"
+    } catch e {
+        y: string = e.message
+        k: string = e.kind
+        print(y, k)
+    } finally {
+        x += 1
+    }
+    return x
+}
+"#,
+    );
+    err_contains(
+        "function f(c: bool) -> int { try { if c { throw \"a\" } } catch e { z = e }\n return z }",
+        "used before assignment",
+    );
+    err_contains("function f() -> none { try { } catch e { e = 1 } }", "");
+}
+
+// ---------------------------------------------------------------------------
+// Mutation and read-only rules
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mutation_places_typecheck() {
+    check_ok(
+        r#"
+record P { x: int }
+function f() -> none {
+    xs: list<int> = [1]
+    xs[0] = 2
+    xs[0] += 1
+    b: bytes = b"ab"
+    b[0] = 65
+    b[0] += 1
+    m: map<string, int> = {"a": 1}
+    m["a"] = 2
+    m["b"] += 3
+    p = P { x: 1 }
+    p.x = 2
+    p.x += 1
+    s = "a"
+    s += "b"
+    s *= 2
+    xs.append(3)
+    xs.sort()
+    m.set("c", 4)
+    print(xs, b, m, p, s)
+}
+"#,
+    );
+    err_contains("function f() -> none { s = \"abc\"\n s[0] = \"x\" }", "strings are immutable");
+    err_contains("function f() -> none { b = b\"ab\"\n b[0][0] = 1 }", "cannot mutate through a bytes index");
+    err_contains("enum E { A { v: int } }\nfunction f() -> none { e = E.A { v: 1 }\n e.v = 2 }", "immutable");
+    err_contains("record P { x: int }\nfunction f() -> none { p = P { x: 1 }\n p.y = 2 }", "no field");
+    err_contains("record P { x: int }\nfunction f() -> none { p = P { x: 1 }\n p.x = \"s\" }", "type mismatch");
+    err_contains("function f() -> none { xs = [1]\n xs[0] = \"s\" }", "type mismatch");
+    err_contains("function f() -> none { m = {\"a\": 1}\n m[2] = 3 }", "type mismatch");
+    err_contains("function f() -> none { b = b\"a\"\n b[0] = \"x\" }", "type mismatch");
+    err_contains("function f() -> none { n: int = 1\n n /= 2 }", "type mismatch");
+    err_contains("function f() -> none { x = 1\n x = \"s\" }", "type mismatch");
+}
+
+#[test]
+fn captured_and_imported_bindings_are_read_only() {
+    check_ok(
+        r#"
+from std.cell import cell
+from std.channel import channel
+function outer() -> int {
+    xs = [1]
+    c: cell<int> = cell(0)
+    ch: channel<int> = channel(1)
+    function inner() -> int {
+        c.set(5)
+        ch.close()
+        xs.length()
+        return c.get()
+    }
+    return inner()
+}
+"#,
+    );
+    err_contains("function outer() -> none { xs = [1]\n function inner() -> none { xs[0] = 9 } }", "cannot mutate captured binding");
+    err_contains("function outer() -> none { xs = [1]\n function inner() -> none { xs.append(2) } }", "cannot mutate captured binding");
+    err_contains("function outer() -> none { xs = [1]\n function inner() -> none { xs[0] += 1 } }", "cannot mutate captured binding");
+}
+
+#[test]
+fn imported_bindings_and_namespaces_are_read_only() {
+    let project = TempProject::new("readonly_mods");
+    project.write("levitas.toml", "");
+    project.write(
+        "lib.lv",
+        r#"
+items: list<int> = [1]
+record P { x: int }
+function add(a: int, b: int = 10) -> int { return a + b }
+_secret: int = 1
+"#,
+    );
+    let cases = [
+        ("import_mut.lv", "from lib import items\nfunction f() -> none { items.append(2) }\n", "read-only"),
+        ("import_place.lv", "from lib import items\nfunction f() -> none { items[0] = 2 }\n", "read-only"),
+        ("import_assign.lv", "from lib import items\nitems = [1]\n", "cannot bind import"),
+        ("ns_assign.lv", "import lib\nfunction f() -> none { lib.items = [2] }\n", "read-only"),
+        ("ns_mut.lv", "import lib\nfunction f() -> none { lib.items.append(2) }\n", "read-only"),
+        ("ns_place.lv", "import lib\nfunction f() -> none { lib.items[0] = 2 }\n", "read-only"),
+        ("ns_private.lv", "import lib\nfunction f() -> none { print(lib._secret) }\n", "private"),
+        ("ns_missing.lv", "import lib\nfunction f() -> none { print(lib.nope) }\n", "no exported name"),
+        ("from_private.lv", "from lib import _secret\n", "private"),
+        ("from_missing.lv", "from lib import nope\n", "no exported name"),
+    ];
+    for (file, src, needle) in cases {
+        let path = project.write(file, src);
+        let result = project_check_err(&project, &path);
+        assert_error_contains(&result, needle);
+    }
+    let ok = project.write(
+        "ok.lv",
+        r#"
+import lib
+from lib import items, P, add
+function main() -> none {
+    p: P = P { x: 1 }
+    n: int = add(items[0], 2)
+    k: int = lib.add(1, 2)
+    print(p.x, n, k, lib.items.length(), items.copy().length())
+}
+"#,
+    );
+    project_check_ok(&project, &ok);
+}
+
+// ---------------------------------------------------------------------------
+// Builtins, methods, stdlib, host types
+// ---------------------------------------------------------------------------
+
+#[test]
+fn builtins_and_methods_match_catalog() {
+    check_ok(
+        r#"
+from std.channel import channel
+from std.cell import cell
+function main() -> none {
+    print(length("abc"), length(b"ab"), length([1]), length({"a": 1}))
+    print(type(1), type(1.0), type("x"), type(true), type(none))
+    print(string(1), string(1.0), string([1]), string(none), string(b"a"))
+    print(bytes("hi"), bytes(b"a"), bytes([65, 66]))
+    print(integer(1.9), integer(true), integer("42"))
+    print(float(1), float(true), float("2.5"))
+    print(boolean(0), boolean(none), boolean([1]))
+    print(enumerate([10, 20]), enumerate("ab"), enumerate(b"ab"), enumerate({"a": 1}))
+    print(range(3), range(1, 4), range(0, 6, 2))
+    print(abs(-2), abs(-2.0), min(3, 1, 2), max("a", "b"))
+    print(args())
+    print(now() > 0.0)
+    xs: list<int> = [3, 1, 2]
+    xs.append(4)
+    xs.push(5)
+    xs.extend([6])
+    n: int = xs.pop()
+    xs.insert(0, 9)
+    xs.remove(9)
+    i: int = xs.index(4)
+    c: int = xs.count(4)
+    g: int = xs.get(0)
+    xs.sort()
+    xs.sort((x: int) => -x)
+    xs.clear()
+    cp = xs.copy()
+    m: map<string, int> = {"a": 1, "b": 2}
+    ks: list<string> = m.keys()
+    vs: list<int> = m.values()
+    items: list<Pair<string, int>> = m.items()
+    got: int? = m.get("a")
+    defv: int = m.get("z", 0)
+    has: bool = m.contains("a") or m.has("b")
+    m.set("c", 3)
+    old: int = m.pop("c")
+    old2: int = m.remove("z", 9)
+    m.clear()
+    mcp = m.copy()
+    s = " Hello World "
+    print(s.upper(), s.lower(), s.strip(), s.trim(), s.lstrip(), s.rstrip(), s.length())
+    print(s.split(), s.split(" "), ",".join([1, 2]), s.replace("l", "L"))
+    print(s.contains("H"), s.starts_with(" "), s.ends_with(" "), s.find("W"), s.copy())
+    b: bytes = b"abc"
+    print(b.length(), b.get(0), b.contains(97), b.contains(b"bc"), b.find(98), b.find(b"c"))
+    print(b.hex(), b.decode(), b.to_list())
+    b.append(100)
+    b.push(101)
+    b.extend(b"fg")
+    bx: int = b.pop()
+    by: int = b.pop(0)
+    b.clear()
+    b.reverse()
+    bcp: bytes = b.copy()
+    cellv: cell<int> = cell(1)
+    cellv.set(2)
+    cellval: int = cellv.get()
+    ch: channel<int> = channel(1)
+    st: task<none> = ch.send(1)
+    rt: task<RecvResult<int>> = ch.receive()
+    ch.close()
+}
+"#,
+    );
+    err_contains("function f() -> none { xs: list<bool> = [true]\n xs.sort() }", "does not satisfy Ord");
+    err_contains("function f() -> none { x = min() }", "missing required");
+    err_contains("function f() -> none { print(length(1)) }", "no overload");
+    err_contains("function f() -> none { print(bytes(1)) }", "no overload");
+    err_contains("function f() -> none { print(abs(\"x\")) }", "no overload");
+    err_contains("function f() -> none { print(range(\"x\")) }", "expected int");
+    err_contains("function f() -> none { print(min(1, \"x\")) }", "type mismatch");
+    err_contains("function f() -> none { print(length(x=1)) }", "does not accept keyword arguments");
+    err_contains("function f() -> none { xs: list<int> = [1]\n xs.length(1) }", "expects 0 argument");
+    err_contains("function f() -> none { xs: list<int> = [1]\n xs.nope() }", "no method");
+    err_contains("function f() -> none { m: map<string, int> = {\"a\": 1}\n m.get(1) }", "expected string");
+    err_contains("function f() -> none { s = \"x\"\n s.append(\"y\") }", "has no method");
+    err_contains("function f() -> none { b = b\"a\"\n b.contains(1.0) }", "int or bytes");
+    err_contains("function f() -> none { c: cell<int> = cell(1)\n c.set(\"x\") }", "expected int");
+    err_contains("function f() -> none { m = {1: 2}\n x = m.name\n }", "non-string key");
+}
+
+#[test]
+fn stdlib_module_signatures_and_generics() {
+    check_ok(
+        r#"
+from std.json import parse, stringify
+from std.math import pi, e, idiv, divmod, floor, ceil, round
+from std.env import get, has, set, remove, vars
+from std.fs import join, basename, dirname, extension, read_text, write_text, append_text, read_bytes, write_bytes, append_bytes, exists, remove as fremove, rename, list_dir, read_dir, mkdir, mkdir_all, cwd, stderr, open, lines, chunks
+from std.time import unix, unix_ms, sleep
+from std.task import spawn, scope, shield, cancel, yield_now
+from std.channel import channel
+from std.isolate import spawn as ispawn
+from std.process import run, shell, spawn as pspawn, which, pid, ProcessResult, ProcessStatus
+from std.test import test, assert, assert_eq
+function work(x: int) -> int { return x + 1 }
+async function awork(x: int) -> int { return x * 2 }
+function aanswer() -> int { return 1 }
+async function answer_task() -> int { return 2 }
+function body() -> none { assert(true) }
+function main() -> none {
+    raw = parse("{}")
+    print(stringify(raw), stringify(PointLike { x: 1 }))
+    print(pi, e, idiv(7, 2), divmod(7, 2), floor(2.5), floor(2), ceil(1.2), round(2.5))
+    s: string? = get("A")
+    d: string = get("A", "default")
+    print(s, d, has("A"), remove("A"), vars())
+    set("A", "B")
+    print(join("a", "b", "c"), basename("x"), dirname("x"), extension("x"), read_text("x"), exists("x"))
+    write_text("x", "y")
+    append_text("x", "z")
+    print(read_bytes("x"), list_dir("x"), read_dir("x"), cwd())
+    write_bytes("x", b"a")
+    append_bytes("x", b"b")
+    mkdir("x")
+    mkdir_all("x")
+    rename("x", "y")
+    fremove("x")
+    stderr("hi", 1)
+    f: file = open("x", "r+")
+    f.close()
+    it: iterator<string> = lines("x")
+    it2: iterator<bytes> = chunks("x", 4)
+    print(it.next(), it2.next(), unix(), unix_ms())
+    s1: task<none> = sleep(1)
+    s2: task<none> = sleep(1.0)
+    ch: channel<int> = channel(2)
+    ch.close()
+    t: task<none> = yield_now()
+    tk: task<int> = spawn(answer_task())
+    tk2: task<int> = scope(work, 1)
+    tk3: task<int> = shield(awork, 1)
+    cancel(tk)
+    iso: task<int> = ispawn(work, 1)
+    iso2: task<int> = ispawn(awork, 1)
+    r: ProcessResult = run("git", ["status"])
+    r2: ProcessResult = run("worker", {"stdin": "x", "env": {"A": "b"}, "timeout_ms": 5000, "check": true})
+    r3: ProcessResult = run("worker", ["--once"], {"stdin": "x", "timeout_ms": 5000, "check": true})
+    r4: ProcessResult = shell("echo hi", {"check": true})
+    p = pspawn("cat", {"stdin": "pipe", "stdout": "pipe"})
+    status: ProcessStatus = p.wait(100)
+    wout: ProcessResult = p.wait_with_output()
+    w: string? = which("git")
+    id: int = pid()
+    test("name", body)
+    assert_eq(1, 2)
+    print(r, r2, r3, r4, status, wout, w, id)
+}
+record PointLike { x: int }
+"#,
+    );
+    err_contains("from std.env import get\nfunction f() -> none { x: string = get(\"A\")\n }", "type mismatch");
+    err_contains("from std.env import get\nfunction f() -> none { x: int = get(\"A\", 1)\n }", "type mismatch");
+    err_contains("from std.math import idiv\nfunction f() -> none { x = idiv(1.0, 2) }", "expected int");
+    err_contains("from std.math import floor\nfunction f() -> none { x = floor(\"a\") }", "no overload");
+    err_contains("from std.time import sleep\nfunction f() -> none { x = sleep(\"a\") }", "no overload");
+    err_contains("from std.json import parse\nfunction f() -> none { x = parse(1) }", "expected string");
+    err_contains("from std.task import scope\nfunction f(x: int) -> int { return x }\nfunction g() -> none { t = scope(f, \"bad\") }", "expected int");
+    err_contains("from std.task import scope\nfunction g() -> none { t = scope(1) }", "must be callable");
+    err_contains("from std.test import assert_eq\nfunction f() -> none { assert_eq(1, 1.0) }", "type mismatch");
+}
+
+#[test]
+fn host_types_properties_and_methods() {
+    check_ok(
+        r#"
+from std.fs import open
+from std.process import spawn, ProcessResult
+function main() -> none {
+    f: file = open("x", "w+")
+    path: string = f.path
+    b: bytes = f.read()
+    b2: bytes = f.read(3)
+    t: string = f.read_text()
+    rb: bytes = f.read_bytes()
+    ln: string? = f.read_line()
+    f.write_text("x")
+    f.write_bytes(b"x")
+    f.flush()
+    fit: iterator<string> = f.lines()
+    fchunks: iterator<bytes> = f.chunks(2)
+    step: IteratorStep<string> = fit.next()
+    if not step.done {
+        val: string? = step.value
+        if val is string { print(val) }
+    }
+    fit.close()
+    f.close()
+    p = spawn("cat")
+    pidv: int = p.pid
+    pin: process_input? = p.stdin
+    pout: process_output? = p.stdout
+    perr: process_output? = p.stderr
+    if pin is process_input {
+        pin.write_text("x")
+        pin.write_bytes(b"x")
+        pin.flush()
+        pin.close()
+    }
+    if pout is process_output {
+        x: bytes = pout.read(1)
+        x2: bytes = pout.read_bytes()
+        x3: string = pout.read_text()
+        x4: string? = pout.read_line()
+        oit: iterator<string> = pout.lines()
+        och: iterator<bytes> = pout.chunks(2)
+        pout.close()
+    }
+    p.kill()
+    st = p.wait(10)
+    res: ProcessResult = p.wait_with_output()
+    print(path, b, b2, t, rb, ln, pidv, pin, pout, perr, st, res)
+}
+"#,
+    );
+    err_contains("from std.fs import open\nfunction f() -> none { f: file = open(\"x\")\n f.path = \"y\" }", "read-only");
+    err_contains("from std.fs import open\nfunction f() -> none { f: file = open(\"x\")\n f.read(\"x\") }", "expected int");
+    err_contains("from std.fs import open\nfunction f() -> none { f: file = open(\"x\")\n f.nope() }", "no method");
+    err_contains("from std.process import ProcessResult\nfunction f() -> none { r: ProcessResult = ProcessResult { exit_code: 1 } }", "missing field");
+}
+
+// ---------------------------------------------------------------------------
+// Async, tasks, channels, cells
+// ---------------------------------------------------------------------------
+
+#[test]
+fn async_tasks_channels_cells_typecheck() {
+    check_ok(
+        r#"
+from std.cell import cell
+from std.channel import channel
+from std.task import spawn, scope, shield, cancel, yield_now
+async function answer() -> int { return 42 }
+function sync(x: int) -> int { return x * 2 }
+async function go() -> none {
+    t: task<int> = answer()
+    v: int = await t
+    t2: task<int> = spawn(answer())
+    cancel(t2)
+    t3: task<int> = scope(sync, 2)
+    t4: task<int> = shield(answer)
+    ch: channel<int> = channel(2)
+    sendt: task<none> = ch.send(v)
+    recvt: task<RecvResult<int>> = ch.receive()
+    rr: RecvResult<int> = await recvt
+    done: bool = rr.done
+    val: int? = rr.value
+    match val {
+        none => print("done", done)
+        x => print(x)
+    }
+    ch.close()
+    yield_now()
+    c: cell<int> = cell(1)
+    c.set(v)
+    print(c.get())
+}
+function top() -> none { print(answer()) }
+await answer()
+"#,
+    );
+    err_contains("async function f() -> int { return 1 }\nfunction g() -> none { t = f()\n x: int = t\n }", "type mismatch");
+    err_contains("x: int = await 1\n", "task");
+    err_contains("from std.channel import channel\nfunction f() -> none { ch = channel()\n ch.send(1)\n x: int = ch.send(2)\n }", "type mismatch");
+    err_contains("from std.channel import channel\nfunction f() -> none { ch: channel<int> = channel()\n ch.send(\"x\") }", "expected int");
+    err_contains("from std.task import scope\nasync function w(x: int) -> int { return x }\nfunction f() -> none { t = scope(w, 1, 2) }", "at most");
+}
+
+// ---------------------------------------------------------------------------
+// Module graphs, imports, interfaces, plugins
+// ---------------------------------------------------------------------------
+
+#[test]
+fn module_graph_resolution_imports_and_interfaces() {
+    let project = TempProject::new("modgraph");
+    project.write("levitas.toml", "");
+    project.write(
+        "utils/data.lv",
+        r#"
+record Point { x: int, y: int }
+enum Color { Red, Blue }
+function add(a: int, b: int = 10) -> int { return a + b }
+items: list<int> = [1, 2]
+_secret: int = 1
+"#,
+    );
+    let main = project.write(
+        "main.lv",
+        r#"
+import std.math
+import utils.data as data
+from utils.data import add, Point, Color, items
+function run() -> none {
+    p: Point = Point { x: 1, y: 2 }
+    np: data.Point = data.Point { x: 2, y: 3 }
+    c: Color = Color.Blue
+    nc: data.Color = data.Color.Red
+    n: int = add(1) + add(2, b=3) + data.add(4)
+    print(p.x, np.x, c, nc, n, items[0], math.pi)
+}
+"#,
+    );
+    let result = project_check_ok(&project, &main);
+    let entry = result.modules.iter().find(|m| m.path.as_deref().is_some_and(|p| p.ends_with("main.lv"))).unwrap();
+    assert_eq!(entry.kind, ModuleKind::Source);
+    let imported_names: Vec<_> = entry.imports.iter().map(|i| i.binding.as_str()).collect();
+    assert!(imported_names.contains(&"Point"));
+    assert!(imported_names.contains(&"data"));
+    let dep = result.module_by_dotted("utils.data").expect("dep module");
+    assert!(dep.interface.exports.contains_key("add"));
+    assert!(dep.interface.types.contains_key("Point"));
+    assert!(!dep.interface.exports.contains_key("_secret"));
+}
+
+#[test]
+fn module_graph_errors_cycles_duplicates_collisions_and_placement() {
+    let project = TempProject::new("moderrors");
+    project.write("levitas.toml", "");
+    project.write("a.lv", "import b\n");
+    project.write("b.lv", "import a\n");
+    project.write("lib.lv", "x: int = 1\n");
+    project.write("lib2.lv", "x: int = 2\n");
+    let cycle = project_check_err(&project, &project.dir.join("a.lv"));
+    assert_error_contains(&cycle, "circular import");
+    let dup = project.write("dup.lv", "from lib import x\nfrom lib2 import x as x\n");
+    assert_error_contains(&project_check_err(&project, &dup), "duplicate import binding");
+    let conflict = project.write("conflict.lv", "from lib import x\nx: int = 3\n");
+    assert_error_contains(&project_check_err(&project, &conflict), "already defined in this module");
+    let private = project.write("private.lv", "from lib import _nope\n");
+    assert_error_contains(&project_check_err(&project, &private), "private");
+    let missing = project.write("missing.lv", "from lib import nope\n");
+    assert_error_contains(&project_check_err(&project, &missing), "no exported name");
+    let missing_mod = project.write("missing_mod.lv", "import missing.module\n");
+    assert_error_contains(&project_check_err(&project, &missing_mod), "not found");
+    let nested = project.write("nested.lv", "if true {\n import lib\n}\n");
+    assert_error_contains(&project_check_err(&project, &nested), "top level");
+    let hoisted = project.write(
+        "hoisted.lv",
+        "function f() -> int { return x }\nfrom lib import x\nprint(x)\n",
+    );
+    project_check_ok(&project, &hoisted);
+    let std_missing = project.write("std_missing.lv", "import std.nope\n");
+    assert_error_contains(&project_check_err(&project, &std_missing), "not found");
+}
+
+#[test]
+fn multiple_entries_check_each_module_once() {
+    let project = TempProject::new("multi");
+    project.write("levitas.toml", "");
+    project.write("bad.lv", "x: int = \"no\"\n");
+    project.write("uses.lv", "from bad import x\n");
+    let options = CheckOptions::new().root(project.root());
+    let files = vec![project.dir.join("bad.lv"), project.dir.join("uses.lv")];
+    let result = check_files(&files, &options);
+    assert!(result.has_errors());
+    let bad_errors = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.message.contains("type mismatch"))
+        .count();
+    assert_eq!(bad_errors, 1, "dependency checked once: {:?}", result.diagnostics);
+}
+
+#[test]
+fn dynamic_plugin_boundary_and_no_plugins() {
+    let project = TempProject::new("plugins");
+    project.write("levitas.toml", "");
+    let file = project.write(
+        "main.lv",
+        "import myplugin\nfunction f() -> none { x = myplugin.thing\n print(x is int) }\n",
+    );
+    let enabled = CheckOptions::new().root(project.root()).dynamic_plugins(true);
+    let result = check_file(&file, &enabled);
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    let disabled = CheckOptions::new().root(project.root()).dynamic_plugins(false);
+    let result = check_file(&file, &disabled);
+    assert!(result.has_errors());
+    assert_error_contains(&result, "dynamic plugin loading disabled");
+    let bad = project.write(
+        "bad.lv",
+        "from myplugin import fnx\nfunction f() -> none { y = fnx + 1 }\n",
+    );
+    let result = check_file(&bad, &enabled);
+    assert_true_error_contains(&result, "narrow");
+}
+
+fn assert_true_error_contains(result: &CheckResult, needle: &str) {
+    assert!(result.has_errors());
+    assert_error_contains(result, needle);
+}
+
+#[test]
+fn manifest_root_discovery_for_file_check_without_explicit_root() {
+    let project = TempProject::new("manifest");
+    project.write("levitas.toml", "");
+    project.write("lib.lv", "v: int = 4\n");
+    let main = project.write("sub/main.lv", "from lib import v\nprint(v)\n");
+    let result = check_file(&main, &CheckOptions::default());
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+}
+
+#[test]
+fn module_namespace_readonly_and_copy_semantics() {
+    let project = TempProject::new("ns");
+    project.write("levitas.toml", "");
+    project.write(
+        "lib.lv",
+        "items: list<int> = [1]\nfunction add(a: int) -> int { return a + 1 }\n",
+    );
+    let ok = project.write(
+        "ok.lv",
+        r#"
+import lib
+function f() -> none {
+    print(lib.items.length(), lib.items.copy().length(), lib.add(2), lib == lib.copy())
+    c = lib.items.copy()
+    c.append(2)
+    print(c)
+}
+"#,
+    );
+    project_check_ok(&project, &ok);
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostic rendering and spans
+// ---------------------------------------------------------------------------
+
+#[test]
+fn diagnostics_have_line_column_path_and_expected_found_notes() {
+    let project = TempProject::new("diag");
+    project.write("levitas.toml", "");
+    let file = project.write("main.lv", "function f() -> int {\n    x: int = \"bad\"\n    return x\n}\n");
+    let result = project_check_err(&project, &file);
+    let diag = result.diagnostics.first().unwrap();
+    assert_eq!(diag.line, 2);
+    assert!(diag.path.is_some());
+    let rendered = diag.render_with_notes();
+    assert!(rendered.contains(":2:"));
+    assert!(rendered.contains("error:"));
+    assert!(rendered.to_lowercase().contains("expected"));
+    assert!(rendered.to_lowercase().contains("found"));
+    assert!(result.diagnostics.first().unwrap().notes.iter().any(|n| n.contains("expected")));
+    assert!(result.diagnostics.first().unwrap().notes.iter().any(|n| n.contains("found")));
+}
+
+#[test]
+fn check_options_defaults_match_documented_policy() {
+    let opts = CheckOptions::default();
+    assert!(opts.dynamic_plugins);
+    assert!(opts.root.is_none());
+    let opts = CheckOptions::new().root("some/dir").dynamic_plugins(false);
+    assert!(!opts.dynamic_plugins);
+    assert_eq!(opts.root.as_deref(), Some(Path::new("some/dir")));
+}
+
+
+#[test]
+fn closures_capture_types_and_capture_time_definite_assignment() {
+    check_ok(
+        r#"
+function outer() -> int {
+    n = 10
+    function inner(a: int = n) -> int { return a }
+    xs = [1]
+    f = () => xs.length()
+    return inner() + f()
+}
+"#,
+    );
+    err_contains(
+        "function outer() -> int {\n    function inner() -> int { return x }\n    x = 1\n    return inner()\n}",
+        "used before assignment",
+    );
+    err_contains(
+        "function outer() -> none { xs = [1]\n function inner() -> none { xs[0] = 2 }\n }",
+        "cannot mutate captured binding",
+    );
+    check_ok(
+        r#"
+from std.cell import cell
+function outer() -> int {
+    c: cell<int> = cell(0)
+    function f() -> int {
+        c.set(3)
+        return c.get()
+    }
+    return f()
+}
+"#,
+    );
+}
+
+#[test]
+fn if_expression_branch_unification_and_missing_else() {
+    check_ok(
+        r#"
+function f(c: bool) -> int? {
+    x = if c { 1 }
+    y: int? = if c { none } else { 2 }
+    z: int = if c { 1 } else { 2 }
+    return x
+}
+function main() -> none { print(f(true)) }
+"#,
+    );
+    err_contains("function f(c: bool) -> none { x = if c { 1 } else { \"a\" }\n }", "type mismatch");
+    err_contains("function f(c: bool) -> int { x: int = if c { 1 }\n return x }", "type mismatch");
+}
+
+#[test]
+fn recursive_generic_enum_and_generic_constraint_propagation() {
+    check_ok(
+        r#"
+enum Tree<T> {
+    Leaf { value: T },
+    Node { left: Tree<T>, right: Tree<T> },
+}
+function eq_list<T: Eq>(xs: list<T>, y: T) -> bool { return y in xs }
+function main() -> none {
+    t: Tree<int> = Tree.Node {
+        left: Tree.Leaf { value: 1 },
+        right: Tree.Leaf { value: 2 },
+    }
+    xs = []
+    eq_list(xs, 1)
+    print(t, eq_list([1, 2], 1))
+}
+"#,
+    );
+    err_contains(
+        "enum Tree<T> { Leaf { value: T }, Node { left: Tree<T>, right: Tree<T> } }\nfunction f() -> Tree<int> { return Tree.Node { left: Tree.Leaf { value: \"a\" }, right: Tree.Leaf { value: 2 } } }",
+        "type mismatch",
+    );
+    err_contains("function f<T>(xs: list<T>) -> none { xs.append(xs[0])\n xs.remove(xs[0])\n }", "does not satisfy Eq");
+}
+
+#[test]
+fn first_class_functions_overloads_and_arrows() {
+    check_ok(
+        r#"
+from std.math import floor
+function main() -> none {
+    f = length
+    g = floor
+    h = (x: int) => x + 1
+    u: (x: string) -> string = x => x.upper()
+    print(f("hi"), g(1.5), h(2), u("a"))
+}
+"#,
+    );
+    err_contains("function main() -> none { f = length\n f(1) }", "no overload");
+    err_contains("function main() -> none { u: (x: string) -> string = (y: int) => \"a\"\n }", "type mismatch");
+}
+
+#[test]
+fn namespace_enum_construction_and_shared_handles_through_imports() {
+    let project = TempProject::new("ns_enum_cell");
+    project.write("levitas.toml", "");
+    project.write(
+        "lib.lv",
+        r#"
+from std.cell import cell
+enum Shape { Circle { radius: float }, Empty }
+c: cell<int> = cell(0)
+items: list<int> = [1]
+"#,
+    );
+    let ok = project.write(
+        "main.lv",
+        r#"
+import lib
+from lib import c, items
+function main() -> none {
+    s: lib.Shape = lib.Shape.Circle { radius: 2.0 }
+    n: float = match s {
+        lib.Shape.Circle { radius } => radius
+        lib.Shape.Empty => 0.0
+    }
+    lib.c.set(5)
+    c.set(6)
+    print(n, lib.c.get(), c.get(), items.length(), lib == lib.copy())
+}
+"#,
+    );
+    project_check_ok(&project, &ok);
+    let bad = project.write(
+        "bad.lv",
+        "import lib\nfunction f() -> none { lib.items.append(2) }\n",
+    );
+    assert_error_contains(&project_check_err(&project, &bad), "read-only");
+}
+
+#[test]
+fn try_finally_return_override_and_top_level_await_module() {
+    check_ok(
+        r#"
+function f() -> int {
+    try { return 1 } finally { return 2 }
+}
+async function g() -> int { return await task_value() }
+async function task_value() -> int { return 3 }
+async function main() -> none {
+    x: int = await g()
+    print(f(), x)
+}
+await main()
+"#,
+    );
+}
+
+#[test]
+fn generic_constraint_propagation_through_list_variables() {
+    check_ok(
+        r#"
+function use_eq<T: Eq>(xs: list<T>, v: T) -> bool { return v in xs }
+function main() -> none {
+    xs = []
+    use_eq(xs, 1)
+    xs.append(2)
+    print(xs)
+}
+"#,
+    );
+}
+
+
+#[test]
+fn inference_from_unique_methods_and_builtin_callables_in_task_scope() {
+    check_ok(
+        r#"
+from std.task import scope, shield
+function _upper(x) -> string { return x.upper() }
+function _gt(x) -> bool { return x > 1 }
+function _plus(x) -> int { return x + 1 }
+function main() -> none {
+    t1: task<none> = scope(print, "x")
+    t2: task<int> = scope(length, "hi")
+    t3: task<int> = shield(floor, 1.5)
+    print(_upper("a"), _gt(2), _plus(3))
+}
+from std.math import floor
+"#,
+    );
+}
