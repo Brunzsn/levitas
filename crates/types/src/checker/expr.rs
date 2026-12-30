@@ -1778,6 +1778,11 @@ impl<'w> Checker<'w> {
             }
             if unreachable_arm {
                 self.suppress_completions_begin();
+            } else if pattern_has_match_throw(&arm.pattern) {
+                // Pattern/head tests execute at the match entry flow; record
+                // only reachable arms (unreachable arms after irrefutable
+                // coverage must not add catch-entry flows).
+                self.record_throw_completion(base_flow.clone());
             }
             let arm_flow_in = base_flow.clone();
             let mut flow = arm_flow_in;
@@ -2300,14 +2305,11 @@ fn op_symbol(op: BinaryOp) -> &'static str {
     }
 }
 
-fn pattern_contains_typed_binding(pattern: &AstPattern) -> bool {
-    match pattern {
-        AstPattern::TypedBinding { .. } => true,
-        AstPattern::Variant { fields, .. } => fields
-            .iter()
-            .any(|(_, sub)| pattern_contains_typed_binding(sub)),
-        _ => false,
-    }
+fn pattern_has_match_throw(pattern: &AstPattern) -> bool {
+    matches!(
+        pattern,
+        AstPattern::TypedBinding { .. } | AstPattern::Variant { .. }
+    )
 }
 
 fn expr_may_throw(expr: &Expr, result_ty: &Ty) -> bool {
@@ -2315,9 +2317,6 @@ fn expr_may_throw(expr: &Expr, result_ty: &Ty) -> bool {
         ExprKind::Paren(inner) => expr_may_throw(inner, result_ty),
         ExprKind::Call(_, _) | ExprKind::Index(_, _) | ExprKind::Slice { .. } => true,
         ExprKind::TypeTest { .. } => true,
-        ExprKind::Match { arms, .. } => arms
-            .iter()
-            .any(|arm| pattern_contains_typed_binding(&arm.pattern)),
         ExprKind::Unary(UnaryOp::Await, _) => true,
         ExprKind::Unary(UnaryOp::Neg, _) => matches!(result_ty, Ty::Int | Ty::Float),
         ExprKind::Binary(op, _, _) => match op {

@@ -381,4 +381,39 @@ mod tests {
         assert!(func.is_async(), "closure-backed async export stays async");
         assert_eq!(func.interpreter_id, 9);
     }
+
+    #[test]
+    fn unseen_nominal_record_and_enum_fallbacks_are_stable_per_registry() {
+        use levitas_core::value::EnumVariantVal;
+        let mut registry = NominalTypeRegistry::default();
+        let record_key = RecordTypeKey {
+            decl_id: "later:record".to_string(),
+            name: "Later".to_string(),
+            fields: vec!["x".to_string()],
+        };
+        let r1 = registry.resolve_record(&record_key);
+        let r2 = registry.resolve_record(&record_key);
+        assert!(Rc::ptr_eq(&r1, &r2), "unseen record fallback must be stable");
+        let other_record = RecordTypeKey {
+            decl_id: "later:record".to_string(),
+            name: "Other".to_string(),
+            fields: vec!["y".to_string()],
+        };
+        assert!(!Rc::ptr_eq(&r1, &registry.resolve_record(&other_record)));
+
+        let enum_key = EnumTypeKey {
+            decl_id: "later:enum".to_string(),
+            name: "LaterEnum".to_string(),
+            variants: vec![EnumVariantVal::new("A", vec![])],
+        };
+        let e1 = registry.resolve_enum(&enum_key);
+        let e2 = registry.resolve_enum(&enum_key);
+        assert!(Rc::ptr_eq(&e1, &e2), "unseen enum fallback must be stable");
+        let other_enum = EnumTypeKey {
+            decl_id: "later:enum".to_string(),
+            name: "OtherEnum".to_string(),
+            variants: vec![EnumVariantVal::new("B", vec![])],
+        };
+        assert!(!Rc::ptr_eq(&e1, &registry.resolve_enum(&other_enum)));
+    }
 }

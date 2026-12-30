@@ -246,6 +246,9 @@ pub struct Interpreter {
     /// Unique scope serial for declarations compiled by dynamic REPL/source
     /// units so same-line declarations in later batches never reuse IDs.
     pub(crate) next_dynamic_compile_serial: u64,
+    /// Per-module-env compile generation: recompiling an entry/root/source
+    /// module in the same interpreter gets a fresh declaration ID scope.
+    pub(crate) module_compile_generations: HashMap<String, u64>,
     /// Immutable encoded core bytecode protos (73-op core ISA). Functions
     /// executing these protos store their index in `VmFunctionVal::proto_id`.
     vm_core_protos: Vec<Rc<vm::bytecode::core::CoreProto>>,
@@ -363,6 +366,7 @@ impl Interpreter {
             channel_wakes: OnceLock::new(),
             nominal_types: Rc::new(RefCell::new(transfer::NominalTypeRegistry::default())),
             next_dynamic_compile_serial: 0,
+            module_compile_generations: HashMap::new(),
             vm_core_protos: Vec::new(),
             core_leaf_inline: Vec::new(),
             leaf_regs: [const { None }; 16],

@@ -1188,17 +1188,60 @@ result = [length(msgs), msgs[0].contains("missing"), msgs[1].contains("_hidden")
 
 
 #[test]
-fn same_line_repl_record_redefinitions_have_distinct_nominal_identity() {
+fn same_line_repl_record_and_enum_redefinitions_have_distinct_nominal_identity() {
     let mut interp = Interpreter::new();
     interp.register_bundled_modules().expect("bundled modules");
     interp
-        .run_repl(&parse("record Foo { x }\nf = Foo { x: 1 }\n"))
+        .run_repl(&parse(
+            "from std.channel import channel\nrecord Foo { x }\nenum Bar { A, B }\nf = Foo { x: 1 }\nb = Bar.A\n",
+        ))
         .expect("first batch");
+    // Blank first line keeps record Foo on line 2 and enum Bar on line 3,
+    // exactly matching the first batch's physical declaration lines.
     let v = interp
         .run_repl(&parse(
-            "from std.channel import channel\nrecord Foo { x }\ng = Foo { x: 2 }\nch = channel(1)\nawait ch.send(f)\nreceived = (await ch.receive())[1]\n[received is Foo, g is Foo, received == g]\n",
+            "\nrecord Foo { x }\nenum Bar { A, B }\ng = Foo { x: 1 }\nb2 = Bar.A\nch = channel(1)\nawait ch.send(f)\nrf = (await ch.receive())[1]\nawait ch.send(b)\nrb = (await ch.receive())[1]\n[rf is Foo, g is Foo, rf == g, rb is Bar, b2 is Bar, rb == b2]\n",
         ))
         .expect("second batch")
         .expect("trailing value");
-    assert_eq!(v.repr(), "[false, true, false]");
+    assert_eq!(v.repr(), "[false, true, false, false, true, false]");
+}
+
+#[test]
+fn repeated_run_parsed_source_units_have_distinct_declaration_identities() {
+    let project = TempProject::new("source-rerun");
+    let mut interp = Interpreter::new();
+    interp.register_bundled_modules().expect("bundled modules");
+    interp.set_project_root(project.dir.clone());
+    let first = parse("record Foo { x }\nf = Foo { x: 1 }\n");
+    interp
+        .run_parsed_source(&first, "same-source")
+        .expect("first source unit");
+    let old = interp.get_global("f").expect("retained first value");
+    interp
+        .register_native_module(NativeModule::new("oldmod").constant("old", old.clone()))
+        .expect("register oldmod");
+    // Record Foo is on the same physical line (line 1) with the same schema
+    // and the same display-name-derived module identity as the first source.
+    let second = parse(
+        r#"record Foo { x }
+import oldmod
+from std.channel import channel
+g = Foo { x: 1 }
+async function main() {
+    ch = channel(1)
+    await ch.send(oldmod.old)
+    r = (await ch.receive())[1]
+    return [r is Foo, r == g, oldmod.old == g]
+}
+result = await main()
+"#,
+    );
+    interp
+        .run_parsed_source(&second, "same-source")
+        .expect("second source unit");
+    let new = interp.get_global("g").expect("second value");
+    let result = interp.get_global("result").expect("result");
+    assert_ne!(old, new, "recompiled declarations must be distinct nominal types");
+    assert_eq!(result.repr(), "[false, false, false]");
 }

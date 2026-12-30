@@ -6,7 +6,7 @@ mod common;
 
 use common::{run_cli_in, stderr, stdout, TempProject};
 use levitas_plugin_loader::library_filename;
-use levitas_plugin_test_support::fixture_library;
+use levitas_plugin_test_support::{collision_fixture_library, fixture_library};
 
 fn install_fixture(project: &TempProject, module_name: &str) {
     let dest = project.dir.join("src").join(library_filename(module_name));
@@ -427,4 +427,43 @@ main()
     let out = run_cli_in(&["run", "main.lv"], &project.dir, None);
     assert!(out.status.success(), "run stderr={}", stderr(&out));
     assert_eq!(stdout(&out), "true true\n[true, true, true]\n");
+}
+
+
+#[test]
+fn cli_rejects_plugin_host_type_and_value_export_name_collision() {
+    let project = TempProject::new("plugin_collision");
+    project.write("levitas.toml", "");
+    project.write("main.lv", "import lvcollide\n");
+    let dest = project.dir.join("src").join(library_filename("lvcollide"));
+    std::fs::create_dir_all(dest.parent().expect("src dir")).expect("create src");
+    std::fs::copy(
+        collision_fixture_library().expect("build lvcollide fixture"),
+        &dest,
+    )
+    .expect("copy collision fixture");
+
+    let out = run_cli_in(
+        &["check", "--root", project.dir.to_str().expect("root"), "main.lv"],
+        &project.dir,
+        None,
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(
+        err.contains("lvcollide")
+            && err.contains("host type 'clash'")
+            && err.contains("same name as a value export"),
+        "check must reject colliding plugin metadata: {err}"
+    );
+
+    let out = run_cli_in(&["run", "main.lv"], &project.dir, None);
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(
+        err.contains("lvcollide")
+            && err.contains("host type 'clash'")
+            && err.contains("same name as a value export"),
+        "run must reject colliding plugin metadata: {err}"
+    );
 }

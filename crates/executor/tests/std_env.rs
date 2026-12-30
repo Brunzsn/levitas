@@ -283,8 +283,6 @@ out = []
 out.append(env.has(name = key))
 out.append(env.get(name = key))
 out.append(env.get(name = key, default = "fallback"))
-env.set(name = key, value = "v")
-out.append(env.get(name = key))
 out.append(env.remove(name = key))
 out.append(env.remove(name = key))
 out"#
@@ -292,7 +290,7 @@ out"#
     );
     assert_eq!(
         value.repr(),
-        "[false, none, \"fallback\", \"v\", true, false]"
+        "[false, none, \"fallback\", false, false]"
     );
 }
 

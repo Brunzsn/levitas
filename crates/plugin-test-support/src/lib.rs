@@ -67,7 +67,7 @@ fn fixture_build_profile_dir() -> Result<(PathBuf, PathBuf, &'static str), Strin
     Ok((workspace_root, profile_dir, profile))
 }
 
-fn build_fixture() -> Result<PathBuf, String> {
+fn build_named_fixture(package: &str, module_name: &str) -> Result<PathBuf, String> {
     let (workspace_root, profile_dir, profile) = fixture_build_profile_dir()?;
     let target_root = profile_dir
         .parent()
@@ -78,12 +78,12 @@ fn build_fixture() -> Result<PathBuf, String> {
             )
         })?
         .to_path_buf();
-    let artifact = profile_dir.join(library_filename("lvtestplugin"));
+    let artifact = profile_dir.join(library_filename(module_name));
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut cmd = Command::new(cargo);
     cmd.arg("build")
         .arg("-p")
-        .arg("levitas-plugin-fixture")
+        .arg(package)
         .current_dir(&workspace_root)
         .env("CARGO_TARGET_DIR", &target_root);
     if profile == "release" {
@@ -91,15 +91,16 @@ fn build_fixture() -> Result<PathBuf, String> {
     }
     let status = cmd.status().map_err(|e| {
         format!(
-            "failed to run cargo build -p levitas-plugin-fixture in {}: {}",
+            "failed to run cargo build -p {} in {}: {}",
+            package,
             workspace_root.display(),
             e
         )
     })?;
     if !status.success() {
         return Err(format!(
-            "cargo build -p levitas-plugin-fixture failed with status {}",
-            status
+            "cargo build -p {} failed with status {}",
+            package, status
         ));
     }
     if !artifact.is_file() {
@@ -109,6 +110,10 @@ fn build_fixture() -> Result<PathBuf, String> {
         ));
     }
     Ok(artifact)
+}
+
+fn build_fixture() -> Result<PathBuf, String> {
+    build_named_fixture("levitas-plugin-fixture", "lvtestplugin")
 }
 
 /// Build (once per process) and return the workspace `lvtestplugin` fixture
@@ -122,6 +127,15 @@ fn build_fixture() -> Result<PathBuf, String> {
 pub fn fixture_library() -> Result<PathBuf, String> {
     static ARTIFACT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
     ARTIFACT.get_or_init(build_fixture).clone()
+}
+
+/// Build (once per process) and return the workspace collision fixture cdylib
+/// (module name `lvcollide`) whose value export and host type share a name.
+pub fn collision_fixture_library() -> Result<PathBuf, String> {
+    static ARTIFACT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    ARTIFACT
+        .get_or_init(|| build_named_fixture("levitas-plugin-collision-fixture", "lvcollide"))
+        .clone()
 }
 
 #[cfg(test)]

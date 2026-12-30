@@ -29,12 +29,25 @@ impl Interpreter {
             }
         }
         let base_identity = self.loader.modules[module_id].identity.to_string();
-        let module_identity = if dynamic {
+        let generation = {
+            let slot = self
+                .module_compile_generations
+                .entry(base_identity.clone())
+                .or_insert(0);
+            let current = *slot;
+            *slot += 1;
+            current
+        };
+        // First compilation of a non-dynamic file module keeps its stable
+        // module-identity declaration IDs (so independent isolates loading
+        // the same file agree). Dynamic REPL chunks and recompilations of an
+        // entry/root module get a fresh compile-unit scope.
+        let module_identity = if !dynamic && generation == 0 {
+            base_identity
+        } else {
             let serial = self.next_dynamic_compile_serial;
             self.next_dynamic_compile_serial += 1;
-            format!("{}#dyn:{}:{}", base_identity, self.id, serial)
-        } else {
-            base_identity
+            format!("{}#compile:{}:{}", base_identity, self.id, serial)
         };
         let ctx = {
             let env = &self.loader.modules[module_id];

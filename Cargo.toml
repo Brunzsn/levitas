@@ -16,6 +16,7 @@ members = [
     "crates/lir",
     "crates/plugin",
     "crates/plugin-fixture",
+    "crates/plugin-collision-fixture",
     "crates/plugin-loader",
     "crates/plugin-test-support",
     "crates/repl",

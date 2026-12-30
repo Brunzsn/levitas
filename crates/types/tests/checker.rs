@@ -2291,3 +2291,30 @@ function module_read_before_assignment() -> int {
         "used before assignment",
     );
 }
+
+
+#[test]
+fn match_arm_pattern_throw_flows_respect_arm_reachability() {
+    check_ok(
+        r#"
+function may() -> int { throw "x" }
+function f() -> int {
+    try {
+        match 1 { _ => 0
+                  w: int => w }
+        x = 1
+        may()
+    } catch e { return x }
+    return 0
+}
+"#,
+    );
+    err_contains(
+        "function may() -> int { throw \"x\" }\nfunction f() -> int { try { match 1 { w: int => w }\n x = 1\n may() } catch e { return x }\n return 0 }",
+        "used before assignment",
+    );
+    err_contains(
+        "enum E { A }\nfunction may() -> int { throw \"x\" }\nfunction f(e: E) -> int { try { match e { E.A => 0 }\n x = 1\n may() } catch err { return x }\n return 0 }",
+        "used before assignment",
+    );
+}
