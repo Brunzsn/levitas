@@ -368,6 +368,12 @@ impl Interpreter {
                 let value = self.core_reg_get_named(fi, proto, b, line)?;
                 let out = apply_unary(uop, &value, line)?;
                 self.reg_set(fi, a, out);
+                if proto.consume_mask_at(start_ip) & 1 != 0
+                    && !operand_is_const(b)
+                    && (b as usize) >= proto.local_count as usize
+                {
+                    self.reg_set(fi, b, Value::None);
+                }
                 Ok(Step::Continue)
             }
             CoreOp::Add
@@ -415,6 +421,19 @@ impl Interpreter {
                     apply_binary(bop, lhs, rhs, line)?
                 };
                 self.reg_set(fi, a, out);
+                let consume = proto.consume_mask_at(start_ip);
+                if consume & 1 != 0
+                    && !operand_is_const(b)
+                    && (b as usize) >= proto.local_count as usize
+                {
+                    self.reg_set(fi, b, Value::None);
+                }
+                if consume & 2 != 0
+                    && !operand_is_const(c)
+                    && (c as usize) >= proto.local_count as usize
+                {
+                    self.reg_set(fi, c, Value::None);
+                }
                 Ok(Step::Continue)
             }
             CoreOp::Truthy => {
@@ -428,7 +447,13 @@ impl Interpreter {
             }
             CoreOp::JumpIfFalse => {
                 let cond = self.core_reg_get_named(fi, proto, a, line)?;
-                if !cond.truthy() {
+                let take_branch = !cond.truthy();
+                if proto.consume_mask_at(start_ip) & 1 != 0
+                    && (a as usize) >= proto.local_count as usize
+                {
+                    self.reg_set(fi, a, Value::None);
+                }
+                if take_branch {
                     *ip = jump_target.expect("jump decoded with target");
                 }
                 Ok(Step::Continue)
@@ -467,7 +492,11 @@ impl Interpreter {
                     .methods
                     .get(b as usize)
                     .ok_or_else(|| err_kind(line, "value", "internal error: missing method descriptor"))?;
+                let discard = desc.discard;
                 self.vm_core_method_call(fi, proto, desc, a, line)?;
+                if discard {
+                    self.reg_set(fi, a, Value::None);
+                }
                 Ok(Step::Continue)
             }
             CoreOp::MakeClosure => {
@@ -559,6 +588,9 @@ impl Interpreter {
                     _ => get_attribute(&base, name, line)?,
                 };
                 self.reg_set(fi, a, value);
+                if desc.consume_base {
+                    self.reg_set(fi, b, Value::None);
+                }
                 Ok(Step::Continue)
             }
             CoreOp::GetIndex => {
@@ -570,6 +602,9 @@ impl Interpreter {
                 let key = self.core_value_clone(fi, proto, &desc.key, line)?;
                 let value = index_value(&base, &key, line)?;
                 self.reg_set(fi, a, value);
+                if desc.consume_base {
+                    self.reg_set(fi, b, Value::None);
+                }
                 Ok(Step::Continue)
             }
             CoreOp::Slice => {
@@ -623,6 +658,15 @@ impl Interpreter {
                     }
                 }
                 self.reg_set(fi, a, Value::str_owned(out));
+                for (index, part) in desc.parts.iter().enumerate() {
+                    if desc.consume.get(index).copied().unwrap_or(false) {
+                        if let CoreFormatPart::Value(CoreValue::Register(reg)) = part {
+                            if (*reg as usize) >= proto.local_count as usize {
+                                self.reg_set(fi, *reg as u32, Value::None);
+                            }
+                        }
+                    }
+                }
                 Ok(Step::Continue)
             }
             CoreOp::Construct => {

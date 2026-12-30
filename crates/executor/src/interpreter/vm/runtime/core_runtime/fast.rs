@@ -799,6 +799,9 @@ pub(in crate::interpreter) fn try_core_fast_step(
                 return false;
             }
             regs[a_idx] = Some(out);
+            if desc.consume_base {
+                regs[b as usize] = Some(Value::None);
+            }
             *ip = next;
             true
         }
@@ -806,7 +809,7 @@ pub(in crate::interpreter) fn try_core_fast_step(
             let Some(desc) = proto.methods.get(b as usize) else {
                 return false;
             };
-            if !desc.kwargs.is_empty() || desc.export.is_some() {
+            if !desc.kwargs.is_empty() || desc.export.is_some() || desc.discard {
                 return false;
             }
             let a_idx = a as usize;
@@ -1476,7 +1479,11 @@ pub(in crate::interpreter) fn try_core_fast_step(
             if a_idx >= regs.len() {
                 return false;
             }
-            regs[a_idx] = Some(Value::int(len));
+            regs[a_idx] = if desc.discard {
+                None
+            } else {
+                Some(Value::int(len))
+            };
             *ip = next;
             true
         }

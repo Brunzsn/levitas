@@ -91,6 +91,7 @@ impl Interpreter {
         frame.try_states.clear();
         frame.caught_error = None;
         frame.return_reg = None;
+        frame.discard_return = false;
         frame.is_external_root = false;
         frame.call_line = 0;
         frame.ip = 0;
@@ -120,6 +121,7 @@ impl Interpreter {
                 try_states: Vec::new(),
                 caught_error: None,
                 return_reg: None,
+                discard_return: false,
                 call_line: 0,
                 is_external_root: false,
             }),
@@ -157,6 +159,7 @@ impl Interpreter {
         }
         frame.caught_error = None;
         frame.return_reg = return_reg;
+        frame.discard_return = false;
         frame.call_line = call_line;
         frame.is_external_root = external;
     }
@@ -229,6 +232,7 @@ impl Interpreter {
     pub(in crate::interpreter) fn vm_return_frame(&mut self, value: Value) -> IResult<Step> {
         let frame = self.vm_frames.pop().expect("active frame");
         let return_reg = frame.return_reg;
+        let discard_return = frame.discard_return;
         self.vm_recycle_frame(frame);
         if let Some(dest) = return_reg {
             if let Some(parent) = self.vm_frames.last_mut() {
@@ -236,7 +240,7 @@ impl Interpreter {
                 if slot >= parent.registers.len() {
                     parent.registers.resize(slot + 1, None);
                 }
-                parent.registers[slot] = Some(value);
+                parent.registers[slot] = if discard_return { None } else { Some(value) };
             }
             Ok(Step::Continue)
         } else {
@@ -342,6 +346,7 @@ pub struct Frame {
     pub try_states: Vec<TryState>,
     pub caught_error: Option<Value>,
     pub return_reg: Option<u16>,
+    pub discard_return: bool,
     pub call_line: usize,
     pub is_external_root: bool,
 }

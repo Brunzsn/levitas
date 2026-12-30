@@ -38,6 +38,8 @@ pub struct SimplifyStats {
     pub dead_insts_removed: usize,
     pub unreachable_blocks_removed: usize,
     pub clone_drops_folded: usize,
+    pub propagated_branch_values: usize,
+    pub dead_const_drops: usize,
 }
 
 impl SimplifyStats {
@@ -50,6 +52,8 @@ impl SimplifyStats {
             || self.dead_insts_removed != 0
             || self.unreachable_blocks_removed != 0
             || self.clone_drops_folded != 0
+            || self.propagated_branch_values != 0
+            || self.dead_const_drops != 0
     }
 
     pub fn add(&mut self, other: Self) {
@@ -61,6 +65,8 @@ impl SimplifyStats {
         self.dead_insts_removed += other.dead_insts_removed;
         self.unreachable_blocks_removed += other.unreachable_blocks_removed;
         self.clone_drops_folded += other.clone_drops_folded;
+        self.propagated_branch_values += other.propagated_branch_values;
+        self.dead_const_drops += other.dead_const_drops;
     }
 }
 
@@ -77,6 +83,7 @@ pub fn simplify_function(function: &mut CFunction) -> SimplifyStats {
         iteration.constant_uses_propagated = propagated;
 
         iteration.truthy_eliminated = simplify_truthy_values(function);
+        iteration.propagated_branch_values = propagate_bool_branch_values(function);
         iteration.branches_simplified =
             simplify_branches(function) + simplify_not_branches(function);
         iteration.dead_insts_removed += remove_redundant_construct_checks(function);
@@ -86,6 +93,7 @@ pub fn simplify_function(function: &mut CFunction) -> SimplifyStats {
         iteration.dead_insts_removed += forward_adjacent_local_store_loads(function);
         iteration.dead_insts_removed += forward_branch_temp_stores(function);
         iteration.clone_drops_folded = fold_clone_drop(function);
+        iteration.dead_const_drops = fold_dead_const_drops(function);
         iteration.truthy_eliminated += unfold_scalar_branch_truthy(function);
 
         let changed = iteration.changed();
@@ -270,6 +278,116 @@ fn collect_known_bool_values(function: &CFunction) -> HashSet<ValueId> {
             }
         }
     }
+
+    // A scalar block parameter is known boolean when every explicit incoming
+    // argument is a known boolean (or the parameter itself on a loop
+    // back-edge). Implicit error/await edges have fixed contracts and are
+    // never inferred here.
+    let n = function.blocks.len();
+    let mut incoming: Vec<Vec<Vec<Operand>>> = function
+        .blocks
+        .iter()
+        .map(|block| vec![Vec::new(); block.params.len()])
+        .collect();
+    let mut implicit = vec![false; n];
+    let record = |incoming: &mut Vec<Vec<Vec<Operand>>>,
+                  target: BlockId,
+                  args: &[Operand]| {
+        if let Some(slots) = incoming.get_mut(target.index()) {
+            for (pi, slot) in slots.iter_mut().enumerate() {
+                if let Some(&arg) = args.get(pi) {
+                    slot.push(arg);
+                }
+            }
+        }
+    };
+    for block in &function.blocks {
+        for inst in &block.insts {
+            if let Some(target) = inst.error_edge {
+                if let Some(flag) = implicit.get_mut(target.index()) {
+                    *flag = true;
+                }
+            }
+        }
+        match &block.term {
+            Terminator::Jump(target, args) => record(&mut incoming, *target, args),
+            Terminator::Branch {
+                then_target,
+                else_target,
+                ..
+            } => {
+                record(&mut incoming, then_target.0, &then_target.1);
+                record(&mut incoming, else_target.0, &else_target.1);
+            }
+            Terminator::Switch { cases, default, .. } => {
+                for case in cases {
+                    record(&mut incoming, case.target, &case.args);
+                }
+                record(&mut incoming, default.0, &default.1);
+            }
+            Terminator::Await {
+                resume, error_edge, ..
+            } => {
+                if let Some(flag) = implicit.get_mut(resume.0.index()) {
+                    *flag = true;
+                }
+                if let Some(target) = error_edge {
+                    if let Some(flag) = implicit.get_mut(target.index()) {
+                        *flag = true;
+                    }
+                }
+            }
+            Terminator::Return(_)
+            | Terminator::Flow { .. }
+            | Terminator::Throw { .. }
+            | Terminator::Unreachable => {}
+        }
+    }
+    let entry = function.entry.index();
+    let mut candidates: HashSet<ValueId> = HashSet::new();
+    for (bi, block) in function.blocks.iter().enumerate() {
+        if bi == entry || implicit.get(bi).copied().unwrap_or(true) {
+            continue;
+        }
+        for &param in &block.params {
+            if function.value_class(param) == Some(ValueClass::Scalar) {
+                candidates.insert(param);
+            }
+        }
+    }
+    loop {
+        let mut remove = Vec::new();
+        for (bi, block) in function.blocks.iter().enumerate() {
+            for (pi, &param) in block.params.iter().enumerate() {
+                if !candidates.contains(&param) {
+                    continue;
+                }
+                let args = &incoming[bi][pi];
+                let has_base = args.iter().any(|&arg| arg != Operand::Value(param));
+                let all_bool = !args.is_empty()
+                    && has_base
+                    && args.iter().all(|&arg| match arg {
+                        Operand::Const(id) => function
+                            .constants
+                            .get(id.index())
+                            .is_some_and(|value| matches!(value, Value::Bool(_))),
+                        Operand::Value(value) => {
+                            values.contains(&value) || candidates.contains(&value)
+                        }
+                    });
+                if !all_bool {
+                    remove.push(param);
+                }
+            }
+        }
+        if remove.is_empty() {
+            break;
+        }
+        for value in remove {
+            candidates.remove(&value);
+        }
+    }
+    values.extend(candidates);
     values
 }
 
@@ -311,6 +429,288 @@ fn simplify_truthy_values(function: &mut CFunction) -> usize {
         }
     }
     eliminated
+}
+
+
+fn implicit_incoming_blocks(function: &CFunction) -> Vec<bool> {
+    let n = function.blocks.len();
+    let mut implicit = vec![false; n];
+    for block in &function.blocks {
+        for inst in &block.insts {
+            if let Some(target) = inst.error_edge {
+                if let Some(flag) = implicit.get_mut(target.index()) {
+                    *flag = true;
+                }
+            }
+        }
+        if let Terminator::Await {
+            resume, error_edge, ..
+        } = &block.term
+        {
+            if let Some(flag) = implicit.get_mut(resume.0.index()) {
+                *flag = true;
+            }
+            if let Some(target) = error_edge {
+                if let Some(flag) = implicit.get_mut(target.index()) {
+                    *flag = true;
+                }
+            }
+        }
+    }
+    implicit
+}
+
+/// Return the unique explicit predecessor block of target, or None when
+/// there are zero or multiple explicit edge sites into it.
+fn single_explicit_predecessor(function: &CFunction, target: BlockId) -> Option<usize> {
+    let mut pred: Option<usize> = None;
+    let mut count = 0usize;
+    let mut record = |from: usize| -> bool {
+        count += 1;
+        if count > 1 {
+            return false;
+        }
+        pred = Some(from);
+        true
+    };
+    for (bi, block) in function.blocks.iter().enumerate() {
+        match &block.term {
+            Terminator::Jump(next, _) if *next == target => {
+                if !record(bi) {
+                    return None;
+                }
+            }
+            Terminator::Branch {
+                then_target,
+                else_target,
+                ..
+            } => {
+                if then_target.0 == target && !record(bi) {
+                    return None;
+                }
+                if else_target.0 == target && !record(bi) {
+                    return None;
+                }
+            }
+            Terminator::Switch { cases, default, .. } => {
+                for case in cases {
+                    if case.target == target && !record(bi) {
+                        return None;
+                    }
+                }
+                if default.0 == target && !record(bi) {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    if count == 1 {
+        pred
+    } else {
+        None
+    }
+}
+
+fn intern_bool_const(function: &mut CFunction, value: bool) -> ConstId {
+    if let Some(index) = function
+        .constants
+        .iter()
+        .position(|constant| matches!(constant, Value::Bool(flag) if *flag == value))
+    {
+        return ConstId(index as u32);
+    }
+    let id = ConstId(function.constants.len() as u32);
+    function.constants.push(Value::Bool(value));
+    id
+}
+
+/// Propagate a known-boolean block-parameter branch condition into branch
+/// successors that have a single predecessor (the branching block). On the
+/// taken then/else edge the parameter is exactly true/false, so dominated
+/// uses can be replaced with that constant. This exposes foldable conditions
+/// in match/if decision chains and lets existing CFG threading remove the
+/// now-redundant branch blocks.
+fn propagate_bool_branch_values(function: &mut CFunction) -> usize {
+    let known_bools = collect_known_bool_values(function);
+    if known_bools.is_empty() {
+        return 0;
+    }
+    let pattern_values = util::pattern_referenced_values(function);
+    let implicit = implicit_incoming_blocks(function);
+    let entry = function.entry.index();
+    let n = function.blocks.len();
+    let mut rewritten_total = 0usize;
+
+    let mut true_const: Option<ConstId> = None;
+    let mut false_const: Option<ConstId> = None;
+
+    for bi in 0..n {
+        let branch = match &function.blocks[bi].term {
+            Terminator::Branch {
+                cond: Operand::Value(param),
+                then_target,
+                else_target,
+            } => (*param, then_target.0, else_target.0),
+            _ => continue,
+        };
+        let (param, then_target, else_target) = branch;
+        if then_target == else_target {
+            continue;
+        }
+        if !function.blocks[bi].params.contains(&param)
+            || function.value_class(param) != Some(ValueClass::Scalar)
+            || !known_bools.contains(&param)
+            || pattern_values.contains(&param)
+        {
+            continue;
+        }
+        for (target, is_true) in [(then_target, true), (else_target, false)] {
+            let tid = target.index();
+            if tid >= n || tid == bi || tid == entry || implicit[tid] {
+                continue;
+            }
+            if single_explicit_predecessor(function, target) != Some(bi) {
+                continue;
+            }
+            // A target that dominates the branch block would make the
+            // substitution path-unsound across the loop back-edge.
+            if cfg::block_dominates(function, tid, bi) {
+                continue;
+            }
+            let const_id = if is_true {
+                if let Some(id) = true_const {
+                    id
+                } else {
+                    let id = intern_bool_const(function, true);
+                    true_const = Some(id);
+                    id
+                }
+            } else if let Some(id) = false_const {
+                id
+            } else {
+                let id = intern_bool_const(function, false);
+                false_const = Some(id);
+                id
+            };
+            let dominated: Vec<usize> = (0..n)
+                .filter(|&d| d != bi && cfg::block_dominates(function, tid, d))
+                .collect();
+            if dominated.is_empty() {
+                continue;
+            }
+            let from = Operand::Value(param);
+            let to = Operand::Const(const_id);
+            let mut rewritten = 0usize;
+            for d in dominated {
+                let block = &mut function.blocks[d];
+                for inst in &mut block.insts {
+                    util::map_inst_operands(&mut inst.kind, |operand| {
+                        if operand == from {
+                            rewritten += 1;
+                            to
+                        } else {
+                            operand
+                        }
+                    });
+                }
+                util::map_terminator_operands(&mut block.term, |operand| {
+                    if operand == from {
+                        rewritten += 1;
+                        to
+                    } else {
+                        operand
+                    }
+                });
+            }
+            rewritten_total += rewritten;
+        }
+    }
+    rewritten_total
+}
+
+fn is_inert_constant_value(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::Str(_)
+            | Value::Bytes(_)
+            | Value::List(_)
+            | Value::Map(_)
+            | Value::VmFunction(_)
+            | Value::EnumType(_)
+            | Value::EnumValue(_)
+            | Value::RecordType(_)
+            | Value::Record(_)
+            | Value::Error(_)
+    )
+}
+
+/// Remove dead Const + Drop pairs for inert owned constants. Folding
+/// nested literals can leave unused constant materializations behind; a
+/// constant clone that is immediately dropped has no observable effect.
+fn fold_dead_const_drops(function: &mut CFunction) -> usize {
+    let mut removed = 0usize;
+    loop {
+        let uses = compute_use_counts(function);
+        let mut candidate: Option<(usize, usize, usize, usize)> = None;
+        'search: for (bi, block) in function.blocks.iter().enumerate() {
+            for (ii, inst) in block.insts.iter().enumerate() {
+                let InstKind::Const(const_id) = &inst.kind else {
+                    continue;
+                };
+                if inst.results.len() != 1 || inst.error_edge.is_some() {
+                    continue;
+                }
+                let result = inst.results[0];
+                if function.value_class(result) == Some(ValueClass::Scalar) {
+                    continue;
+                }
+                let Some(value) = function.constants.get(const_id.index()) else {
+                    continue;
+                };
+                if !is_inert_constant_value(value) {
+                    continue;
+                }
+                if uses.get(&result).copied().unwrap_or(0) != 1 {
+                    continue;
+                }
+                let mut drop_pos: Option<(usize, usize)> = None;
+                for (dbi, dblock) in function.blocks.iter().enumerate() {
+                    for (dii, dinst) in dblock.insts.iter().enumerate() {
+                        if let InstKind::Drop(Operand::Value(value)) = &dinst.kind {
+                            if *value == result && dinst.error_edge.is_none() {
+                                if drop_pos.is_some() {
+                                    continue 'search;
+                                }
+                                drop_pos = Some((dbi, dii));
+                            }
+                        }
+                    }
+                }
+                if let Some((dbi, dii)) = drop_pos {
+                    candidate = Some((bi, ii, dbi, dii));
+                    break 'search;
+                }
+            }
+        }
+        let Some((bi, ii, dbi, dii)) = candidate else {
+            break;
+        };
+        if bi == dbi {
+            if ii > dii {
+                function.blocks[bi].insts.remove(ii);
+                function.blocks[bi].insts.remove(dii);
+            } else {
+                function.blocks[bi].insts.remove(dii);
+                function.blocks[bi].insts.remove(ii);
+            }
+        } else {
+            function.blocks[dbi].insts.remove(dii);
+            function.blocks[bi].insts.remove(ii);
+        }
+        removed += 1;
+    }
+    removed
 }
 
 fn branch_args_are_non_linear(

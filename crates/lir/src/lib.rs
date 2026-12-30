@@ -201,6 +201,9 @@ pub struct CallDesc {
     pub callee: LirValue,
     pub args: Vec<LirValue>,
     pub kwargs: Vec<(NameId, LirValue)>,
+    /// Drop the call result immediately after return instead of leaving it
+    /// in the destination register for a following clear/drop.
+    pub discard: bool,
 }
 
 /// Method receiver descriptor (`METHOD_CALL`).
@@ -220,6 +223,8 @@ pub struct MethodDesc {
     pub args: Vec<LirValue>,
     pub kwargs: Vec<(NameId, LirValue)>,
     pub export: Option<ExportSlot>,
+    /// Drop the method result immediately after return.
+    pub discard: bool,
 }
 
 /// Assignment/place descriptor (`ASSIGN_PLACE`).
@@ -235,12 +240,16 @@ pub struct AssignDesc {
 pub struct AttrDesc {
     pub name: NameId,
     pub export: Option<ExportSlot>,
+    /// Clear the temporary base register after a successful read.
+    pub consume_base: bool,
 }
 
 /// Index read descriptor (`GET_INDEX`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndexDesc {
     pub key: LirValue,
+    /// Clear the temporary base register after a successful read.
+    pub consume_base: bool,
 }
 
 /// Slice descriptor (`SLICE`).
@@ -262,6 +271,9 @@ pub enum FormatPartDesc {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormatDesc {
     pub parts: Vec<FormatPartDesc>,
+    /// Per-part flag: consume a temporary register operand instead of cloning
+    /// it, transferring ownership to the format operation.
+    pub consume: Vec<bool>,
 }
 
 /// List construction descriptor (`MAKE_LIST`).
@@ -453,6 +465,8 @@ pub struct LirInst {
     pub c: LirOperand,
     pub target: Option<LabelId>,
     pub line: Line,
+    /// Bit 0: consume operand B after success; bit 1: consume operand C.
+    pub consume: u8,
 }
 
 impl LirInst {
@@ -471,6 +485,7 @@ impl LirInst {
             c,
             target,
             line,
+            consume: 0,
         }
     }
 

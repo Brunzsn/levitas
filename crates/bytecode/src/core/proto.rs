@@ -203,11 +203,27 @@ pub struct CorePlace {
 }
 
 /// Call descriptor side-table record (`CALL`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CoreCallDesc {
     pub callee: CoreValue,
     pub args: Vec<CoreValue>,
     pub kwargs: Vec<(u32, CoreValue)>,
+    /// Drop the call result immediately after return.
+    pub discard: bool,
+}
+
+impl std::fmt::Debug for CoreCallDesc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "CoreCallDesc {{ callee: {:?}, args: {:?}, kwargs: {:?}",
+            self.callee, self.args, self.kwargs
+        )?;
+        if self.discard {
+            write!(f, ", discard: true")?;
+        }
+        write!(f, " }}")
+    }
 }
 
 /// Method receiver descriptor.
@@ -218,7 +234,7 @@ pub enum CoreMethodReceiver {
 }
 
 /// Method call descriptor side-table record (`METHOD_CALL`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CoreMethodDesc {
     pub method: u32,
     pub method_id: MethodId,
@@ -227,6 +243,28 @@ pub struct CoreMethodDesc {
     pub args: Vec<CoreValue>,
     pub kwargs: Vec<(u32, CoreValue)>,
     pub export: Option<u16>,
+    /// Drop the method result immediately after return.
+    pub discard: bool,
+}
+
+impl std::fmt::Debug for CoreMethodDesc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "CoreMethodDesc {{ method: {:?}, method_id: {:?}, method_flags: {:?}, receiver: {:?}, args: {:?}, kwargs: {:?}, export: {:?}",
+            self.method,
+            self.method_id,
+            self.method_flags,
+            self.receiver,
+            self.args,
+            self.kwargs,
+            self.export
+        )?;
+        if self.discard {
+            write!(f, ", discard: true")?;
+        }
+        write!(f, " }}")
+    }
 }
 
 /// Assignment/place descriptor (`ASSIGN_PLACE`).
@@ -238,16 +276,44 @@ pub struct CoreAssignDesc {
 }
 
 /// Attribute read descriptor (`GET_ATTR`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct CoreAttrDesc {
     pub name: u32,
     pub export: Option<u16>,
+    /// Clear the temporary base register after a successful read.
+    pub consume_base: bool,
+}
+
+impl std::fmt::Debug for CoreAttrDesc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "CoreAttrDesc {{ name: {:?}, export: {:?}",
+            self.name, self.export
+        )?;
+        if self.consume_base {
+            write!(f, ", consume_base: true")?;
+        }
+        write!(f, " }}")
+    }
 }
 
 /// Index read descriptor (`GET_INDEX`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct CoreIndexDesc {
     pub key: CoreValue,
+    /// Clear the temporary base register after a successful read.
+    pub consume_base: bool,
+}
+
+impl std::fmt::Debug for CoreIndexDesc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CoreIndexDesc {{ key: {:?}", self.key)?;
+        if self.consume_base {
+            write!(f, ", consume_base: true")?;
+        }
+        write!(f, " }}")
+    }
 }
 
 /// Slice descriptor (`SLICE`).
@@ -266,9 +332,22 @@ pub enum CoreFormatPart {
 }
 
 /// Format descriptor (`FORMAT`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CoreFormatDesc {
     pub parts: Vec<CoreFormatPart>,
+    /// Executor consumes flagged temporary register operands instead of
+    /// cloning them.
+    pub consume: Vec<bool>,
+}
+
+impl std::fmt::Debug for CoreFormatDesc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CoreFormatDesc {{ parts: {:?}", self.parts)?;
+        if let Some(last) = self.consume.iter().rposition(|&flag| flag) {
+            write!(f, ", consume: {:?}", &self.consume[..=last])?;
+        }
+        write!(f, " }}")
+    }
 }
 
 /// List construction descriptor (`MAKE_LIST`).
@@ -398,6 +477,9 @@ pub struct CoreProto {
     pub code: Vec<u32>,
     /// Direct per-word source line table; same length as `code`.
     pub lines: Vec<u32>,
+    /// Per-instruction-start operand consume mask (bit 0 = B, bit 1 = C).
+    /// Empty or zero for instructions that do not consume operands.
+    pub consume_masks: Vec<u8>,
     pub constants: Vec<Value>,
     pub names: Vec<String>,
     pub local_names: Vec<String>,
@@ -441,6 +523,12 @@ impl CoreProto {
         self.lines.get(ip).copied().unwrap_or(0)
     }
 
+    /// Operand consume mask for the instruction starting at word `ip`.
+    #[inline]
+    pub fn consume_mask_at(&self, ip: usize) -> u8 {
+        self.consume_masks.get(ip).copied().unwrap_or(0)
+    }
+
     /// Iterate decoded instructions over this proto's code words.
     pub fn decode(&self) -> DecodeIter<'_> {
         DecodeIter::new(&self.code)
@@ -461,6 +549,7 @@ impl CoreProto {
             entry: self.entry,
             code: self.code.clone(),
             lines: self.lines.clone(),
+            consume_masks: self.consume_masks.clone(),
             constants: self.constants.iter().map(SharedConstant::from_value).collect(),
             names: self.names.clone(),
             local_names: self.local_names.clone(),
@@ -515,6 +604,7 @@ pub struct SharedCoreProto {
     pub entry: u32,
     pub code: Vec<u32>,
     pub lines: Vec<u32>,
+    pub consume_masks: Vec<u8>,
     pub constants: Vec<CoreConstant>,
     pub names: Vec<String>,
     pub local_names: Vec<String>,
@@ -561,6 +651,7 @@ impl SharedCoreProto {
             entry: self.entry,
             code: self.code,
             lines: self.lines,
+            consume_masks: self.consume_masks,
             constants: self.constants.iter().map(SharedConstant::to_value).collect(),
             names: self.names,
             local_names: self.local_names,

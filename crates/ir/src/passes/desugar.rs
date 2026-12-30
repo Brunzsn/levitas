@@ -821,12 +821,16 @@ impl Ctx<'_> {
         pattern: Pattern,
         line: Line,
         out: &mut Vec<HirStmt>,
+        head_cache: &mut HashMap<
+            (PatternHeadRoot, Vec<NameId>),
+            (Operand, Vec<(NameId, Vec<NameId>)>),
+        >,
     ) -> Option<Pattern> {
         match pattern {
             Pattern::List(items) => {
                 let mut resolved = Vec::with_capacity(items.len());
                 for item in items {
-                    resolved.push(self.resolve_pattern_tree(item, line, out)?);
+                    resolved.push(self.resolve_pattern_tree(item, line, out, head_cache)?);
                 }
                 Some(Pattern::List(resolved))
             }
@@ -837,35 +841,48 @@ impl Ctx<'_> {
                 fields,
                 resolved_head,
             } => {
+                let field_names: Vec<NameId> =
+                    fields.iter().map(|(name, _)| *name).collect();
                 let resolved_head = match resolved_head {
                     Some(operand) => Some(operand),
                     None => {
-                        let mut current = self.emit_pattern_head_root(root, line, out)?;
-                        for segment in head.iter().skip(1) {
-                            let attr = *segment;
-                            let value = self.alloc_value(ValueClass::Unknown)?;
+                        let head_key = (root, head.clone());
+                        let current = if let Some((operand, _)) = head_cache.get(&head_key) {
+                            *operand
+                        } else {
+                            let mut current = self.emit_pattern_head_root(root, line, out)?;
+                            for segment in head.iter().skip(1) {
+                                let attr = *segment;
+                                let value = self.alloc_value(ValueClass::Unknown)?;
+                                out.push(HirStmt::Inst(HirInst::new(
+                                    HirInstKind::GetAttr {
+                                        base: current,
+                                        attr,
+                                        export: None,
+                                    },
+                                    vec![value],
+                                    line,
+                                )));
+                                current = Operand::Value(value);
+                            }
+                            head_cache
+                                .insert(head_key.clone(), (current, Vec::new()));
+                            current
+                        };
+                        let validation_key = (variant, field_names.clone());
+                        let entry = head_cache.get_mut(&head_key)?;
+                        if !entry.1.contains(&validation_key) {
                             out.push(HirStmt::Inst(HirInst::new(
-                                HirInstKind::GetAttr {
-                                    base: current,
-                                    attr,
-                                    export: None,
+                                HirInstKind::ResolveVariantHead {
+                                    head: current.clone(),
+                                    variant,
+                                    fields: field_names,
                                 },
-                                vec![value],
+                                Vec::new(),
                                 line,
                             )));
-                            current = Operand::Value(value);
+                            entry.1.push(validation_key);
                         }
-                        let field_names: Vec<NameId> =
-                            fields.iter().map(|(name, _)| *name).collect();
-                        out.push(HirStmt::Inst(HirInst::new(
-                            HirInstKind::ResolveVariantHead {
-                                head: current.clone(),
-                                variant,
-                                fields: field_names,
-                            },
-                            Vec::new(),
-                            line,
-                        )));
                         Some(current)
                     }
                 };
@@ -873,7 +890,7 @@ impl Ctx<'_> {
                 for (name, subpattern) in fields {
                     resolved_fields.push((
                         name,
-                        self.resolve_pattern_tree(subpattern, line, out)?,
+                        self.resolve_pattern_tree(subpattern, line, out, head_cache)?,
                     ));
                 }
                 Some(Pattern::Variant {
@@ -893,9 +910,13 @@ impl Ctx<'_> {
         pattern_id: PatternId,
         line: Line,
         out: &mut Vec<HirStmt>,
+        head_cache: &mut HashMap<
+            (PatternHeadRoot, Vec<NameId>),
+            (Operand, Vec<(NameId, Vec<NameId>)>),
+        >,
     ) -> Option<()> {
         let pattern = self.patterns.get(pattern_id.index())?.clone();
-        let resolved = self.resolve_pattern_tree(pattern, line, out)?;
+        let resolved = self.resolve_pattern_tree(pattern, line, out, head_cache)?;
         *self.patterns.get_mut(pattern_id.index())? = resolved;
         Some(())
     }
@@ -919,8 +940,9 @@ impl Ctx<'_> {
         result: &Option<BindTarget>,
     ) -> Option<Vec<HirStmt>> {
         let mut out = Vec::new();
+        let mut head_cache = HashMap::new();
         for arm in arms {
-            self.resolve_pattern_heads(arm.pattern, line, &mut out)?;
+            self.resolve_pattern_heads(arm.pattern, line, &mut out, &mut head_cache)?;
         }
         if arms.is_empty() {
             out.push(HirStmt::Inst(HirInst::new(

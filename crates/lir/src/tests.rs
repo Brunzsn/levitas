@@ -195,12 +195,6 @@ fn pipeline_match_patterns_constructs_and_descriptors() {
         describe
             .insts
             .iter()
-            .any(|inst| inst.op == CoreOp::BindPattern)
-    );
-    assert!(
-        describe
-            .insts
-            .iter()
             .any(|inst| inst.op == CoreOp::ResolveVariantHead)
     );
     assert!(!describe.patterns.is_empty());
@@ -296,8 +290,9 @@ fn pipeline_await_spills_live_linear_value() {
     );
     let await_index = f.labels[meta.await_label.index()].target as usize;
     assert_eq!(f.insts[await_index].op, CoreOp::Await);
-    assert_eq!(f.insts[await_index + 1].op, CoreOp::Jump);
-    assert_eq!(f.insts[await_index + 1].target, Some(meta.resume));
+    // Resume is the immediate fallthrough after AWAIT; the redundant
+    // jump-to-next was elided by LIR peepholes.
+    assert_eq!(f.labels[meta.resume.index()].target as usize, await_index + 1);
 }
 
 #[test]

@@ -158,6 +158,7 @@ impl Interpreter {
                                 line,
                                 false,
                             );
+                            frame.discard_return = desc.discard;
                             let fill = {
                                 let caller_regs = &mut self.vm_frames[fi].registers;
                                 let mut fill_err: Option<RuntimeError> = None;
@@ -239,9 +240,14 @@ impl Interpreter {
                         false,
                     )?;
                     let task = self.vm_make_task(TaskKind::VmFrame(frame), false);
-                    self.reg_set(fi, dest, task);
+                    if desc.discard {
+                        self.reg_set(fi, dest, Value::None);
+                        drop(task);
+                    } else {
+                        self.reg_set(fi, dest, task);
+                    }
                 } else {
-                    let frame = self.vm_build_core_callee_frame(
+                    let mut frame = self.vm_build_core_callee_frame(
                         &f_rc,
                         args.positional(),
                         args.keywords(),
@@ -249,6 +255,7 @@ impl Interpreter {
                         Some(dest as u16),
                         false,
                     )?;
+                    frame.discard_return = desc.discard;
                     self.vm_frames[fi].last_ip = start_ip;
                     self.vm_frames[fi].ip = next_ip;
                     self.vm_frames.push(frame);
@@ -271,16 +278,28 @@ impl Interpreter {
                             line,
                             &self.script_args,
                         )?;
-                        self.reg_set(fi, dest, result);
+                        if desc.discard {
+                            self.reg_set(fi, dest, Value::None);
+                        } else {
+                            self.reg_set(fi, dest, result);
+                        }
                     }
                     Value::NativeFunction(nf) if args.keywords().is_empty() => {
                         let result = self.call_native_function_slice(nf, args.positional(), line)?;
-                        self.reg_set(fi, dest, result);
+                        if desc.discard {
+                            self.reg_set(fi, dest, Value::None);
+                        } else {
+                            self.reg_set(fi, dest, result);
+                        }
                     }
                     _ => {
                         let result =
                             self.call_value_with_args(&other, args.into_evaluated(), line)?;
-                        self.reg_set(fi, dest, result);
+                        if desc.discard {
+                            self.reg_set(fi, dest, Value::None);
+                        } else {
+                            self.reg_set(fi, dest, result);
+                        }
                     }
                 }
             }

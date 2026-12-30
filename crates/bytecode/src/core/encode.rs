@@ -527,6 +527,7 @@ impl<'a> Encoder<'a> {
             .map(|desc| CoreAttrDesc {
                 name: desc.name.0,
                 export: desc.export.map(|slot| slot.0),
+                consume_base: desc.consume_base,
             })
             .collect();
         let index_descs = function
@@ -534,6 +535,7 @@ impl<'a> Encoder<'a> {
             .iter()
             .map(|desc| CoreIndexDesc {
                 key: map_value(desc.key),
+                consume_base: desc.consume_base,
             })
             .collect();
         let slice_descs = function
@@ -557,6 +559,7 @@ impl<'a> Encoder<'a> {
                         lir::FormatPartDesc::Value(value) => CoreFormatPart::Value(map_value(*value)),
                     })
                     .collect(),
+                consume: desc.consume.clone(),
             })
             .collect();
         let calls = function
@@ -570,6 +573,7 @@ impl<'a> Encoder<'a> {
                     .iter()
                     .map(|(name, value)| (name.0, map_value(*value)))
                     .collect(),
+                discard: desc.discard,
             })
             .collect();
         let methods = function
@@ -594,6 +598,7 @@ impl<'a> Encoder<'a> {
                     .map(|(name, value)| (name.0, map_value(*value)))
                     .collect(),
                 export: desc.export.map(|slot| slot.0),
+                discard: desc.discard,
             })
             .collect();
         let assigns = function
@@ -643,6 +648,20 @@ impl<'a> Encoder<'a> {
             .iter()
             .map(|desc| map_finally_desc(desc, label_words))
             .collect::<Result<Vec<_>, EncodeError>>()?;
+        let mut consume_masks = vec![0u8; code.len()];
+        for (index, inst) in function.insts.iter().enumerate() {
+            if inst.consume == 0 {
+                continue;
+            }
+            let word = starts
+                .get(index)
+                .copied()
+                .ok_or(EncodeError::WordOffsetOverflow)? as usize;
+            if word >= consume_masks.len() {
+                return Err(EncodeError::WordOffsetOverflow);
+            }
+            consume_masks[word] = inst.consume;
+        }
 
         Ok(CoreProto {
             name: function.name.clone(),
@@ -653,6 +672,7 @@ impl<'a> Encoder<'a> {
             entry: label_word(function.entry)?,
             code,
             lines,
+            consume_masks,
             constants: function.constants.clone(),
             names: function.names.clone(),
             local_names,

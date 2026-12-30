@@ -887,7 +887,7 @@ fn thread_empty_jump_blocks(function: &mut CFunction) -> usize {
     threaded
 }
 
-fn block_dominates(function: &CFunction, dominator: usize, target: usize) -> bool {
+pub(crate) fn block_dominates(function: &CFunction, dominator: usize, target: usize) -> bool {
     if dominator == target {
         return true;
     }

@@ -25,7 +25,7 @@ use crate::core_isa::{CoreOp, OperandKind, OperandRole, OperandSlot};
 use levitas_ir::ssa::{Block, CFunction, FlowKind, Inst, InstKind, Terminator};
 use levitas_core::ops::{BinaryOp, UnaryOp};
 use levitas_core::value::Value;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 
 /// Explicit failure while lowering SSA to LIR. Lowering never guesses or
@@ -586,6 +586,7 @@ struct Lowerer {
     init_words: usize,
     current_init_locals: Vec<u64>,
     forwardable_loads: Vec<usize>,
+    scalar_locals: HashSet<Register>,
 }
 
 impl Lowerer {
@@ -1127,6 +1128,7 @@ impl Lowerer {
             patterns.push(convert_pattern(pattern, &value_regs)?);
         }
 
+        let scalar_locals = infer_scalar_local_registers(&function);
         Ok(Self {
             function,
             block_params,
@@ -1178,6 +1180,7 @@ impl Lowerer {
             init_words,
             current_init_locals: vec![0u64; init_words],
             forwardable_loads: Vec::with_capacity(32),
+            scalar_locals,
         })
     }
 
@@ -2110,6 +2113,104 @@ impl Lowerer {
         }
     }
 
+    /// Labels that are actual control-flow targets (or entry/metadata
+    /// anchors). Block layout labels that no jump/metadata references are
+    /// only diagnostic markers and must not block straight-line peepholes.
+    fn control_referenced_labels(&self) -> HashSet<LabelId> {
+        let mut set = HashSet::new();
+        if let Some(&entry) = self.block_labels.get(self.function.entry.index()) {
+            set.insert(entry);
+        }
+        for inst in &self.insts {
+            if let Some(target) = inst.target {
+                set.insert(target);
+            }
+        }
+        for desc in &self.finally_descs {
+            set.insert(desc.after);
+            if let Some(outer) = desc.outer {
+                set.insert(outer.finally);
+            }
+            if let Some(outer) = desc.outer_jump {
+                set.insert(outer.finally);
+            }
+            if let Some(target) = desc.break_target {
+                set.insert(target);
+            }
+            if let Some(target) = desc.continue_target {
+                set.insert(target);
+            }
+        }
+        for meta in &self.await_metas {
+            set.insert(meta.await_label);
+            set.insert(meta.resume);
+            if let Some(target) = meta.error_handler {
+                set.insert(target);
+            }
+        }
+        for desc in &self.for_descs {
+            match desc {
+                ForDesc::IterNext { done, .. } | ForDesc::RangeNext { done, .. } => {
+                    set.insert(*done);
+                }
+                _ => {}
+            }
+        }
+        for plan in self.handlers.values() {
+            set.insert(plan.trampoline);
+            set.insert(plan.landing);
+        }
+        for label in self.await_labels.values() {
+            set.insert(*label);
+        }
+        set
+    }
+    fn operand_is_known_scalar(
+        &self,
+        operand: LirOperand,
+        scalar_regs: &HashSet<Register>,
+    ) -> bool {
+        match operand {
+            LirOperand::Const(id) => self
+                .function
+                .constants
+                .get(id.index())
+                .is_some_and(lower_const_is_scalar),
+            LirOperand::Register(reg) => {
+                if reg >= self.local_count {
+                    scalar_regs.contains(&reg)
+                } else {
+                    self.scalar_locals.contains(&reg)
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn pure_scalar_builtin_call(&self, inst: &LirInst) -> Option<(usize, Vec<LirValue>)> {
+        if inst.op != CoreOp::Call {
+            return None;
+        }
+        let LirOperand::CallDesc(idx) = inst.b else {
+            return None;
+        };
+        let desc = self.calls.get(idx as usize)?;
+        if !desc.kwargs.is_empty() {
+            return None;
+        }
+        let LirValue::Const(const_id) = desc.callee else {
+            return None;
+        };
+        let name = match self.function.constants.get(const_id.index()) {
+            Some(Value::BuiltinRef(name)) => *name,
+            Some(Value::Builtin(name)) => name.as_str(),
+            _ => return None,
+        };
+        if !matches!(name, "length" | "integer" | "float" | "boolean" | "abs") {
+            return None;
+        }
+        Some((idx as usize, desc.args.clone()))
+    }
     /// Remove redundant local load/store round-trips, fold constant loads and
     /// operation results directly into local registers, and drop the dead
     /// temp clears left behind. This keeps the 73-op ISA while approximating
@@ -2120,6 +2221,17 @@ impl Lowerer {
             return;
         }
         let mut keep = vec![true; len];
+        let referenced_labels = self.control_referenced_labels();
+        let mut scalar_regs: HashSet<Register> = HashSet::new();
+        for (value, class) in &self.function.value_classes {
+            if *class == ValueClass::Scalar {
+                if let Some(&reg) = self.value_regs.get(value) {
+                    if reg >= self.local_count {
+                        scalar_regs.insert(reg);
+                    }
+                }
+            }
+        }
 
         loop {
             let mut changed = false;
@@ -2151,12 +2263,13 @@ impl Lowerer {
                     {
                         continue;
                     }
-                    if self
-                        .labels
-                        .iter()
-                        .flatten()
-                        .any(|&t| t as usize > i && t as usize <= i + 2)
-                    {
+                    if has_referenced_label_between(
+                        &self.labels,
+                        &referenced_labels,
+                        i,
+                        i + 2,
+                        true,
+                    ) {
                         continue;
                     }
                     if !(i + 3 < len
@@ -2183,6 +2296,11 @@ impl Lowerer {
                     if total_uses != 0 {
                         continue;
                     }
+                    let src_scalar = scalar_regs.remove(&src);
+                    scalar_regs.remove(&dst);
+                    if src_scalar {
+                        scalar_regs.insert(dst);
+                    }
                     self.insts[i].op = CoreOp::MoveReg;
                     self.insts[i].a = LirOperand::Register(dst);
                     self.insts[i].b = LirOperand::Register(src);
@@ -2191,6 +2309,358 @@ impl Lowerer {
                     keep[i + 3] = false;
                     changed = true;
                 }
+            }
+            // Rule 0f: clone of a temporary that was loaded from a lexical
+            // local via the copy scratch becomes a direct LOAD_LOCAL from
+            // that local when the local was not modified in between.
+            if let Some(scratch) = self.copy_scratch_local {
+                for i in 0..len.saturating_sub(2) {
+                    if !(keep[i] && keep[i + 1] && keep[i + 2]) {
+                        continue;
+                    }
+                    let (LirOperand::Local(store_local), LirOperand::Register(src)) =
+                        (self.insts[i].a, self.insts[i].b)
+                    else {
+                        continue;
+                    };
+                    if self.insts[i].op != CoreOp::StoreLocal
+                        || store_local != scratch
+                        || src < self.local_count
+                    {
+                        continue;
+                    }
+                    let LirOperand::Register(dst) = self.insts[i + 1].a else {
+                        continue;
+                    };
+                    if dst < self.local_count || dst == src {
+                        continue;
+                    }
+                    if self.insts[i + 1].op != CoreOp::LoadLocal
+                        || self.insts[i + 1].b != LirOperand::Local(scratch)
+                        || self.insts[i + 2].op != CoreOp::LoadNone
+                        || self.insts[i + 2].a != LirOperand::Register(scratch.0)
+                    {
+                        continue;
+                    }
+                    if has_referenced_label_between(
+                        &self.labels,
+                        &referenced_labels,
+                        i,
+                        i + 2,
+                        true,
+                    ) {
+                        continue;
+                    }
+                    let mut producer: Option<(usize, LocalId)> = None;
+                    let mut unique = true;
+                    for j in 0..len {
+                        if !keep[j] || j == i {
+                            continue;
+                        }
+                        let inst = &self.insts[j];
+                        if inst.op == CoreOp::LoadNone
+                            && inst.a == LirOperand::Register(src)
+                        {
+                            continue;
+                        }
+                        if self.inst_writes_reg(inst, src) {
+                            if producer.is_some() || j >= i {
+                                unique = false;
+                                break;
+                            }
+                            if inst.op != CoreOp::LoadLocal
+                                || !matches!(inst.a, LirOperand::Register(r) if r == src)
+                            {
+                                unique = false;
+                                break;
+                            }
+                            let LirOperand::Local(local) = inst.b else {
+                                unique = false;
+                                break;
+                            };
+                            producer = Some((j, local));
+                        }
+                    }
+                    let Some((producer_index, local)) = producer else {
+                        continue;
+                    };
+                    if !unique || local.0 as usize >= self.local_count as usize {
+                        continue;
+                    }
+                    if self.function.captured_locals.contains(&local) {
+                        continue;
+                    }
+                    if (producer_index + 1..i).any(|k| {
+                        keep[k] && self.inst_clobbers_local(&self.insts[k], local.0)
+                    }) {
+                        continue;
+                    }
+                    self.insts[i].op = CoreOp::LoadLocal;
+                    self.insts[i].a = LirOperand::Register(dst);
+                    self.insts[i].b = LirOperand::Local(local);
+                    self.insts[i].c = LirOperand::None;
+                    let src_scalar = scalar_regs.contains(&src);
+                    scalar_regs.remove(&dst);
+                    if src_scalar {
+                        scalar_regs.insert(dst);
+                    }
+                    self.forwardable_loads.push(i);
+                    keep[i + 1] = false;
+                    keep[i + 2] = false;
+                    changed = true;
+                }
+            }
+            // Rule 0i: moving a hidden temporary local into a destination
+            // followed by clearing that local is one MOVE_REG when the local
+            // is never read afterwards.
+            for i in 0..len {
+                if !keep[i] || self.insts[i].op != CoreOp::LoadLocal {
+                    continue;
+                }
+                let (LirOperand::Register(dst), LirOperand::Local(local)) =
+                    (self.insts[i].a, self.insts[i].b)
+                else {
+                    continue;
+                };
+                if dst == local.0 || local.0 >= self.local_count {
+                    continue;
+                }
+                let hidden = self
+                    .function
+                    .locals
+                    .get(local.index())
+                    .is_some_and(|decl| decl.name.starts_with('<'));
+                if !hidden {
+                    continue;
+                }
+                let Some(clear_index) = (i + 1..len).find(|&k| keep[k]) else {
+                    continue;
+                };
+                if self.insts[clear_index].op != CoreOp::LoadConst
+                    || self.insts[clear_index].a != LirOperand::Register(local.0)
+                {
+                    continue;
+                }
+                let LirOperand::Const(const_id) = self.insts[clear_index].b else {
+                    continue;
+                };
+                if !self
+                    .function
+                    .constants
+                    .get(const_id.index())
+                    .is_some_and(|value| matches!(value, Value::None))
+                {
+                    continue;
+                }
+                if has_referenced_label_between(
+                    &self.labels,
+                    &referenced_labels,
+                    i,
+                    clear_index,
+                    true,
+                ) {
+                    continue;
+                }
+                let mut read_after = false;
+                for k in (clear_index + 1)..len {
+                    if !keep[k] {
+                        continue;
+                    }
+                    let inst = &self.insts[k];
+                    if inst_direct_read_count(inst, local.0) > 0
+                        || self.inst_descriptor_use_count(inst, local.0) > 0
+                    {
+                        read_after = true;
+                        break;
+                    }
+                }
+                if read_after {
+                    continue;
+                }
+                self.insts[i].op = CoreOp::MoveReg;
+                self.insts[i].b = LirOperand::Register(local.0);
+                keep[clear_index] = false;
+                changed = true;
+            }            // Rule 0g: coalesce a LOAD_LOCAL whose only consuming use is a
+            // MOVE_REG into writing the final destination directly and
+            // retargeting any earlier descriptor/direct uses.
+            for i in 0..len {
+                if !keep[i]
+                    || !is_simple_register_producer(self.insts[i].op)
+                    || self.insts[i].op == CoreOp::LoadNone
+                {
+                    continue;
+                }
+                let LirOperand::Register(tmp) = self.insts[i].a else {
+                    continue;
+                };
+                if tmp < self.local_count {
+                    continue;
+                }
+                let mut move_pos: Option<(usize, Register)> = None;
+                let mut uses: Vec<(usize, bool, bool)> = Vec::new();
+                let mut ok = true;
+                for j in 0..len {
+                    if !keep[j] || j == i {
+                        continue;
+                    }
+                    let inst = &self.insts[j];
+                    if inst.op == CoreOp::LoadNone && inst.a == LirOperand::Register(tmp) {
+                        continue;
+                    }
+                    if self.inst_writes_reg(inst, tmp) {
+                        ok = false;
+                        break;
+                    }
+                    let direct = inst_direct_read_count(inst, tmp);
+                    let desc = self.inst_descriptor_use_count(inst, tmp);
+                    if direct + desc == 0 {
+                        continue;
+                    }
+                    if inst.op == CoreOp::MoveReg
+                        && inst.b == LirOperand::Register(tmp)
+                        && matches!(inst.a, LirOperand::Register(d) if d >= self.local_count)
+                    {
+                        let LirOperand::Register(dst) = inst.a else {
+                            unreachable!()
+                        };
+                        if move_pos.is_some() || direct != 1 || desc != 0 {
+                            ok = false;
+                            break;
+                        }
+                        move_pos = Some((j, dst));
+                    } else {
+                        if matches!(inst.op, CoreOp::MoveReg | CoreOp::StoreGlobal) {
+                            ok = false;
+                            break;
+                        }
+                        uses.push((j, desc > 0, direct > 0));
+                    }
+                }
+                let Some((move_index, dst)) = move_pos else {
+                    continue;
+                };
+                if !ok || dst == tmp {
+                    continue;
+                }
+                if uses.iter().any(|&(j, _, _)| j >= move_index) {
+                    continue;
+                }
+                if has_referenced_label_between(
+                    &self.labels,
+                    &referenced_labels,
+                    i,
+                    move_index,
+                    true,
+                ) {
+                    continue;
+                }
+                let mut dst_conflict = false;
+                for k in 0..move_index {
+                    if !keep[k] || k == i {
+                        continue;
+                    }
+                    let inst = &self.insts[k];
+                    if self.inst_writes_reg(inst, dst)
+                        || inst_direct_read_count(inst, dst) > 0
+                        || self.inst_descriptor_use_count(inst, dst) > 0
+                    {
+                        dst_conflict = true;
+                        break;
+                    }
+                }
+                if dst_conflict {
+                    continue;
+                }
+                let mut rewritten_ok = true;
+                for &(j, descriptor_site, direct_site) in &uses {
+                    if descriptor_site {
+                        let inst = self.insts[j].clone();
+                        if self.rewrite_inst_descriptor_uses(&inst, tmp, dst) == 0 {
+                            rewritten_ok = false;
+                            break;
+                        }
+                    }
+                    if direct_site && rewrite_inst_direct_reads(&mut self.insts[j], tmp, dst) == 0 {
+                        rewritten_ok = false;
+                        break;
+                    }
+                }
+                if !rewritten_ok {
+                    continue;
+                }
+                self.insts[i].a = LirOperand::Register(dst);
+                let tmp_scalar = scalar_regs.remove(&tmp);
+                scalar_regs.remove(&dst);
+                if tmp_scalar {
+                    scalar_regs.insert(dst);
+                }
+                keep[move_index] = false;
+                for k in 0..len {
+                    if keep[k]
+                        && self.insts[k].op == CoreOp::LoadNone
+                        && self.insts[k].a == LirOperand::Register(tmp)
+                    {
+                        keep[k] = false;
+                    }
+                }
+                changed = true;
+            }
+            // Rule 0h: a temp local loaded and immediately cleared before
+            // returning the loaded value is a single MOVE_REG out of the
+            // local slot.
+            for i in 0..len {
+                if !keep[i] || self.insts[i].op != CoreOp::LoadLocal {
+                    continue;
+                }
+                let (LirOperand::Register(dst), LirOperand::Local(local)) =
+                    (self.insts[i].a, self.insts[i].b)
+                else {
+                    continue;
+                };
+                if dst < self.local_count || dst == local.0 {
+                    continue;
+                }
+                let Some(clear_index) = (i + 1..len).find(|&k| keep[k]) else {
+                    continue;
+                };
+                if self.insts[clear_index].op != CoreOp::LoadConst
+                    || self.insts[clear_index].a != LirOperand::Register(local.0)
+                {
+                    continue;
+                }
+                let LirOperand::Const(const_id) = self.insts[clear_index].b else {
+                    continue;
+                };
+                if !self
+                    .function
+                    .constants
+                    .get(const_id.index())
+                    .is_some_and(|value| matches!(value, Value::None))
+                {
+                    continue;
+                }
+                let Some(return_index) = (clear_index + 1..len).find(|&k| keep[k]) else {
+                    continue;
+                };
+                if self.insts[return_index].op != CoreOp::Return
+                    || self.insts[return_index].a != LirOperand::Register(dst)
+                {
+                    continue;
+                }
+                if has_referenced_label_between(
+                    &self.labels,
+                    &referenced_labels,
+                    i,
+                    return_index,
+                    true,
+                ) {
+                    continue;
+                }
+                self.insts[i].op = CoreOp::MoveReg;
+                self.insts[i].b = LirOperand::Register(local.0);
+                keep[clear_index] = false;
+                changed = true;
             }
             // Rule 0b: coalesce a single-use producer and its edge
             // MOVE_REG by writing the producer result directly into the
@@ -2253,12 +2723,13 @@ impl Lowerer {
                 if src_reads != 0 {
                     continue;
                 }
-                if self
-                    .labels
-                    .iter()
-                    .flatten()
-                    .any(|&t| t as usize > j && t as usize <= i)
-                {
+                if has_referenced_label_between(
+                    &self.labels,
+                    &referenced_labels,
+                    j,
+                    i,
+                    true,
+                ) {
                     continue;
                 }
                 let mut dst_conflict = false;
@@ -2278,6 +2749,11 @@ impl Lowerer {
                 if dst_conflict {
                     continue;
                 }
+                let src_scalar = scalar_regs.remove(&src);
+                scalar_regs.remove(&dst);
+                if src_scalar {
+                    scalar_regs.insert(dst);
+                }
                 self.insts[j].a = LirOperand::Register(dst);
                 keep[i] = false;
                 for k in 0..len {
@@ -2290,8 +2766,11 @@ impl Lowerer {
                 }
                 changed = true;
             }
-            // Rule 1: forward a single-use LOAD_LOCAL temp into a direct
-            // local-register read, and remove the load plus its dead clear.
+            // Rule 1: forward a forwardable LOAD_LOCAL temp into direct
+            // local-register reads, and remove the load plus its dead clear.
+            // Multiple uses are forwarded only for proven scalar values in
+            // the same straight-line region so the lexical local stays
+            // unmodified until every use.
             for i in 0..len {
                 if !keep[i]
                     || self.insts[i].op != CoreOp::LoadLocal
@@ -2308,8 +2787,9 @@ impl Lowerer {
                     continue;
                 }
                 let mut total_uses = 0usize;
-                let mut use_site: Option<usize> = None;
-                let mut descriptor_site = false;
+                let mut use_sites: Vec<(usize, bool)> = Vec::new();
+                let mut max_use = i;
+                let mut has_early_use = false;
                 for j in 0..len {
                     if !keep[j] || j == i {
                         continue;
@@ -2322,51 +2802,190 @@ impl Lowerer {
                     let desc = self.inst_descriptor_use_count(inst, dst);
                     if direct + desc > 0 {
                         total_uses += direct + desc;
-                        if use_site.is_none() && direct + desc == 1 {
-                            use_site = Some(j);
-                            descriptor_site = desc > 0;
+                        if j < i {
+                            has_early_use = true;
                         }
+                        max_use = max_use.max(j);
+                        use_sites.push((j, desc > 0));
                     }
                 }
-                if total_uses != 1 {
+                if has_early_use {
                     continue;
                 }
-                let Some(j) = use_site else { continue };
-                if j <= i
-                    || self
-                        .labels
-                        .iter()
-                        .flatten()
-                        .any(|&t| t as usize > i && t as usize <= j)
+                let local16 = local.0;
+                if total_uses == 0 {
+                    scalar_regs.remove(&dst);
+                    keep[i] = false;
+                    for k in 0..len {
+                        if keep[k]
+                            && self.insts[k].op == CoreOp::LoadNone
+                            && self.insts[k].a == LirOperand::Register(dst)
+                        {
+                            keep[k] = false;
+                        }
+                    }
+                    changed = true;
+                    continue;
+                }
+                let multi_use = total_uses > 1;
+                let mut pattern_read_multi = false;
+                if multi_use && !scalar_regs.contains(&dst) {
+                    pattern_read_multi = use_sites.iter().all(|&(j, descriptor_site)| {
+                        if descriptor_site {
+                            return false;
+                        }
+                        let inst = &self.insts[j];
+                        if inst_direct_read_count(inst, dst) == 0 {
+                            return false;
+                        }
+                        match inst.op {
+                            CoreOp::Add
+                            | CoreOp::Sub
+                            | CoreOp::Mul
+                            | CoreOp::Div
+                            | CoreOp::Rem
+                            | CoreOp::Pow
+                            | CoreOp::BitAnd
+                            | CoreOp::BitOr
+                            | CoreOp::BitXor
+                            | CoreOp::Shl
+                            | CoreOp::Shr
+                            | CoreOp::Eq
+                            | CoreOp::NotEq
+                            | CoreOp::Lt
+                            | CoreOp::LtEq
+                            | CoreOp::Gt
+                            | CoreOp::GtEq
+                            | CoreOp::In
+                            | CoreOp::UnaryNeg
+                            | CoreOp::UnaryNot
+                            | CoreOp::UnaryBitNot
+                            | CoreOp::Truthy
+                            | CoreOp::GetIndex
+                            | CoreOp::GetAttr
+                            | CoreOp::Slice
+                            | CoreOp::JumpIfFalse
+                            | CoreOp::BindPattern
+                            | CoreOp::NoMatch => true,
+                            CoreOp::TestPattern => match inst.a {
+                                LirOperand::PatternDesc(pattern) => self
+                                    .patterns
+                                    .get(pattern as usize)
+                                    .is_some_and(|desc| {
+                                        !pattern_binds_register(desc, local.0)
+                                    }),
+                                _ => false,
+                            },
+                            _ => false,
+                        }
+                    });
+                    if !pattern_read_multi {
+                        continue;
+                    }
+                }
+                if has_referenced_label_between(
+                    &self.labels,
+                    &referenced_labels,
+                    i,
+                    max_use,
+                    true,
+                ) && !pattern_read_multi
                 {
                     continue;
                 }
                 // MOVE_REG takes its source (clearing it) and STORE_GLOBAL
                 // takes the source register; forwarding a local load into
                 // those slots would move out of the lexical local.
-                if matches!(
-                    self.insts[j].op,
-                    CoreOp::MoveReg | CoreOp::StoreGlobal
-                ) {
+                if use_sites.iter().any(|&(j, _)| {
+                    !keep[j]
+                        || matches!(
+                            self.insts[j].op,
+                            CoreOp::MoveReg | CoreOp::StoreGlobal
+                        )
+                }) {
                     continue;
                 }
-                let local16 = local.0;
-                if (i + 1..j).any(|k| keep[k] && self.inst_clobbers_local(&self.insts[k], local16))
+                if pattern_read_multi {
+                    if self
+                        .function
+                        .captured_locals
+                        .contains(&LocalId(local16))
+                    {
+                        continue;
+                    }
+                    if self.for_descs.iter().any(|desc| match desc {
+                        ForDesc::IterNext { item, .. } => *item == local16,
+                        ForDesc::RangeNext {
+                            item, next_state, ..
+                        } => *item == local16 || *next_state == local16,
+                        _ => false,
+                    }) {
+                        continue;
+                    }
+                    if self
+                        .await_metas
+                        .iter()
+                        .any(|meta| meta.result_register == local16)
+                    {
+                        continue;
+                    }
+                    if (0..len).any(|k| {
+                        keep[k]
+                            && k != i
+                            && self.inst_clobbers_local(&self.insts[k], local16)
+                    }) {
+                        continue;
+                    }
+                } else if multi_use {
+                    if (i + 1..=max_use).any(|k| {
+                        keep[k] && self.inst_clobbers_local(&self.insts[k], local16)
+                    }) {
+                        continue;
+                    }
+                } else if (i + 1..max_use)
+                    .any(|k| keep[k] && self.inst_clobbers_local(&self.insts[k], local16))
                 {
                     continue;
                 }
-                if descriptor_site {
-                    let inst = self.insts[j].clone();
-                    let rewritten = self.rewrite_inst_descriptor_uses(&inst, dst, local16);
-                    if rewritten == 0 {
-                        continue;
+                let mut rewritten_any = false;
+                let mut ok = true;
+                for &(j, descriptor_site) in &use_sites {
+                    if descriptor_site {
+                        let inst = self.insts[j].clone();
+                        if self.rewrite_inst_descriptor_uses(&inst, dst, local16) == 0 {
+                            ok = false;
+                            break;
+                        }
                     }
-                } else {
-                    let changed_uses = rewrite_inst_direct_reads(&mut self.insts[j], dst, local16);
-                    if changed_uses == 0 {
-                        continue;
+                    if inst_direct_read_count(&self.insts[j], dst) > 0
+                        && rewrite_inst_direct_reads(&mut self.insts[j], dst, local16) == 0
+                    {
+                        ok = false;
+                        break;
                     }
+                    if matches!(self.insts[j].op, CoreOp::GetIndex | CoreOp::GetAttr)
+                        && self.insts[j].b == LirOperand::Register(local16)
+                    {
+                        match self.insts[j].c {
+                            LirOperand::IndexDesc(index) => {
+                                if let Some(desc) = self.index_descs.get_mut(index as usize) {
+                                    desc.consume_base = false;
+                                }
+                            }
+                            LirOperand::AttrDesc(index) => {
+                                if let Some(desc) = self.attr_descs.get_mut(index as usize) {
+                                    desc.consume_base = false;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    rewritten_any = true;
                 }
+                if !ok || !rewritten_any {
+                    continue;
+                }
+                scalar_regs.remove(&dst);
                 keep[i] = false;
                 for k in 0..len {
                     if keep[k]
@@ -2378,17 +2997,21 @@ impl Lowerer {
                 }
                 // A local-to-same-local copy produced by forwarding is a
                 // no-op.
-                if self.insts[j].op == CoreOp::StoreLocal
-                    && self.insts[j].a == LirOperand::Local(local)
-                    && self.insts[j].b == LirOperand::Register(local16)
-                {
-                    keep[j] = false;
+                if use_sites.len() == 1 {
+                    let j = use_sites[0].0;
+                    if self.insts[j].op == CoreOp::StoreLocal
+                        && self.insts[j].a == LirOperand::Local(local)
+                        && self.insts[j].b == LirOperand::Register(local16)
+                    {
+                        keep[j] = false;
+                    }
                 }
                 changed = true;
             }
 
-            // Rule 2: fold a single-use operation result directly into the
-            // local slot of the following STORE_LOCAL.
+            // Rule 2: fold an operation result directly into the local slot
+            // of its STORE_LOCAL. For scalar results, later straight-line
+            // uses in the same block can read the local register directly.
             for i in 0..len {
                 if !keep[i] || !is_local_foldable_producer(self.insts[i].op) {
                     continue;
@@ -2399,8 +3022,9 @@ impl Lowerer {
                 if dst < self.local_count {
                     continue;
                 }
-                let mut total_uses = 0usize;
-                let mut use_site: Option<usize> = None;
+                let mut use_sites: Vec<(usize, bool, bool)> = Vec::new();
+                let mut store_site: Option<(usize, LocalId)> = None;
+                let mut ok = true;
                 for j in 0..len {
                     if !keep[j] || j == i {
                         continue;
@@ -2409,55 +3033,139 @@ impl Lowerer {
                     if inst.op == CoreOp::LoadNone && inst.a == LirOperand::Register(dst) {
                         continue;
                     }
-                    let uses = inst_direct_read_count(inst, dst)
-                        + self.inst_descriptor_use_count(inst, dst);
-                    if uses > 0 {
-                        total_uses += uses;
-                        if use_site.is_none() {
-                            use_site = Some(j);
-                        }
-                    }
-                }
-                if total_uses != 1 {
-                    continue;
-                }
-                let Some(j) = use_site else { continue };
-                if j <= i
-                    || self
-                        .labels
-                        .iter()
-                        .flatten()
-                        .any(|&t| t as usize > i && t as usize <= j)
-                {
-                    continue;
-                }
-                let store = &self.insts[j];
-                if store.op != CoreOp::StoreLocal
-                    || store.b != LirOperand::Register(dst)
-                {
-                    continue;
-                }
-                let LirOperand::Local(local) = store.a else {
-                    continue;
-                };
-                let mut intervening_ok = true;
-                for k in (i + 1)..j {
-                    if !keep[k] {
+                    let direct = inst_direct_read_count(inst, dst);
+                    let desc = self.inst_descriptor_use_count(inst, dst);
+                    if direct + desc == 0 {
                         continue;
                     }
-                    let k_inst = &self.insts[k];
-                    if k_inst.op != CoreOp::LoadNone
-                        || k_inst.a == LirOperand::Register(local.0)
+                    if inst.op == CoreOp::StoreLocal
+                        && direct == 1
+                        && desc == 0
+                        && inst.b == LirOperand::Register(dst)
                     {
-                        intervening_ok = false;
-                        break;
+                        let LirOperand::Local(local) = inst.a else {
+                            ok = false;
+                            break;
+                        };
+                        if store_site.is_some() {
+                            ok = false;
+                            break;
+                        }
+                        store_site = Some((j, local));
+                    } else {
+                        use_sites.push((j, desc > 0, direct > 0));
+                    }
+                }
+                let Some((store_index, local)) = store_site else {
+                    continue;
+                };
+                if !ok || store_index <= i {
+                    continue;
+                }
+                let all_use_count = use_sites.len();
+                let extra_uses: Vec<(usize, bool, bool)> = use_sites
+                    .into_iter()
+                    .filter(|&(j, _, _)| j > i)
+                    .collect();
+                if extra_uses.len() != all_use_count {
+                    continue;
+                }
+                let has_extra = !extra_uses.is_empty();
+                if has_extra {
+                    if !scalar_regs.contains(&dst) {
+                        continue;
+                    }
+                    if extra_uses.iter().any(|&(j, _, _)| {
+                        j <= store_index
+                            || matches!(
+                                self.insts[j].op,
+                                CoreOp::MoveReg | CoreOp::StoreGlobal
+                            )
+                    }) {
+                        continue;
+                    }
+                }
+                let max_use = extra_uses
+                    .iter()
+                    .map(|&(j, _, _)| j)
+                    .max()
+                    .unwrap_or(store_index);
+                if has_referenced_label_between(
+                    &self.labels,
+                    &referenced_labels,
+                    i,
+                    max_use,
+                    true,
+                ) {
+                    continue;
+                }
+                let mut intervening_ok = true;
+                if has_extra {
+                    for k in (i + 1)..store_index {
+                        if !keep[k] {
+                            continue;
+                        }
+                        let k_inst = &self.insts[k];
+                        if k_inst.op != CoreOp::LoadNone
+                            || self.inst_clobbers_local(k_inst, local.0)
+                            || inst_direct_read_count(k_inst, local.0) > 0
+                            || self.inst_descriptor_use_count(k_inst, local.0) > 0
+                        {
+                            intervening_ok = false;
+                            break;
+                        }
+                    }
+                } else {
+                    for k in (i + 1)..store_index {
+                        if !keep[k] {
+                            continue;
+                        }
+                        let k_inst = &self.insts[k];
+                        if k_inst.op != CoreOp::LoadNone
+                            || k_inst.a == LirOperand::Register(local.0)
+                        {
+                            intervening_ok = false;
+                            break;
+                        }
                     }
                 }
                 if !intervening_ok {
                     continue;
                 }
+                if has_extra {
+                    let mut local_clear = false;
+                    for k in (store_index + 1)..=max_use {
+                        if keep[k] && self.inst_clobbers_local(&self.insts[k], local.0) {
+                            local_clear = true;
+                            break;
+                        }
+                    }
+                    if local_clear {
+                        continue;
+                    }
+                    let mut rewritten_ok = true;
+                    for &(j, descriptor_site, direct_site) in &extra_uses {
+                        if descriptor_site {
+                            let inst = self.insts[j].clone();
+                            if self.rewrite_inst_descriptor_uses(&inst, dst, local.0) == 0 {
+                                rewritten_ok = false;
+                                break;
+                            }
+                        }
+                        if direct_site
+                            && rewrite_inst_direct_reads(&mut self.insts[j], dst, local.0) == 0
+                        {
+                            rewritten_ok = false;
+                            break;
+                        }
+                    }
+                    if !rewritten_ok {
+                        continue;
+                    }
+                }
+                scalar_regs.remove(&dst);
                 self.insts[i].a = LirOperand::Register(local.0);
-                keep[j] = false;
+                keep[store_index] = false;
                 for k in 0..len {
                     if keep[k]
                         && self.insts[k].op == CoreOp::LoadNone
@@ -2512,11 +3220,13 @@ impl Lowerer {
                 }
                 let Some(j) = use_site else { continue };
                 if j <= i
-                    || self
-                        .labels
-                        .iter()
-                        .flatten()
-                        .any(|&t| (t as usize) > i && (t as usize) < j)
+                    || has_referenced_label_between(
+                        &self.labels,
+                        &referenced_labels,
+                        i,
+                        j,
+                        true,
+                    )
                 {
                     continue;
                 }
@@ -2570,6 +3280,1164 @@ impl Lowerer {
                 }
                 changed = true;
             }
+            // Rule M3: collapse adjacent register moves through a
+            // single-use intermediate register.
+            for i in 0..len {
+                if !keep[i] || self.insts[i].op != CoreOp::MoveReg {
+                    continue;
+                }
+                let (LirOperand::Register(mid), LirOperand::Register(src)) =
+                    (self.insts[i].a, self.insts[i].b)
+                else {
+                    continue;
+                };
+                if mid < self.local_count {
+                    continue;
+                }
+                let Some(j) = (i + 1..len).find(|&k| keep[k]) else {
+                    continue;
+                };
+                if self.insts[j].op != CoreOp::MoveReg
+                    || self.insts[j].b != LirOperand::Register(mid)
+                {
+                    continue;
+                }
+                let LirOperand::Register(dst) = self.insts[j].a else {
+                    continue;
+                };
+                if has_referenced_label_between(
+                    &self.labels,
+                    &referenced_labels,
+                    i,
+                    j,
+                    true,
+                ) {
+                    continue;
+                }
+                let mut other_use = false;
+                for k in 0..len {
+                    if !keep[k] || k == i || k == j {
+                        continue;
+                    }
+                    let inst = &self.insts[k];
+                    if inst.op == CoreOp::LoadNone
+                        && inst.a == LirOperand::Register(mid)
+                    {
+                        continue;
+                    }
+                    if inst_direct_read_count(inst, mid) > 0
+                        || self.inst_descriptor_use_count(inst, mid) > 0
+                    {
+                        other_use = true;
+                        break;
+                    }
+                }
+                if other_use {
+                    continue;
+                }
+                let src_scalar = scalar_regs.contains(&src);
+                scalar_regs.remove(&mid);
+                scalar_regs.remove(&dst);
+                if src_scalar {
+                    scalar_regs.insert(dst);
+                }
+                self.insts[i].a = LirOperand::Register(dst);
+                keep[j] = false;
+                for k in 0..len {
+                    if keep[k]
+                        && self.insts[k].op == CoreOp::LoadNone
+                        && self.insts[k].a == LirOperand::Register(mid)
+                    {
+                        keep[k] = false;
+                    }
+                }
+                changed = true;
+            }            // Rule B: reuse an earlier identical pure-scalar builtin call
+            // when its local arguments are untouched and no mutating or
+            // safepoint operation intervenes.
+            for i in 0..len {
+                if !keep[i] {
+                    continue;
+                }
+                let LirOperand::Register(dst_i) = self.insts[i].a else {
+                    continue;
+                };
+                if dst_i < self.local_count || !scalar_regs.contains(&dst_i) {
+                    continue;
+                }
+                let Some((desc_i, args_i)) = self.pure_scalar_builtin_call(&self.insts[i])
+                else {
+                    continue;
+                };
+                for j in (i + 1)..len {
+                    if !keep[j] {
+                        continue;
+                    }
+                    let LirOperand::Register(dst_j) = self.insts[j].a else {
+                        continue;
+                    };
+                    if dst_j < self.local_count
+                        || dst_j == dst_i
+                        || !scalar_regs.contains(&dst_j)
+                    {
+                        continue;
+                    }
+                    let Some((desc_j, args_j)) = self.pure_scalar_builtin_call(&self.insts[j])
+                    else {
+                        continue;
+                    };
+                    if args_j != args_i
+                        || !args_i.iter().all(|arg| {
+                            matches!(arg, LirValue::Reg(reg) if *reg < self.local_count)
+                        })
+                        || self.calls.get(desc_i) != self.calls.get(desc_j)
+                    {
+                        continue;
+                    }
+                    let arg_regs: Vec<Register> = args_i
+                        .iter()
+                        .filter_map(|arg| match arg {
+                            LirValue::Reg(reg) => Some(*reg),
+                            _ => None,
+                        })
+                        .collect();
+                    let mut ok = true;
+                    for &reg in &arg_regs {
+                        if self.function.captured_locals.contains(&LocalId(reg)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !ok {
+                        continue;
+                    }
+                    for k in (i + 1)..j {
+                        if !keep[k] {
+                            continue;
+                        }
+                        let inst = &self.insts[k];
+                        if arg_regs
+                            .iter()
+                            .any(|&reg| self.inst_clobbers_local(inst, reg))
+                        {
+                            ok = false;
+                            break;
+                        }
+                        if inst.op == CoreOp::Call {
+                            if self.pure_scalar_builtin_call(inst).is_none() {
+                                ok = false;
+                                break;
+                            }
+                        } else if inst.op == CoreOp::MethodCall {
+                            ok = false;
+                            break;
+                        } else {
+                            let forbidden = CoreEffects::WRITES_ENV
+                                .union(CoreEffects::CALLS)
+                                .union(CoreEffects::SAFEPOINT)
+                                .union(CoreEffects::SUSPENDS);
+                            if !inst.effects().intersection(forbidden).is_empty() {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !ok {
+                        continue;
+                    }
+                    let mut use_sites: Vec<(usize, bool, bool)> = Vec::new();
+                    let mut max_use = j;
+                    for k in 0..len {
+                        if !keep[k] || k == j {
+                            continue;
+                        }
+                        let inst = &self.insts[k];
+                        if inst.op == CoreOp::LoadNone
+                            && inst.a == LirOperand::Register(dst_j)
+                        {
+                            ok = false;
+                            break;
+                        }
+                        let direct = inst_direct_read_count(inst, dst_j);
+                        let desc = self.inst_descriptor_use_count(inst, dst_j);
+                        if direct + desc == 0 {
+                            continue;
+                        }
+                        if k <= j
+                            || matches!(
+                                inst.op,
+                                CoreOp::MoveReg | CoreOp::StoreLocal | CoreOp::StoreGlobal
+                            )
+                        {
+                            ok = false;
+                            break;
+                        }
+                        max_use = max_use.max(k);
+                        use_sites.push((k, desc > 0, direct > 0));
+                    }
+                    if !ok {
+                        continue;
+                    }
+                    if has_referenced_label_between(
+                        &self.labels,
+                        &referenced_labels,
+                        i,
+                        max_use,
+                        true,
+                    ) {
+                        continue;
+                    }
+                    let mut dst_conflict = false;
+                    for k in (i + 1)..=max_use {
+                        if !keep[k] || k == j {
+                            continue;
+                        }
+                        let inst = &self.insts[k];
+                        if self.inst_writes_reg(inst, dst_i)
+                            || (inst.op == CoreOp::LoadNone
+                                && inst.a == LirOperand::Register(dst_i))
+                        {
+                            dst_conflict = true;
+                            break;
+                        }
+                    }
+                    if dst_conflict {
+                        continue;
+                    }
+                    let mut rewritten_ok = true;
+                    for &(k, descriptor_site, direct_site) in &use_sites {
+                        if descriptor_site {
+                            let inst = self.insts[k].clone();
+                            if self.rewrite_inst_descriptor_uses(&inst, dst_j, dst_i) == 0 {
+                                rewritten_ok = false;
+                                break;
+                            }
+                        }
+                        if direct_site
+                            && rewrite_inst_direct_reads(&mut self.insts[k], dst_j, dst_i) == 0
+                        {
+                            rewritten_ok = false;
+                            break;
+                        }
+                    }
+                    if !rewritten_ok {
+                        continue;
+                    }
+                    scalar_regs.remove(&dst_j);
+                    keep[j] = false;
+                    changed = true;
+                }
+            }
+
+            // Rule M2: retarget a single-use producer temp directly into a
+            // local-register destination consumed by MOVE_REG.
+            for i in 0..len {
+                if !keep[i]
+                    || !is_simple_register_producer(self.insts[i].op)
+                    || self.insts[i].op == CoreOp::LoadNone
+                {
+                    continue;
+                }
+                let LirOperand::Register(dst) = self.insts[i].a else {
+                    continue;
+                };
+                if dst < self.local_count {
+                    continue;
+                }
+                let mut total_uses = 0usize;
+                let mut move_pos: Option<(usize, Register)> = None;
+                let mut ok = true;
+                for j in 0..len {
+                    if !keep[j] || j == i {
+                        continue;
+                    }
+                    let inst = &self.insts[j];
+                    if inst.op == CoreOp::LoadNone && inst.a == LirOperand::Register(dst) {
+                        continue;
+                    }
+                    let direct = inst_direct_read_count(inst, dst);
+                    let desc = self.inst_descriptor_use_count(inst, dst);
+                    if direct + desc == 0 {
+                        continue;
+                    }
+                    total_uses += direct + desc;
+                    if j > i
+                        && move_pos.is_none()
+                        && inst.op == CoreOp::MoveReg
+                        && direct == 1
+                        && desc == 0
+                        && inst.b == LirOperand::Register(dst)
+                    {
+                        let LirOperand::Register(local) = inst.a else {
+                            ok = false;
+                            break;
+                        };
+                        if local >= self.local_count {
+                            ok = false;
+                            break;
+                        }
+                        move_pos = Some((j, local));
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                let Some((move_index, local)) = move_pos else {
+                    continue;
+                };
+                if !ok || total_uses != 1 {
+                    continue;
+                }
+                if has_referenced_label_between(
+                    &self.labels,
+                    &referenced_labels,
+                    i,
+                    move_index,
+                    true,
+                ) {
+                    continue;
+                }
+                let mut intervening_conflict = false;
+                for k in (i + 1)..move_index {
+                    if !keep[k] {
+                        continue;
+                    }
+                    let inst = &self.insts[k];
+                    if inst_direct_read_count(inst, local) > 0
+                        || self.inst_descriptor_use_count(inst, local) > 0
+                        || self.inst_clobbers_local(inst, local)
+                    {
+                        intervening_conflict = true;
+                        break;
+                    }
+                }
+                if intervening_conflict {
+                    continue;
+                }
+                scalar_regs.remove(&dst);
+                self.insts[i].a = LirOperand::Register(local);
+                keep[move_index] = false;
+                for k in 0..len {
+                    if keep[k]
+                        && self.insts[k].op == CoreOp::LoadNone
+                        && self.insts[k].a == LirOperand::Register(dst)
+                    {
+                        keep[k] = false;
+                    }
+                }
+                changed = true;
+            }
+            // Rule N: a numeric-only operation borrows its operand temps and
+            // succeeds only for Number values, so clearing an operand temp
+            // right afterwards cannot release an owned value; on error the
+            // clear is not reached. Drop the redundant clear.
+            for i in 1..len {
+                if !keep[i] || self.insts[i].op != CoreOp::LoadNone {
+                    continue;
+                }
+                let LirOperand::Register(reg) = self.insts[i].a else {
+                    continue;
+                };
+                if reg < self.local_count {
+                    continue;
+                }
+                let Some(prev) = (0..i).rev().find(|&k| keep[k]) else {
+                    continue;
+                };
+                let prev_op = self.insts[prev].op;
+                let numeric_only = matches!(
+                    prev_op,
+                    CoreOp::Sub
+                        | CoreOp::Div
+                        | CoreOp::Rem
+                        | CoreOp::Pow
+                        | CoreOp::BitAnd
+                        | CoreOp::BitOr
+                        | CoreOp::BitXor
+                        | CoreOp::Shl
+                        | CoreOp::Shr
+                        | CoreOp::UnaryNeg
+                        | CoreOp::UnaryBitNot
+                );
+                let scalar_if_success = matches!(
+                    prev_op,
+                    CoreOp::Add
+                        | CoreOp::Lt
+                        | CoreOp::LtEq
+                        | CoreOp::Gt
+                        | CoreOp::GtEq
+                );
+                if (!numeric_only && !scalar_if_success)
+                    || inst_direct_read_count(&self.insts[prev], reg) == 0
+                {
+                    continue;
+                }
+                if scalar_if_success {
+                    let prev_inst = &self.insts[prev];
+                    let cleared = LirOperand::Register(reg);
+                    let other = if prev_inst.b == cleared && prev_inst.c != cleared {
+                        prev_inst.c
+                    } else if prev_inst.c == cleared && prev_inst.b != cleared {
+                        prev_inst.b
+                    } else {
+                        continue;
+                    };
+                    if !self.operand_is_known_scalar(other, &scalar_regs) {
+                        continue;
+                    }
+                }
+                if has_referenced_label_between(
+                    &self.labels,
+                    &referenced_labels,
+                    prev,
+                    i,
+                    true,
+                ) {
+                    continue;
+                }
+                keep[i] = false;
+                changed = true;
+            }
+            // Rule A: redirect an AWAIT result register straight into the
+            // local/register destination of a following single-use MOVE_REG,
+            // updating its await metadata and dropping the move.
+            for i in 0..len {
+                if !keep[i] || self.insts[i].op != CoreOp::Await {
+                    continue;
+                }
+                let LirOperand::Register(tmp) = self.insts[i].a else {
+                    continue;
+                };
+                if tmp < self.local_count {
+                    continue;
+                }
+                let Some(meta_index) = self.await_metas.iter().position(|meta| {
+                    self.labels
+                        .get(meta.await_label.index())
+                        .copied()
+                        .flatten()
+                        == Some(i as u32)
+                }) else {
+                    continue;
+                };
+                let mut move_pos: Option<(usize, Register)> = None;
+                let mut used_elsewhere = false;
+                for k in 0..len {
+                    if !keep[k] || k == i {
+                        continue;
+                    }
+                    let inst = &self.insts[k];
+                    if inst.op == CoreOp::LoadNone && inst.a == LirOperand::Register(tmp) {
+                        continue;
+                    }
+                    let direct = inst_direct_read_count(inst, tmp);
+                    let desc = self.inst_descriptor_use_count(inst, tmp);
+                    if direct + desc == 0 {
+                        continue;
+                    }
+                    if k > i
+                        && move_pos.is_none()
+                        && inst.op == CoreOp::MoveReg
+                        && direct == 1
+                        && desc == 0
+                        && inst.b == LirOperand::Register(tmp)
+                    {
+                        let LirOperand::Register(dst) = inst.a else {
+                            used_elsewhere = true;
+                            break;
+                        };
+                        if dst == tmp {
+                            used_elsewhere = true;
+                            break;
+                        }
+                        move_pos = Some((k, dst));
+                    } else {
+                        used_elsewhere = true;
+                        break;
+                    }
+                }
+                if used_elsewhere {
+                    continue;
+                }
+                let Some((move_index, dst)) = move_pos else {
+                    continue;
+                };
+                let mut intervening_conflict = false;
+                for k in (i + 1)..move_index {
+                    if !keep[k] {
+                        continue;
+                    }
+                    let inst = &self.insts[k];
+                    if inst_direct_read_count(inst, dst) > 0
+                        || self.inst_descriptor_use_count(inst, dst) > 0
+                        || self.inst_writes_reg(inst, dst)
+                        || (dst < self.local_count
+                            && self.inst_clobbers_local(inst, dst))
+                    {
+                        intervening_conflict = true;
+                        break;
+                    }
+                }
+                if intervening_conflict {
+                    continue;
+                }
+                self.insts[i].a = LirOperand::Register(dst);
+                self.await_metas[meta_index].result_register = dst;
+                let tmp_scalar = scalar_regs.remove(&tmp);
+                scalar_regs.remove(&dst);
+                if tmp_scalar {
+                    scalar_regs.insert(dst);
+                }
+                keep[move_index] = false;
+                for k in 0..len {
+                    if keep[k]
+                        && self.insts[k].op == CoreOp::LoadNone
+                        && self.insts[k].a == LirOperand::Register(tmp)
+                    {
+                        keep[k] = false;
+                    }
+                }
+                changed = true;
+            }
+            // Rule X: fold a CALL immediately followed by clearing its
+            // otherwise-unused result register into the call descriptor's
+            // discard flag (runtime drops the result instead of writing it).
+            for i in 0..len {
+                if !keep[i] || self.insts[i].op != CoreOp::Call {
+                    continue;
+                }
+                let (LirOperand::Register(dst), LirOperand::CallDesc(desc_idx)) =
+                    (self.insts[i].a, self.insts[i].b)
+                else {
+                    continue;
+                };
+                if dst < self.local_count {
+                    continue;
+                }
+                let Some(j) = (i + 1..len).find(|&k| keep[k]) else {
+                    continue;
+                };
+                if self.insts[j].op != CoreOp::LoadNone
+                    || self.insts[j].a != LirOperand::Register(dst)
+                {
+                    continue;
+                }
+                if has_referenced_label_between(
+                    &self.labels,
+                    &referenced_labels,
+                    i,
+                    j,
+                    true,
+                ) {
+                    continue;
+                }
+                let mut used_elsewhere = false;
+                for k in 0..len {
+                    if !keep[k] || k == i || k == j {
+                        continue;
+                    }
+                    let inst = &self.insts[k];
+                    if inst_direct_read_count(inst, dst) > 0
+                        || self.inst_descriptor_use_count(inst, dst) > 0
+                    {
+                        used_elsewhere = true;
+                        break;
+                    }
+                }
+                if used_elsewhere {
+                    continue;
+                }
+                let Some(desc) = self.calls.get_mut(desc_idx as usize) else {
+                    continue;
+                };
+                desc.discard = true;
+                scalar_regs.remove(&dst);
+                for k in 0..len {
+                    if keep[k]
+                        && self.insts[k].op == CoreOp::LoadNone
+                        && self.insts[k].a == LirOperand::Register(dst)
+                    {
+                        keep[k] = false;
+                    }
+                }
+                changed = true;
+            }
+            // Rule S: STORE_LOCAL local <- temp followed by clearing the
+            // temp is a single MOVE_REG out of the temp into the local slot.
+            for i in 0..len {
+                if !keep[i] || self.insts[i].op != CoreOp::StoreLocal {
+                    continue;
+                }
+                let (LirOperand::Local(local), LirOperand::Register(src)) =
+                    (self.insts[i].a, self.insts[i].b)
+                else {
+                    continue;
+                };
+                if src < self.local_count
+                    || local.0 >= self.local_count
+                    || local.0 == src
+                {
+                    continue;
+                }
+                let Some(clear_index) = (i + 1..len).find(|&k| keep[k]) else {
+                    continue;
+                };
+                if self.insts[clear_index].op != CoreOp::LoadNone
+                    || self.insts[clear_index].a != LirOperand::Register(src)
+                {
+                    continue;
+                }
+                if has_referenced_label_between(
+                    &self.labels,
+                    &referenced_labels,
+                    i,
+                    clear_index,
+                    true,
+                ) {
+                    continue;
+                }
+                scalar_regs.remove(&src);
+                self.insts[i].op = CoreOp::MoveReg;
+                self.insts[i].a = LirOperand::Register(local.0);
+                self.insts[i].b = LirOperand::Register(src);
+                keep[clear_index] = false;
+                changed = true;
+            }
+
+            // Rule C: a constant bool store immediately feeding a
+            // JUMP_IF_FALSE on the same register has a statically known
+            // branch direction.
+            for i in 0..len {
+                if !keep[i] || self.insts[i].op != CoreOp::LoadConst {
+                    continue;
+                }
+                let (LirOperand::Register(reg), LirOperand::Const(id)) =
+                    (self.insts[i].a, self.insts[i].b)
+                else {
+                    continue;
+                };
+                let Some(Value::Bool(value)) = self.function.constants.get(id.index()) else {
+                    continue;
+                };
+                let value = *value;
+                let Some(j) = (i + 1..len).find(|&k| keep[k]) else {
+                    continue;
+                };
+                if self.insts[j].op != CoreOp::JumpIfFalse
+                    || self.insts[j].a != LirOperand::Register(reg)
+                    || self.insts[j].target.is_none()
+                {
+                    continue;
+                }
+                if has_referenced_label_between(
+                    &self.labels,
+                    &referenced_labels,
+                    i,
+                    j,
+                    true,
+                ) {
+                    continue;
+                }
+                if value {
+                    keep[j] = false;
+                } else {
+                    self.insts[j].op = CoreOp::Jump;
+                    self.insts[j].a = LirOperand::None;
+                    self.insts[j].b = LirOperand::None;
+                    self.insts[j].c = LirOperand::None;
+                }
+                changed = true;
+            }
+            // Rule Y: TRUTHY feeding a branch on its result is redundant when
+            // JUMP_IF_FALSE can test the original value directly. Retarget a
+            // fresh temporary destination; in-place forms require a proven
+            // scalar source so dropping the overwrite cannot change ownership.
+            for i in 0..len {
+                if !keep[i] || self.insts[i].op != CoreOp::Truthy {
+                    continue;
+                }
+                let (LirOperand::Register(dst), LirOperand::Register(src)) =
+                    (self.insts[i].a, self.insts[i].b)
+                else {
+                    continue;
+                };
+                let Some(j) = (i + 1..len).find(|&k| keep[k]) else {
+                    continue;
+                };
+                if self.insts[j].op != CoreOp::JumpIfFalse
+                    || self.insts[j].a != LirOperand::Register(dst)
+                    || self.insts[j].target.is_none()
+                {
+                    continue;
+                }
+                if has_referenced_label_between(
+                    &self.labels,
+                    &referenced_labels,
+                    i,
+                    j,
+                    true,
+                ) {
+                    continue;
+                }
+                if dst < self.local_count {
+                    continue;
+                }
+                let mut used_elsewhere = false;
+                for k in 0..len {
+                    if !keep[k] || k == i || k == j {
+                        continue;
+                    }
+                    let inst = &self.insts[k];
+                    if inst.op == CoreOp::LoadNone
+                        && inst.a == LirOperand::Register(dst)
+                    {
+                        continue;
+                    }
+                    if inst_direct_read_count(inst, dst) > 0
+                        || self.inst_descriptor_use_count(inst, dst) > 0
+                    {
+                        used_elsewhere = true;
+                        break;
+                    }
+                }
+                if used_elsewhere {
+                    continue;
+                }
+                if dst != src {
+                    self.insts[j].a = LirOperand::Register(src);
+                    scalar_regs.remove(&dst);
+                } else {
+                    self.insts[j].consume |= 1;
+                    scalar_regs.remove(&dst);
+                }
+                keep[i] = false;
+                changed = true;
+            }
+            // Rule BP: BIND_PATTERN immediately after a successful
+            // TEST_PATTERN of the same pattern and local value repeats the
+            // bindings that TEST_PATTERN already performed.
+            for j in 0..len {
+                if !keep[j] || self.insts[j].op != CoreOp::BindPattern {
+                    continue;
+                }
+                let (LirOperand::PatternDesc(pattern), LirOperand::Register(value_reg)) =
+                    (self.insts[j].a, self.insts[j].b)
+                else {
+                    continue;
+                };
+                if value_reg >= self.local_count {
+                    continue;
+                }
+                let Some(branch) = (0..j).rev().find(|&k| keep[k]) else {
+                    continue;
+                };
+                if self.insts[branch].op != CoreOp::JumpIfFalse {
+                    continue;
+                }
+                let Some(test) = (0..branch).rev().find(|&k| keep[k]) else {
+                    continue;
+                };
+                if self.insts[test].op != CoreOp::TestPattern
+                    || self.insts[test].a != LirOperand::PatternDesc(pattern)
+                    || self.insts[test].b != LirOperand::Register(value_reg)
+                    || self.insts[branch].a != self.insts[test].c
+                {
+                    continue;
+                }
+                let Some(desc) = self.patterns.get(pattern as usize) else {
+                    continue;
+                };
+                if pattern_binds_register(desc, value_reg) {
+                    continue;
+                }
+                if has_referenced_label_between(
+                    &self.labels,
+                    &referenced_labels,
+                    test,
+                    j,
+                    true,
+                ) {
+                    continue;
+                }
+                keep[j] = false;
+                changed = true;
+            }            // Rule MC: fold a METHOD_CALL immediately followed by clearing
+            // its otherwise-unused temporary result into the descriptor's
+            // discard flag.
+            for i in 0..len {
+                if !keep[i] || self.insts[i].op != CoreOp::MethodCall {
+                    continue;
+                }
+                let (LirOperand::Register(dst), LirOperand::MethodDesc(desc_idx)) =
+                    (self.insts[i].a, self.insts[i].b)
+                else {
+                    continue;
+                };
+                if dst < self.local_count {
+                    continue;
+                }
+                let mut desc_uses = 0usize;
+                for k in 0..len {
+                    if keep[k]
+                        && self.insts[k].op == CoreOp::MethodCall
+                        && self.insts[k].b == LirOperand::MethodDesc(desc_idx)
+                    {
+                        desc_uses += 1;
+                    }
+                }
+                if desc_uses != 1 {
+                    continue;
+                }
+                let Some(j) = (i + 1..len).find(|&k| keep[k]) else {
+                    continue;
+                };
+                if self.insts[j].op != CoreOp::LoadNone
+                    || self.insts[j].a != LirOperand::Register(dst)
+                {
+                    continue;
+                }
+                if has_referenced_label_between(
+                    &self.labels,
+                    &referenced_labels,
+                    i,
+                    j,
+                    true,
+                ) {
+                    continue;
+                }
+                let mut used_elsewhere = false;
+                for k in 0..len {
+                    if !keep[k] || k == i || k == j {
+                        continue;
+                    }
+                    let inst = &self.insts[k];
+                    if inst.op == CoreOp::LoadNone && inst.a == LirOperand::Register(dst) {
+                        continue;
+                    }
+                    if inst_direct_read_count(inst, dst) > 0
+                        || self.inst_descriptor_use_count(inst, dst) > 0
+                    {
+                        used_elsewhere = true;
+                        break;
+                    }
+                }
+                if used_elsewhere {
+                    continue;
+                }
+                let Some(desc) = self.methods.get_mut(desc_idx as usize) else {
+                    continue;
+                };
+                desc.discard = true;
+                scalar_regs.remove(&dst);
+                for k in 0..len {
+                    if keep[k]
+                        && self.insts[k].op == CoreOp::LoadNone
+                        && self.insts[k].a == LirOperand::Register(dst)
+                    {
+                        keep[k] = false;
+                    }
+                }
+                changed = true;
+            }
+            // Rule G: fold a GET_INDEX or GET_ATTR immediately followed by
+            // clearing its temporary base register into the descriptor's
+            // consume_base flag.
+            for i in 0..len {
+                if !keep[i] {
+                    continue;
+                }
+                let op = self.insts[i].op;
+                if op != CoreOp::GetIndex && op != CoreOp::GetAttr {
+                    continue;
+                }
+                let LirOperand::Register(base) = self.insts[i].b else {
+                    continue;
+                };
+                if base < self.local_count {
+                    continue;
+                }
+                if self.insts[i].a == LirOperand::Register(base) {
+                    continue;
+                }
+                let desc_operand = self.insts[i].c;
+                let desc_idx = match desc_operand {
+                    LirOperand::IndexDesc(index) | LirOperand::AttrDesc(index) => index,
+                    _ => continue,
+                };
+                let mut desc_uses = 0usize;
+                for k in 0..len {
+                    if keep[k]
+                        && self.insts[k].op == op
+                        && self.insts[k].c == desc_operand
+                    {
+                        desc_uses += 1;
+                    }
+                }
+                if desc_uses != 1 {
+                    continue;
+                }
+                let mut clear_indices = Vec::new();
+                for k in (i + 1)..len {
+                    if !keep[k] {
+                        continue;
+                    }
+                    if self.insts[k].op != CoreOp::LoadNone {
+                        break;
+                    }
+                    if self.insts[k].a == LirOperand::Register(base) {
+                        clear_indices.push(k);
+                    }
+                }
+                if clear_indices.is_empty() {
+                    continue;
+                }
+                if clear_indices.iter().any(|&k| {
+                    has_referenced_label_between(
+                        &self.labels,
+                        &referenced_labels,
+                        i,
+                        k,
+                        true,
+                    )
+                }) {
+                    continue;
+                }
+                let desc_slot = desc_idx as usize;
+                let already = match op {
+                    CoreOp::GetIndex => self
+                        .index_descs
+                        .get(desc_slot)
+                        .is_some_and(|desc| desc.consume_base),
+                    CoreOp::GetAttr => self
+                        .attr_descs
+                        .get(desc_slot)
+                        .is_some_and(|desc| desc.consume_base),
+                    _ => false,
+                };
+                if already {
+                    continue;
+                }
+                match op {
+                    CoreOp::GetIndex => {
+                        if let Some(desc) = self.index_descs.get_mut(desc_slot) {
+                            desc.consume_base = true;
+                        }
+                    }
+                    CoreOp::GetAttr => {
+                        if let Some(desc) = self.attr_descs.get_mut(desc_slot) {
+                            desc.consume_base = true;
+                        }
+                    }
+                    _ => {}
+                }
+                scalar_regs.remove(&base);
+                for k in clear_indices {
+                    keep[k] = false;
+                }
+                changed = true;
+            }            // Rule Z: returning a freshly loaded constant none is RETURN_NONE.
+            for i in 0..len {
+                if !keep[i] || self.insts[i].op != CoreOp::LoadConst {
+                    continue;
+                }
+                let (LirOperand::Register(reg), LirOperand::Const(id)) =
+                    (self.insts[i].a, self.insts[i].b)
+                else {
+                    continue;
+                };
+                if !matches!(
+                    self.function.constants.get(id.index()),
+                    Some(Value::None)
+                ) {
+                    continue;
+                }
+                let Some(j) = (i + 1..len).find(|&k| keep[k]) else {
+                    continue;
+                };
+                if self.insts[j].op != CoreOp::Return
+                    || self.insts[j].a != LirOperand::Register(reg)
+                {
+                    continue;
+                }
+                if has_referenced_label_between(
+                    &self.labels,
+                    &referenced_labels,
+                    i,
+                    j,
+                    true,
+                ) {
+                    continue;
+                }
+                keep[i] = false;
+                self.insts[j].op = CoreOp::ReturnNone;
+                self.insts[j].a = LirOperand::None;
+                self.insts[j].b = LirOperand::None;
+                self.insts[j].c = LirOperand::None;
+                changed = true;
+            }            // Rule AP: ASSIGN_PLACE already transfers temporary place/value
+            // operands through core_value_take_operand, so a following clear
+            // of one of those temporary registers is redundant.
+            for i in 0..len {
+                if !keep[i] || self.insts[i].op != CoreOp::AssignPlace {
+                    continue;
+                }
+                let LirOperand::AssignDesc(desc_idx) = self.insts[i].a else {
+                    continue;
+                };
+                let Some(desc) = self.assigns.get(desc_idx as usize) else {
+                    continue;
+                };
+                let mut consumed_regs = Vec::new();
+                if let LirValue::Reg(reg) = desc.value {
+                    consumed_regs.push(reg);
+                }
+                for segment in &desc.place.segments {
+                    if let PlaceSegmentDesc::Index(LirValue::Reg(reg)) = segment {
+                        consumed_regs.push(*reg);
+                    }
+                }
+                if consumed_regs.is_empty() {
+                    continue;
+                }
+                for k in (i + 1)..len {
+                    if !keep[k] {
+                        continue;
+                    }
+                    if self.insts[k].op != CoreOp::LoadNone {
+                        break;
+                    }
+                    let LirOperand::Register(clear_reg) = self.insts[k].a else {
+                        break;
+                    };
+                    if clear_reg < self.local_count
+                        || !consumed_regs.contains(&clear_reg)
+                    {
+                        break;
+                    }
+                    if has_referenced_label_between(
+                        &self.labels,
+                        &referenced_labels,
+                        i,
+                        k,
+                        true,
+                    ) {
+                        break;
+                    }
+                    scalar_regs.remove(&clear_reg);
+                    keep[k] = false;
+                    changed = true;
+                }
+            }
+            // Rule T2: with no in-frame handlers/finally, clears before a
+            // terminal throw/no-match only delay register drops until the
+            // frame is unwound immediately by that instruction.
+            if self.handlers.is_empty() && self.finally_descs.is_empty() {
+                for i in 0..len {
+                    if !keep[i] {
+                        continue;
+                    }
+                    let op = self.insts[i].op;
+                    if op != CoreOp::Throw && op != CoreOp::NoMatch {
+                        continue;
+                    }
+                    let protected_reg = match self.insts[i].a {
+                        LirOperand::Register(reg) => Some(reg),
+                        _ => None,
+                    };
+                    for k in (0..i).rev() {
+                        if !keep[k] {
+                            continue;
+                        }
+                        if self.insts[k].op != CoreOp::LoadNone {
+                            break;
+                        }
+                        let LirOperand::Register(reg) = self.insts[k].a else {
+                            break;
+                        };
+                        if Some(reg) == protected_reg || reg < self.local_count {
+                            break;
+                        }
+                        keep[k] = false;
+                        scalar_regs.remove(&reg);
+                        changed = true;
+                    }
+                }
+            }            // Rule T: clears immediately before a RETURN only release register
+            // values that RETURN's frame teardown releases moments later. They
+            // are unobservable unless they clear the returned register itself.
+            for i in 0..len {
+                if !keep[i] || self.insts[i].op != CoreOp::Return {
+                    continue;
+                }
+                let LirOperand::Register(return_reg) = self.insts[i].a else {
+                    continue;
+                };
+                for k in (0..i).rev() {
+                    if !keep[k] {
+                        continue;
+                    }
+                    if self.insts[k].op != CoreOp::LoadNone {
+                        break;
+                    }
+                    if self.insts[k].a == LirOperand::Register(return_reg) {
+                        break;
+                    }
+                    keep[k] = false;
+                    changed = true;
+                }
+            }
+            // Rule R1: retarget `MOVE_REG dst <- src; RETURN dst` directly at
+            // src when dst is otherwise dead and RETURN has no alternate entry.
+            for i in 0..len {
+                if !keep[i] || self.insts[i].op != CoreOp::MoveReg {
+                    continue;
+                }
+                let (LirOperand::Register(dst), LirOperand::Register(src)) =
+                    (self.insts[i].a, self.insts[i].b)
+                else {
+                    continue;
+                };
+                if dst < self.local_count || dst == src {
+                    continue;
+                }
+                let Some(j) = (i + 1..len).find(|&k| keep[k]) else {
+                    continue;
+                };
+                if self.insts[j].op != CoreOp::Return || self.insts[j].a != LirOperand::Register(dst)
+                {
+                    continue;
+                }
+                if has_referenced_label_between(
+                    &self.labels,
+                    &referenced_labels,
+                    i,
+                    j,
+                    true,
+                ) {
+                    continue;
+                }
+                let mut used_elsewhere = false;
+                for k in 0..len {
+                    if !keep[k] || k == i || k == j {
+                        continue;
+                    }
+                    let inst = &self.insts[k];
+                    if inst_direct_read_count(inst, dst) > 0
+                        || self.inst_descriptor_use_count(inst, dst) > 0
+                        || self.inst_writes_reg(inst, dst)
+                    {
+                        used_elsewhere = true;
+                        break;
+                    }
+                }
+                if used_elsewhere {
+                    continue;
+                }
+                scalar_regs.remove(&dst);
+                self.insts[j].a = LirOperand::Register(src);
+                keep[i] = false;
+                changed = true;
+            }
             // Rule 3: remove self local stores.
             for i in 0..len {
                 if !keep[i] || self.insts[i].op != CoreOp::StoreLocal {
@@ -2606,12 +4474,13 @@ impl Lowerer {
                 {
                     continue;
                 }
-                if self
-                    .labels
-                    .iter()
-                    .flatten()
-                    .any(|&t| t as usize > i && t as usize <= j)
-                {
+                if has_referenced_label_between(
+                    &self.labels,
+                    &referenced_labels,
+                    i,
+                    j,
+                    true,
+                ) {
                     continue;
                 }
                 let mut dst_uses = 0usize;
@@ -2649,6 +4518,8 @@ impl Lowerer {
                 {
                     continue;
                 }
+                scalar_regs.remove(&dst);
+                scalar_regs.insert(src);
                 self.insts[i].a = LirOperand::Register(src);
                 self.insts[i].b = LirOperand::Register(src);
                 for k in 0..len {
@@ -2706,12 +4577,13 @@ impl Lowerer {
                 {
                     continue;
                 }
-                if self
-                    .labels
-                    .iter()
-                    .flatten()
-                    .any(|&t| t as usize > i && t as usize <= j)
-                {
+                if has_referenced_label_between(
+                    &self.labels,
+                    &referenced_labels,
+                    i,
+                    j,
+                    true,
+                ) {
                     continue;
                 }
                 let mut src_reads = 0usize;
@@ -2739,6 +4611,11 @@ impl Lowerer {
                 if src_reads != 0 || src_written_after || dst_store_use {
                     continue;
                 }
+                let dst_scalar = scalar_regs.remove(&dst);
+                scalar_regs.remove(&src);
+                if dst_scalar {
+                    scalar_regs.insert(src);
+                }
                 self.insts[i].a = LirOperand::Register(src);
                 for k in 0..len {
                     if !keep[k] || k == i {
@@ -2763,7 +4640,107 @@ impl Lowerer {
                 keep[j] = false;
                 changed = true;
             }
-            // Rule 0e: remove a duplicate immediate clear of the same
+            // Rule BC: fold an immediately following clear of a temporary
+            // binary/unary operand into the instruction's consume mask.
+            for i in 0..len {
+                if !keep[i] {
+                    continue;
+                }
+                let op = self.insts[i].op;
+                let is_binary = matches!(
+                    op,
+                    CoreOp::Add
+                        | CoreOp::Sub
+                        | CoreOp::Mul
+                        | CoreOp::Div
+                        | CoreOp::Rem
+                        | CoreOp::Pow
+                        | CoreOp::BitAnd
+                        | CoreOp::BitOr
+                        | CoreOp::BitXor
+                        | CoreOp::Shl
+                        | CoreOp::Shr
+                        | CoreOp::Eq
+                        | CoreOp::NotEq
+                        | CoreOp::Lt
+                        | CoreOp::LtEq
+                        | CoreOp::Gt
+                        | CoreOp::GtEq
+                        | CoreOp::In
+                );
+                let is_unary = matches!(
+                    op,
+                    CoreOp::UnaryNeg | CoreOp::UnaryNot | CoreOp::UnaryBitNot
+                );
+                if !is_binary && !is_unary {
+                    continue;
+                }
+                let b_reg = match self.insts[i].b {
+                    LirOperand::Register(reg) => Some(reg),
+                    _ => None,
+                };
+                let c_reg = if is_binary {
+                    match self.insts[i].c {
+                        LirOperand::Register(reg) => Some(reg),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if b_reg.is_none() && c_reg.is_none() {
+                    continue;
+                }
+                let mut consume = self.insts[i].consume;
+                let mut removed_any = false;
+                for k in (i + 1)..len {
+                    if !keep[k] {
+                        continue;
+                    }
+                    if self.insts[k].op != CoreOp::LoadNone {
+                        break;
+                    }
+                    let LirOperand::Register(clear_reg) = self.insts[k].a else {
+                        break;
+                    };
+                    let mut bits = 0u8;
+                    if b_reg == Some(clear_reg) && (consume & 1) == 0 {
+                        bits |= 1;
+                    }
+                    if is_binary && c_reg == Some(clear_reg) && (consume & 2) == 0 {
+                        bits |= 2;
+                    }
+                    if bits == 0 || clear_reg < self.local_count {
+                        break;
+                    }
+                    if has_referenced_label_between(
+                        &self.labels,
+                        &referenced_labels,
+                        i,
+                        k,
+                        true,
+                    ) {
+                        break;
+                    }
+                    consume |= bits;
+                    keep[k] = false;
+                    removed_any = true;
+                }
+                if !removed_any {
+                    continue;
+                }
+                self.insts[i].consume = consume;
+                if consume & 1 != 0 {
+                    if let Some(reg) = b_reg {
+                        scalar_regs.remove(&reg);
+                    }
+                }
+                if consume & 2 != 0 {
+                    if let Some(reg) = c_reg {
+                        scalar_regs.remove(&reg);
+                    }
+                }
+                changed = true;
+            }            // Rule 0e: remove a duplicate immediate clear of the same
             // register (the register is already empty).
             for i in 1..len {
                 if !keep[i] {
@@ -2777,18 +4754,234 @@ impl Lowerer {
                 };
                 if self.insts[prev].op == CoreOp::LoadNone
                     && self.insts[prev].a == self.insts[i].a
-                    && !self
-                        .labels
-                        .iter()
-                        .flatten()
-                        .any(|&t| t as usize > prev && t as usize <= i)
+                    && !has_referenced_label_between(
+                        &self.labels,
+                        &referenced_labels,
+                        prev,
+                        i,
+                        true,
+                    )
                 {
                     keep[i] = false;
                     changed = true;
                 }
             }
+            // Rule J1: thread control-flow targets through unconditional
+            // JUMP trampolines.
+            for i in 0..len {
+                if !keep[i] {
+                    continue;
+                }
+                if !matches!(
+                    self.insts[i].op,
+                    CoreOp::Jump
+                        | CoreOp::JumpIfFalse
+                        | CoreOp::JumpIfBound
+                        | CoreOp::LoopJump
+                ) {
+                    continue;
+                }
+                let Some(original_target) = self.insts[i].target else {
+                    continue;
+                };
+                let mut target = original_target;
+                let mut steps = 0usize;
+                loop {
+                    let Some(Some(position)) = self.labels.get(target.index()).copied() else {
+                        break;
+                    };
+                    let Some(position) = next_kept_at_or_after(&keep, position as usize) else {
+                        break;
+                    };
+                    if position >= len || !keep[position] {
+                        break;
+                    }
+                    if self.insts[position].op != CoreOp::Jump {
+                        break;
+                    }
+                    let Some(next) = self.insts[position].target else {
+                        break;
+                    };
+                    if next == target || steps >= 64 {
+                        break;
+                    }
+                    target = next;
+                    steps += 1;
+                }
+                if target != original_target {
+                    self.insts[i].target = Some(target);
+                    changed = true;
+                }
+            }
+            // Rule J0: drop an unconditional JUMP whose target is the next
+            // kept instruction (fallthrough reaches the same place).
+            for i in 0..len {
+                if !keep[i] || self.insts[i].op != CoreOp::Jump {
+                    continue;
+                }
+                let Some(label) = self.insts[i].target else {
+                    continue;
+                };
+                let Some(Some(position)) = self.labels.get(label.index()).copied() else {
+                    continue;
+                };
+                let Some(target_pos) = next_kept_at_or_after(&keep, position as usize) else {
+                    continue;
+                };
+                let Some(next_pos) = next_kept_at_or_after(&keep, i + 1) else {
+                    continue;
+                };
+                if target_pos == next_pos {
+                    keep[i] = false;
+                    changed = true;
+                }
+            }
+            // Rule D: drop unreachable instructions after an unconditional
+            // transfer until the next control-referenced label.
+            {
+                let referenced_now = self.control_referenced_labels();
+                let mut protected_positions: HashSet<usize> = HashSet::new();
+                for (id, target) in self.labels.iter().enumerate() {
+                    if !referenced_now.contains(&LabelId(id as u32)) {
+                        continue;
+                    }
+                    if let Some(position) = *target {
+                        if let Some(effective) =
+                            next_kept_at_or_after(&keep, position as usize)
+                        {
+                            protected_positions.insert(effective);
+                        }
+                    }
+                }
+                let mut prev_unconditional = false;
+                for i in 0..len {
+                    if !keep[i] {
+                        continue;
+                    }
+                    let has_label = protected_positions.contains(&i);
+                    if prev_unconditional && !has_label {
+                        keep[i] = false;
+                        changed = true;
+                        continue;
+                    }
+                    prev_unconditional = matches!(
+                        self.insts[i].op,
+                        CoreOp::Jump
+                            | CoreOp::LoopJump
+                            | CoreOp::Return
+                            | CoreOp::ReturnNone
+                            | CoreOp::Throw
+                            | CoreOp::NoMatch
+                    );
+                }
+            }
             if changed {
                 continue;
+            }
+            // Rule F: a FORMAT immediately followed by clears of its temporary
+            // value operands can consume those operands directly, dropping the
+            // clears. Only the last occurrence of a repeated operand is
+            // consumed and only when no non-clear instruction intervenes and
+            // no control-flow label sits between the format and the clears.
+            for i in 0..len {
+                if !keep[i] || self.insts[i].op != CoreOp::Format {
+                    continue;
+                }
+                let LirOperand::FormatDesc(desc_idx) = self.insts[i].b else {
+                    continue;
+                };
+                let mut desc_uses = 0usize;
+                for k in 0..len {
+                    if keep[k]
+                        && self.insts[k].op == CoreOp::Format
+                        && self.insts[k].b == LirOperand::FormatDesc(desc_idx)
+                    {
+                        desc_uses += 1;
+                    }
+                }
+                if desc_uses != 1 {
+                    continue;
+                }
+                let format_dst = match self.insts[i].a {
+                    LirOperand::Register(dst) => dst,
+                    _ => continue,
+                };
+                let Some(desc) = self.format_descs.get(desc_idx as usize) else {
+                    continue;
+                };
+                if desc.consume.len() != desc.parts.len()
+                    || desc.consume.iter().any(|&consumed| consumed)
+                {
+                    continue;
+                }
+                let parts = desc.parts.clone();
+                let mut last_part: HashMap<Register, usize> = HashMap::new();
+                for (part_index, part) in parts.iter().enumerate() {
+                    if let FormatPartDesc::Value(LirValue::Reg(reg)) = part {
+                        if *reg >= self.local_count {
+                            last_part.insert(*reg, part_index);
+                        }
+                    }
+                }
+                if last_part.is_empty() {
+                    continue;
+                }
+                let mut run_end = i + 1;
+                while run_end < len {
+                    if !keep[run_end] {
+                        run_end += 1;
+                        continue;
+                    }
+                    if self.insts[run_end].op != CoreOp::LoadNone {
+                        break;
+                    }
+                    run_end += 1;
+                }
+                let mut consumed_regs: Vec<(Register, usize)> = Vec::new();
+                let mut clears_to_remove: Vec<usize> = Vec::new();
+                for (&reg, &part_index) in &last_part {
+                    if reg == format_dst {
+                        continue;
+                    }
+                    let clear_indices: Vec<usize> = (i + 1..run_end)
+                        .filter(|&k| {
+                            keep[k]
+                                && self.insts[k].op == CoreOp::LoadNone
+                                && self.insts[k].a == LirOperand::Register(reg)
+                        })
+                        .collect();
+                    if clear_indices.is_empty() {
+                        continue;
+                    }
+                    let labels_safe = clear_indices.iter().all(|&k| {
+                        !has_referenced_label_between(
+                            &self.labels,
+                            &referenced_labels,
+                            i,
+                            k,
+                            true,
+                        )
+                    });
+                    if !labels_safe {
+                        continue;
+                    }
+                    consumed_regs.push((reg, part_index));
+                    clears_to_remove.extend(clear_indices);
+                }
+                if consumed_regs.is_empty() {
+                    continue;
+                }
+                clears_to_remove.sort_unstable();
+                clears_to_remove.dedup();
+                for (reg, part_index) in consumed_regs {
+                    if let Some(desc) = self.format_descs.get_mut(desc_idx as usize) {
+                        desc.consume[part_index] = true;
+                    }
+                    scalar_regs.remove(&reg);
+                }
+                for k in clears_to_remove {
+                    keep[k] = false;
+                }
             }
             break;
         }
@@ -3788,7 +5981,10 @@ impl Lowerer {
                 let dst = first_result(0)?;
                 let base_reg = self.materialize_reg(*base, line)?;
                 let key_value = self.value_operand(*key)?;
-                let desc = self.add_index_desc(IndexDesc { key: key_value })?;
+                let desc = self.add_index_desc(IndexDesc {
+                    key: key_value,
+                    consume_base: false,
+                })?;
                 self.push_inst(LirInst::new(
                     CoreOp::GetIndex,
                     LirOperand::Register(dst),
@@ -3804,6 +6000,7 @@ impl Lowerer {
                 let desc = self.add_attr_desc(AttrDesc {
                     name: *attr,
                     export: *export,
+                    consume_base: false,
                 })?;
                 self.push_inst(LirInst::new(
                     CoreOp::GetAttr,
@@ -3853,7 +6050,11 @@ impl Lowerer {
                         }
                     }
                 }
-                let desc = self.add_format_desc(FormatDesc { parts: desc_parts })?;
+                let consume = vec![false; desc_parts.len()];
+                let desc = self.add_format_desc(FormatDesc {
+                    parts: desc_parts,
+                    consume,
+                })?;
                 self.push_inst(LirInst::new(
                     CoreOp::Format,
                     LirOperand::Register(dst),
@@ -3989,6 +6190,7 @@ impl Lowerer {
                     callee: callee_value,
                     args: call_args,
                     kwargs: call_kwargs,
+                    discard: false,
                 })?;
                 self.push_inst(LirInst::new(
                     CoreOp::Call,
@@ -4033,6 +6235,7 @@ impl Lowerer {
                     args: call_args,
                     kwargs: call_kwargs,
                     export: *export,
+                    discard: false,
                 })?;
                 self.push_inst(LirInst::new(
                     CoreOp::MethodCall,
@@ -4499,6 +6702,137 @@ fn bitset_has(bits: &[u64], index: u16) -> bool {
         .is_some_and(|word| word & (1u64 << (index % 64)) != 0)
 }
 
+fn lower_const_is_scalar(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::Number(_)
+            | Value::Bool(_)
+            | Value::None
+            | Value::Builtin(_)
+            | Value::BuiltinRef(_)
+            | Value::EnumType(_)
+            | Value::RecordType(_)
+    )
+}
+
+fn lower_operand_is_scalar(function: &CFunction, operand: Operand) -> bool {
+    match operand {
+        Operand::Const(id) => function
+            .constants
+            .get(id.index())
+            .is_some_and(lower_const_is_scalar),
+        Operand::Value(value) => function.value_class(value) == Some(ValueClass::Scalar),
+    }
+}
+
+/// Local frame slots whose every store/load is statically scalar. Used only
+/// as a peephole proof that a scalar-guaranteeing operation consumed a Number
+/// operand (so a following temp clear is a no-op).
+fn infer_scalar_local_registers(function: &CFunction) -> HashSet<Register> {
+    let n = function.locals.len();
+    let mut ok = vec![true; n];
+    let mut has_store = vec![false; n];
+    for param in &function.param_decls {
+        if let Some(flag) = ok.get_mut(param.local.index()) {
+            *flag = false;
+        }
+    }
+    if let Some(self_slot) = infer_self_slot(function) {
+        if let Some(flag) = ok.get_mut(self_slot.index()) {
+            *flag = false;
+        }
+    }
+    for local in &function.captured_locals {
+        if let Some(flag) = ok.get_mut(local.index()) {
+            *flag = false;
+        }
+    }
+    for (index, decl) in function.locals.iter().enumerate() {
+        if decl.name.starts_with('<') {
+            ok[index] = false;
+        }
+    }
+    for block in &function.blocks {
+        for inst in &block.insts {
+            match &inst.kind {
+                InstKind::StoreSlot {
+                    slot: SlotRef::Local(local),
+                    value,
+                } => {
+                    if local.index() >= n {
+                        continue;
+                    }
+                    has_store[local.index()] = true;
+                    if !lower_operand_is_scalar(function, *value) {
+                        ok[local.index()] = false;
+                    }
+                }
+                InstKind::LoadSlot(SlotRef::Local(local)) => {
+                    if local.index() >= n {
+                        continue;
+                    }
+                    for &result in &inst.results {
+                        if function.value_class(result) != Some(ValueClass::Scalar) {
+                            ok[local.index()] = false;
+                        }
+                    }
+                }
+                InstKind::AssignPlace { place, value, op } => {
+                    if let SlotRef::Local(local) = place.root {
+                        if local.index() < n {
+                            if place.segments.is_empty()
+                                && op.is_none()
+                                && lower_operand_is_scalar(function, *value)
+                            {
+                                has_store[local.index()] = true;
+                            } else {
+                                ok[local.index()] = false;
+                            }
+                        }
+                    }
+                }
+                InstKind::MethodCall {
+                    receiver: MethodReceiver::Place(place),
+                    ..
+                } => {
+                    if let SlotRef::Local(local) = place.root {
+                        if let Some(flag) = ok.get_mut(local.index()) {
+                            *flag = false;
+                        }
+                    }
+                }
+                InstKind::IterPrepare { slot, .. } | InstKind::IterNext { slot } => {
+                    if let Some(flag) = ok.get_mut(slot.index()) {
+                        *flag = false;
+                    }
+                }
+                InstKind::TestPattern { pattern, .. } | InstKind::BindPattern { pattern, .. } => {
+                    if let Some(pattern) = function.patterns.get(pattern.index()) {
+                        let mut bound = Vec::new();
+                        collect_pattern_bound_locals(pattern, &mut |local| bound.push(local));
+                        if let Pattern::Variant {
+                            root: PatternHeadRoot::Slot(SlotRef::Local(local)),
+                            ..
+                        } = pattern
+                        {
+                            bound.push(local.0);
+                        }
+                        for local in bound {
+                            if let Some(flag) = ok.get_mut(local as usize) {
+                                *flag = false;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (0..n)
+        .filter(|&index| ok[index] && has_store[index])
+        .map(|index| index as Register)
+        .collect()
+}
 fn collect_pattern_bound_locals(pattern: &Pattern, out: &mut impl FnMut(u16)) {
     match pattern {
         Pattern::Bind(ValueTarget::Local(local)) => out(local.0),
@@ -4758,6 +7092,31 @@ fn compute_block_initialized_locals(function: &CFunction, words: usize) -> Vec<u
         }
     }
     states
+}
+
+fn has_referenced_label_between(
+    labels: &[Option<u32>],
+    referenced: &HashSet<LabelId>,
+    start: usize,
+    end: usize,
+    include_end: bool,
+) -> bool {
+    for (id, target) in labels.iter().enumerate() {
+        if !referenced.contains(&LabelId(id as u32)) {
+            continue;
+        }
+        if let Some(pos) = *target {
+            let pos = pos as usize;
+            if pos > start && (pos < end || (include_end && pos == end)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn next_kept_at_or_after(keep: &[bool], pos: usize) -> Option<usize> {
+    (pos..keep.len()).find(|&index| keep[index])
 }
 
 fn inst_direct_read_count(inst: &LirInst, reg: Register) -> usize {

@@ -89,7 +89,22 @@ fn pattern_operands_non_linear(function: &CFunction, pattern_id: PatternId) -> b
     all
 }
 
-fn cse_key(function: &CFunction, inst: &Inst) -> Option<CseKey> {
+fn cse_key(
+    function: &CFunction,
+    inst: &Inst,
+    const_canonical: &[ConstId],
+) -> Option<CseKey> {
+    let canonical = |operand: Operand| -> Operand {
+        match operand {
+            Operand::Const(id) => Operand::Const(
+                const_canonical
+                    .get(id.index())
+                    .copied()
+                    .unwrap_or(id),
+            ),
+            other => other,
+        }
+    };
     if inst.results.len() != 1 || inst.kind.result_count() != 1 {
         return None;
     }
@@ -106,7 +121,7 @@ fn cse_key(function: &CFunction, inst: &Inst) -> Option<CseKey> {
         InstKind::Truthy(operand)
             if util::operand_is_non_linear(function, *operand) =>
         {
-            Some(CseKey::Truthy(*operand))
+            Some(CseKey::Truthy(canonical(*operand)))
         }
         InstKind::TestPattern { pattern, value }
             if util::operand_is_non_linear(function, *value)
@@ -114,7 +129,7 @@ fn cse_key(function: &CFunction, inst: &Inst) -> Option<CseKey> {
         {
             Some(CseKey::TestPattern {
                 pattern: *pattern,
-                value: *value,
+                value: canonical(*value),
             })
         }
         InstKind::Unary { op, value }
@@ -123,7 +138,7 @@ fn cse_key(function: &CFunction, inst: &Inst) -> Option<CseKey> {
         {
             Some(CseKey::Unary {
                 op: unary_tag(*op),
-                value: *value,
+                value: canonical(*value),
             })
         }
         InstKind::Binary { op, lhs, rhs }
@@ -132,8 +147,8 @@ fn cse_key(function: &CFunction, inst: &Inst) -> Option<CseKey> {
         {
             Some(CseKey::Binary {
                 op: binary_tag(*op),
-                lhs: *lhs,
-                rhs: *rhs,
+                lhs: canonical(*lhs),
+                rhs: canonical(*rhs),
             })
         }
         _ => None,
@@ -195,15 +210,26 @@ fn dominator_children(function: &CFunction) -> Option<Vec<Vec<usize>>> {
         return None;
     }
     let preds = compute_predecessors(function);
-    let mut dom = vec![vec![false; n]; n];
-    for b in 0..n {
-        dom[entry][b] = b == entry;
-    }
+    // Initialize non-entry blocks to the universal dominator set so loops
+    // converge to the correct greatest fixed point (starting from false
+    // leaves blocks inside cycles without their entry dominator).
+    let mut dom = vec![vec![true; n]; n];
+    dom[entry].fill(false);
+    dom[entry][entry] = true;
     let mut changed = true;
     while changed {
         changed = false;
         for b in 0..n {
-            if b == entry || preds[b].is_empty() {
+            if b == entry {
+                continue;
+            }
+            if preds[b].is_empty() {
+                let before = dom[b].clone();
+                dom[b].fill(false);
+                dom[b][b] = true;
+                if dom[b] != before {
+                    changed = true;
+                }
                 continue;
             }
             for d in 0..n {
@@ -253,6 +279,17 @@ pub fn cse_function(function: &mut CFunction) -> CseStats {
     let Some(children) = dominator_children(function) else {
         return stats;
     };
+    let mut const_canonical: Vec<ConstId> = Vec::with_capacity(function.constants.len());
+    for index in 0..function.constants.len() {
+        let mut canonical = ConstId(index as u32);
+        for earlier in 0..index {
+            if function.constants[earlier] == function.constants[index] {
+                canonical = const_canonical[earlier];
+                break;
+            }
+        }
+        const_canonical.push(canonical);
+    }
     let entry = function.entry.index();
     let mut table: HashMap<CseKey, ValueId> = HashMap::new();
     let mut stack = vec![Frame {
@@ -270,7 +307,7 @@ pub fn cse_function(function: &mut CFunction) -> CseStats {
             while index < function.blocks[bi].insts.len() {
                 let (key, result) = {
                     let inst = &function.blocks[bi].insts[index];
-                    match cse_key(function, inst) {
+                    match cse_key(function, inst, &const_canonical) {
                         Some(key) => (key, inst.results[0]),
                         None => {
                             index += 1;

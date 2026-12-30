@@ -127,6 +127,7 @@ mod tests {
             try_states,
             caught_error: None,
             return_reg: None,
+            discard_return: false,
             call_line: 0,
             is_external_root: false,
         }

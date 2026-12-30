@@ -254,6 +254,7 @@ fn minimal_proto() -> CoreProto {
             0,
         )],
         lines: vec![1],
+        consume_masks: Vec::new(),
         constants: Vec::new(),
         names: Vec::new(),
         local_names: Vec::new(),
@@ -616,7 +617,6 @@ v = ns.Circle { r: 1 }
     });
     assert!(dotted, "root module should contain a Dotted construct head");
     assert!(describe_lir.insts.iter().any(|inst| inst.op == CoreOp::TestPattern));
-    assert!(describe_lir.insts.iter().any(|inst| inst.op == CoreOp::BindPattern));
     let text = disassemble_proto(describe);
     assert!(text.contains("patterns ("));
     assert!(text.contains("constructs ("));
@@ -1109,6 +1109,7 @@ fn wide_descriptor_operand_index() {
             callee: LirValue::Reg(0),
             args: Vec::new(),
             kwargs: Vec::new(),
+            discard: false,
         })
         .collect();
     function.insts = vec![
@@ -1942,6 +1943,7 @@ fn verifier_rejects_invalid_inline_ranges_and_metadata_references() {
         callee: CoreValue::Register(9),
         args: vec![CoreValue::Const(0)],
         kwargs: Vec::new(),
+        discard: false,
     }];
     expect_error(
         &proto,

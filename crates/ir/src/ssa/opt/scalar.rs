@@ -24,6 +24,85 @@ use levitas_core::ops::{BinaryOp, MethodId, UnaryOp};
 use levitas_core::value::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+/// Merge repeated scalar `LoadSlot` reads of an unmodified local within a
+/// straight-line block. The second load cannot produce a new diagnostic
+/// because the first load already succeeded, and the local is not captured
+/// or written in between.
+fn merge_repeated_scalar_local_loads(function: &mut CFunction) -> usize {
+    let pattern_values = util::pattern_referenced_values(function);
+    let captured = function.captured_locals.clone();
+    let scalar_values: HashSet<ValueId> = function
+        .value_classes
+        .iter()
+        .filter(|(_, class)| **class == ValueClass::Scalar)
+        .map(|(value, _)| *value)
+        .collect();
+    let mut replacements: HashMap<ValueId, Operand> = HashMap::new();
+    let mut removed_any = false;
+    for block in &mut function.blocks {
+        let mut last_load: HashMap<LocalId, ValueId> = HashMap::new();
+        let old = std::mem::take(&mut block.insts);
+        block.insts.reserve(old.len());
+        for inst in old {
+            let mut keep = true;
+            match &inst.kind {
+                InstKind::LoadSlot(SlotRef::Local(local))
+                    if inst.results.len() == 1
+                        && scalar_values.contains(&inst.results[0])
+                        && !captured.contains(local)
+                        && !pattern_values.contains(&inst.results[0]) =>
+                {
+                    let result = inst.results[0];
+                    if let Some(&previous) = last_load.get(local) {
+                        replacements.insert(result, Operand::Value(previous));
+                        keep = false;
+                        removed_any = true;
+                    } else {
+                        last_load.insert(*local, result);
+                    }
+                }
+                InstKind::StoreSlot {
+                    slot: SlotRef::Local(local),
+                    ..
+                }
+                | InstKind::AssignPlace {
+                    place: Place {
+                        root: SlotRef::Local(local),
+                        ..
+                    },
+                    ..
+                } => {
+                    last_load.remove(local);
+                }
+                InstKind::MethodCall {
+                    receiver: MethodReceiver::Place(place),
+                    ..
+                } => {
+                    if let SlotRef::Local(local) = place.root {
+                        last_load.remove(&local);
+                    }
+                }
+                InstKind::IterPrepare { slot, .. } | InstKind::IterNext { slot } => {
+                    last_load.remove(slot);
+                }
+                InstKind::TestPattern { .. }
+                | InstKind::BindPattern { .. }
+                | InstKind::CleanupPoint(_)
+                | InstKind::ClearRange { .. } => {
+                    last_load.clear();
+                }
+                _ => {}
+            }
+            if keep {
+                block.insts.push(inst);
+            }
+        }
+    }
+    if removed_any {
+        util::substitute_operands(function, &replacements);
+    }
+    replacements.len()
+}
 /// Summary of one scalar analysis/promotion run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ScalarStats {
@@ -488,12 +567,23 @@ pub fn optimize_scalars(function: &mut CFunction) -> ScalarStats {
                         InstKind::LoadSlot(SlotRef::Local(local)) => {
                             active.get(local.index()).copied().unwrap_or(false)
                         }
-                        InstKind::Unary { op, value } => {
-                            *op != UnaryOp::Await
-                                && operand_is_scalar(*value, &function.constants, &scalar_values)
-                        }
+                        InstKind::Unary { op, .. } => *op != UnaryOp::Await,
                         InstKind::Binary { op, lhs, rhs } => match op {
-                            BinaryOp::Add | BinaryOp::Mul => {
+                            // Successful Add with one scalar operand must be
+                            // Number + Number (owned String/List/Bytes
+                            // concatenation requires both operands owned).
+                            BinaryOp::Add => {
+                                operand_is_scalar(*lhs, &function.constants, &scalar_values)
+                                    || operand_is_scalar(
+                                        *rhs,
+                                        &function.constants,
+                                        &scalar_values,
+                                    )
+                            }
+                            // Mul can repeat an owned operand by a scalar
+                            // count, so both operands must be scalar for a
+                            // scalar result.
+                            BinaryOp::Mul => {
                                 operand_is_scalar(*lhs, &function.constants, &scalar_values)
                                     && operand_is_scalar(
                                         *rhs,
@@ -656,6 +746,8 @@ pub fn optimize_scalars(function: &mut CFunction) -> ScalarStats {
     let forwarded = forward_scalar_local_loads(function, &active);
     stats.loads_eliminated += forwarded.loads;
     stats.stores_eliminated += forwarded.stores;
+
+    stats.loads_eliminated += merge_repeated_scalar_local_loads(function);
 
     stats
 }
@@ -1353,6 +1445,19 @@ fn promote_local(function: &mut CFunction, local: LocalId) -> Option<Promotion> 
             param_blocks[bi] = Some(value);
             planned_params += 1;
         }
+    }
+    // Source-level mutable scalar locals crossing a control-flow join stay
+    // in their direct local frame register. LIR folds single-use loads and
+    // stores into that register, whereas block-parameter promotion adds
+    // edge-copy trampolines on branches feeding the join. Compiler hidden
+    // temporaries still promote so expression-result joins stay value-SSA.
+    if planned_params > 0
+        && function
+            .locals
+            .get(local.index())
+            .is_some_and(|decl| !decl.name.starts_with('<'))
+    {
+        return None;
     }
 
     // Track the current SSA value of the local in each block.
