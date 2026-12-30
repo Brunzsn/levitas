@@ -648,7 +648,7 @@ impl<'a> Encoder<'a> {
             .iter()
             .map(|desc| map_finally_desc(desc, label_words))
             .collect::<Result<Vec<_>, EncodeError>>()?;
-        let mut consume_masks = vec![0u8; code.len()];
+        let mut consume_masks = Vec::new();
         for (index, inst) in function.insts.iter().enumerate() {
             if inst.consume == 0 {
                 continue;
@@ -657,8 +657,11 @@ impl<'a> Encoder<'a> {
                 .get(index)
                 .copied()
                 .ok_or(EncodeError::WordOffsetOverflow)? as usize;
-            if word >= consume_masks.len() {
+            if word >= code.len() {
                 return Err(EncodeError::WordOffsetOverflow);
+            }
+            if consume_masks.is_empty() {
+                consume_masks.resize(code.len(), 0);
             }
             consume_masks[word] = inst.consume;
         }

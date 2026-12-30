@@ -9,7 +9,7 @@
 use super::*;
 use crate::interpreter::vm::bytecode::core::{
     sign_extend_16, sign_extend_24, word_a, word_b, word_c, word_opcode, CoreForDesc,
-    CoreMethodReceiver, CorePlaceSegment, CoreSlotRef, CoreValue,
+    CoreMethodReceiver, CorePlaceSegment, CoreSlotRef, CoreValue, COMPACT_CONST_FLAG,
 };
 use crate::interpreter::vm::bytecode::core_isa::CoreOp;
 use levitas_core::ops::MethodId;
@@ -510,6 +510,13 @@ pub(in crate::interpreter) fn try_core_fast_step(
                 return false;
             };
             regs[a] = Some(out);
+            if !proto.consume_masks.is_empty() {
+                if let Some(&mask) = proto.consume_masks.get(start_ip) {
+                    if mask & 1 != 0 && b >= proto.local_count as usize {
+                        regs[b] = Some(Value::None);
+                    }
+                }
+            }
             *ip = next;
             true
         }
@@ -545,6 +552,22 @@ pub(in crate::interpreter) fn try_core_fast_step(
             };
             let branch_truthy = out.truthy();
             regs[a] = Some(out);
+            if !proto.consume_masks.is_empty() {
+                if let Some(&mask) = proto.consume_masks.get(start_ip) {
+                    if mask & 1 != 0 && b & COMPACT_CONST_FLAG == 0 {
+                        let reg = b as usize;
+                        if reg >= proto.local_count as usize && reg < regs.len() {
+                            regs[reg] = Some(Value::None);
+                        }
+                    }
+                    if mask & 2 != 0 && c & COMPACT_CONST_FLAG == 0 {
+                        let reg = c as usize;
+                        if reg >= proto.local_count as usize && reg < regs.len() {
+                            regs[reg] = Some(Value::None);
+                        }
+                    }
+                }
+            }
             // Fuse an immediately following JUMP_IF_FALSE on the comparison
             // result into this dispatch step (no new opcode; the result
             // register is still written so later uses stay exact).
@@ -638,16 +661,24 @@ pub(in crate::interpreter) fn try_core_fast_step(
             let Some(cond) = regs[a].as_ref() else {
                 return false;
             };
-            if !cond.truthy() {
+            let next_ip = if !cond.truthy() {
                 let delta = sign_extend_16(word >> 16);
                 let target = start_ip as i64 + delta as i64;
                 if target < 0 || target as usize > proto.code.len() {
                     return false;
                 }
-                *ip = target as usize;
+                target as usize
             } else {
-                *ip = next;
+                next
+            };
+            if !proto.consume_masks.is_empty() {
+                if let Some(&mask) = proto.consume_masks.get(start_ip) {
+                    if mask & 1 != 0 && a >= proto.local_count as usize {
+                        regs[a] = Some(Value::None);
+                    }
+                }
             }
+            *ip = next_ip;
             true
         }
         CoreOp::JumpIfBound => {
@@ -809,7 +840,7 @@ pub(in crate::interpreter) fn try_core_fast_step(
             let Some(desc) = proto.methods.get(b as usize) else {
                 return false;
             };
-            if !desc.kwargs.is_empty() || desc.export.is_some() || desc.discard {
+            if !desc.kwargs.is_empty() || desc.export.is_some() {
                 return false;
             }
             let a_idx = a as usize;
@@ -863,7 +894,11 @@ pub(in crate::interpreter) fn try_core_fast_step(
                     if let Some(reg) = clear_temp {
                         core_release_temp_slot(&mut regs[reg]);
                     }
-                    regs[a_idx] = Some(Value::int(len));
+                    regs[a_idx] = if desc.discard {
+                        Some(Value::None)
+                    } else {
+                        Some(Value::int(len))
+                    };
                     *ip = next;
                     true
                 }
@@ -1091,7 +1126,11 @@ pub(in crate::interpreter) fn try_core_fast_step(
                         Some(idx) => items.remove(idx),
                         None => items.pop().expect("checked non-empty"),
                     };
-                    regs[a_idx] = Some(popped);
+                    regs[a_idx] = if desc.discard {
+                        Some(Value::None)
+                    } else {
+                        Some(popped)
+                    };
                     *ip = next;
                     true
                 }
@@ -1137,7 +1176,11 @@ pub(in crate::interpreter) fn try_core_fast_step(
                         Some(value @ Value::Map(_)) => value.map_get(&key).is_some(),
                         _ => return false,
                     };
-                    regs[a_idx] = Some(Value::Bool(found));
+                    regs[a_idx] = if desc.discard {
+                        Some(Value::None)
+                    } else {
+                        Some(Value::Bool(found))
+                    };
                     *ip = next;
                     true
                 }
@@ -1194,7 +1237,11 @@ pub(in crate::interpreter) fn try_core_fast_step(
                         },
                         _ => return false,
                     };
-                    regs[a_idx] = Some(removed);
+                    regs[a_idx] = if desc.discard {
+                        Some(Value::None)
+                    } else {
+                        Some(removed)
+                    };
                     *ip = next;
                     true
                 }
@@ -1480,7 +1527,7 @@ pub(in crate::interpreter) fn try_core_fast_step(
                 return false;
             }
             regs[a_idx] = if desc.discard {
-                None
+                Some(Value::None)
             } else {
                 Some(Value::int(len))
             };

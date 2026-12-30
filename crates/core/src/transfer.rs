@@ -283,7 +283,9 @@ pub enum TransferNode {
     /// holding none).
     Cell { value: Option<NodeId> },
     VmFunction { identity: VmFunctionIdentity, captures: Vec<Option<NodeId>> },
-    NativeFunction(NativeFunctionIdentity),
+    /// Boxed because the identity is much larger than a typical arena node;
+    /// inlining it would bloat every snapshot allocation.
+    NativeFunction(Box<NativeFunctionIdentity>),
     Builtin(String),
     Channel(Arc<ChannelShared>),
     Host(HostTransferSnapshot),
@@ -937,7 +939,7 @@ impl<'a> Builder<'a> {
                     return Ok(*id);
                 }
                 let identity = self.resolver.native_function_identity(func)?;
-                let id = self.alloc(TransferNode::NativeFunction(identity));
+                let id = self.alloc(TransferNode::NativeFunction(Box::new(identity)));
                 self.native_functions.insert(ptr, id);
                 Ok(id)
             }

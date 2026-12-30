@@ -435,6 +435,9 @@ pub(crate) fn map_terminator_operands(
 /// definitions alive for DCE/rewrite safety.
 pub(crate) fn pattern_referenced_values(function: &CFunction) -> HashSet<ValueId> {
     let mut set = HashSet::new();
+    if function.patterns.is_empty() {
+        return set;
+    }
     for pattern in &function.patterns {
         visit_pattern_operands(pattern, &mut |operand| {
             if let Operand::Value(value) = operand {

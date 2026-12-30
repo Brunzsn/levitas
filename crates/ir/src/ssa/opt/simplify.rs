@@ -82,8 +82,10 @@ pub fn simplify_function(function: &mut CFunction) -> SimplifyStats {
         iteration.constants_folded = folded;
         iteration.constant_uses_propagated = propagated;
 
-        iteration.truthy_eliminated = simplify_truthy_values(function);
-        iteration.propagated_branch_values = propagate_bool_branch_values(function);
+        let known_bools = collect_known_bool_values(function);
+        iteration.truthy_eliminated = simplify_truthy_values(function, &known_bools);
+        iteration.propagated_branch_values =
+            propagate_bool_branch_values(function, &known_bools);
         iteration.branches_simplified =
             simplify_branches(function) + simplify_not_branches(function);
         iteration.dead_insts_removed += remove_redundant_construct_checks(function);
@@ -283,13 +285,27 @@ fn collect_known_bool_values(function: &CFunction) -> HashSet<ValueId> {
     // argument is a known boolean (or the parameter itself on a loop
     // back-edge). Implicit error/await edges have fixed contracts and are
     // never inferred here.
-    let n = function.blocks.len();
+    let implicit = implicit_incoming_blocks(function);
+    let entry = function.entry.index();
+    let mut candidates: HashSet<ValueId> = HashSet::new();
+    for (bi, block) in function.blocks.iter().enumerate() {
+        if bi == entry || implicit.get(bi).copied().unwrap_or(true) {
+            continue;
+        }
+        for &param in &block.params {
+            if function.value_class(param) == Some(ValueClass::Scalar) {
+                candidates.insert(param);
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return values;
+    }
     let mut incoming: Vec<Vec<Vec<Operand>>> = function
         .blocks
         .iter()
         .map(|block| vec![Vec::new(); block.params.len()])
         .collect();
-    let mut implicit = vec![false; n];
     let record = |incoming: &mut Vec<Vec<Vec<Operand>>>,
                   target: BlockId,
                   args: &[Operand]| {
@@ -302,13 +318,6 @@ fn collect_known_bool_values(function: &CFunction) -> HashSet<ValueId> {
         }
     };
     for block in &function.blocks {
-        for inst in &block.insts {
-            if let Some(target) = inst.error_edge {
-                if let Some(flag) = implicit.get_mut(target.index()) {
-                    *flag = true;
-                }
-            }
-        }
         match &block.term {
             Terminator::Jump(target, args) => record(&mut incoming, *target, args),
             Terminator::Branch {
@@ -325,34 +334,11 @@ fn collect_known_bool_values(function: &CFunction) -> HashSet<ValueId> {
                 }
                 record(&mut incoming, default.0, &default.1);
             }
-            Terminator::Await {
-                resume, error_edge, ..
-            } => {
-                if let Some(flag) = implicit.get_mut(resume.0.index()) {
-                    *flag = true;
-                }
-                if let Some(target) = error_edge {
-                    if let Some(flag) = implicit.get_mut(target.index()) {
-                        *flag = true;
-                    }
-                }
-            }
             Terminator::Return(_)
             | Terminator::Flow { .. }
             | Terminator::Throw { .. }
+            | Terminator::Await { .. }
             | Terminator::Unreachable => {}
-        }
-    }
-    let entry = function.entry.index();
-    let mut candidates: HashSet<ValueId> = HashSet::new();
-    for (bi, block) in function.blocks.iter().enumerate() {
-        if bi == entry || implicit.get(bi).copied().unwrap_or(true) {
-            continue;
-        }
-        for &param in &block.params {
-            if function.value_class(param) == Some(ValueClass::Scalar) {
-                candidates.insert(param);
-            }
         }
     }
     loop {
@@ -392,8 +378,10 @@ fn collect_known_bool_values(function: &CFunction) -> HashSet<ValueId> {
 }
 
 /// `Truthy(v)` where `v` is already a `Bool` value is identical to `v`.
-fn simplify_truthy_values(function: &mut CFunction) -> usize {
-    let known_bools = collect_known_bool_values(function);
+fn simplify_truthy_values(
+    function: &mut CFunction,
+    known_bools: &HashSet<ValueId>,
+) -> usize {
     let pattern_values = util::pattern_referenced_values(function);
     let mut eliminated = 0usize;
     for bi in 0..function.blocks.len() {
@@ -460,56 +448,60 @@ fn implicit_incoming_blocks(function: &CFunction) -> Vec<bool> {
     implicit
 }
 
-/// Return the unique explicit predecessor block of target, or None when
-/// there are zero or multiple explicit edge sites into it.
-fn single_explicit_predecessor(function: &CFunction, target: BlockId) -> Option<usize> {
-    let mut pred: Option<usize> = None;
-    let mut count = 0usize;
-    let mut record = |from: usize| -> bool {
-        count += 1;
-        if count > 1 {
-            return false;
+/// Blocks reachable from entry without traversing the blocked block.
+/// A block is dominated by `blocked` iff it is unreachable this way.
+fn reachable_without_block(function: &CFunction, blocked: usize) -> Vec<bool> {
+    let n = function.blocks.len();
+    let mut seen = vec![false; n];
+    let entry = function.entry.index();
+    if entry >= n || entry == blocked {
+        return seen;
+    }
+    let mut stack = vec![entry];
+    while let Some(bi) = stack.pop() {
+        if bi >= n || bi == blocked || seen[bi] {
+            continue;
         }
-        pred = Some(from);
-        true
-    };
-    for (bi, block) in function.blocks.iter().enumerate() {
-        match &block.term {
-            Terminator::Jump(next, _) if *next == target => {
-                if !record(bi) {
-                    return None;
-                }
+        seen[bi] = true;
+        let block = &function.blocks[bi];
+        let mut push = |target: BlockId| {
+            if target.index() < n && !seen[target.index()] {
+                stack.push(target.index());
             }
+        };
+        match &block.term {
+            Terminator::Jump(t, _) => push(*t),
             Terminator::Branch {
                 then_target,
                 else_target,
                 ..
             } => {
-                if then_target.0 == target && !record(bi) {
-                    return None;
-                }
-                if else_target.0 == target && !record(bi) {
-                    return None;
-                }
+                push(then_target.0);
+                push(else_target.0);
             }
             Terminator::Switch { cases, default, .. } => {
                 for case in cases {
-                    if case.target == target && !record(bi) {
-                        return None;
-                    }
+                    push(case.target);
                 }
-                if default.0 == target && !record(bi) {
-                    return None;
+                push(default.0);
+            }
+            Terminator::Await {
+                resume, error_edge, ..
+            } => {
+                push(resume.0);
+                if let Some(t) = error_edge {
+                    push(*t);
                 }
             }
             _ => {}
         }
+        for inst in &block.insts {
+            if let Some(t) = inst.error_edge {
+                push(t);
+            }
+        }
     }
-    if count == 1 {
-        pred
-    } else {
-        None
-    }
+    seen
 }
 
 fn intern_bool_const(function: &mut CFunction, value: bool) -> ConstId {
@@ -531,16 +523,70 @@ fn intern_bool_const(function: &mut CFunction, value: bool) -> ConstId {
 /// uses can be replaced with that constant. This exposes foldable conditions
 /// in match/if decision chains and lets existing CFG threading remove the
 /// now-redundant branch blocks.
-fn propagate_bool_branch_values(function: &mut CFunction) -> usize {
-    let known_bools = collect_known_bool_values(function);
+fn propagate_bool_branch_values(
+    function: &mut CFunction,
+    known_bools: &HashSet<ValueId>,
+) -> usize {
     if known_bools.is_empty() {
+        return 0;
+    }
+    let n = function.blocks.len();
+    let has_candidate_branch = function.blocks.iter().any(|block| {
+        matches!(
+            &block.term,
+            Terminator::Branch {
+                cond: Operand::Value(param),
+                then_target,
+                else_target,
+            } if then_target.0 != else_target.0
+                && block.params.contains(param)
+                && function.value_class(*param) == Some(ValueClass::Scalar)
+                && known_bools.contains(param)
+        )
+    });
+    if !has_candidate_branch {
         return 0;
     }
     let pattern_values = util::pattern_referenced_values(function);
     let implicit = implicit_incoming_blocks(function);
     let entry = function.entry.index();
-    let n = function.blocks.len();
     let mut rewritten_total = 0usize;
+
+    // Precompute explicit predecessor edge counts/owners in one pass instead
+    // of scanning every terminator for each candidate branch.
+    let mut pred_count = vec![0usize; n];
+    let mut pred_block = vec![usize::MAX; n];
+    let mut record_pred = |target: BlockId, from: usize| {
+        let tid = target.index();
+        if tid < n {
+            pred_count[tid] += 1;
+            if pred_count[tid] == 1 {
+                pred_block[tid] = from;
+            } else {
+                pred_block[tid] = usize::MAX;
+            }
+        }
+    };
+    for (bi, block) in function.blocks.iter().enumerate() {
+        match &block.term {
+            Terminator::Jump(next, _) => record_pred(*next, bi),
+            Terminator::Branch {
+                then_target,
+                else_target,
+                ..
+            } => {
+                record_pred(then_target.0, bi);
+                record_pred(else_target.0, bi);
+            }
+            Terminator::Switch { cases, default, .. } => {
+                for case in cases {
+                    record_pred(case.target, bi);
+                }
+                record_pred(default.0, bi);
+            }
+            _ => {}
+        }
+    }
 
     let mut true_const: Option<ConstId> = None;
     let mut false_const: Option<ConstId> = None;
@@ -570,12 +616,13 @@ fn propagate_bool_branch_values(function: &mut CFunction) -> usize {
             if tid >= n || tid == bi || tid == entry || implicit[tid] {
                 continue;
             }
-            if single_explicit_predecessor(function, target) != Some(bi) {
+            if pred_count[tid] != 1 || pred_block[tid] != bi {
                 continue;
             }
             // A target that dominates the branch block would make the
             // substitution path-unsound across the loop back-edge.
-            if cfg::block_dominates(function, tid, bi) {
+            let reachable = reachable_without_block(function, tid);
+            if !reachable[bi] {
                 continue;
             }
             let const_id = if is_true {
@@ -594,7 +641,7 @@ fn propagate_bool_branch_values(function: &mut CFunction) -> usize {
                 id
             };
             let dominated: Vec<usize> = (0..n)
-                .filter(|&d| d != bi && cfg::block_dominates(function, tid, d))
+                .filter(|&d| d != bi && !reachable[d])
                 .collect();
             if dominated.is_empty() {
                 continue;
@@ -649,66 +696,85 @@ fn is_inert_constant_value(value: &Value) -> bool {
 /// nested literals can leave unused constant materializations behind; a
 /// constant clone that is immediately dropped has no observable effect.
 fn fold_dead_const_drops(function: &mut CFunction) -> usize {
-    let mut removed = 0usize;
-    loop {
-        let uses = compute_use_counts(function);
-        let mut candidate: Option<(usize, usize, usize, usize)> = None;
-        'search: for (bi, block) in function.blocks.iter().enumerate() {
-            for (ii, inst) in block.insts.iter().enumerate() {
-                let InstKind::Const(const_id) = &inst.kind else {
-                    continue;
-                };
-                if inst.results.len() != 1 || inst.error_edge.is_some() {
-                    continue;
-                }
-                let result = inst.results[0];
-                if function.value_class(result) == Some(ValueClass::Scalar) {
-                    continue;
-                }
-                let Some(value) = function.constants.get(const_id.index()) else {
-                    continue;
-                };
-                if !is_inert_constant_value(value) {
-                    continue;
-                }
-                if uses.get(&result).copied().unwrap_or(0) != 1 {
-                    continue;
-                }
-                let mut drop_pos: Option<(usize, usize)> = None;
-                for (dbi, dblock) in function.blocks.iter().enumerate() {
-                    for (dii, dinst) in dblock.insts.iter().enumerate() {
-                        if let InstKind::Drop(Operand::Value(value)) = &dinst.kind {
-                            if *value == result && dinst.error_edge.is_none() {
-                                if drop_pos.is_some() {
-                                    continue 'search;
-                                }
-                                drop_pos = Some((dbi, dii));
-                            }
+    let mut has_const = false;
+    let mut has_drop = false;
+    for block in &function.blocks {
+        for inst in &block.insts {
+            match inst.kind {
+                InstKind::Const(_) => has_const = true,
+                InstKind::Drop(_) => has_drop = true,
+                _ => {}
+            }
+            if has_const && has_drop {
+                break;
+            }
+        }
+        if has_const && has_drop {
+            break;
+        }
+    }
+    if !has_const || !has_drop {
+        return 0;
+    }
+    let uses = compute_use_counts(function);
+    // Index unique non-error Drop sites by value once; repeated drops are
+    // ambiguous and deliberately skipped, matching the single-candidate rule.
+    let mut drop_sites: HashMap<ValueId, Option<(usize, usize)>> = HashMap::new();
+    for (bi, block) in function.blocks.iter().enumerate() {
+        for (ii, inst) in block.insts.iter().enumerate() {
+            if let InstKind::Drop(Operand::Value(value)) = &inst.kind {
+                if inst.error_edge.is_none() {
+                    match drop_sites.get_mut(value) {
+                        Some(slot) => *slot = None,
+                        None => {
+                            drop_sites.insert(*value, Some((bi, ii)));
                         }
                     }
                 }
-                if let Some((dbi, dii)) = drop_pos {
-                    candidate = Some((bi, ii, dbi, dii));
-                    break 'search;
-                }
             }
         }
-        let Some((bi, ii, dbi, dii)) = candidate else {
-            break;
-        };
-        if bi == dbi {
-            if ii > dii {
-                function.blocks[bi].insts.remove(ii);
-                function.blocks[bi].insts.remove(dii);
-            } else {
-                function.blocks[bi].insts.remove(dii);
-                function.blocks[bi].insts.remove(ii);
+    }
+    let mut removals: Vec<(usize, usize)> = Vec::new();
+    for (bi, block) in function.blocks.iter().enumerate() {
+        for (ii, inst) in block.insts.iter().enumerate() {
+            let InstKind::Const(const_id) = &inst.kind else {
+                continue;
+            };
+            if inst.results.len() != 1 || inst.error_edge.is_some() {
+                continue;
             }
-        } else {
-            function.blocks[dbi].insts.remove(dii);
-            function.blocks[bi].insts.remove(ii);
+            let result = inst.results[0];
+            if function.value_class(result) == Some(ValueClass::Scalar) {
+                continue;
+            }
+            let Some(value) = function.constants.get(const_id.index()) else {
+                continue;
+            };
+            if !is_inert_constant_value(value) {
+                continue;
+            }
+            if uses.get(&result).copied().unwrap_or(0) != 1 {
+                continue;
+            }
+            let Some(Some((dbi, dii))) = drop_sites.get(&result) else {
+                continue;
+            };
+            removals.push((bi, ii));
+            removals.push((*dbi, *dii));
         }
-        removed += 1;
+    }
+    if removals.is_empty() {
+        return 0;
+    }
+    let removed = removals.len() / 2;
+    removals.sort_unstable_by(|a, b| b.cmp(a));
+    let mut last: Option<(usize, usize)> = None;
+    for (bi, ii) in removals {
+        if last == Some((bi, ii)) {
+            continue;
+        }
+        last = Some((bi, ii));
+        function.blocks[bi].insts.remove(ii);
     }
     removed
 }

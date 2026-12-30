@@ -30,17 +30,13 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 /// or written in between.
 fn merge_repeated_scalar_local_loads(function: &mut CFunction) -> usize {
     let pattern_values = util::pattern_referenced_values(function);
-    let captured = function.captured_locals.clone();
-    let scalar_values: HashSet<ValueId> = function
-        .value_classes
-        .iter()
-        .filter(|(_, class)| **class == ValueClass::Scalar)
-        .map(|(value, _)| *value)
-        .collect();
+    let captured = &function.captured_locals;
+    let value_classes = &function.value_classes;
     let mut replacements: HashMap<ValueId, Operand> = HashMap::new();
+    let mut last_load: HashMap<LocalId, ValueId> = HashMap::new();
     let mut removed_any = false;
     for block in &mut function.blocks {
-        let mut last_load: HashMap<LocalId, ValueId> = HashMap::new();
+        last_load.clear();
         let old = std::mem::take(&mut block.insts);
         block.insts.reserve(old.len());
         for inst in old {
@@ -48,7 +44,7 @@ fn merge_repeated_scalar_local_loads(function: &mut CFunction) -> usize {
             match &inst.kind {
                 InstKind::LoadSlot(SlotRef::Local(local))
                     if inst.results.len() == 1
-                        && scalar_values.contains(&inst.results[0])
+                        && value_classes.get(&inst.results[0]) == Some(&ValueClass::Scalar)
                         && !captured.contains(local)
                         && !pattern_values.contains(&inst.results[0]) =>
                 {

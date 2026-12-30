@@ -2,7 +2,7 @@
 
 use super::*;
 use super::core_runtime::{try_core_fast_step, CoreDispatch};
-use crate::interpreter::vm::bytecode::core::{word_a, word_b, word_c, word_opcode, WIDE_OPCODE};
+use crate::interpreter::vm::bytecode::core::{word_a, word_b, word_opcode, WIDE_OPCODE};
 use crate::interpreter::vm::bytecode::core_isa::CoreOp;
 
 fn proto_word_at(proto: &crate::interpreter::vm::bytecode::core::CoreProto, ip: usize) -> Option<u32> {
@@ -100,7 +100,6 @@ impl Interpreter {
                     if (word & 0xFF) as u8 == WIDE_OPCODE {
                         break;
                     }
-                    let step_ip = ip;
                     if !try_core_fast_step(
                         proto,
                         word,
@@ -114,33 +113,6 @@ impl Interpreter {
                         &mut ip,
                     ) {
                         break;
-                    }
-                    let consume = proto.consume_mask_at(step_ip);
-                    if consume != 0 {
-                        let is_jump_if_false =
-                            word_opcode(word) == CoreOp::JumpIfFalse.opcode();
-                        if consume & 1 != 0 {
-                            let operand = if is_jump_if_false {
-                                word_a(word)
-                            } else {
-                                word_b(word)
-                            };
-                            if is_jump_if_false || operand & 0x80 == 0 {
-                                let reg = operand as usize;
-                                if reg < frame.registers.len() {
-                                    frame.registers[reg] = Some(Value::None);
-                                }
-                            }
-                        }
-                        if consume & 2 != 0 && !is_jump_if_false {
-                            let c = word_c(word);
-                            if c & 0x80 == 0 {
-                                let reg = c as usize;
-                                if reg < frame.registers.len() {
-                                    frame.registers[reg] = Some(Value::None);
-                                }
-                            }
-                        }
                     }
                     #[cfg(feature = "vm-counters")]
                     self.exec_counters

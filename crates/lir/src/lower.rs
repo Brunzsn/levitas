@@ -2220,6 +2220,11 @@ impl Lowerer {
         if len == 0 {
             return;
         }
+        if len == 1
+            && matches!(self.insts[0].op, CoreOp::Return | CoreOp::ReturnNone)
+        {
+            return;
+        }
         let mut keep = vec![true; len];
         let referenced_labels = self.control_referenced_labels();
         let mut scalar_regs: HashSet<Register> = HashSet::new();
