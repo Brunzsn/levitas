@@ -13,7 +13,6 @@ use super::hir_scan::{hir_stmt_source_line, max_hir_value_id};
 use crate::hir::{
     BindTarget, HirFunction, HirInst, HirInstKind, HirStmt, Region,
 };
-use levitas_core::ops::UnaryOp;
 use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;

@@ -1,13 +1,9 @@
 use crate::*;
-use crate::host_api::{HOST_API, host_api, host_api_raw};
+use crate::host_api::{host_api, host_api_raw};
 use levitas_abi::*;
-use std::any::{Any, TypeId};
-use std::collections::HashMap;
 use std::ffi::c_void;
 use std::panic::AssertUnwindSafe;
 use std::ptr::null_mut;
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 /// Owned cloneable waker handle. Sent to external completion sources and

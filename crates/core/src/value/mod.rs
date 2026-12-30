@@ -20,7 +20,6 @@ mod map;
 mod repr;
 mod string;
 
-use equality::*;
 pub use aggregate::*;
 pub use captures::*;
 pub use handles::*;

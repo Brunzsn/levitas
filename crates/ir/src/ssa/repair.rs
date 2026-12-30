@@ -7,8 +7,7 @@
 
 use super::build::Builder;
 use super::*;
-use crate::hir::{BindTarget, HirFunction, HirInst, HirInstKind, HirStmt, Region};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 // ---- linear ownership repair ------------------------------------------------
 

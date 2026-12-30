@@ -1,14 +1,9 @@
 use crate::*;
-use crate::host_api::{HOST_API, host_api, host_api_raw};
+use crate::host_api::host_api;
 use levitas_abi::*;
-use std::any::{Any, TypeId};
-use std::collections::HashMap;
+use std::any::TypeId;
 use std::ffi::c_void;
-use std::panic::AssertUnwindSafe;
 use std::ptr::null_mut;
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, OnceLock, RwLock};
-use std::time::Duration;
 
 /// Plugin-side view of the active host call context.
 pub struct Context {

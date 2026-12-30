@@ -10,18 +10,14 @@ use crate::host::*;
 use crate::module::{HostTypeDef, HostTypeRuntime, PluginModuleInner};
 use levitas_abi::*;
 use levitas_core::host::{
-    AsyncNativeStart, Callback, HostContext, HostError, HostOp, HostOpContext, HostType,
-    NativeResult, Poll, TransferPolicy,
+    AsyncNativeStart, HostContext, HostError, HostType,
+    NativeResult,
 };
-use levitas_core::{Number, Value};
+use levitas_core::Value;
 use std::any::Any;
-use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::ptr::null_mut;
-use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 
 // ---------------------------------------------------------------------------

@@ -1,10 +1,10 @@
 //! Host-side C ABI implementation: value handle boxes, call contexts,
 //! callbacks/wakers, plugin host types, async ops, and the static LvHostApi.
 
-use crate::module::{HostTypeDef, HostTypeRuntime, PluginModuleInner};
+use crate::module::PluginModuleInner;
 use levitas_abi::*;
 use levitas_core::host::{
-    AsyncNativeStart, Callback, HostContext, HostError, HostOp, HostOpContext, HostType,
+    AsyncNativeStart, Callback, HostContext, HostError, HostOp, HostOpContext,
     NativeResult, Poll, TransferPolicy,
 };
 use levitas_core::{Number, Value};
