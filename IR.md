@@ -5,11 +5,13 @@ representation and its lowering to the bytecode VM. It is subordinate to
 `SPEC.md` (language behavior and conformance requirements) and expands on the
 VM pipeline in `ARCHITECTURE.md`.
 
-Status: current implementation design. The 0.1.0 compiler and runtime use this
-layered path as their only path: AST -> HIR -> HIR normalization ->
-block-parameter SSA CFG -> verifier-gated SSA optimization -> LIR -> 73-op
-immutable `CoreProto` bytecode -> core VM runtime. The historical legacy
-opcode disposition is retained near the end of this document for rationale.
+Status: 0.2.0 design target (implementation migration tracked in SPEC §14.4).
+The compiler and runtime use this layered path as their only path:
+checked AST (static type gate in `levitas-types`, types erased) -> HIR -> HIR
+normalization -> block-parameter SSA CFG -> verifier-gated SSA optimization ->
+LIR -> 73-op immutable `CoreProto` bytecode -> core VM runtime. The historical
+legacy opcode disposition is retained near the end of this document for
+rationale.
 
 ## Goals and non-goals
 
@@ -31,7 +33,10 @@ opcode disposition is retained near the end of this document for rationale.
 - No Sea-of-Nodes or graph IR with implicit effect/control chains.
 - No SSA executable bytecode. SSA exists only during optimization.
 - No general tracing GC or cycle collector for ordinary values.
-- No type inference or type annotations required by the IR.
+- No static types, type inference, or type annotations in HIR/SSA/LIR: the
+  mandatory compile gate in `levitas-types` checks and erases types before HIR.
+  The IR remains untyped and preserves runtime value semantics (including the
+  distinct runtime `int` and `float` value tags).
 - No JIT or tiering in the initial implementation; the IR only keeps that path
   open.
 - No user-visible macros, operator overloading, or metaprogramming.
@@ -42,8 +47,13 @@ opcode disposition is retained near the end of this document for rationale.
 source text (.lv)
       │
       ▼
-AST                     levitas-syntax
+lex/parse               levitas-syntax (AST with type syntax)
       │
+      ▼
+static type gate        levitas-types (compile gate; whole module graph)
+  module graph, nominal declarations/interfaces, contracts, generics/constraints,
+  bidirectional inference, exhaustiveness, definite assignment, any narrowing
+      │  checked AST; static types erased
       ▼
 HIR                     structured, line/effect/ownership aware
       │  HIR normalization
@@ -63,6 +73,26 @@ VM runtime              frames, core dispatch, scheduler, collector
 There is one semantic definition of every operation. Decode/encode,
 disassembly, verification, and fast-path metadata are generated or checked
 from a single operation schema; they do not redefine semantics.
+
+### Static typing boundary
+
+Static typing is a front-end property, not an IR feature. Every source program
+passes the compile gate (SPEC §4.13, §9.5) before HIR lowering; that gate
+resolves modules/interfaces, typechecks/infer generic constraints, checks
+exhaustiveness/definite assignment/read-only mutation, and validates `any`
+narrowing. Type annotations and inferred types are erased before HIR; HIR/SSA/
+LIR/bytecode contain no type metadata and do not perform type inference.
+
+The pivot's split `int`/`float` semantics are represented by the existing
+runtime numeric value tags (`Int` vs `Float`) and updated operator/constant
+semantics, not by IR type annotations: static checking guarantees source
+operators receive same-type operands, while remaining runtime checks
+(overflow, division by zero, NaN comparison, byte ranges, etc.) stay
+observable and catchable. Nullable `T?` is checked as a built-in optional in
+the type front end; runtime representation is simply `none` or the payload
+value. Generic/boundary parameterization is erased; `any` boundary checks and
+explicit type tests (`is`, typed patterns) lower to source-line operations
+just like other runtime checks.
 
 ## Shared representation rules
 
@@ -256,7 +286,7 @@ After AST lowering and before CFG construction, the committed normalization
 passes run in `ir/passes/`:
 
 1. **Constant folding/evaluation** (`fold`) — recursive pure scalar/container
-   literal evaluation using exact Levitas number/equality/map-key semantics.
+   literal evaluation using exact Levitas int/float/equality/map-key semantics.
    Folding is applied only when runtime evaluation would succeed and produce
    the same value; all error cases remain runtime operations with original
    lines.
@@ -276,7 +306,7 @@ passes run in `ir/passes/`:
 
 Value ownership classes, source-derived cleanup points, and shared-handle
 safepoint markers are attached during lowering/SSA construction. Inlining is
-not enabled in the 0.1.0 pipeline; `InlineRegion` and inline cleanup ranges
+not enabled in the current pipeline; `InlineRegion` and inline cleanup ranges
 remain modeled for an optional future pass without adding semantic opcodes.
 
 ## SSA CFG
@@ -437,8 +467,8 @@ optimization, after every changed pass, and at the end:
    scalar `Drop`/`Clone` scaffolding, promotes single-store locals and
    acyclic diamond/join locals into SSA values, forwards stored constants
    through remaining scalar slots, and deletes dead scalar stores.
-4. **Simplify** — scalar constant propagation/folding with exact number/error/
-   line semantics, scalar copy propagation, truthiness/branch simplification
+4. **Simplify** — scalar constant propagation/folding with exact numeric/error/
+   line semantics, scalar copy propagation, boolean/branch simplification
    (including scalar `Truthy` branch unfolding and `Not` branch rotation),
    clone+drop ownership-transfer folding, redundant construct-head check
    removal, adjacent/branch-temp local copy forwarding, dead pure scalar

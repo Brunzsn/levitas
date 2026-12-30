@@ -5,6 +5,11 @@ runtime. It complements the cross-language `lang-bench` harness with
 fine-grained measurements of front-end, core value/operator, bytecode VM, and
 standard-library behavior so performance work can target specific hot paths.
 
+_0.2.0 static-typing migration note:_ the fixture scripts and generated
+benchmark sources are being migrated to the statically typed language, split
+`int`/`float` semantics, and compile-gated pipeline described in `SPEC.md`
+(§4.13, §14.4). Current benchmark numbers reflect the 0.1.0 dynamic baseline.
+
 ```
 cargo bench -p levitas-bench                  # full suite
 cargo bench -p levitas-bench -- lang_lists    # filter by group/name

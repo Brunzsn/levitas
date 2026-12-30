@@ -5,48 +5,79 @@ specification (`SPEC.md`). The spec defines language behavior and compatibility
 contracts; this document defines crate boundaries and data flow so runtime and
 tooling share one front end without adding startup cost to scripts.
 
-The 0.1.0 tree has a single compiler and execution path: AST -> HIR -> HIR
-normalization -> block-parameter SSA CFG -> SSA optimization -> LIR -> 73-op
-immutable core bytecode (`CoreProto`) -> core VM runtime (§13.4, §14.4).
+The 0.2.0 design has a single checked compiler and execution path:
+
+```text
+source text (.lv)
+  -> lex/parse (AST with type annotations)
+  -> module graph + declaration/interface collection
+  -> static type check/inference + constraint solving (compile gate)
+  -> HIR -> HIR normalization
+  -> block-parameter SSA CFG -> SSA optimization
+  -> LIR -> 73-op immutable core bytecode (CoreProto)
+  -> erased-type core VM runtime (split int/float values)
+```
+
+The compile gate is mandatory: `lv check`, `lv build`, `lv run`, `lv test`,
+and REPL inputs all typecheck the reachable module graph before any module body
+executes (SPEC §4.13, §9.5, §12). Types are erased before HIR/bytecode; the
+runtime keeps exact `int` and `float` representations and only the dynamic
+checks that remain observable (overflow, bounds, missing keys, NaN, `any`
+narrowing, host boundaries). The 0.1.0 tree in this repository is mid-migration
+to this architecture; see "Static type-checking front end" below and SPEC §14.4.
 
 ## Layers
 
-```
+```text
                                source text (.lv)
                                       │
                                       ▼
               ┌──────────────────────────────────────────┐
               │ levitas-syntax                           │
               │  lexer: Token { kind, Span } + trivia    │
-              │  parser: AST, ParseError { Span }        │
+              │  parser: AST with type annotations,      │
+              │          generics, typed patterns,       │
+              │          ParseError { Span }             │
               │  runtime mode: lex() -> tokens -> AST    │
               │  tool mode:  lex_with_trivia()/parse_tool│
-              │               (comments + whitespace)    │
               └───────┬────────────────┬─────────────┬───┘
-                      │ AST/literals   │ tool AST +  │ tool AST
+                      │ AST + imports  │ tool AST +  │ tool AST
                       ▼                │ trivia     ▼
         ┌───────────────────────┐      │  ┌───────────────────────────┐
-        │ levitas-core          │      │  │ levitas-fmt               │
-        │ values · COW · ops    │      │  │ syntax-only formatter     │
-        │ errors · channels     │      │  │ (parse_tool validation;   │
-        │ host/native contract  │      │  │  no resolver/evaluation)  │
-        └───────────┬───────────┘      │  └───────────────────────────┘
-                    │ runtime values     │
-                    │                    ▼
-                    │          ┌───────────────────────────┐
-                    │          │ levitas-analysis          │
-                    │          │ bindings: function-wide   │
-                    │          │ locals / pattern bindings │
-                    │          │ analyze() facts +         │
-                    │          │ definite undefined refs   │
-                    │          └──────┬──────────────┬─────┘
-                    │                 │ facts        │ facts
-                    ▼                 ▼              ▼
-        ┌─────────────────────────────────┐  ┌────────────────────────────┐
-        │ levitas-ir -> levitas-lir ->    │  │ levitas-lint               │
-        │ levitas-bytecode                │  │ parse_tool + analysis facts│
-        │  HIR -> SSA -> LIR -> CoreProto │  │ span-based diagnostics     │
-        └───────────────┬─────────────────┘  └────────────────────────────┘
+        │ levitas-types         │      │  │ levitas-fmt               │
+        │ (compile gate)        │      │  │ syntax-only formatter     │
+        │  module graph +       │      │  │ (parse_tool validation;   │
+        │   nominal interfaces  │      │  │  formats type syntax;     │
+        │  signatures/contracts │      │  │  no typecheck/evaluation) │
+        │  generics/constraints │      │  └───────────────────────────┘
+        │  bidirectional infer  │      │
+        │  exhaustiveness/      │      │
+        │   definite assignment │      │
+        │  any narrowing        │      │
+        └───────┬───────────────┘      │
+                │ checked AST +        │
+                │ module interfaces    │
+                ▼                      ▼
+        ┌───────────────────────┐  ┌────────────────────────────┐
+        │ levitas-core          │  │ levitas-analysis           │
+        │ values · COW · ops    │  │ bindings / pattern facts   │
+        │ int/float · errors    │  │ shared with types + lint   │
+        │ channels/transfers    │  └─────────────┬──────────────┘
+        │ host/native contract  │                │
+        └───────────┬───────────┘                │
+                    │ runtime values             ▼
+                    │                ┌────────────────────────────┐
+                    │                │ levitas-lint               │
+                    │                │ parse_tool + syntax/style  │
+                    │                │ diagnostics (not typecheck)│
+                    │                └────────────────────────────┘
+                    ▼
+        ┌─────────────────────────────────┐
+        │ levitas-ir -> levitas-lir ->    │
+        │ levitas-bytecode                │
+        │  HIR -> SSA -> LIR -> CoreProto │
+        │  (types erased before HIR)      │
+        └───────────────┬─────────────────┘
                         │ immutable 73-op CoreProto
                         ▼
         ┌─────────────────────────────────┐
@@ -69,12 +100,58 @@ immutable core bytecode (`CoreProto`) -> core VM runtime (§13.4, §14.4).
 Embedding and tooling sit above the executor:
 
 ```
-  levitas-cli (lv) ──┬─► levitas (public embedding facade)
-                     ├─► levitas-repl
-                     ├─► levitas-test
+  levitas-cli (lv) ──┬─► levitas (public embedding facade; check/compile/run APIs)
+                     ├─► levitas-types (check/build/run compile gate)
+                     ├─► levitas-repl (typed persistent environment)
+                     ├─► levitas-test (typechecked test files)
                      ├─► levitas-lint / levitas-fmt (feature-gated)
                      └─► lv disasm (HIR/SSA/LIR/core-bytecode dump, non-contractual)
 ```
+
+## Static type-checking front end (0.2.0)
+
+The new `levitas-types` crate owns the mandatory compile gate between syntax
+and IR lowering. It has no bytecode/executor dependency and shares syntax
+spans and `levitas-diagnostics` formatting. Its phases mirror SPEC §4.13 and
+§9.5:
+
+1. **Module graph and declaration collection.** Resolve imports, plugins, and
+   native modules; parse each canonical source once; detect cycles; collect
+   record/enum declarations (nominal declaration IDs + generic parameters),
+   exported function/top-level variable contracts, and imported binding names.
+2. **Interface construction.** Resolve type annotations and generic constraints
+   (`Eq`, `Ord`, `Key`) into typed module interfaces in dependency-first
+   order. Exported functions/records/enums/top-level variables carry explicit
+   contracts; private helpers may infer. Bundled/standard-library and typed
+   host/plugin declarations come from the compiler's signature catalog; untyped
+   plugin/host exports resolve to the boundary type `any`.
+3. **Body checking and inference.** Bidirectional checking with local type
+   variables and unification: local annotations/inference, lambda parameter
+   inference from expected types, generic call/construction instantiation and
+   constraint solving, definite assignment, function-wide local type
+   unification, read-only mutation checks, method/field/builtin resolution,
+   exhaustive `match`, and flow narrowing for `T?`, `is`, and typed match
+   patterns. `any` is checked as boundary-only: operations require an explicit
+   narrowing test.
+4. **Checked output.** Produce checked module interfaces plus a checked AST
+   (type annotations erased or retained as non-semantic debug metadata) for
+   HIR lowering. Any compile error rejects the program before execution.
+
+The type checker is a front-end pass, not an IR requirement: HIR/SSA/LIR keep
+their existing untyped, line/effect/ownership-aware shapes. Split `int`/`float`
+semantics are a runtime value/operator change in `levitas-core`, stdlib, and
+bytecode fast paths, not a new runtime type system: types are erased and
+runtime checks remaining after static checking (overflow, bounds, missing keys,
+NaN, byte ranges, `any` narrowing) stay observable and catchable.
+
+Command integration:
+
+- `lv check` runs phases 1–4 only (no IR generation or execution).
+- `lv build` runs phases 1–4 plus the full HIR/SSA/LIR/CoreProto pipeline and
+  verifiers; it currently writes no on-disk artifact (SPEC §12.1, §15.4).
+- `lv run`/`lv test`/REPL run the compile gate before executing any module
+  body; `lv fmt` remains syntax-only and formats type syntax; `lv lint` keeps
+  style/quality rules and does not own type errors.
 
 ## Bytecode VM pipeline
 
@@ -85,7 +162,8 @@ Compiled program code (`CoreProto`) is immutable and shared across isolates;
 runtime adaptation state, if added later, is per isolate.
 
 1. **AST lowering and HIR** (`crates/ir/src/context.rs`,
-   `crates/ir/src/hir/`).
+   `crates/ir/src/hir/`). The input is the checked AST produced by the compile
+   gate; static types are erased before lowering and never appear in HIR/SSA/LIR.
    - `ModuleContext` supplies module-global slots, dense import slots,
      namespace imports, frozen module export slots, and REPL/mutable-global
      flags. AST lowering (`ir/hir/from_ast.rs`) resolves function-wide locals,
@@ -184,10 +262,13 @@ runtime adaptation state, if added later, is per isolate.
    (`executor/src/interpreter/vm/runtime/core_runtime/mod.rs`, `exec.rs`,
    `decode.rs`, `frames.rs`, `calls.rs`, `places.rs`, `construct.rs`,
    `compile.rs`; shared runtime helpers in `runtime/`).
-   - `runtime/core_runtime/compile.rs` is the compilation driver: it builds
+   - `runtime/core_runtime/compile.rs` is the compilation driver: in the 0.2.0
+     architecture the shared front end has already run the compile gate
+     (`levitas-types`) over the reachable module graph; the driver builds
      `ModuleContext` from the module environment, invokes
      `ir::compile::compile_program_at`, appends the verified `CoreProto`s, and
-     runs them through module-init/REPL/script entry points.
+     runs them through module-init/REPL/script entry points. The executor never
+     executes unchecked source.
    - Reusable, pool-bounded heap frames (boxed in both the active stack and
      the pool, so push/pop moves only a handle) hold a register array (locals +
      temporaries), capture snapshot, loop state, bound parameters, try state,
@@ -288,11 +369,22 @@ runtime adaptation state, if added later, is per isolate.
 - `levitas-core` has no dependencies and owns runtime values, the numeric
   representation, copy-on-write behavior, operators, errors, channels/transfer
   snapshots, and the host/native-module contract.
-- `levitas-analysis` depends on `levitas-syntax` and owns shared semantic
+- `levitas-types` depends on `levitas-syntax`, `levitas-diagnostics`, and
+  `levitas-core` (shared operator/numeric/error vocabulary) and owns the
+  mandatory compile gate: module-interface collection, type representation,
+  bidirectional inference/constraint solving, exhaustiveness, definite
+  assignment, `any` narrowing, and the builtin/method/stdlib/host signature
+  catalog. It is the single authority for static typing; tooling and execution
+  consume its checked output/interfaces rather than reimplementing rules.
+- `levitas-analysis` depends on `levitas-syntax` and owns shared naming/binding
   facts and binding collection (`collect_bindings`,
-  `collect_function_locals`, `collect_block_bindings`, `analyze`). The
-  executor's IR pipeline, runtime loader, and disassembler use its binding
-  collection; lint uses its analysis facts.
+  `collect_function_locals`, `collect_block_bindings`, `analyze`). The type
+  checker, executor's IR pipeline, runtime loader, and disassembler share its
+  binding collection; lint uses its analysis facts.
+- `levitas-ir` and downstream compiler/runtime crates depend on
+  `levitas-types` where they expose compile/run entry points so the compile
+  gate cannot be bypassed; `levitas-ir` itself still consumes only the checked
+  AST and performs no type inference.
 - `levitas-fmt` depends on syntax + diagnostics only and must not depend on
   analysis, lint, or executor.
 - `levitas-lint` depends on syntax + analysis + diagnostics + core
@@ -331,7 +423,13 @@ The crate boundaries, the layered IR/core-ISA pipeline, and the core runtime
 are in place as the only compiler/execution path. Deliberately left for
 incremental feature work inside these boundaries:
 
-- lossless CST/Doc-IR formatter over the existing trivia/token spans;
+- implementation of the 0.2.0 static typing pivot: `levitas-types` crate,
+  type annotations/generics/typed patterns in the syntax AST/parser, the
+  compile gate in `lv check`/`lv build`/`lv run`/REPL/test and embedding APIs,
+  split `int`/`float` runtime semantics, typed stdlib/host signature catalog,
+  and corpus migration (SPEC §14.4);
+- lossless CST/Doc-IR formatter over the existing trivia/token spans and type
+  annotation syntax;
 - parser error recovery and multiple syntax diagnostics;
 - AST node spans and the full slot/capture/def-use model shared in
   `levitas-analysis` (the IR pipeline still performs its own function-wide

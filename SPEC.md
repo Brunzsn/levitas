@@ -1,39 +1,48 @@
 # Levitas Language Specification
 
-Version: **0.1.0** (`lv 0.1.0`)
+Version: **0.2.0** (`lv 0.2.0`)
 
 Status: **Living specification.** This document is the design source of truth
 for Levitas and is kept ahead of the reference implementation: design decisions
-are recorded here first, then implemented accordingly. The 0.1.0 reference
-implementation implements the language semantics of §§2–11; §14.4 tracks
-implementation status and the remaining standard-library and tooling gaps.
+are recorded here first, then implemented accordingly. Version 0.2.0 is the
+static-typing pivot: the normative language in §§2–11 is strictly statically
+typed and has a mandatory compile/check gate before execution. The 0.1.0
+implementation currently in the tree still implements the previous dynamic
+semantics while the migration described in §14.4 proceeds; where this document
+and the current interpreter disagree, this specification is authoritative.
 
-Levitas is a general-purpose, dynamically typed scripting language implemented
+Levitas is a general-purpose, statically typed scripting language implemented
 in Rust. It is designed to be **welcoming to people coming from high-level
 languages** while staying **fast to start, small in memory, memory-safe, and
-predictable at runtime**. Because the interpreter is written in Rust, its
-standard library and third-party native modules can be backed by Rust code.
+predictable at runtime**. Static types are checked before any program code
+runs; types are erased before bytecode execution, so the runtime keeps Levitas's
+value semantics, deterministic reference counting, and compact VM. Because the
+interpreter is written in Rust, its standard library and third-party native
+modules can be backed by Rust code.
 
 ### How to read this document
 
 The specification is organized by topic. Every section from §2 through §13 is
-**normative design** for Levitas, whether or not the 0.1.0 interpreter already
-implements it; there is no separate "core" versus "future" part. Current
-implementation status is tracked separately in §14.4.
+**normative design** for Levitas, whether or not the reference interpreter
+already implements it; there is no separate "core" versus "future" part.
+Current implementation status is tracked separately in §14.4.
 
 | Part | Sections | Meaning |
 |---|---|---|
 | I — Orientation | §1 | Identity, goals, stable principles, and the newcomer's guide to deliberate differences. |
-| II — Language | §§2–11 | Lexical structure, grammar, values and types, operators, statements and evaluation, methods, builtins, modules, standard library/native modules, and errors/diagnostics. |
-| III — Runtime and tooling | §§12–13 | CLI, REPL, linter, test runner, formatter; performance, footprint, and execution model. |
-| IV — Status and policy | §§14–15 | Core commitments, under-consideration candidates, non-goals, 0.1.0 implementation status, and compatibility policy. |
+| II — Language | §§2–11 | Lexical structure, grammar, values and types, static type system, operators, statements and evaluation, methods, builtins, modules, standard library/native modules, and errors/diagnostics. |
+| III — Runtime and tooling | §§12–13 | CLI, REPL, linter, test runner, formatter, compile/check/build workflow; performance, footprint, and execution model. |
+| IV — Status and policy | §§14–15 | Core commitments, under-consideration candidates, non-goals, implementation status, and compatibility policy. |
 
 Terms used throughout:
 
 - **Specified / normative** — part of the Levitas design in this document,
-  regardless of whether 0.1.0 implements it yet.
-- **Implementation status** — what the 0.1.0 reference interpreter actually
+  regardless of whether the current interpreter implements it yet.
+- **Implementation status** — what the reference interpreter actually
   implements and where it lags the specification; tracked in §14.4.
+- **Compile gate** — the mandatory parse + whole-module-graph typecheck that
+  must succeed before any module body executes. `lv check`, `lv run`,
+  `lv build`, `lv test`, and the REPL all use it.
 - **Under consideration** — a candidate feature with no commitment (§14.2).
 - **Non-goal** — deliberately rejected for the core language (§14.3).
 - **Reference detail** — an implementation behavior recorded for completeness;
@@ -41,7 +50,7 @@ Terms used throughout:
 
 This specification is kept **ahead of the implementation**: design decisions are
 recorded here first and the interpreter follows. Where this document and the
-0.1.0 interpreter disagree, the specification is authoritative and the
+current interpreter disagree, the specification is authoritative and the
 interpreter is to be updated (§14.4).
 
 ---
@@ -50,10 +59,21 @@ interpreter is to be updated (§14.4).
 
 ### 1.1 What Levitas is
 
-Levitas is a scripting language in the Python/Lua family, built for automation,
-glue code, data wrangling, teaching, and embedding in Rust applications. It
-combines:
+Levitas is a statically typed scripting language in the Python/Lua family, built
+for automation, glue code, data wrangling, teaching, and embedding in Rust
+applications. It combines:
 
+- **Static types with inference.** Every binding, parameter, field, return,
+  and expression has a compile-time type. Exported functions and top-level
+  bindings, record fields, and enum payloads carry explicit contracts; locals,
+  lambdas, and unambiguous private helpers are inferred. Types are nominal for
+  records/enums and generic through explicit type parameters with
+  compiler-known `Eq`, `Ord`, and `Key` constraints (§4.13).
+- **A compile gate before execution.** Programs are parsed, resolved, and
+  typechecked across the entire reachable module graph before any module body
+  runs; a type error rejects the program with diagnostics. `lv check` runs
+  only this front end, `lv run` checks before running, and `lv build` runs
+  the complete checker plus IR/bytecode compilation and verification (§12).
 - **A readable, low-ceremony surface.** `for ... in`, `if`/`else`,
   `function`, brace-delimited blocks, indexing, slicing, Python-style bounds,
   and word-form boolean operators (`and`, `or`, `not`).
@@ -63,32 +83,33 @@ combines:
   other's mutations. Explicit shared mutable state is opt-in through
   `std.cell` boxes and native host handles (§10.4, §10.5).
 - **A lean, predictable runtime.** Deterministic reference counting without a
-  general tracing garbage collector, deterministic errors, and no hidden
-  global service required to run a script.
+  general tracing garbage collector, deterministic errors, erased types at
+  runtime, and no hidden global service required to run a script.
 - **Concurrency without a global lock.** Parallel work runs in isolates with
   private heaps and no GIL; cooperative async tasks provide structured
   concurrency within an isolate. Explicit shared state stays opt-in (§6.7,
   §10.7).
 - **Memory-safe and leak-free without a general GC.** The interpreter and
   native modules are written in Rust, so memory safety is enforced by
-  ownership and the type system rather than by a tracing collector. Levitas
-  values are reference-counted handles whose graph is acyclic except for
-  cycles that pass through shared handles (`cell`, `task`, or `channel`);
-  those cycles are reclaimed by the scoped shared-handle collector and the
-  thread-safe channel-graph collector with zero overhead for scripts that
-  never create one (§10.5, §10.7). Leaks and
-  dangling references are defects, not accepted costs of convenience.
+  ownership and the Rust type system rather than by a tracing collector.
+  Levitas values are reference-counted handles whose graph is acyclic except
+  for cycles that pass through shared handles (`cell`, `task`, or
+  `channel`); those cycles are reclaimed by the scoped shared-handle collector
+  and the thread-safe channel-graph collector with zero overhead for scripts
+  that never create one (§10.5, §10.7). Leaks and dangling references are
+  defects, not accepted costs of convenience.
 - **A fast, small footprint.** Levitas targets the fastest cold start and the
-  lowest peak memory among mainstream dynamic scripting languages (§13).
+  lowest peak memory among mainstream scripting languages (§13).
 - **Rust-backed reach.** The standard library and native modules are written in
   Rust and exposed through a uniform host interface (§10).
-- **One toolchain.** The `lv` binary includes the runner, REPL,
-  linter, test runner, and formatter (§12).
+- **One toolchain.** The `lv` binary includes the checker/compiler, runner,
+  REPL, linter, test runner, and formatter (§12).
 
-Levitas 0.1.0 keeps a small core, not the finished identity. The language
-includes modules, recoverable error handling, records/enums/pattern matching,
-bytes, explicit shared state, host/native modules, and concurrency, while
-the standard library and tooling continue to grow under the properties in §1.3.
+Levitas 0.2.0 keeps a small core, not the finished identity. The language
+includes modules, recoverable error handling, nominal records/enums/pattern
+matching, bytes, generic types, explicit shared state, host/native modules,
+and concurrency, while the standard library and tooling continue to grow under
+the properties in §1.3.
 
 ### 1.2 Design goals
 
@@ -96,11 +117,16 @@ the standard library and tooling continue to grow under the properties in §1.3.
    from Python, JavaScript, Ruby, or Lua. Deliberate differences are few,
    motivated, and documented (§1.4). Diagnostics should teach rather than
    scold.
-2. **Robust.** Real programs need modules, a standard library, recoverable
-   errors, static tooling (`lint`, `test`, `fmt`), and clear failure
-   modes. Convenience must never come from silent coercion or surprising
-   aliasing.
-3. **Memory-safe and leak-free without a general GC.** Memory safety is
+2. **Statically checked.** Type errors, missing names, bad arity, invalid
+   mutations, non-exhaustive matches, and misuse of `any` are rejected before
+   runtime. The static system is strict: there is no implicit dynamic fallback;
+   `any` is confined to explicit host/JSON/plugin/embedding boundaries and
+   requires explicit narrowing (§4.13).
+3. **Robust.** Real programs need modules, a standard library, recoverable
+   errors, static tooling (`check`, `lint`, `test`, `fmt`), and clear
+   failure modes. Convenience must never come from silent coercion or
+   surprising aliasing.
+4. **Memory-safe and leak-free without a general GC.** Memory safety is
    upheld by Rust ownership and validated at native boundaries; unreachable
    memory is reclaimed deterministically by reference counting. Cycles are
    possible only through shared handles (`cell`, `task`, or `channel`) and
@@ -108,18 +134,18 @@ the standard library and tooling continue to grow under the properties in §1.3.
    channel-graph collector for cross-isolate channels; scripts that never
    create such handles pay zero GC cost. Long-running scripts and embedders
    must not leak runtime-managed memory or released host resources.
-4. **Fast to start, small in memory.** Cold start and peak memory are
+5. **Fast to start, small in memory.** Cold start and peak memory are
    first-class product features, not incidental outcomes. They are measured
-   and regression-gated (§13).
-5. **Fast enough for real work.** Programs run directly from source with
-   practical execution speed, without sacrificing cold start, memory, safety,
-   or semantics (§13).
-6. **Rust-backed ecosystem.** Scripts get native functionality through
+   and regression-gated (§13); the compile gate must stay lean and predictable.
+6. **Fast enough for real work.** Checked programs compile to the same compact
+   register bytecode and run with practical execution speed, without
+   sacrificing cold start, memory, safety, or semantics (§13).
+7. **Rust-backed ecosystem.** Scripts get native functionality through
    standard, embedder-registered, and dynamically loaded native modules, with
    opaque host values when a resource is not a plain Levitas value (§10).
-7. **All-in-one toolchain.** Checking, linting, testing, and formatting ship in
-   the `lv` binary itself (§12).
-8. **Concurrent and predictable.** Isolates execute Levitas code in parallel
+8. **All-in-one toolchain.** Checking, compiling, linting, testing, and
+   formatting ship in the `lv` binary itself (§12).
+9. **Concurrent and predictable.** Isolates execute Levitas code in parallel
    with private heaps and no GIL, while cooperative async tasks multiplex
    within an isolate. Concurrency has explicit semantics: lazy async calls,
    structured task ownership and nested task scopes, deterministic
@@ -129,6 +155,12 @@ the standard library and tooling continue to grow under the properties in §1.3.
 
 ### 1.3 Stable principles (what evolution must preserve)
 
+- **Static types and compile-time verification.** Every expression has a
+  compile-time type. A whole reachable module graph is typechecked before any
+  module body executes. Records and enums are nominal; generics are explicit
+  with compiler-known `Eq`, `Ord`, and `Key` constraints; `int` and
+  `float` are distinct with no implicit numeric coercion; `any` exists only
+  at declared dynamic boundaries and must be narrowed explicitly (§4.13).
 - **Copy-on-write value semantics by default.** Aliases never observe each
   other's mutations of Levitas containers. `std.cell` handles and native host
   values are the explicit, documented exceptions because they represent shared
@@ -139,12 +171,14 @@ the standard library and tooling continue to grow under the properties in §1.3.
   become independent copies; channels and explicitly shared host values are
   the only concurrent handles. There is no global interpreter lock and no
   shared-heap threading of ordinary values (§6.7, §10.7).
-- **Nominal data types and runtime pattern matching.** Data modelling uses
-  COW `record` product types and closed `enum` sum types with named fields,
-  qualified variants, and identity-by-declaration typing; `match` is a
-  runtime-checked expression with top-to-bottom arms, guards, bindings, and a
-  catchable no-match error, while static exhaustiveness checking is advisory
-  only (§4.10, §4.11, §6.6).
+- **Nominal data types and exhaustive pattern matching.** Data modelling uses
+  COW `record` product types and closed `enum` sum types with named, typed
+  fields, optional generic parameters, qualified variants, and
+  identity-by-declaration typing. `match` is statically checked: arms must be
+  exhaustive over known variants (and `none`/`T?`), guards are accounted for
+  conservatively, and payload bindings narrow to field types. A runtime
+  no-match error remains only where the scrutinee is `any` and the match is
+  not exhaustive by type tests (§4.10, §4.11, §6.6).
 - **Memory safety without a general tracing GC.** Safe Rust is the default in
   the interpreter and standard library; `unsafe` code, if any, is isolated at
   audited boundaries. Scripts cannot cause use-after-free, double-free,
@@ -170,25 +204,31 @@ the standard library and tooling continue to grow under the properties in §1.3.
   queued values cannot outlive their owners or grow without bound (§6.7,
   §10.7). Memory growth in long-running workloads is treated as a bug and
   gated by tests.
-- **Lexical scoping and static-friendly bindings.** Locals are determined per
-  function, closures capture by value, and captured or imported bindings are
-  read-only; caller frames are never visible.
-- **Explicit semantics.** No implicit numeric/string coercion, no silent
-  truthiness for `0`, `""`, `[]`, or `{}` (only `false` and `none` are falsy),
-  and errors are reported rather than ignored.
+- **Lexical scoping, definite assignment, and type-safe bindings.** Locals are
+  determined per function and have one type per binding; closures capture by
+  value; captured or imported bindings are read-only and checked at compile
+  time; reading a possibly-uninitialized local is a compile error; caller
+  frames are never visible.
+- **Explicit semantics, no coercion.** No implicit numeric/string coercion;
+  `int` and `float` do not mix; conditions require `bool`; equality and
+  ordering require matching operand types; `boolean(x)` is the explicit
+  truthiness conversion; errors are reported rather than ignored.
 - **Explicit text/binary separation.** `string` is an immutable sequence of
   Unicode scalar values; `bytes` is a COW buffer of octets with integer byte
   values 0–255. Conversions between them are explicit UTF-8 operations
   (`bytes(s)`, `b.decode()`), never implicit, and byte values are range-checked
   rather than silently truncated (§4.12).
 - **Explicit formatting.** Formatted strings are opt-in `f"..."` / `f'...'`
-  literals with `{expr}` Display interpolation and `{{`/`}}` literal braces;
+  literals with `{expr}` Display interpolation and `{{}}` literal braces;
   ordinary strings never interpolate, and there are no format specifications
   or printf verbs (§2.6).
-- **No mandatory build step.** Scripts run directly from source and the runner
-  is a single self-contained binary.
+- **A compile gate, not a heavy build system.** `lv run` always typechecks the
+  whole reachable module graph before any module body runs; `lv check` runs
+  the front end only; `lv build` runs the full checker plus IR/bytecode
+  compilation and verification. No external compiler toolchain or daemon is
+  required, and no on-disk artifact is required to run a script.
 - **Didactic diagnostics.** Error messages explain the problem and, where
-  useful, the fix.
+  useful, the fix, with source locations and expected/found types.
 - **Specification fidelity.** Implementations must preserve the observable
   semantics defined in §§2–11, including diagnostics, copy-on-write behavior,
   and memory guarantees (§13).
@@ -198,24 +238,41 @@ the standard library and tooling continue to grow under the properties in §1.3.
 These are the deliberate differences a high-level-language user is most likely
 to meet first. Each is a consequence of the principles above, not an accident:
 
-- **Truthiness is narrow.** Only `false` and `none` are falsy; `0`, `""`, `[]`,
-  and `{}` are all truthy.
-- **`and` / `or` return booleans, not operands.** They short-circuit, but
-  `a or b` cannot be used as a default-value operator (`none or 0` is `true`).
-- **Assignment in a function is function-wide local.** Any bare or compound
-  assignment to a name anywhere in a function makes that name local for the
-  whole function (Python-like). Reading it before assignment is an error, and
-  it never mutates an enclosing function's variable. Mutating a module global
-  container in place (`g.append(1)`) is allowed when `g` is not local.
-  Captured bindings, imported bindings, and module namespaces are read-only
+- **Programs are statically checked before they run.** Every expression has a
+  type. Type mismatches, undefined names, wrong arity, bad keyword names,
+  invalid field/method access, non-exhaustive matches, and invalid mutations
+  are compile errors. Local types are inferred; exported declarations carry
+  explicit contracts (§4.13).
+- **Conditions are `bool`.** `if`/`while` conditions and the operands of
+  `and`, `or`, and `not` must be `bool`; truthiness of other values is not
+  implicit. Use `boolean(x)` for the old truthiness conversion (only
+  `false` and `none` are falsy).
+- **`and` / `or` take and return booleans, not operands.** They short-circuit,
+  but `a or b` cannot be used as a default-value operator. Use `T?` and an
+  `if x == none` check or a `match`.
+- **No implicit numeric coercion; `int` and `float` are distinct.** `1` is
+  `int` and `1.0` is `float`. Arithmetic and comparisons require matching
+  types; integer and float values never mix implicitly. `/` and `**` produce
+  `float`; exact integer helpers live in `std.math`. Use `float(i)` and
+  `integer(f)` explicitly. Runtime `type()` reports `"int"` and `"float"`
+  (§4.1, §4.4, §5.2).
+- **Assignment in a function is function-wide local and has one type.** Any
+  bare or compound assignment to a name anywhere in a function makes that name
+  local for the whole function (Python-like). Every assignment to the binding
+  must have the same static type. Reading it before assignment on some path is
+  a compile error, and it never mutates an enclosing function's variable.
+  Mutating a module global container in place (`g.append(1)`) is allowed when
+  `g` is not local. Captured bindings, imported bindings, and module namespaces
+  are read-only for ordinary assignment and COW place mutation
   (§6.4, §9.3).
 - **Closures capture by value at definition time.** Later reassignments in the
   defining scope are not visible to the closure. Shared mutable state between
   closures is explicit through `std.cell`: `from std.cell import cell`,
   `c = cell(0)`, `c.get()`, `c.set(v)` (§10.5).
-- **There is no block scope.** `if`, `while`, `for`, and `match` bodies/arms
-  share the enclosing function frame; a loop variable or pattern binding
-  remains bound after the construct.
+- **There is no block scope.** `if`, `while`, `for`, and `match`
+  bodies/arms share the enclosing function frame; a loop variable or pattern
+  binding remains bound after the construct. Bindings assigned in different
+  branches unify to a single static type.
 - **Newlines terminate statements.** A newline ends a statement after a
   complete expression unless inside `()`, `[]`, or an expression `{}`, or
   the line ends with a continuation token (operator, comma, `=`, `=>`, etc.).
@@ -224,97 +281,99 @@ to meet first. Each is a consequence of the principles above, not an accident:
   the previous expression: `a` then `(b)` is two statements (§3.1).
 - **Formatted strings are explicit.** Only `f"..."` / `f'...'` interpolate
   expressions, written `{expr}`; plain strings are never reinterpreted, so
-  braces in JSON or pattern text stay literal. Use `{{` and `}}` for literal
+  braces in JSON or pattern text stay literal. Use `{{}` and `}}` for literal
   braces in a formatted string. Interpolated values use Display formatting
-  (`print` rules) — no format specifications, conversion flags, or printf
-  verbs (§2.6).
-- **One `number` type, with exact integers inside it.** `type(1) == "number"`
-  and `1 == 1.0`; integers are exact 64-bit values and floats are IEEE-754
-  doubles (Lua-style). `/` always produces a float; integer overflow is an
-  error; negative integer exponents produce floats; integral floats print
-  without `.0` (`4 / 2` prints `2`). See §4.1, §4.4, §5.2.
+  (`print` rules); every statically known type is displayable — no format
+  specifications, conversion flags, or printf verbs (§2.6).
 - **Functions have defaults and keyword arguments, but no variadics.**
   Parameters with default values must follow required parameters; defaults are
-  evaluated at call time, left to right, only for omitted arguments, and may
-  use earlier parameters. Callers may pass keyword arguments (`f(timeout=30)`)
-  after positional arguments, matched by parameter name and allowed in any
-  order; built-in functions, built-in methods, and host-value methods are
-  positional-only, while native module functions accept keyword arguments
+  typed and evaluated at call time, left to right, only for omitted arguments,
+  and may use earlier parameters. Callers may pass keyword arguments
+  (`f(timeout=30)`) after positional arguments, matched by parameter name and
+  allowed in any order. Keyword names, arity, and argument types are checked
+  at compile time; built-in functions, built-in methods, and host-value methods
+  are positional-only, while native module functions accept keyword arguments
   when their descriptor declares parameter names and are positional-only
   otherwise. There is no `*args` / `**kwargs` or keyword-only parameter syntax
   yet (§6.3).
-- **Failures are catchable.** `try { ... } catch e { ... } finally { ... }`
-  and `throw` handle runtime errors as `error` values with `.message` and
-  `.kind`; parse/load errors and `exit()` are not catchable (§3.2, §6.2).
+- **Failures are catchable; compile errors are not.** `try { ... } catch e { ... }
+  finally { ... }` and `throw` handle runtime errors as `error` values with
+  `.message` and `.kind`; `catch e` binds `error`, and `throw` accepts an
+  `error` or a `string`. Lex/parse/type errors, load errors, and `exit()`
+  are not catchable (§3.2, §6.2).
 - **Methods must be called directly.** `x.method()` works; extracting
-  `f = x.method` is an error. Read-only methods evaluate their receiver by
-  value, so they work on captured or imported values. Mutating methods of
+  `f = x.method` is an error. Method names, argument types, and return types
+  are checked statically. Read-only methods evaluate their receiver by value,
+  so they work on captured or imported values. Mutating methods of
   copy-on-write containers (lists, maps, bytes) need a mutable place;
   mutating `cell` and host-value methods act through their shared handle and
   also work on captured/imported bindings and temporaries (§7.1, §10.3,
   §10.5).
 - **Map dot-calls are method calls, not key lookups.** Maps remain pure
-  dictionaries: `handler.run(5)` on a map with key `"run"` fails with
-  `map has no method 'run'`; use `handler["run"](5)`. Keys named like map
-  methods (for example `"get"`) call the built-in method, and parentheses do
-  not bypass this. Records (§4.10) are the named, fixed-field data
-  abstraction: `p.x` reads a declared field and unknown fields are errors;
-  maps stay pure dictionaries.
-- **Enums are nominal, closed, and matched at runtime.** `enum Shape {
-  Circle { radius }, Empty }` declares a sum type with named payload fields;
-  variants are always qualified (`Shape.Circle { radius: 2 }`), construction
-  requires every field, and there are no positional payloads or methods. A
-  `match` tests arms top to bottom with literal, binding, wildcard (`_`), and
-  nested variant patterns plus optional guards. Because values are dynamically
-  typed, matching is a runtime check: an unmatched value raises a catchable
-  error instead of silently falling through (unlike Python), and a
-  non-exhaustive match is only a `lv lint` warning when the possible
-  variants are statically known. A block arm body evaluates to `none`; use a
-  single-expression arm to produce a value (§4.11, §6.6).
+  dictionaries: `handler.run(5)` on a map with key `"run"` is a compile-time
+  method error; use `handler["run"](5)`. Keys named like map methods (for
+  example `"get"`) call the built-in method, and parentheses do not bypass
+  this. Records (§4.10) are the named, fixed-field data abstraction: `p.x`
+  reads a declared field and unknown fields are compile errors; maps stay pure
+  dictionaries.
+- **Enums are nominal, closed, and matched exhaustively at compile time.**
+  `enum Shape { Circle { radius: float }, Empty }` declares a sum type with
+  named, typed payload fields; variants are always qualified
+  (`Shape.Circle { radius: 2.0 }`), construction requires every field, and
+  there are no positional payloads or methods. A `match` tests arms top to
+  bottom with literal, binding, wildcard (`_`), typed binding, and nested
+  variant patterns plus optional guards. The checker requires exhaustiveness
+  over known variants (and `none`/`T?`); a missing arm is a compile error. A
+  block arm body evaluates to `none`; use a single-expression arm to produce a
+  value (§4.11, §6.6).
 - **Bytes are not strings.** `bytes` (`b"..."`) is a COW sequence of octets
   that is mutable through places, distinct from the immutable Unicode
-  `string`. `b[i]` is an integer 0–255 and iteration yields integers;
-  `b"a" != "a"`. Text conversion is explicit UTF-8 (`bytes(s)`, `b.decode()`),
-  encoding errors are raised, and `print(b"hi")` shows the repr `b"hi"`, never
-  raw bytes. Byte values are range-checked and never silently truncated
-  (§4.12).
-- **Iterators are stepped explicitly, and done is not `none`.** An iterator
-  host value advances with `it.next()`, which returns a 2-element list:
-  `[true, value]` while producing elements and `[false, none]` once exhausted.
-  Because `none` is an ordinary element, check the flag (`[ok, v] = it.next()`),
-  never the value. `for x in it { ... }` consumes iterator host values lazily,
-  one element per iteration, while lists, maps, strings, and bytes still
-  iterate a snapshot. Host failures raise catchable errors rather than
-  reporting done.
+  `string`. `b[i]` is an `int` 0–255 and iteration yields `int`s;
+  `b"a" != "a"`. Text conversion is explicit UTF-8 (`bytes(s)`,
+  `b.decode()`), encoding errors are raised, and `print(b"hi")` shows the repr
+  `b"hi"`, never raw bytes. Byte values are range-checked and never silently
+  truncated (§4.12).
+- **Iterators are typed and stepped explicitly.** An iterator host value of
+  type `iterator<T>` advances with `next()`, which returns a typed step
+  carrying `done: bool` and `value: T?` (or an equivalent typed record); while
+  producing elements `done` is `false` and `value` is present, and once
+  exhausted `done` is `true` with `value == none`. Check the flag, not the
+  value. `for x in it { ... }` consumes `iterator<T>` values lazily, one
+  element per iteration, while lists, maps, strings, and bytes still iterate a
+  snapshot. Host failures raise catchable errors rather than reporting done.
   There is no `yield` generator syntax yet; if added it implements the same
   protocol (§10.3).
 - **Comparisons do not chain.** `1 < 2 < 3`, `a == b == c`, `a < b == c`, and
   `x in ys in zs` are syntax errors; use parentheses (§3.3).
-- **Async is explicit and lazy; parallel is isolates.** Calling an
-  `async function` returns an unstarted task; nothing runs until it is
-  `await`ed or started with `std.task.spawn`, and every task is owned by the
-  task that started it. Cancellation is cooperative and persistent; use
+- **Optional values are built in.** `T?` is the built-in optional type: a
+  `T` widens implicitly to `T?`, `none` inhabits every `T?`, and
+  `is`/`none` checks or `match` narrow it. Missing-key APIs such as
+  `map.get(k)` return `V?` (§4.13, §5.5, §7.4).
+- **Async is explicit, lazy, and typed; parallel is isolates.** An
+  `async function f(...) -> T` call returns `task<T>`; `await` takes
+  `task<T>` and yields `T`. Nothing runs until the task is `await`ed or
+  started with `std.task.spawn`, and every task is owned by the task that
+  started it. Cancellation is cooperative and persistent; use
   `std.task.shield` for async cleanup that must not be interrupted. There is
   no GIL: `std.isolate.spawn` runs work in a separate isolate with its own
   heap, and values cross isolate boundaries by copy (or explicit shared
   handles), never by shared memory (§6.7, §10.7).
 - **NaN cannot be a map key.** A map key that is or contains NaN raises
-  `cannot use NaN as a map key` (§4.8).
+  `cannot use NaN as a map key` where it is not statically prevented (§4.8).
 - **Containers compare structurally; functions compare by identity.** Maps
   iterate in insertion order but compare equal without regard to order.
   Records and enum values compare structurally but only within the same
-  declaration (§4.10, §4.11). Cells, host values, and record/enum type values
-  compare by identity.
+  declaration and only between operands of the same static type (§4.10,
+  §4.11). Cells, host values, tasks, channels, and modules compare by identity.
 
 ### 1.5 Specification and implementation status
 
-This document specifies the full Levitas design; the 0.1.0 reference
-implementation implements the language semantics of §§2–11, including the
-concurrency runtime (async/await, tasks, channels, isolates, and async host
-operations; §§6.7, 10.7). Some standard-library modules and full tooling
-(§§10.5, 12) remain gaps listed in §14.4; the linter,
-test runner, and formatter exist as initial `lint`, `test`, and `fmt`
-subcommands with a small rule/format subset. Where this specification and the
+This document specifies the full 0.2.0 static-typing design; the reference
+implementation in the tree is mid-migration from the 0.1.0 dynamic semantics.
+The normative language requires the compile gate everywhere; the current
+interpreter does not yet run the type checker, uses the unified `number` type,
+and uses dynamic truthiness/pattern checks. Section §14.4 tracks the migration
+and remaining standard-library/tooling gaps. Where this specification and the
 current interpreter disagree, the specification is authoritative and the
 interpreter is to be updated.
 
@@ -344,8 +403,15 @@ These identifiers are reserved and are always keywords:
 import    from    as      function  async   await   if      else
 while     for     in      return    break   continue true    false
 none      and     or      not       record  try     catch   finally
-throw     enum    match   elif
+throw     enum    match   elif    is
 ```
+
+`is` is the type-test operator (§4.13). Built-in type names (`none`,
+`bool`, `int`, `float`, `string`, `bytes`, `list`, `map`, `error`,
+`task`, `channel`, `cell`, `iterator`, `never`, `any`) are contextual type
+identifiers: they are recognized in type positions and may still be used as
+ordinary value names where no conflict exists, except that each built-in name
+is shadowed by ordinary local/global bindings in expression positions.
 
 Everything else matching the identifier rule is a variable/name.
 
@@ -361,22 +427,25 @@ cannot appear in identifiers (they produce `unexpected character '…'`).
 ### 2.5 Number literals
 
 Number literals are decimal with no sign (sign is a unary operator).
-Levitas has one `number` type with exact 64-bit integer and IEEE-754 double
-representations (§4.1, §4.4, §5.2):
+Levitas has two distinct numeric types, `int` (exact signed 64-bit) and
+`float` (IEEE-754 double), written with distinct literal forms (§4.1, §4.4,
+§5.2):
 
-- **Integer literals** have digits `0-9` only (no decimal point, no exponent)
-  and are parsed as exact `i64` values. An integer literal outside the signed
-  64-bit range is a lex error: `integer literal out of range` (write a float
-  literal with `.0` or an exponent, or use `float()`, for larger values).
-- **Float literals** have a fractional part or exponent and are parsed as
-  `f64`:
+- **Integer literals** have digits `0-9` only (no decimal point, no exponent),
+  have static type `int`, and are parsed as exact `i64` values. An integer
+  literal outside the signed 64-bit range is a lex error:
+  `integer literal out of range` (write a float literal with `.0` or an
+  exponent, or use `float()`, for larger values).
+- **Float literals** have a fractional part or exponent, have static type
+  `float`, and are parsed as `f64`:
   - optional fractional part `.` **only when followed by a digit**. `1.`
     lexes as integer `1` followed by `.` (Dot).
   - a leading-dot literal is accepted when `.` is followed by a digit: `.5`
     is float `0.5`.
   - optional exponent `e`/`E` with optional `+`/`-`, consumed **only when
-    at least one digit follows**. Thus `1e` lexes as number `1` then identifier
-    `e`; `1e+3` is float `1000`; `1e-2` is float `0.01`; `1.0` is float.
+    at least one digit follows**. Thus `1e` lexes as `int` `1` then identifier
+    `e`; `1e+3` is `float` `1000.0`; `1e-2` is `float` `0.01`; `1.0` is
+    `float`.
 - Float text is parsed with Rust `str::parse::<f64>()`; an unlikely parse
   failure falls back to `0.0`. There is no literal syntax for `inf` or `nan`
   (they can still arise via arithmetic or conversion builtins).
@@ -476,7 +545,7 @@ print(f"{{literal braces}}")       // {literal braces}
 - Expressions are evaluated **left to right, exactly once**, interleaved with
   the literal text, when the formatted string is evaluated. Each value is
   converted with Display formatting (`string(value)`): strings are inserted
-  raw without quotes, numbers use §4.6, and containers, bytes, functions,
+  raw without quotes, `int`/`float` values use §4.6, and containers, bytes, functions,
   records, enums, and other values use their §4.7 Display text. Errors raised
   by an interpolated expression propagate normally.
 - There are no format specifications, conversion flags, alignment/width
@@ -488,21 +557,27 @@ print(f"{{literal braces}}")       // {literal braces}
 ### 2.7 Operators and punctuation
 
 ```
-=   +=  -=  *=  /=  %=  **=   =>      .   ,   :   ;
+=   +=  -=  *=  /=  %=  **=   =>      .   ,   :   ;   ->   ?
 +   -   *   **  /   %   &   |   ^   ~   <<  >>
-and or not                       (   )   [   ]   {   }
+and or not is                    (   )   [   ]   {   }
 ==  !=  <   <=  >   >=
 ```
 
 Notes:
 
 - `**` is power and `**=` is power-assign. `*=` is not confused with `**`.
+- `->` appears only in type syntax (function return types and function type
+  expressions). `?` appears only in type syntax as the optional suffix
+  (`T?`); it is not an expression operator.
+- `is` is the type-test operator in expressions (`value is T`) and typed match
+  patterns (`v: T`), §4.13.
 - `!` alone is **not** an operator: it is a lex error
   `unexpected character '!' (use 'not' for negation, '!=' still works)`.
   `!=` is a valid token.
 - `&`, `|`, `^`, `~`, `<<`, and `>>` are bitwise operators on
-  integer numbers (§5.2); `and`, `or`, and `not` remain boolean operators.
-- Any other unrecognized character (including `@`, `#`, `$`, `?`, backtick,
+  `int` values (§5.2); `and`, `or`, and `not` are boolean operators on
+  `bool` values.
+- Any other unrecognized character (including `@`, `#`, `$`, backtick,
   non-ASCII symbols) is `unexpected character 'X'`.
 - The lexer always appends a single `Eof` token at the end of input.
 
@@ -537,28 +612,51 @@ statement      := fn_def
                 | return_stmt
                 | 'break'
                 | 'continue'
+                | typed_binding
                 | assignment
                 | expression_stmt
                 | ';' ;
 
-fn_def         := [ 'async' ] 'function' IDENT '(' param_list? ')' block ;
+typed_binding  := IDENT ':' type '=' expr ;
+;; Optional explicit type on a local/top-level variable binding (§4.13).
+
+fn_def         := [ 'async' ] 'function' IDENT type_params? '(' param_list? ')' return_type? block ;
 ;; Only when 'function' (optionally preceded by 'async') is immediately
 ;; followed by IDENT.
+type_params    := '<' type_param ( ',' type_param )* ','? '>' ;
+type_param     := IDENT ( ':' constraint ( '+' constraint )* )? ;
+constraint     := IDENT ;                       ;; Eq | Ord | Key
+return_type    := '->' type ;
 
-record_decl    := 'record' IDENT '{' field_list? '}' ;
+record_decl    := 'record' IDENT type_params? '{' typed_field_list? '}' ;
 ;; Only at the top level of a program or module (not inside blocks/functions).
-field_list     := IDENT ( ',' IDENT )* ','? ;
+typed_field_list := typed_field ( ',' typed_field )* ','? ;
+typed_field    := IDENT ':' type ;
 
-enum_decl      := 'enum' IDENT '{' enum_variant ( ',' enum_variant )* ','? '}' ;
+enum_decl      := 'enum' IDENT type_params? '{' enum_variant ( ',' enum_variant )* ','? '}' ;
 ;; Only at the top level of a program or module. At least one variant; variant
 ;; names unique in the enum; field names unique in a variant.
-enum_variant   := IDENT ( '{' field_list? '}' )? ;
+enum_variant   := IDENT ( '{' typed_field_list? '}' )? ;
 
 param_list     := param ( ',' param )* ','? ;
-param          := IDENT ( '=' expr )? ;
+param          := IDENT ( ':' type )? ( '=' expr )? ;
 ;; Parameters with defaults must follow required parameters (parser error:
 ;; `required parameter 'b' cannot follow parameter 'a' with a default value`).
-;; Parameter names must be unique (`duplicate parameter 'a'`).
+;; Parameter names must be unique (`duplicate parameter 'a'`). Type
+;; annotations are optional in the grammar only so inference can fill private/
+;; local declarations; exported contracts must annotate them (§4.13).
+
+type           := type_atom '?'? ;
+type_atom      := [ 'async' ] '(' fn_type_params? ')' '->' type
+                | IDENT ( '.' IDENT )* type_args?
+                | 'never'
+                | 'any' ;
+type_args      := '<' type ( ',' type )* ','? '>' ;
+fn_type_params := fn_type_param ( ',' fn_type_param )* ','? ;
+fn_type_param  := IDENT ':' type ( '=' '...' )? ;
+;; T? is the built-in optional type (§4.13). `= ...` marks an optional
+;; parameter in a function type; function types keep parameter names for
+;; keyword-call checking.
 
 if_stmt        := 'if' expr block ( 'elif' expr block )* ( 'else' if_stmt | 'else' block )? ;
 ;; `elif cond block` is exactly equivalent to `else if cond block`.
@@ -590,9 +688,10 @@ expr           := or_expr ;
 or_expr        := and_expr ( 'or' and_expr )* ;
 and_expr       := not_expr ( 'and' not_expr )* ;
 not_expr       := 'not' not_expr | comparison ;
-comparison     := bit_or ( ( '==' | '!=' | '<' | '<=' | '>' | '>=' | 'in' ) bit_or )? ;
-;; Non-associative: a second comparison/equality/membership operator without
-;; parentheses is a parse error.
+comparison     := bit_or ( ( '==' | '!=' | '<' | '<=' | '>' | '>=' | 'in' ) bit_or
+                          | 'is' type )? ;
+;; Non-associative: a second comparison/equality/membership/type-test operator
+;; without parentheses is a parse error.
 bit_or         := bit_xor ( '|' bit_xor )* ;
 bit_xor        := bit_and ( '^' bit_and )* ;
 bit_and        := shift ( '&' shift )* ;
@@ -625,21 +724,21 @@ primary        := NUMBER | STRING | BYTES | FSTRING | 'true' | 'false' | 'none'
 ;; BYTES is a bytes literal (b"..." / b'...'); FSTRING is a formatted string
 ;; literal (f"..." / f'...') (§2.6).
 
-function_expr  := [ 'async' ] 'function' IDENT? '(' param_list? ')' block ;
+function_expr  := [ 'async' ] 'function' IDENT? type_params? '(' param_list? ')' return_type? block ;
 
 arrow_function := [ 'async' ] IDENT '=>' expr
                 | [ 'async' ] '(' param_list? ')' '=>' expr ;
 ;; 'async' is only valid before 'function' or an arrow lambda. 'await' is
 ;; only valid at top level or inside an async function (not inside a
 ;; synchronous function/lambda nested in them, and not in parameter default
-;; expressions); violations are parse errors (§6.7, §11.3).
+;; expressions); violations are parse errors (§6.7).
 
 construct_literal := IDENT ( '.' IDENT )* '{' ( record_field ( ',' record_field )* ','? )? '}' ;
 record_field   := IDENT ':' expr ;
-;; Record literal or enum variant literal (§4.10, §4.11): the head is evaluated
-;; first; when the path before the last segment is an enum type value, the
-;; last segment names a variant. Not recognized in a block-header expression
-;; position (`if`/`while` condition, `for` iterable, `match` scrutinee,
+;; Record literal or enum variant literal (§4.10, §4.11): the head is resolved
+;; nominally (record type or enum type/variant); initializers are evaluated
+;; left-to-right. Not recognized in a block-header expression position
+;; (`if`/`while` condition, `for` iterable, `match` scrutinee,
 ;; `if`-expression condition); wrap it in parentheses there (§3.1, §3.3).
 
 if_expr        := 'if' expr '{' expr '}' ( 'elif' expr '{' expr '}' )*
@@ -655,16 +754,25 @@ arm_body       := expr | block ;
 ;; statements: a newline (or `;`) ends an arm once its body is complete.
 pattern        := '_'
                 | IDENT
+                | IDENT ':' type
                 | 'none' | 'true' | 'false'
                 | NUMBER | STRING | BYTES
                 | '-' NUMBER
                 | variant_pattern ;
+;; `IDENT ':' type` is a typed binding pattern: it matches only when the value
+;; passes the runtime type test for `type`, then binds the narrowed value.
 variant_pattern := IDENT ( '.' IDENT )+ ( '{' pattern_fields? '}' )? ;
 pattern_fields := pattern_field ( ',' pattern_field )* ','? ;
 pattern_field  := IDENT ( ':' pattern )? ;
 ;; In `pattern_field`, a bare IDENT is shorthand binding the field of that
 ;; name; omitted braces / empty braces on a variant pattern constrain no fields.
 ```
+
+Type annotations are checked by the static type checker (§4.13). At a module
+boundary, exported function parameters/returns and exported top-level variable
+bindings are contracts and must be annotated; record fields and enum payload
+fields are always annotated. Private/local functions, lambdas, and local
+variables may omit annotations when inference determines a unique type.
 
 ### 3.1 Statement termination and line sensitivity
 
@@ -745,86 +853,101 @@ Levitas uses **newline-aware statement termination**.
 
 ### 3.2 Statement details
 
-- **Function definition statement** `function name(params) { body }` or
-  `async function name(params) { body }`: recognized only when `function` (or
-  `async function`) is followed by an identifier. Defines `name` in the
-  current binding scope (innermost function frame's locals, or globals at top
-  level) as a function value that captures visible locals by value.
-  If `function` is not followed by an identifier in statement position, it is
-  parsed as an expression statement containing a function expression (value
-  discarded unless used). Async function definitions obey §6.7.
-- **Record declaration statement** `record Name { field1, field2 }`: allowed
-  only as a direct top-level statement of a program or module (and in the REPL
-  root module); inside a function or any nested block it is a parse error
-  (`record declarations are only allowed at the top level`). Field names are
-  comma-separated identifiers with an optional trailing comma and must be
-  unique (`duplicate field 'x' in record Name`, a parse error). The
-  declaration binds `Name` in the module's top-level bindings to a first-class
-  record type value (§4.10). Like other top-level bindings it is exported
-  under the §9.3 visibility rules and may be reassigned or replaced by a later
-  top-level declaration.
-- **Enum declaration statement** `enum Name { Variant, Variant { field1, field2 } }`:
+- **Function definition statement** `function name(params) -> R { body }` or
+  `async function name<T>(params) -> R { body }`: recognized only when
+  `function` (or `async function`) is followed by an identifier. Defines
+  `name` in the current binding scope (innermost function frame's locals, or
+  globals at top level) as a function value that captures visible locals by
+  value. Type parameters and parameter/return annotations are checked
+  statically; exported functions must annotate every parameter and the return
+  type (§4.13). If `function` is not followed by an identifier in statement
+  position, it is parsed as an expression statement containing a function
+  expression. Async function definitions obey §6.7.
+- **Record declaration statement** `record Name<T> { field: Type, ... }`:
+  allowed only as a direct top-level statement of a program or module (and in
+  the REPL root module); inside a function or any nested block it is a parse
+  error (`record declarations are only allowed at the top level`). Every
+  field has a required type annotation. Field names must be unique
+  (`duplicate field 'x' in record Name`, a parse error). The declaration
+  introduces a nominal type name and its record constructor (with inferred
+  generic arguments at construction); the name is not an ordinary mutable
+  value. Like other top-level declarations it is exported under the §9.3
+  visibility rules and its checked field types are part of the module
+  interface (§4.10).
+- **Enum declaration statement** `enum Name<T> { Variant { field: Type }, Nullary }`:
   allowed only as a direct top-level statement of a program or module (and in
   the REPL root module); inside a function or any nested block it is a parse
   error (`enum declarations are only allowed at the top level`). At least one
   variant is required (`enum declaration must declare at least one variant`).
-  Variants are comma-separated identifiers with an optional trailing comma;
-  each is either nullary (`Empty`) or carries a field list (`Circle { radius }`,
-  `Rect { width, height }`, `Empty {}`). Variant names must be unique
-  (`duplicate variant 'V' in enum Name`); field names must be unique within a
-  variant (`duplicate field 'f' in variant Name.V`); all are parse errors. The
-  declaration binds `Name` in the module's top-level bindings to a first-class
-  enum type value (§4.11). Like other top-level bindings it is exported under
-  the §9.3 visibility rules and may be reassigned or replaced by a later
-  top-level declaration.
+  Variant payload fields require type annotations. Variant names must be
+  unique (`duplicate variant 'V' in enum Name`); field names must be unique
+  within a variant (`duplicate field 'f' in variant Name.V`); all are parse
+  errors. The declaration introduces a nominal type name and qualified variant
+  constructors; the name is not an ordinary mutable value. Its checked variant
+  signatures are exported with the module (§4.11).
+- **Typed binding statement:** `name: Type = expr` declares/assigns a binding
+  with an explicit type annotation; `expr` must have that type (after
+  widening `T` to `T?` where the annotation is optional). Inside a function
+  the name is function-wide local by assignment rules. Without an annotation,
+  the local's type is inferred. Top-level exported bindings require the
+  annotation (§4.13).
 - **`if` statement:** `elif cond { ... }` is exactly equivalent to
-  `else if cond { ... }`, and both may be mixed in one chain. Each condition is
-  evaluated only when all previous conditions were falsy. Conditions use
-  truthiness. Chained blocks share one closing `}` (C/JS style).
+  `else if cond { ... }`, and both may be mixed in one chain. Each condition
+  must have type `bool` and is evaluated only when all previous conditions were
+  false; there is no truthiness conversion. Chained blocks share one closing
+  `}` (C/JS style). Flow facts from `x is T`, `x != none`, and `x == none`
+  narrow the corresponding local in the guarded branch.
 - **`match` statement:** `match value { ... }` used as a statement is the
   match expression (§3.3, §6.6) with its result discarded. Arm bodies may be
   expressions or blocks; a block arm executes statements and evaluates to
-  `none`.
+  `none`. The checker requires exhaustive coverage or reports a compile
+  error (§6.6).
 - **`for` statement:** supports `for x in iterable { }` and destructuring
   patterns `for [a, b] in iterable { }`, including arbitrarily nested list
   patterns `for [a, [b, c]] in iterable { }`. The pattern after `for` is
   parsed as a single list literal (or identifier) so the loop's `in` is not
-  consumed as the membership operator. The iterable may be a list, map,
-  string, bytes, or iterator host value (§6.1, §10.3, §4.12). Invalid pattern
-  syntax produces `invalid loop pattern (expected a name or [names])` (line =
-  pattern token line, col 1 in the error object).
-- **`break` / `continue`:** allowed syntactically anywhere; runtime errors if
-  not inside a loop (see §6.2).
+  consumed as the membership operator. The iterable must be a `list<T>`,
+  `map<K, V>`, `string`, `bytes`, or `iterator<T>` host value, and the
+  loop pattern binds the corresponding element type (§6.1, §10.3, §4.12).
+  Invalid pattern syntax produces `invalid loop pattern (expected a name or
+  [names])` (line = pattern token line, col 1 in the error object).
+- **`break` / `continue`:** allowed syntactically anywhere; outside a loop
+  they are compile-time errors (`'break' outside a loop`,
+  `'continue' outside a loop`), §6.2.
 - **`try` / `catch` / `finally`:** `try` must have at least one `catch` or
   `finally` clause. The `catch` binding is optional: `catch e { ... }` binds
-  the caught error value to `e` in the current function frame; `catch { ... }`
-  discards it. `finally` always runs on every exit path (normal completion,
-  thrown/raised error, `return`, `break`, `continue`). Control flow executed
-  inside `finally` overrides any pending completion. Errors raised in a `catch`
-  body are not caught by the same `catch`; errors raised in `finally` replace
-  any pending error/control flow.
-- **`throw`:** `throw expr` raises an error. The operand must be an `error`
-  value (re-raised unchanged) or a string (wrapped into an `error` with kind
-  `"user"`); throwing any other value is a runtime error. `throw` is a
+  the caught error value to `e` with static type `error` in the current
+  function frame; `catch { ... }` discards it. `finally` always runs on
+  every exit path (normal completion, thrown/raised error, `return`, `break`,
+  `continue`). Control flow executed inside `finally` overrides any pending
+  completion. Errors raised in a `catch` body are not caught by the same
+  `catch`; errors raised in `finally` replace any pending error/control flow.
+- **`throw`:** `throw expr` raises an error and has static type `never`
+  (control does not continue past it). The operand must have static type
+  `error` (re-raised unchanged) or `string` (wrapped into an `error` with
+  kind `"user"`); anything else is a compile-time error. `throw` is a
   statement, not an expression.
-- **Error values:** runtime failures and `throw` produce error values:
-  `type(e) == "error"`, `string(e)` is the message, and `e.message` (string)
-  and `e.kind` (string category, e.g. `"type"`, `"index"`, `"key"`,
-  `"zero_division"`, `"undefined"`, `"arity"`, `"immutable"`, `"io"`,
-  `"host"`, `"parse"`, `"value"`, `"user"`, `"task"`, `"channel"`,
-  `"cancelled"`) are read-only. Error values are immutable and compare
-  structurally by `(kind, message)` (§4.4).
+- **Error values:** runtime failures and `throw` produce error values with
+  static type `error`: `type(e) == "error"`, `string(e)` is the message, and
+  `e.message` (string) and `e.kind` (string category, e.g. `"type"`,
+  `"index"`, `"key"`, `"zero_division"`, `"undefined"`, `"arity"`,
+  `"immutable"`, `"io"`, `"host"`, `"parse"`, `"value"`, `"user"`,
+  `"task"`, `"channel"`, `"cancelled"`) are read-only. Error values are
+  immutable and compare structurally by `(kind, message)` (§4.4).
 - **Assignment statement:** an expression parsed first; if the following token
   is an assignment operator it becomes an assignment. Allowed targets:
   - a variable (`x`);
   - an index or attribute chain (`a[i]`, `a.b`, `a[0].b[i]`, ...); the
-    parser accepts any syntactically Index/Get expression, but at runtime the
-    chain must be rooted at a variable (see §6.5);
+    parser accepts any syntactically Index/Get expression, but the chain must
+    be rooted at a variable (see §6.5);
   - a list literal of names/nested list literals, **only with plain `=`**
     (destructuring assignment).
   Otherwise the parser reports `invalid assignment target`.
-  Compound assignment operators are `+=`, `-=`, `*=`, `/=`, `%=`, `**=`.
-  Assignment is a statement and does not produce a value.
+  Compound assignment operators are `+=`, `-=`, `*=`, `/=`, `%=`, `**=`;
+  the target/operand types must satisfy §5.2 exactly as for the binary form.
+  Assignment is a statement and does not produce a value. Assigning a value
+  incompatible with the binding's established type, assigning to a captured or
+  imported binding, or mutating a read-only COW place is a compile-time error.
 - **Expression statement:** evaluates an expression and discards its value
   (except in the REPL, where the final expression statement's value is
   displayed; see §12.3).
@@ -832,178 +955,192 @@ Levitas uses **newline-aware statement termination**.
 ### 3.3 Expression details
 
 - **Precedence, lowest to highest:**
-  1. `or` (left-associative, short-circuiting)
-  2. `and` (left-associative, short-circuiting)
+  1. `or` (left-associative, short-circuiting; `bool` operands and result)
+  2. `and` (left-associative, short-circuiting; `bool` operands and result)
   3. `not` (prefix, right-recursive; binds **looser** than comparisons, so
-     `not a == b` means `not (a == b)`)
-  4. `==`, `!=`, `<`, `<=`, `>`, `>=`, `in` (**non-associative**: all share
-     one precedence level, and chaining requires parentheses)
-  5. `|` (left-associative)
-  6. `^` (left-associative)
-  7. `&` (left-associative)
-  8. `<<`, `>>` (left-associative)
-  9. `+`, `-` (left-associative)
-  10. `*`, `/`, `%` (left-associative)
+     `not a == b` means `not (a == b)`; operand must be `bool`)
+  4. `==`, `!=`, `<`, `<=`, `>`, `>=`, `in`, and `value is Type`
+     (**non-associative**: all share one precedence level, and chaining
+     requires parentheses)
+  5. `|` (left-associative, `int`)
+  6. `^` (left-associative, `int`)
+  7. `&` (left-associative, `int`)
+  8. `<<`, `>>` (left-associative, `int`, shift count must be `int`)
+  9. `+`, `-` (left-associative; numeric matching-type or supported
+     concatenation, §5.2)
+  10. `*`, `/`, `%` (left-associative; `/` produces `float`)
   11. Unary `-`, `~`, and `await` (prefix, right-recursive; `**` binds
       **tighter** than unary on its left, so `-2 ** 2` is `-(2 ** 2) = -4`, while
       unary binds tighter than `**` on its right, so `2 ** -1` is `2 ** (-1)`;
-      `--x` is allowed; `~` is bitwise NOT and requires an integer; `await`
-      waits for a task value, §6.7)
+      `--x` is allowed; `~` is bitwise NOT and requires `int`; `await`
+      requires `task<T>` and yields `T`, §6.7)
   12. `**` (right-associative: `2 ** 3 ** 2 = 2 ** (3 ** 2) = 512`; its right
-      operand is parsed as unary, so `2 ** -1` is valid)
+      operand is parsed as unary, so `2 ** -1` is valid; result is always
+      `float` and operands must have the same numeric type, §5.2)
   13. Postfix: calls, indexing/slicing, `.name` attribute access (left-to-right
       chaining, e.g. `f(x)[0].name.y`)
   14. Primary literals, grouping, lists, maps, functions/lambdas, if-expressions,
       match-expressions
 
-  Note: there is **no unary plus** (`+5` is a parse error) and no ternary
-  `?:` operator (use `if`-expression). `not` is the only word boolean unary
-  operator; `await` is a prefix task-wait operator. Comparison operators do
-  not chain: `1 < 2 < 3`, `a == b == c`, `a < b == c`, and `x in ys in zs` are
-  syntax errors; write `(a < b) == c` or combine with `and`.
+  There is **no unary plus** (`+5` is a parse error) and no ternary `?:`
+  operator (use `if`-expression). Comparison operators do not chain:
+  `1 < 2 < 3`, `a == b == c`, `a < b == c`, `x in ys in zs`, and
+  `x is int is float` are syntax errors; write parenthesized forms.
+- **Type-test expression:** `value is Type` evaluates to `bool` at runtime
+  and narrows `value` in flow-sensitive branches (`if value is int { ... }`).
+  It is permitted on `any` (and on unions with `none`/`T?`); testing a value
+  against an unrelated type is a compile-time error when statically known
+  impossible. Typed match patterns `v: Type` perform the same test and bind
+  the narrowed value.
 - **`if` expression:** `if cond { expr } elif cond { expr } else { expr }`
   (`elif` is equivalent to `else if`). Each branch contains exactly **one
-  expression** (not a statement block; no semicolons). The `else` chain is
-  optional; a missing `else` evaluates to `none`. Conditions are evaluated in
-  order only until one is truthy; only the selected branch's expression is
+  expression** (not a statement block; no semicolons). Every condition must
+  have type `bool`. Branch expressions must unify to one type; an omitted
+  `else` contributes `none`, so a two-way result with a missing branch has
+  type `T?` where `T` is the present branch type. Conditions are evaluated in
+  order only until one is true; only the selected branch's expression is
   evaluated.
 - **`match` expression:** `match scrutinee { pattern [if guard] => body ... }`
   (§6.6). The scrutinee is evaluated once; arms are tested top to bottom and
-  the first matching arm whose guard (if any) is truthy is selected. An arm
-  body is an expression or a `{ ... }` block; a block arm evaluates to `none`
+  the first matching arm whose guard (if any) is true is selected. An arm body
+  is an expression or a `{ ... }` block; a block arm evaluates to `none`
   (blocks never produce values in Levitas — use an expression arm to produce a
   value). At least one arm is required (`match requires at least one arm`).
-  A match with no matching arm raises a catchable runtime error. `match` may
-  appear wherever an expression may (`x = match ...`, `return match ...`); the
-  block-header rule of §3.1 applies to its scrutinee.
-- **Function expressions:** `[async] function [name](params) { body }`. The
-  name is optional. A named function expression binds its own name inside its
-  call frame (usable for recursion) but does **not** define that name in the
+  The checker requires exhaustiveness (wildcard/binding or all enum/`T?`
+  cases); a match on `any` requires a wildcard/binding arm. A reachable
+  no-match is a runtime error only at an `any` boundary (§6.6).
+- **Function expressions:** `[async] function [name]<...>(params) -> R { body }`.
+  The name is optional. A named function expression binds its own name inside
+  its call frame (usable for recursion) but does **not** define that name in the
   enclosing scope. An `async` function expression is an async function
-  (§6.7).
-- **Arrow functions (lambdas):** `[async] x => expr`, `[async] (p1, p2 =
-  default) => expr`, or `[async] () => expr` (zero or more parameters,
-  optional trailing comma, optional default values; `async` marks an async
-  arrow function, §6.7). The body is a single expression, desugared
-  to `{ return expr }`; arrows have no block body, so a multi-statement
-  callback is written as a function expression (`function() { ... }`). An
-  arrow is recognized after `IDENT` immediately followed by `=>`, or when a
-  parenthesized parameter list is immediately followed by `=>` (matching
-  parentheses are scanned; only the matching `)` followed by `=>` triggers
-  arrow parsing); `async` before either form marks it async. Parenthesized
-  arrow parameters follow the parameter rules of §6.3 (identifiers with
-  optional defaults, required before defaulted, unique names); the
-  single-parameter form `x => expr` has no default.
-- **`await` expressions:** `await expr` evaluates `expr` to a task value and
-  waits for its completion (§6.7). `await` is permitted in top-level code
-  (script, module, or REPL) and inside async functions, including nested
-  blocks and expressions; it is a parse error inside a synchronous function
-  or lambda or in any parameter default expression.
-- **List literals:** `[a, b, c]`, empty `[]`, optional trailing comma.
-- **Map literals:** `{k: v, ...}`, empty `{}`, optional trailing comma. Keys
+  (§6.7). Parameter/return annotations may be omitted where inference succeeds;
+  recursive local functions require them.
+- **Arrow functions (lambdas):** `[async] x => expr`, `[async] (x: int, y: int = 0) => expr`,
+  or `[async] () => expr` (zero or more parameters, optional types and default
+  values; `async` marks an async arrow function, §6.7). The body is a single
+  expression, desugared to `{ return expr }`; arrows have no block body, so a
+  multi-statement callback is written as a function expression
+  (`function() { ... }`). An arrow is recognized after `IDENT` immediately
+  followed by `=>`, or when a parenthesized parameter list is immediately
+  followed by `=>` (matching parentheses are scanned; only the matching `)`
+  followed by `=>` triggers arrow parsing); `async` before either form marks
+  it async. Parenthesized arrow parameters follow §6.3; unannotated lambda
+  parameters infer from the expected function type or from the body, and an
+  ambiguous unannotated parameter is a compile error.
+- **`await` expressions:** `await expr` evaluates `expr` (which must have type
+  `task<T>`) and waits for its completion, yielding `T` (§6.7). `await` is
+  permitted in top-level code (script, module, or REPL) and inside async
+  functions, including nested blocks and expressions; it is a parse error
+  inside a synchronous function or lambda or in any parameter default
+  expression.
+- **List literals:** `[a, b, c]`, empty `[]`, optional trailing comma. All
+  elements must unify to one element type `T`, giving `list<T>`; an empty
+  literal gets a fresh element type variable resolved by context/uses, and an
+  unresolvable one is a compile error requiring annotation.
+- **Map literals:** `{k: v, ...}`, empty `{}`, optional trailing comma. All
+  keys unify to a `Key`-constrained type `K` and all values to `V`, giving
+  `map<K, V>`; empty/unresolved literals require context or annotation. Keys
   are arbitrary expressions evaluated left-to-right; duplicate equal keys keep
   the first key's position and take the last value.
 - **Bytes literals:** `b"..."` / `b'...'` produce `bytes` values (§2.6,
   §4.12).
-- **Formatted string literals:** `f"..."` / `f'...'` evaluate to a `string`
-  (§2.6). They are expressions, not literal patterns.
+- **Formatted string literals:** `f"..."` / `f'...'` evaluate to `string`
+  (§2.6). Every statically known type has Display, so interpolation accepts
+  any statically known operand; `any` must be narrowed before interpolation.
+  They are expressions, not literal patterns.
 - **Call arguments:** `f(a, b)`, zero or more arguments, optional trailing
   comma. A keyword argument has the form `name = expr` and must follow all
   positional arguments: `f(1, timeout=30, retries=2)`. Keyword arguments may
   be listed in any order relative to each other, each keyword name may appear
   at most once (`duplicate keyword argument 'timeout'`), and no positional
   argument may follow a keyword argument (`positional argument follows keyword
-  argument`) — both are parse errors. Whether a callee accepts keyword
-  arguments is decided at call time (§6.3).
+  argument`) — both are parse errors. Arity, keyword names, duplicate/missing
+  arguments, and argument types are checked statically against the callee's
+  type; errors at the value level use the callee's declared parameter names
+  and types.
 - **Slicing:** `obj[start:stop]`, `obj[start:stop:step]`; any part may be
   omitted: `obj[:]`, `obj[start:]`, `obj[:stop]`, `obj[::step]`,
   `obj[start::step]`, `obj[::]`. `obj[expr]` without a colon is indexing.
+  Explicit bounds/step must have type `int`; the result has the same
+  container type.
 - **Construction literals:** `Head { field: value, ... }` constructs a record
   (§4.10) or an enum variant (§4.11). Examples: `Point { x: 1, y: 2 }`,
-  `shapes.Point { x: 1, y: 2 }`, `Shape.Circle { radius: 2 }`,
-  `shapes.Shape.Circle { radius: 2 }`. Keys are static identifiers; initializer
-  expressions are evaluated left-to-right in source order; each required field
-  must appear exactly once, in any order, with an optional trailing comma; the
-  result stores fields in declaration order. Head resolution:
-  - If the dotted head has two or more segments and the path before the last
-    segment evaluates to an **enum type value**, the last segment names a
-    variant and the literal constructs that variant. Errors:
-    `enum Name has no variant 'V'`, `missing field 'f' for variant Name.V`,
-    `variant Name.V has no field 'f'`, `duplicate field 'f' in variant Name.V`.
-    A zero-field variant may be written either as the bare value `Color.Red`
-    or with empty braces `Color.Red {}`.
-  - If that prefix evaluates to a **record type value**, the head is invalid:
-    `record type Name has no variants`.
-  - Otherwise the whole dotted head is evaluated as an ordinary expression and
-    must yield a record type value; an enum type value gives `enum type Name
-    requires a variant name (write Name.Variant { ... })`, and any other value
-    gives `cannot construct record from REPR (type TYPE)`. Record construction
-    errors: `missing field 'y' for record Point`, `record Point has no field
-    'z'`, `duplicate field 'x' in record Point`.
-  Construction literals are not recognized directly in block-header expression
-  positions (§3.1); parenthesize them there:
-  `if (Point { x: 1 }).ok { ... }`,
-  `match (Shape.Circle { radius: 1 }) { ... }`.
+  `shapes.Point { x: 1, y: 2 }`, `Shape.Circle { radius: 2.0 }`,
+  `shapes.Shape.Circle { radius: 2.0 }`. The dotted head is resolved as a
+  nominal type/variant path (not evaluated as an ordinary value) at compile
+  time; generic arguments are inferred from field expressions. Initializer
+  expressions are evaluated left-to-right in source order; every required
+  field must appear exactly once, in any order, with an optional trailing
+  comma; the result stores fields in declaration order. Compile-time errors
+  cover unknown type/variant/field, duplicate or missing field, wrong field
+  type, and unresolved generic parameters. A construction literal is not
+  recognized directly in block-header expression positions (§3.1); parenthesize
+  it there: `if (Point { x: 1 }).x > 0 { ... }`,
+  `match (Shape.Circle { radius: 1.0 }) { ... }`.
 - **Attribute access:** `obj.name` requires `name` to be an identifier.
   `obj.name` as the direct callee of a call (`obj.name(args)`) is dispatched
-  as a method call; otherwise it reads a map key, a record field, or a nullary
-  enum variant on an enum type value (§5.5).
+  as a method call; otherwise it reads a map key (for `map<string, V>`),
+  a record field, or a nullary enum variant on an enum type path (§5.5).
+  Existence and result types are checked statically.
 
 ---
 
 ## 4. Values and Types
 
+Levitas is statically typed. Every expression has a compile-time type checked
+over the whole reachable module graph before execution; types are erased before
+bytecode runs, so runtime values keep the compact handle representation and
+value semantics described below. §4.13 defines the static type system.
+
 ### 4.1 Type summary
 
-| Type | `type()` result | Literal / construction | Mutable? |
+| Type | `type()` result | Literal / construction | Notes |
 |---|---|---|---|
-| None | `"none"` | `none` | n/a |
-| Bool | `"bool"` | `true`, `false` | n/a |
-| Number | `"number"` | numeric literals, arithmetic | n/a (immutable) |
-| String | `"string"` | `"…"`, `'…'` | immutable |
-| Bytes | `"bytes"` | `b"…"`, `b'…'`, `bytes(x)` (§2.6, §4.12) | mutable through places (COW) |
-| List | `"list"` | `[...]` | mutable through places (COW) |
-| Map | `"map"` | `{k: v, ...}` | mutable through places (COW) |
-| Function | `"function"` | `function…`, `… => …` | immutable value |
-| Builtin | `"function"` | resolved identifier | immutable value |
-| Record | declared name, e.g. `"Point"` | `Name { field: value, ... }` (§4.10) | mutable through places (COW) |
-| Record type | `"type"` | binding created by a `record` declaration (§4.10) | immutable value |
-| Enum | declared name, e.g. `"Shape"` | `Type.Variant { field: value, ... }` or `Type.Variant` (§4.11) | immutable value |
-| Enum type | `"type"` | binding created by an `enum` declaration (§4.11) | immutable value |
-| Task | `"task"` | result of calling an async function/async method or `std.task.scope`, `std.task.shield`, `std.isolate.spawn` (§6.7, §10.7) | shared handle (one-shot state) |
-| Channel | `"channel"` | `std.channel.channel(...)` (§10.7) | shared handle (thread-safe queue) |
+| `none` | `"none"` | `none` | Also inhabits every `T?` |
+| `bool` | `"bool"` | `true`, `false` | Conditions/boolean operators require `bool` |
+| `int` | `"int"` | integer literals, `integer(x)` | Exact signed 64-bit integer (§4.6) |
+| `float` | `"float"` | float literals, `float(x)` | IEEE-754 double (§4.6) |
+| `string` | `"string"` | `"…"`, `'…'` | Immutable Unicode scalar sequence |
+| `bytes` | `"bytes"` | `b"…"`, `b'…'`, `bytes(x)` | COW octet buffer, mutable through places |
+| `list<T>` | `"list"` | `[...]` | COW sequence, mutable through places |
+| `map<K, V>` | `"map"` | `{k: v, ...}` | COW ordered dictionary; `K: Key` |
+| `(x: T, ...) -> R` | `"function"` | `function…`, `… => …` | Named parameters keep keyword-call checks |
+| `async (x: T, ...) -> R` | `"function"` | async function/lambda | Calling returns `task<R>` |
+| `error` | `"error"` | runtime failures, `catch` binding | Immutable `.message`/`.kind` |
+| `cell<T>` | `"cell"` | `std.cell.cell` | Explicit shared mutable box |
+| `task<T>` | `"task"` | async call, `std.task.*` | One-shot shared-handle task |
+| `channel<T>` | `"channel"` | `std.channel.channel` | Shared thread-safe bounded queue |
+| `iterator<T>` | `"host"` | host iterator | Typed lazy iteration step |
+| `host` / named host types | `"host"` or declared name | host values | Opaque; nominal type per host type |
+| `Name` record/enum | declared name, e.g. `"Point"` | `Name { ... }`, `Enum.Variant` | Nominal, optional generic parameters |
+| `T?` | underlying runtime value | `none` or a `T` | Built-in optional; `T` widens to `T?` |
+| `never` | — | `throw`, `exit()` | Bottom type; no values |
+| `any` | any | boundary values only | Boundary-only dynamic type; explicit narrowing |
+| module namespace | `"module"` | `import` | Compile-time checked export interface |
 
-- Builtin functions are values (`Value::Builtin(name)`) with `type()` equal to
-  `"function"`. They print as `<builtin name>`; user functions print as
-  `<fn name>` (named) or `<function>` (anonymous).
-
-Additional value types: `error` (type `"error"`, §3.2), `cell` (type
-`"cell"`, §10.5), `host` (type `"host"`, §10.3), `module` (type
-`"module"`, §9.4), and the runtime shared handles `task` and `channel`
-(§6.7, §10.7). Records, record types, enums, and enum types are described
-in §§4.10–4.11 and included in the table above.
-
-**Number subtypes (Lua-style, decided):** `number` unifies exact signed 64-bit
-integers (`i64`) and IEEE-754 doubles (`f64`). `type(1)` and `type(1.0)` both
-return `"number"`. Integer/float equality and ordering are exact and never
-convert an `i64` to `f64` for comparison (§4.4, §4.5); whole-number floats in
-the `i64` range hash identically to the equal integer in map keys (§4.8).
-`/` always produces a float (§5.2).
+Builtin functions are values with function types (§8); `type()` reports
+`"function"` for both user functions and builtins. Integers and floats are
+distinct static and runtime types: `1` is `int`, `1.0` is `float`, and they
+never coerce implicitly or compare equal. Type names are compile-time
+constructs; records/enums do not create first-class runtime type values.
+Built-in prelude generic records (fields are public and typed):
+`Pair<A, B> { first: A, second: B }`,
+`IteratorStep<T> { done: bool, value: T? }`, and
+`RecvResult<T> { done: bool, value: T? }` (§7.4, §8, §10.3, §10.7).
 
 ### 4.2 Truthiness
 
-Only two values are falsy:
+At runtime, only two values are falsy: `false` and `none`. Everything else
+is truthy. The static language uses truthiness only through the explicit
+builtin `boolean(x)`:
 
-- `false`
-- `none`
-
-Everything else is truthy, including `0`, `0.0`, `""`, `[]`, `{}`, bytes,
-records, record type values, enum values, enum type values, functions,
-builtins, errors, cells, host values, tasks, channels, and module namespaces
-(Lua-like truthiness).
-
-Used by: `if`/`while` conditions, `if` expressions, `and`, `or`, `not`,
-`boolean()`.
+- `if`/`elif`/`while` conditions, `if`-expression conditions, `match`
+  guards, and operands of `and`, `or`, `not` must have static type `bool`;
+  non-boolean conditions are compile-time errors.
+- `boolean(x)` accepts any statically known type and returns `bool`
+  according to the runtime truthiness rule (only `false` and `none` false).
+- `a and b` / `a or b` require `bool` operands, short-circuit, and always
+  return `bool`.
 
 ### 4.3 Value semantics / copy-on-write
 
@@ -1038,80 +1175,65 @@ Used by: `if`/`while` conditions, `if` expressions, `and`, `or`, `not`,
 
 ### 4.4 Equality (`==`, `!=`)
 
-`==` compares values structurally; values of different types are never equal
-(except that all function/builtin values report type `function`):
+`==` and `!=` compare values structurally at runtime. Statically, both
+operands must have the same type; comparing values of different static types is
+a compile-time error. Generic type parameters used with `==`/`!=` require the
+`Eq` constraint (§4.13). Values of different runtime types are never equal at
+the `any` boundary once narrowed to a common type:
 
 - `none == none` is true.
 - `bool`: by value.
-- `number`: **exact mixed integer/float equality.** Integer vs integer compares
-  exact `i64` values; float vs float uses IEEE equality (`-0 == 0` true,
-  `NaN != NaN`). An integer `i` equals a float `f` if and only if `f` is
-  finite, integral (`f.fract() == 0.0`), lies in
-  `[-9223372036854775808.0, 9223372036854775808.0)` (i.e. `[-2^63, 2^63)`),
-  and `f as i64 == i`. Never compare by casting `i64` to `f64`: that would
-  make `9007199254740993 == 9007199254740992.0` true and break transitivity
-  and map keys.
+- `int`: exact `i64` equality. `float`: IEEE equality (`-0.0 == 0.0` true,
+  `NaN != NaN`). `int` and `float` never compare equal.
 - `string`: by content.
-- `bytes`: by content — same byte sequence. Bytes are never equal to a
-  string, list, or other type, even with identical-looking content.
-- `list`: same length and element-wise equal (recursively).
-- `map`: same number of pairs and every key of the left map has an equal key in
-  the right map with an equal value (**order-insensitive**). Keys that are or
-  contain NaN are rejected (§4.8), so key matching is reflexive and uses the
-  same numeric equality as above (so `1` and `1.0` are the same key).
-- `record`: structurally — same record type (same declaration, §4.10) and
-  field-wise equal values (recursively). A record is never equal to a map,
-  list, enum, or a record of another declaration, even with identical fields.
-- `record type`: handle identity — equal only when both refer to the same
-  declaration; `copy()` returns the same type value.
-- `enum`: structurally — same enum type (same declaration, §4.11), same
-  variant, and field-wise equal values (recursively). An enum value is never
-  equal to a value of another variant or declaration, a record, a map, or a
-  list, even with identical fields.
-- `enum type`: handle identity — equal only when both refer to the same
-  declaration; `copy()` returns the same type value.
-- `task`: handle identity — equal only when both handles refer to the same
-  task; `copy()` returns the same task handle (§6.7).
-- `channel`: handle identity — equal only when both handles refer to the same
-  channel; `copy()` returns the same channel handle (§10.7).
-- `cell` and `host`: handle identity (by default for host values) as
-  described in §§10.4–10.5.
+- `bytes`: by content — same byte sequence. Bytes are never equal to
+  strings, lists, or other types.
+- `list<T>`: same length and element-wise equal (recursively).
+- `map<K, V>`: same number of pairs and every key of the left map has an
+  equal key in the right map with an equal value (**order-insensitive**). Keys
+  that are or contain NaN are rejected (§4.8).
+- `record`: structurally — same nominal record declaration and field-wise
+  equal values (recursively). A record is never equal to a map, list, enum, or
+  a record of another declaration. Records satisfy `Eq` when all fields do.
+- `enum`: structurally — same nominal enum declaration, same variant, and
+  field-wise equal values (recursively). It satisfies `Eq` when all payload
+  field types do.
+- `T?`: `none == none` true; when both are present `T` values, compare the
+  payload with `T`'s equality; `none` never equals a present `T`.
+- `task`, `channel`, `cell`, `host`: handle identity (host types may opt
+  into value equality consistently with map keys, §10.3).
 - `error`: structurally by `(kind, message)` (§3.2).
-- `function`: **reference identity**. Only aliases/copies of the
-  exact same function value are equal; two separately evaluated function
-  expressions are not equal even with identical bodies. `copy()` returns the
-  same reference, so `f == f.copy()` is true.
-- `builtin`: equal when the builtin names are equal (e.g. two lookups of
-  `print` are equal).
-- `cell`: handle identity; `c == c.copy()` is true and two
-  separately created cells are never equal, even with equal contents.
-- `host`: identity by default; immutable value-like host types may opt into
-  value equality consistently with map keys (§10.3).
+- `function`: **reference identity**. Only aliases/copies of the exact same
+  function value are equal; two separately evaluated function expressions are
+  not equal even with identical bodies. `copy()` returns the same reference.
+- builtin function values: equal when the builtin names are equal.
 - `module`: namespace identity (§9.4).
 - `!= ` is the negation of `==`.
-- Map keys may be any value except a value that is or contains NaN, and are
-  compared using this same equality.
+- Map keys may be any `Key` value except a value that is or contains NaN, and
+  are compared using this same equality.
 
 ### 4.5 Ordering (`<`, `<=`, `>`, `>=`, `min`, `max`, `sort`)
 
-- Only `number` vs `number`, `string` vs `string` (lexicographic by Unicode
-  scalar order), and `bytes` vs `bytes` (lexicographic by byte value 0–255)
-  are comparable. Comparing any NaN raises `cannot compare NaN`.
-- Mixed integer/float ordering is exact and does not convert `i64` to `f64`
-  (so huge integers order correctly against floats, consistent with §4.4).
-- Any other type combination raises `cannot compare TYPE and TYPE` (records,
-  enums, and record/enum type values are not orderable).
-- Comparison, equality, and membership operators are **non-associative**
-  (§3.3): `1 < 2 < 3`, `a == b == c`, `a < b == c`, and `x in ys in zs` are
-  syntax errors requiring parentheses. There is no chained-comparison
-  semantics.
+- Ordering requires both operands to have the same type. Concrete orderable
+  types are `int`, `float`, `string` (lexicographic by Unicode scalar order),
+  and `bytes` (lexicographic by byte value 0–255). Comparing any NaN raises
+  `cannot compare NaN`.
+- `int` and `float` never mix in ordering; converting requires an explicit
+  `float(i)`.
+- Generic type parameters used with ordering require the `Ord` constraint
+  (§4.13). `float` satisfies `Ord` with NaN raising the runtime error above.
+- Records, enums, containers, and all other types are not orderable; misuse is
+  a compile-time error.
+- Comparison, equality, membership, and `is` operators are
+  **non-associative** (§3.3): `1 < 2 < 3`, `a == b == c`, `a < b == c`,
+  `x in ys in zs`, and `x is int is float` are syntax errors requiring
+  parentheses. There is no chained-comparison semantics.
 
 ### 4.6 Number formatting
 
 `format_number`:
 
-- Exact integer values (the `i64` subtype) format as decimal integers with no
-  decimal point.
+- `int` values format as decimal integers with no decimal point.
 - Float `0.0` (including `-0.0`) formats as `"0"`.
 - Finite floats with an integral value format without a trailing `.0`
   (`4 / 2` is float `2.0` and prints `2`; `string(1.0) == "1"`).
@@ -1127,18 +1249,16 @@ Used by: `if`/`while` conditions, `if` expressions, `and`, `or`, `not`,
 |---|---|
 | `none` | `none` |
 | `true` / `false` | `true` / `false` |
-| number | `format_number(n)` |
-| string | raw contents, no quotes |
-| bytes | repr form: `b"hi\n"`, `b"\x00\xff"` |
-| list | repr form: `[elem, elem]` |
-| map | repr form: `{key: value}` |
+| `int` / `float` | `format_number(n)` |
+| `string` | raw contents, no quotes |
+| `bytes` | repr form: `b"hi\n"`, `b"\x00\xff"` |
+| `list` | repr form: `[elem, elem]` |
+| `map` | repr form: `{key: value}` |
 | named function | `<fn name>` |
 | anonymous function | `<function>` |
 | builtin | `<builtin name>` |
 | record | repr form: `Point { x: 1, y: 2 }` |
-| record type | `<record Point>` |
-| enum value | repr form: `Shape.Circle { radius: 2 }`, `Color.Red` |
-| enum type | `<enum Shape>` |
+| enum value | repr form: `Shape.Circle { radius: 2.0 }`, `Color.Red` |
 | task | `<task>` |
 | channel | `<channel>` |
 
@@ -1163,10 +1283,10 @@ Used by: `if`/`while` conditions, `if` expressions, `and`, `or`, `not`,
 - enum value: `Name.Variant {` + `field: field_repr` pairs joined by `", "` in
   declaration order + `}` (with a single space after `{` and before `}`); a
   zero-field variant renders as `Name.Variant` with no braces. Field values
-  use repr, so strings are quoted, e.g. `Shape.Circle { radius: 2 }`,
+  use repr, so strings are quoted, e.g. `Shape.Circle { radius: 2.0 }`,
   `Color.Red`. Display uses the same text;
 - all other types use Display.
-- Examples: `[1, "a", none]`, `{"k": [1, 2]}`, `[]`, `{}`.
+- Examples: `[1, 2, 3]`, `{"k": [1, 2]}`, `[]`, `{}`.
 - `error`: Display is the message; Repr is a readable `error("KIND", "MESSAGE")`.
 - `cell`: Display and Repr are always the atomic `<cell>`; they never descend
   into the cell's contents, so cycles such as `c.set([c]); print(c)` are safe.
@@ -1180,29 +1300,30 @@ Used by: `if`/`while` conditions, `if` expressions, `and`, `or`, `not`,
 
 ### 4.8 Maps: insertion order
 
-A map is an ordered list of `(key, value)` pairs.
+A `map<K, V>` is an ordered collection of `(K, V)` pairs; `K` must satisfy
+the compiler-known `Key` constraint (§4.13).
 
 - Iteration (`for k in map`), `keys()`, `values()`, `items()`, repr, and
   equality-agnostic storage all expose private **first-insertion order**.
 - Replacing the value of an existing equal key **keeps that key's original
-  position** (`map_insert`).
+  position**.
 - Adding a new key appends it at the end.
 - Duplicate keys in a map literal are folded left-to-right: the first
-  occurrence fixes position, later values replace the value.
-- **NaN keys are rejected.** A map key that is NaN, or is a list, map, record,
-  or enum value containing NaN recursively (in any field), raises
+  occurrence fixes position, later values replace the value. All keys must
+  unify to `K`.
+- **NaN keys are rejected.** A key that is NaN, or is a list, map, record, or
+  enum value containing NaN recursively (in any field), raises
   `cannot use NaN as a map key`. The check applies to map literals, index
   lookup/assignment, place mutation, membership (`in`), and every map method
-  taking a key (`get`, `set`, `has`/`contains`, `pop`/`remove`). It is a deep
-  scan performed only on key operations. Rejecting NaN keys keeps lookup
-  deterministic and map equality reflexive. Records and enum values are valid
-  keys when they contain no NaN; key equality follows §4.4 (declaration
-  identity, plus variant and field equality for enums).
-- **Bytes keys:** bytes values are always valid map keys; key equality and
-  hashing use byte content (§4.4, §4.12).
-- **Exact number keys:** a whole-number float in the `i64` range compares and
-  hashes identically to its equal integer (§4.4), so `m[1]` and `m[1.0]` access
-  the same entry.
+  taking a key (`get`, `set`, `has`/`contains`, `pop`/`remove`). It is a
+  deep scan performed only on key operations. Records and enum values satisfy
+  `Key` when their field types satisfy `Key`; runtime NaN rejection remains
+  for `float`-containing keys.
+- **Bytes keys:** `bytes` satisfies `Key`; key equality and hashing use byte
+  content (§4.4, §4.12).
+- **No mixed numeric keys:** `int` and `float` are distinct types. A
+  `map<int, V>` is looked up with `int` keys and `map<float, V>` with
+  `float` keys; `1` and `1.0` never compare equal (§4.4).
 
 ### 4.9 Strings: Unicode
 
@@ -1214,215 +1335,173 @@ A map is an ordered list of `(key, value)` pairs.
 ### 4.10 Records
 
 Records are named, fixed-field data values with copy-on-write value semantics.
-They are declared at the top level and constructed with a record literal
-(§3.2, §3.3):
+They are declared at the top level with typed fields and optional generic
+parameters, and constructed with a record literal (§3.2, §3.3):
 
 ```levitas
 record Point {
-    x,
-    y
+    x: int,
+    y: int,
 }
 
+record Box<T> { value: T }
+
 p = Point { x: 1, y: 2 }
-q = p
+q: Point = p
 q.x = 3            // p is still Point { x: 1, y: 2 }
+b = Box { value: "hi" }      // b: Box<string>
 ```
 
-**Declaration and record type values**
+**Declaration and nominal typing**
 
-- `record Name { a, b }` declares a record type and binds `Name` in the
-  module's top-level bindings to a first-class **record type value**. Fields
-  are comma-separated identifiers with an optional trailing comma; declaration
-  order is field order. Field names must be unique within a declaration
-  (`duplicate field 'a' in record Name` is a parse error). A record may have
-  zero fields (`record Empty {}`).
-- A record type value is an immutable first-class value: `type(Point) ==
-  "type"`, it displays as `<record Name>`, compares by identity (two
-  declarations are different types even with the same name and fields), is a
-  valid map key, and `copy()` returns the same handle. It can be stored,
-  passed, exported and imported (§9.3), stored in containers, and used as the
-  head of a record literal.
-- The declaration creates an ordinary top-level binding: it is exported from
-  its module under the §9.3 visibility rules (`_Name` is private), and like
-  other top-level bindings it may be reassigned or replaced by a later
-  top-level declaration. Existing record values keep the type they were
-  constructed with; nominal identity is the declaration (the type value), not
-  the name.
+- `record Name<T: Constraint> { a: A, b: B }` declares a nominal record
+  type. Fields are comma-separated `name: Type` entries with an optional
+  trailing comma; declaration order is field order. Field names must be unique
+  within a declaration (`duplicate field 'a' in record Name`). A record may
+  have zero fields (`record Empty {}`).
+- Two record values have the same type only when constructed from the same
+  declaration with the same type arguments. Generic records are instantiated
+  by inference at construction or explicitly in type annotations
+  (`Box<string>`).
 - Record declarations are allowed only at the top level of a program or
-  module (§3.2). Record types are nominal: two record values have the same
-  type only when constructed from the same declaration.
+  module (§3.2). The declaration name is exported under the §9.3 visibility
+  rules and its field types form part of the checked module interface. It is
+  not reassignable and is not a first-class runtime value; `type()` is not
+  applied to type names.
+- A record type satisfies `Eq`/`Ord`/`Key` structurally when its field
+  types satisfy the corresponding constraints (records are never `Ord`).
 
 **Construction**
 
-- `TypeExpr { field: value, ... }` creates a record value (§3.3).
-  `TypeExpr` is an identifier or dotted name path evaluating to a record type
-  value (`Point { ... }`, `shapes.Point { ... }`, or a variable holding a type
-  value). The head is evaluated first, then the field initializers
-  left-to-right in source order.
+- `Name { field: value, ... }` or a dotted module path
+  (`shapes.Point { ... }`) creates a record value. The head is resolved
+  nominally at compile time; field initializers are evaluated left-to-right in
+  source order.
 - Every declared field must be given exactly once. Missing, unknown, and
-  duplicate fields are errors (`missing field 'y' for record Point`, `record
-  Point has no field 'z'`, `duplicate field 'x' in record Point`); fields are
-  never defaulted and never implicitly created. Fields may be listed in any
-  order; the value stores them in declaration order. A field value may be any
-  Levitas value, including `none`.
+  duplicate fields are compile errors; field value types must match the
+  declared field types (with `T` widening to `T?` when applicable). Fields
+  may be listed in any order; the value stores them in declaration order.
 - A record literal is not recognized directly at the start of a block-header
-  expression (`if`/`while` condition, `for` iterable, `match` scrutinee,
-  `if`-expression condition); parenthesize it there:
-  `if (Point { x: 1 }).ok { ... }` (§3.1).
+  expression; parenthesize it there:
+  `if (Point { x: 1 }).x > 0 { ... }` (§3.1).
 
 **Access, mutation, and value semantics**
 
-- `p.x` reads the declared field `x`; reading an undeclared field raises
-  `record Point has no field 'x'` (§5.5).
+- `p.x` reads the declared field `x` with its declared type; reading an
+  undeclared field is a compile error.
 - `p.x = v` and compound forms (`p.x += v`) are ordinary place assignments
-  (§6.5): they path-copy shared records and ancestors so aliases stay
-  isolated, descend through nested containers and records (`p.pos.x = v`),
-  and obey the read-only captured/imported binding rules like any place.
-  Assigning an undeclared field raises `record Point has no field 'z'` — it
-  never inserts a field.
+  (§6.5): they path-copy shared records and ancestors so aliases stay isolated,
+  descend through nested containers and records (`p.pos.x = v`), and obey the
+  read-only captured/imported binding rules. Assignment must preserve the
+  field's static type.
 - Records are COW values like lists and maps: assignment, argument passing,
   returns, storage, and closure capture copy the handle; mutation through a
   place clones the shared record (and any shared ancestors) first. Records
   hold no interior mutability and cannot create reference cycles by
-  themselves; as ordinary values they add no collector cost. A record
-  that contains a shared handle (directly or through other values) can lie on
-  a shared-handle cycle, so the scoped collector traces record fields like
-  other containers when they are reachable from a shared handle (§10.4,
+  themselves; as ordinary values they add no collector cost. A record that
+  contains a shared handle can lie on a shared-handle cycle, so the scoped
+  collector traces record fields when reachable from a shared handle (§10.4,
   §10.5).
-- Records are pure data. They are always truthy, are not iterable,
-  indexable, or sliceable, have no length, and are not orderable (`cannot
-  iterate over Point`, `cannot index ...`, `length() of ... (type Point)`,
-  `cannot compare Point and Point`). `p.copy()` returns a handle clone and is
-  the only method record values accept; any other method raises `Point has no
-  method 'NAME'` (§7.1). A function stored in a field is called as
-  `(p.callback)(args)` or through a variable, never as `p.callback(args)`.
-- `==` compares records structurally: same record type (same declaration) and
-  field-wise equal values recursively (§4.4). A record is never equal to a
-  map, list, enum, or a record of another declaration, even with identical
-  fields.
-  Records are valid map keys when they contain no NaN anywhere in their
-  fields; key equality and hashing use type identity plus field values
-  (§4.8).
-- Display and Repr of a record are `Name { field: value, ... }` in declaration
-  order with field values in repr form (strings quoted), for example
-  `Point { x: 1, y: 2 }` and `User { name: "ada" }`; a zero-field record
-  renders as `Name {}` (§4.7). `type(p)` returns the declared record name
-  (for example `"Point"`); `string(p)` is the display form.
+- Records are pure data. They are not iterable, indexable, or sliceable, have
+  no length, and are not orderable; such uses are compile errors. `p.copy()`
+  returns a handle clone and is the only method record values accept.
+  A function stored in a field is called as `(p.callback)(args)` or through a
+  variable, never as `p.callback(args)`.
+- `==` compares records structurally within the same nominal type and
+  requires `Eq`; records are valid map keys when all field types are `Key`
+  and no value contains NaN (§4.4, §4.8).
+- Display and Repr are `Name { field: value, ... }` in declaration order with
+  field values in repr form, e.g. `Point { x: 1, y: 2 }`; a zero-field
+  record renders as `Name {}`. `type(p)` returns the declared record name.
 
 ### 4.11 Enums
 
 Enums (sum types) are named, tagged data values with copy-on-write value
-semantics. Like records they are declared at the top level, constructed with a
-brace literal, and are pure data:
+semantics. Like records they are declared at the top level with typed fields
+and optional generic parameters, and are pure data:
 
 ```levitas
 enum Shape {
-    Circle { radius },
-    Rect { width, height },
+    Circle { radius: float },
+    Rect { width: float, height: float },
     Empty,
 }
 
-s = Shape.Circle { radius: 2 }
+enum Tree<T> {
+    Leaf { value: T },
+    Node { left: Tree<T>, right: Tree<T> },
+}
+
+s = Shape.Circle { radius: 2.0 }
+t = Tree.Leaf { value: 1 }
 ```
 
-**Declaration and enum type values**
+**Declaration and nominal typing**
 
-- `enum Name { a, b { x, y }, ... }` declares an enum type and binds `Name` in
-  the module's top-level bindings to a first-class **enum type value**.
-  Variants are comma-separated identifiers with an optional trailing comma, and
-  at least one variant is required (`enum declaration must declare at least
-  one variant` is a parse error). A variant is either nullary (`Empty`) or
-  carries a field list (`Circle { radius }`; field lists are comma-separated
-  identifiers with an optional trailing comma). Variant names must be unique
-  within the declaration (`duplicate variant 'V' in enum Name`) and field names
-  unique within a variant (`duplicate field 'f' in variant Name.V`); both are
-  parse errors. Declaration order is variant order and field order.
-- An enum type value is an immutable first-class value: `type(Color) ==
-  "type"`, it displays as `<enum Color>`, compares by identity (two
-  declarations are different types even with the same name and variants), is a
-  valid map key, and `copy()` returns the same handle. It can be stored,
-  passed, exported and imported (§9.3), placed in containers, and used to
-  construct and read variants. Record type values and enum type values share
-  the `"type"` type name but remain distinct kinds of type value.
-- The declaration creates an ordinary top-level binding: it is exported from
-  its module under the §9.3 visibility rules (`_Name` is private), and like
-  other top-level bindings it may be reassigned or replaced by a later
-  top-level declaration. Existing enum values keep the type they were
-  constructed with; nominal identity is the declaration, not the name.
+- `enum Name<T> { ... }` declares a nominal enum type. Variants are
+  comma-separated identifiers with an optional trailing comma, and at least one
+  variant is required (`enum declaration must declare at least one variant`).
+  A variant is either nullary (`Empty`) or carries typed fields
+  (`Circle { radius: float }`). Variant names must be unique within the
+  declaration and field names unique within a variant. Declaration order is
+  variant order and field order.
 - Enum declarations are allowed only at the top level of a program or module
-  (§3.2). Types are nominal: two enum values have the same type only when
-  constructed from the same declaration. Enums may be recursive (`enum Tree {
-  Leaf { value }, Node { left, right } }`); values are acyclic COW handles and
+  (§3.2). The declaration name is exported under §9.3 and its variant
+  signatures form part of the checked module interface. It is not reassignable
+  and is not a first-class runtime value.
+- Types are nominal and may be recursive (`Tree<T>` above); recursive
+  payload types are resolved through the declaration's nominal identity and
   need no forward declarations.
+- An enum type satisfies `Eq`/`Key` when every payload field type does; enums
+  are not `Ord`.
 
 **Variants and construction**
 
-- Variants belong to their enum type and are reached through attribute access
-  on an enum type value: `Color.Red`, `Shape.Circle`. No variant name is added
-  to module scope. Any expression path that yields the enum type value works:
-  `E = Shape; E.Circle { radius: 2 }`, `shapes.Shape.Circle { radius: 2 }`
-  (§9.4).
-- A **nullary variant** is an ordinary enum value: `Color.Red` has type
-  `"Color"` and no fields. A zero-field variant may also be written with empty
-  braces (`Color.Red {}`), which constructs the same value.
-- A **payload variant** is constructed with `Type.Variant { field: value,
-  ... }` (§3.3). The head path before the variant name is evaluated first and
-  must yield an enum type value, then field initializers are evaluated
-  left-to-right in source order. Every declared field must be given exactly
-  once; fields may be listed in any order and are stored in declaration order.
-  Errors: `enum Name has no variant 'V'`, `missing field 'f' for variant
-  Name.V`, `variant Name.V has no field 'f'`, `duplicate field 'f' in variant
-  Name.V`. Fields are never defaulted and never implicitly created; a field
-  value may be any Levitas value, including `none`.
-- Reading a payload variant name without a construction literal
-  (`f = Shape.Circle`) is an error: `variant Shape.Circle has fields;
-  construct it with Shape.Circle { ... }`. Variant constructors are not
-  first-class values; a nullary variant read yields its value.
-- A construction literal whose head is an enum type value directly
-  (`Shape { ... }`) raises `enum type Shape requires a variant name (write
-  Shape.Circle { ... })`; a head whose prefix is a record type value
-  (`Point.Circle { ... }`) raises `record type Point has no variants` (§3.3).
+- Variants are reached through the enum type path: `Color.Red`,
+  `Shape.Circle { radius: 2.0 }`, `shapes.Shape.Circle { ... }`. No variant
+  name is added to module scope. Generic arguments are inferred from the
+  construction fields or taken from the expected type.
+- A **nullary variant** is an ordinary enum value; a zero-field variant may
+  also be written with empty braces (`Color.Red {}`), which constructs the
+  same value.
+- A **payload variant** is constructed with `Type.Variant { field: value, ... }`.
+  Every declared field must be given exactly once, in any order; field
+  expressions are evaluated left-to-right and checked against field types.
+  Missing, unknown, duplicate fields, wrong types, or unknown
+  variants/type arguments are compile errors. Fields are never defaulted.
+- Reading a payload variant path without a construction literal
+  (`f = Shape.Circle`) is a compile error: payload variants are not
+  first-class constructor values. A nullary variant read yields its enum
+  value.
 
-**Immutability and access**
+**Immutability, access, and pattern matching**
 
 - Enum values are immutable pure data. Direct field reads on an enum value are
-  errors even when the value's variant declares that field:
-  `cannot access '.radius' on enum Shape (match the value to extract its
-  fields)` (§5.5). Payload fields are extracted only by `match` (§6.6).
-- Place assignment through an enum value is rejected:
-  `cannot assign '.radius' on Shape (enum values are immutable; construct a
-  new value)`; an intermediate place path (`e.radius[0] = 1`) raises
-  `cannot access '.radius' on enum Shape (match the value to extract its
-  fields)` (§6.5). To change a field, construct a new enum value.
-- Records and enums hold no interior mutability and cannot create reference
-  cycles by themselves. When reachable from a shared handle (`cell`, `task`,
-  or `channel`), the scoped collector traces record fields and enum payload
-  fields like any other container so cycles passing through them are reclaimed
-  (§10.4, §10.5); ordinary records and enums add no collector work and no
-  collector metadata overhead.
-- Enums are always truthy, are not iterable, indexable, or sliceable, have no
-  length, and are not orderable (`cannot iterate over Shape`, `cannot index
-  Shape.Circle { radius: 2 } (type Shape)`, `length() of ... (type Shape)`,
-  `cannot compare Shape and Shape`). `v.copy()` returns a handle to the same
-  immutable value and is the only method enum values accept; any other method
-  raises `Shape has no method 'NAME'` (§7.1). Enum type values accept only
-  `copy()`; any other method raises `type has no method 'NAME'`.
+  compile errors even when the value's variant declares that field
+  (`cannot access '.radius' on enum Shape (match the value to extract its
+  fields)`); place assignment through an enum value is rejected as well.
+  Payload fields are extracted only by `match` (§6.6).
+- `match` is checked statically: listed variant patterns must belong to the
+  scrutinee's enum type, pattern fields must exist with compatible types, and
+  exhaustiveness over all variants (accounting for guards conservatively) is
+  required unless a wildcard/binding arm covers the rest (§6.6). A nonexhaustive
+  enum match is a compile error.
+- Records and enums hold no interior mutability; when reachable from a shared
+  handle the scoped collector traces their fields like other containers
+  (§10.4, §10.5).
 
 **Equality, map keys, and display**
 
-- `==` compares enum values structurally: same enum type (same declaration),
-  same variant, and field-wise equal values recursively (§4.4). An enum value
-  is never equal to a value of another variant or declaration, or to a record,
-  map, or list, even with identical fields.
-- Enum values are valid map keys when no field is or contains NaN; key
-  equality and hashing use declaration identity, variant, and field values
-  (§4.8). Enum type values compare by identity like record type values.
-- Display and Repr of an enum value are `Name.Variant { field: value, ... }`
-  in declaration order with field values in repr form (strings quoted), for
-  example `Shape.Circle { radius: 2 }`; a nullary variant renders as
-  `Name.Variant` with no braces, for example `Color.Red` (§4.7). Display uses
-  the same text; `string(v)` is the display form. `type(v)` returns the
-  declared enum name (for example `"Shape"`).
+- `==` compares enum values structurally within the same nominal type and
+  variant, requiring `Eq` for payloads. An enum value is never equal to a
+  value of another variant, declaration, record, map, or list.
+- Enum values satisfy `Key` when all payload field types do and no payload
+  contains NaN; key equality and hashing use declaration identity, variant, and
+  field values (§4.8).
+- Display and Repr are `Name.Variant { field: value, ... }` in declaration
+  order, or `Name.Variant` for a nullary variant, e.g.
+  `Shape.Circle { radius: 2.0 }`, `Color.Red`. `type(v)` returns the
+  declared enum name.
 
 ### 4.12 Bytes
 
@@ -1442,17 +1521,18 @@ print(b"\xff".decode())        // error: invalid UTF-8 at byte 0
 
 **Type and value semantics**
 
-- `type(b) == "bytes"`. Bytes values are always truthy. Bytes are a leaf value
-  (they contain no nested Levitas values), so they cannot participate in
+- `type(b) == "bytes"`. `data[0]` has static type `int`. Bytes are a leaf
+  value (they contain no nested Levitas values), so they cannot participate in
   reference cycles and add no collector cost (§10.4, §10.5).
 - Bytes are COW values like lists: assigning, passing, returning, storing,
   and capturing copy the handle; mutating a bytes value through a place
   (`b[0] = v`, `b.append(x)`, ...) path-copies it first so aliases never
-  observe the change (§4.3, §6.5, §7.1).
+  observe the change (§4.3, §6.5, §7.1). Mutating through a captured/imported
+  binding is a compile-time read-only error.
 - Equality is by content (`b1 == b2` iff both are bytes with identical byte
   sequences). Bytes are never equal to strings, lists, or other types.
   Ordering between bytes is lexicographic by byte value 0–255 (§4.5). Bytes
-  are valid map keys with content-based equality and hashing (§4.8) and may be
+  satisfy `Key` with content-based equality and hashing (§4.8) and may be
   used with `min`/`max`/`sort` (§7.2).
 - Bytes have no Unicode operations and never convert implicitly to or from
   strings or lists.
@@ -1462,66 +1542,64 @@ print(b"\xff".decode())        // error: invalid UTF-8 at byte 0
 - `b"..."` and `b'...'` bytes literals (§2.6) produce bytes values.
 - The builtin `bytes(x)` constructs a bytes value (§8):
   - `bytes(string)` encodes the string as UTF-8 (always succeeds);
-  - `bytes(list)` requires every list element to satisfy the byte rule below,
-    producing the corresponding bytes in order (an empty list yields empty
-    bytes);
+  - `bytes(list<int>)` converts each element to a byte, requiring every
+    element to be in `0..=255` at runtime (an empty list yields empty bytes);
   - `bytes(bytes)` returns a bytes value with the same content;
-  - any other argument type raises `cannot convert TYPE to bytes`. Numbers are
-    not accepted (there is no zero-filled allocation shorthand).
+  - any other static argument type is a compile error; no other runtime type
+    conversions are accepted. Integers are not accepted (there is no
+    zero-filled allocation shorthand).
 
 **Byte values and the byte rule**
 
 - Where a byte value is required — bytes index assignment, `append`/`push`,
-  `bytes(list)` elements, and integer operands of `in`/`contains`/`find` — the
-  value must be a number satisfying the integer rule (§5.7, label `byte`) and
-  lie in `0..=255` inclusive. Errors: `byte must be an integer`,
-  `byte must be a number, got TYPE`, or `byte value must be in 0..255`.
-  Byte values are never silently truncated or wrapped.
+  `bytes(list<int>)` elements, and integer operands of `in`/`contains`/`find`
+  — the static type must be `int`, and the runtime value must lie in
+  `0..=255` inclusive. Out-of-range values raise `byte value must be in
+  0..255`. Byte values are never silently truncated or wrapped.
 
 **Indexing, slicing, iteration, and length**
 
-- `length(b)` / `b.length()` is the number of bytes (exact integer).
-- `b[i]` returns the byte at integer index `i` as an exact integer in 0–255;
-  negative indices count from the end; out of range raises
+- `length(b)` / `b.length()` returns `int`: the number of bytes.
+- `b[i]` requires `i: int` and returns the byte as `int` in 0–255; negative
+  indices count from the end; out of range raises
   `index out of bounds: {i} (length {len})` (§5.4). `b.get(i)` is the same as
   indexing.
 - `b[start:stop:step]` returns a **new bytes value** containing the selected
   bytes in order (Python-style bounds and step rules exactly as lists/strings,
-  §5.6); slicing copies the selected bytes and never shares mutable storage
-  with the receiver.
-- `for x in b { ... }` iterates a snapshot handle of the bytes, yielding exact
-  integers 0–255 in order (§6.1). `enumerate(b)` returns `[index, byte]` pairs.
-- `x in b` (§5.3): an integer `x` satisfying the byte rule tests whether that
-  byte value occurs in `b`; a bytes value tests whether it occurs as a
-  contiguous subsequence (`b"" in b` is always true). Other left types raise
-  `left side of 'in' for bytes must be a byte integer or bytes, got TYPE`.
-- `b.contains(x)` and `b.find(x)` accept a byte integer or bytes with the same
-  semantics; `find` returns the 0-based byte index of the first occurrence, or
-  `-1` if not found (an empty bytes needle is found at index 0).
+  §5.6); explicit bounds/step must be `int`. Slicing copies selected bytes.
+- `for x in b { ... }` iterates a snapshot handle of the bytes, binding
+  `x: int` in order (§6.1). `enumerate(b)` returns typed `[index, byte]` pairs
+  of `int` and byte `int`.
+- `x in b` (§5.3): `x` may have static type `int` (tests whether that byte
+  value occurs) or `bytes` (tests contiguous subsequence; `b"" in b` is
+  always true). Other left types are compile errors.
+- `b.contains(x)` and `b.find(x)` accept an `int` or `bytes` argument; `find`
+  returns `int`: the 0-based byte index of the first occurrence, or `-1` if
+  not found (an empty bytes needle is found at index 0).
 
 **Operators**
 
 - `b1 + b2` concatenates two bytes values into a new bytes value.
-- `b * n` / `n * b` repeats bytes by an integer count under the repetition
-  rules of §5.2 (the repeat-count limit applies).
-- Bytes never concatenate or repeat with strings or lists; ordering comparisons
-  between bytes and other types raise `cannot compare TYPE and TYPE`, and
-  `==` across types is always false.
+- `b * n` / `n * b` requires `n: int` and repeats bytes under §5.2 (the
+  repeat-count limit applies).
+- Bytes never concatenate or repeat with strings or lists; ordering or
+  equality comparisons between bytes and other types are compile errors.
 
 **Mutation**
 
 - `b[i] = v` and compound forms (`b[i] += v`) are place assignments like list
-  index assignment (§6.5): the RHS is evaluated first, index sub-expressions
-  follow, the root binding's COW rules apply, and the final byte must satisfy
-  the byte rule. `b[i] += 1` reads the byte, applies the numeric operator, and
-  stores the result (which must again be in 0..255).
+  index assignment (§6.5): types must match (`i: int`, `v: int`), the RHS is
+  evaluated first, index sub-expressions follow, the root binding's COW rules
+  apply, and the final byte must lie in 0..=255 at runtime. `b[i] += 1` reads
+  the byte, applies the numeric operator, and stores the result (checked again
+  for 0..=255).
 - Mutating methods are `append(x)`/`push(x)`, `extend(other_bytes)`,
   `pop([index])`, `clear()`, and `reverse()` (§7.7). Mutating methods follow
-  the same place/COW and read-only-binding rules as lists (§7.1): captured or
-  imported bytes bindings reject them as read-only, and mutation of a
-  temporary receiver is discarded.
-- There is no place descent through a bytes element: `b[0][0] = v` raises
-  `cannot mutate through a bytes index (bytes elements are numbers)`.
+  the same place/COW and static read-only-binding rules as lists (§7.1):
+  captured or imported bytes bindings reject them at compile time, and
+  mutation of a temporary receiver is discarded.
+- There is no place descent through a bytes element: `b[0][0] = v` is a
+  compile error (bytes elements are `int`).
 - Bytes are a single flat buffer; there is no byte-view or shared-slice type.
 
 **Text conversion**
@@ -1538,173 +1616,289 @@ print(b"\xff".decode())        // error: invalid UTF-8 at byte 0
 
 **Display and methods**
 
-- Display and Repr are both `b"..."` with the escaping rules of §4.7
-  (printable ASCII literal, `\n`/`\r`/`\t`/`\\`/`\"`, all other bytes as
-  lowercase `\xNN`). `string(b)` returns that text; `print(b)` never writes
-  raw binary to stdout.
-- Read-only methods: `length()`, `get(index)`, `contains(x)`, `find(x)`,
-  `hex()`, `decode()`, `to_list()`, and `copy()`; mutating methods:
-  `append(x)`/`push(x)`, `extend(bytes)`, `pop([index])`, `clear()`,
-  `reverse()` (§7.7). Any other method raises `bytes has no method 'NAME'`.
-- `b.to_list()` returns a new list of exact integers 0–255; `b.hex()` returns
-  a lowercase hexadecimal string with two characters per byte (`b""` → `""`).
+- Display and Repr are both `b"..."` with the escaping rules of §4.7.
+  `string(b)` returns that text; `print(b)` never writes raw binary.
+- Read-only methods: `length() -> int`, `get(int) -> int`,
+  `contains(int) -> bool` / `contains(bytes) -> bool`,
+  `find(int) -> int` / `find(bytes) -> int`,
+  `hex() -> string`, `decode() -> string`, `to_list() -> list<int>`, and
+  `copy() -> bytes`; mutating methods: `append(int)`/`push(int)`,
+  `extend(bytes)`, `pop([int]) -> int`, `clear()`, `reverse()` (§7.7). Any
+  other method is a compile error.
+- `b.to_list()` returns a new `list<int>` with values 0–255; `b.hex()`
+  returns a lowercase hexadecimal string with two characters per byte
+  (`b""` → `""`).
+
+### 4.13 Static type system
+
+Levitas is strictly statically typed. Types are checked for the entire
+reachable module graph before any code executes, then erased before bytecode
+execution. There is no implicit dynamic fallback; `any` is restricted to
+declared boundaries (§4.13.6).
+
+#### 4.13.1 Annotations and contracts
+
+Type syntax (grammar in §3):
+
+```text
+int  float  bool  string  bytes  none  error
+list<T>  map<K, V>  cell<T>  task<T>  channel<T>  iterator<T>
+T?                                  // built-in optional
+(x: A, y: B = ...) -> R             // function; = ... marks optional/defaultable param
+async (x: A) -> R                   // async function; call gives task<R>
+record Name<T: Eq + Key> { ... }    // nominal declarations
+enum Name<T> { Variant { ... }, ... }
+any  never                          // boundary / bottom
+```
+
+- Exported function parameters and return types, exported top-level variable
+  bindings, record fields, and enum payload fields are **contracts** and must
+  be explicitly annotated.
+- Local variables, lambdas, and private/local helper functions infer when
+  unambiguous; recursive or mutually recursive inferred helpers require
+  annotations. Local annotations (`x: int = 1`) are optional and checked where
+  present.
+- Record/enum payload generic parameters are explicit on the declaration
+  (`<T: Ord>`); generic arguments at calls/constructions are inferred from
+  arguments or expected type. V1 has no explicit call-site type arguments.
+- Function types retain parameter names and optional markers so calls through
+  function-typed values still check keyword arguments and arity.
+
+#### 4.13.2 Inference
+
+- Checking is bidirectional with local constraint solving: expressions push
+  an expected type inward, literals/containers/lambdas get fresh type variables
+  where needed, and unification solves them.
+- `T?` unifies with `T?`; a `T` argument/value widens implicitly to `T?`,
+  and `none` adapts to any `T?`. Narrowing converts a `T?` back to `T` only
+  inside a proven non-`none` branch/pattern.
+- Empty list/map literals and unannotated lambdas take their types from
+  expected context or later uses; unresolved type variables at the end of
+  checking are compile errors asking for an annotation.
+- Mutable bindings are monomorphic in their scope (no let-polymorphism). All
+  assignments to a function-wide local share one type.
+- Generic functions are explicitly parameterized on the declaration, not
+  implicitly generalized.
+
+#### 4.13.3 Compiler-known constraints
+
+Generics may attach built-in constraints: `Eq`, `Ord`, and `Key`. These are
+compiler-known; v1 has no user-defined traits or interfaces.
+
+- `Eq` permits `==` and `!=`.
+- `Ord` permits `<`, `<=`, `>`, `>=`, `min`/`max`, and sorting keys.
+- `Key` permits a type as a `map` key and map key-taking operations.
+- Primitives: `int`, `float`, `string`, `bytes`, `bool`, `none`,
+  `error` satisfy `Eq` (where equality is defined above); orderable types are
+  `int`, `float`, `string`, `bytes` for `Ord`; `Key` is satisfied by
+  hashable/storable key types including `float` with the existing NaN runtime
+  rejection. Records/enums satisfy a constraint structurally when all field
+  types do. `float` satisfies all three; NaN behavior remains a catchable
+  runtime error where specified.
+- A generic operation on a bare `T` without the needed constraint is a
+  compile error; constraints are checked when a generic declaration is
+  instantiated and propagated through generic bodies.
+
+#### 4.13.4 Narrowing and flow
+
+- `value is T` evaluates a runtime type test and narrows `value` in the true
+  branch; `value != none` / `value == none` narrow `T?` in the corresponding
+  branch. Typed match patterns `v: T` narrow in the arm. Narrowing is
+  flow-sensitive through `if`/`elif`/`else`, short-circuit boolean operators,
+  and `match`; it is invalidated by reassignment.
+- Types against which a test is statically impossible (unrelated concrete
+  types) are compile errors. Tests against `any` at boundaries are allowed;
+  the narrowed type is the tested type.
+- All conditions/guards are `bool`; there is no implicit truthiness.
+
+#### 4.13.5 Definite assignment and mutation rules
+
+- Reading a local before assignment on any path from function entry to the
+  read is a compile error (including loop-carried and branch paths); `T?`
+  does not replace definite assignment.
+- Assigning a captured or imported binding, or invoking a COW-mutating method
+  or place assignment whose root binding is captured/imported, is a compile
+  error. `cell`, channel, and host shared-handle operations that do not mutate
+  the binding are allowed (e.g. `c.set(v)`).
+- Every place assignment/compound assignment must preserve declared place
+  types; index/slice/field/method receivers and arguments are checked against
+  the receiver's static type.
+
+#### 4.13.6 `any` and dynamic boundaries
+
+`any` is not a general-purpose opt-out. It arises only from declared dynamic
+boundaries: untyped host callbacks/host values, JSON parsing, dynamic native
+plugins, and the Rust embedding API.
+
+- User source cannot freely annotate values as `any`; `any` is produced by
+  boundary signatures and checked declarations may replace it. Boundary
+  narrowing tests may name `any` as a container type argument to assert only
+  the outer shape (for example `raw is map<string, any>` or
+  `raw is list<any>`); the elements remain `any` until individually
+  narrowed.
+- Operations on `any` are forbidden until narrowed with `is` or a typed
+  `match` pattern (or explicit narrowing helper APIs). `any` does not flow
+  into a concrete type implicitly.
+- Once narrowed, a value is treated as the concrete type; runtime failures
+  remain catchable. `std.json.parse` and untyped plugin exports return
+  `any` until validated/narrowed.
+
+#### 4.13.7 Compile gate
+
+The compile gate is mandatory and whole-graph: parse all reachable modules,
+collect declarations and checked interfaces, typecheck bodies with inference
+and constraint solving, then reject on any error before generating or running
+bytecode. `lv check` stops after checking; `lv run`/`lv test`/REPL run the
+gate before execution; `lv build` runs the gate plus the full IR/bytecode
+compile and verification (§12).
 
 ---
-
 ## 5. Operators and Expressions
 
-### 5.1 Truthiness operators
+Operator typing is checked statically. For concrete operand types, an invalid
+combination is a compile-time error; generic operands require the matching
+constraint (§4.13.3). Runtime checks remain for overflow, division by zero,
+NaN comparison, out-of-range byte values, and `any`-boundary values.
+
+### 5.1 Boolean operators
+
+All three require `bool` operands and produce `bool` (no truthiness of
+non-boolean operands; use `boolean(x)` explicitly, §8):
 
 | Expression | Semantics |
 |---|---|
-| `not x` | `Bool(!truthy(x))`; x always evaluated |
-| `a and b` | Evaluates `a`. If `a` is falsy, returns `false` **without evaluating `b`**. Otherwise evaluates `b` and returns `Bool(truthy(b))`. |
-| `a or b` | Evaluates `a`. If `a` is truthy, returns `true` **without evaluating `b`**. Otherwise evaluates `b` and returns `Bool(truthy(b))`. |
+| `not x` | `bool`; `x` is `bool` and is always evaluated; result is `!x`. |
+| `a and b` | Both operands must be `bool`. Evaluates `a`; if `a` is `false`, returns `false` **without evaluating `b`**. Otherwise evaluates `b` and returns its boolean value. |
+| `a or b` | Both operands must be `bool`. Evaluates `a`; if `a` is `true`, returns `true` **without evaluating `b`**. Otherwise evaluates `b` and returns its boolean value. |
 
-`and`/`or` always yield `bool`, **never the operand value**:
-`1 and 2` → `true`; `none or 0` → `true`; `0 or ""` → `true` (short-circuit
-because `0` is truthy); `"a" or sideEffect()` → `true` without calling.
+`and`/`or` always yield `bool`, **never the operand value**, and short-circuit
+left to right. Non-boolean operands are compile errors.
 
 ### 5.2 Arithmetic and bitwise operators
 
-A `number` is an exact `i64` integer or an IEEE-754 `f64` float under one
-`number` type (§4.1). The numeric model is Lua-5.3-like: integers stay exact,
-division produces floats, and overflow is an explicit error.
+`int` is exact signed 64-bit and `float` is IEEE-754 double; they are distinct
+types and **never mix implicitly** (§4.1). Numeric binary operators require
+same-type operands: `int` with `int` or `float` with `float`. Use explicit
+`float(i)` / `integer(f)` to convert.
 
 **Numeric arithmetic**
 
-- Base operations `+`, `-`, `*`, `%` on two integer operands, and `**` with a
-  non-negative integer exponent, use checked `i64` arithmetic and return an
-  exact integer. Overflow raises `integer overflow` (never wrapping and never
-  silently promoting to float). Unary `-` on `i64::MIN` raises
-  `integer overflow`.
-- `/` **always produces a float**, even for two integers (`4 / 2` is float
-  `2.0`, which prints as `2`, §4.6). Divisor `0.0` (including `-0.0`) raises
-  `division by zero`.
-- `%`: integer `%` integer returns integer remainder with the sign of the
-  dividend; `i64::MIN % -1` returns integer `0` (not a Rust panic). Float `%`
-  follows `f64` remainder. Divisor zero raises `division by zero (in '%')`.
-- `**`: integer base with non-negative integer exponent uses checked
-  exponentiation (`integer overflow` on overflow). A negative integer exponent
-  produces a float `powf` result (`2 ** -1` is `0.5`). If either operand is a
-  float, the result is a float via `powf`.
-- If either operand of `+`, `-`, `*`, `/`, `%`, or `**` is a float, the other
-  is converted to `f64` and the result is float.
-- Type-error messages: `cannot add TYPE and TYPE` / `cannot multiply TYPE and
-  TYPE` for `+`/`*` on unsupported combinations; `left operand must be a
-  number, got TYPE` / `right operand must be a number, got TYPE` for the other
-  numeric operators; `operand of '-' must be a number, got TYPE` for unary `-`.
+- `int` `+`, `-`, `*`, `%` use checked `i64` arithmetic and return `int`.
+  Overflow raises `integer overflow` (never wraps or promotes to float).
+  Unary `-` on `int` returns `int`; `-i64::MIN` raises `integer overflow`.
+- `float` `+`, `-`, `*`, `/`, `%` return `float`; `0.0`/`-0.0` divisor raises
+  `division by zero` (or `division by zero (in '%')`), and `%` follows `f64`
+  remainder.
+- `/` always produces `float`, for both `int`/`int` and `float`/`float`.
+  Integer operands are computed in float division semantics (exact conversion
+  to `f64`); divisor `0` raises `division by zero`. `4 / 2` is `float` `2.0`
+  (which prints as `2`, §4.6).
+- `**` always produces `float` (`powf`) for both `int`/`int` and
+  `float`/`float` operands; there is no value-dependent int/float result.
+  Exact integer powering, when needed, is written with explicit `int`
+  multiplication or library helpers using `int` operands. No mixed numeric
+  operands.
+- `%` `int`/`int` returns exact remainder with the sign of the dividend
+  (`i64::MIN % -1 == 0`); `int` `%` `float` is a compile error.
 
-| Op | Operand types | Result / notes |
+| Op | Static operand types | Result / notes |
 |---|---|---|
-| `-` (binary) | number, number | int/int exact checked, else float |
-| `-` (unary) | number | negation; `i64::MIN` → `integer overflow` |
-| `+` | number + number | int/int exact checked, else float |
-| `+` | string + string | concatenation (new string) |
-| `+` | list + list | new list concatenation (shallow handles) |
-| `+` | bytes + bytes | concatenation (new bytes) |
-| `+` | anything else | `cannot add TYPE and TYPE` |
-| `*` | number * number | int/int exact checked, else float |
-| `*` | string * number, number * string | repetition by integer count |
-| `*` | list * number, number * list | repetition by integer count |
-| `*` | bytes * number, number * bytes | repetition by integer count |
-| `*` | anything else | `cannot multiply TYPE and TYPE` |
-| `/` | number / number | always float division; divisor zero → `division by zero` |
-| `%` | number % number | int/int exact checked remainder (`i64::MIN % -1 == 0`), else `f64 %`; divisor zero → `division by zero (in '%')` |
-| `**` | number ** number | int ** non-negative int exact checked; negative int exponent or float operand → float `powf` |
-| `&`, `\|`, `^` | integer, integer | bitwise and/or/xor on 64-bit two's-complement integers; exact integer result |
-| `~` (unary) | integer | bitwise NOT (`~x == -x - 1`); exact integer result |
-| `<<`, `>>` | integer, integer | left shift / arithmetic right shift; shift count must be `0 <= n < 64` else `shift count out of range` |
+| `-` (binary) | `int, int` | `int`, exact checked |
+| `-` (binary) | `float, float` | `float` |
+| `-` (unary) | `int` / `float` | same type; `i64::MIN` negation raises `integer overflow` |
+| `+` | `int, int` | `int`, exact checked |
+| `+` | `float, float` | `float` |
+| `+` | `string, string` | new `string` concatenation |
+| `+` | `list<T>, list<T>` | new `list<T>` concatenation (shallow handles) |
+| `+` | `bytes, bytes` | new `bytes` concatenation |
+| `*` | `int, int` / `float, float` | same numeric type; checked for `int` |
+| `*` | `string, int` / `int, string` | repetition by `int` count |
+| `*` | `list<T>, int` / `int, list<T>` | repetition by `int` count |
+| `*` | `bytes, int` / `int, bytes` | repetition by `int` count |
+| `/` | `int, int` / `float, float` | always `float` (`f64` division) |
+| `%` | `int, int` / `float, float` | same type; divisor zero raises |
+| `**` | `int, int` / `float, float` | always `float` (`powf`) |
+| `&`, `\|`, `^` | `int, int` | 64-bit two's-complement bitwise, `int` result |
+| `~` (unary) | `int` | bitwise NOT (`~x == -x - 1`), `int` |
+| `<<`, `>>` | `int, int` | left/arithmetic-right shift; shift count must be `0 <= n < 64` at runtime else `shift count out of range` |
 
-**Bitwise operators** require integer operands (exact integer numbers, or
-integral floats accepted by the integer rule in §5.7); non-integers raise
-`{operand} must be an integer` and non-numbers raise `bitwise operand must be a
-number, got TYPE`.
+Any other operand combination is a compile error. At runtime on values that
+pass static checking, numeric overflow/zero-divisor checks raise catchable
+errors as described.
 
-Repetition rules (`repeat`):
+**Repetition rules (`repeat`):**
 
-- The count uses the integer rule (§5.7, label `repeat count`): must be an
-  integer; otherwise `repeat count must be an integer` /
-  `repeat count must be a number, got TYPE`.
+- The count has static type `int`; runtime errors for out-of-range byte style
+  integer conversions are not needed for typed operands.
 - `count <= 0` returns empty string / empty list / empty bytes.
-- `count > 1_000_000` is an error: `repeat count is too large`.
-- Non-string/list/bytes repeats never reach this (error `cannot multiply ...`).
+- `count > 1_000_000` raises `repeat count is too large`.
+- Non-string/list/bytes repeats are compile-time type errors.
 
 ### 5.3 Membership (`in`)
 
-`x in right`:
+`x in right` is statically checked from the type of `right`:
 
-- `right` is a **list**: true if any element `== x`.
-- `right` is a **map**: true if the map has a key equal to `x` under map
-  key equality; a key that is or contains NaN raises
+- `right: list<T>` — `x` must have type `T` (requiring `T: Eq` for generic
+  `T`); returns `bool` checking any element `== x`.
+- `right: map<K, V>` — `x` must have type `K`; returns `bool` checking key
+  presence under map key equality; a key that is or contains NaN raises
   `cannot use NaN as a map key` (§4.8).
-- `right` is a **string**: `x` must be a string (otherwise
-  `left side of 'in' for a string must be a string, got TYPE`); returns
-  substring test `right.contains(x)`.
-- `right` is **bytes**: if `x` is a number it must satisfy the byte rule
-  (§4.12: integer 0–255; errors `byte must be an integer`, `byte must be a
-  number, got TYPE`, `byte value must be in 0..255`) and tests whether that
-  byte value occurs; if `x` is bytes it tests contiguous subsequence (`b"" in
-  b` is always true); any other type raises
-  `left side of 'in' for bytes must be a byte integer or bytes, got TYPE`.
-- Otherwise: `right side of 'in' must be a list, map, string or bytes, got
-  TYPE`.
+- `right: string` — `x` must be `string`; returns `bool` substring test.
+- `right: bytes` — `x` must have static type `int` (tested against the byte
+  range 0–255 at runtime, `byte value must be in 0..255`) or `bytes`
+  (contiguous subsequence; `b"" in b` is always true). Other left types are
+  compile errors.
+- Any other `right` type is a compile error.
 
 ### 5.4 Indexing
 
-`base[key]`:
+`base[key]` is checked from the static type of `base`:
 
-- **List:** key must be an integer (see §5.7) → index; negative indices count
-  from the end (`idx = i + len`). Out of range:
-  `index out of bounds: {i} (length {len})` (message shows the original
-  possibly-negative `i`).
-- **String:** integer index by Unicode scalar; returns one-character string.
-- **Bytes:** integer index (see §5.7; negative indices count from the end) →
-  byte value as an exact integer 0–255. Out of range:
-  `index out of bounds: {i} (length {len})`.
-- **Map:** key may be any value except one that is or contains NaN
-  (`cannot use NaN as a map key`, §4.8); matching uses exact number and
-  structural equality as in §4.4. Missing key: `key not found: REPR`.
-- **Other types:** `cannot index REPR (type TYPE)`.
+- **`list<T>`:** key must be `int`; returns `T`. Negative indices count from
+  the end (`idx = i + len`); out of range raises
+  `index out of bounds: {i} (length {len})` (showing the original possibly
+  negative `i`).
+- **`string`:** key `int`; returns one-character `string` by Unicode scalar;
+  negative indices count from the end; out of range raises index error.
+- **`bytes`:** key `int`; returns `int` byte value 0–255; negative indices
+  count from the end; out of range raises index error.
+- **`map<K, V>`:** key must be `K`; returns `V`. A key that is or contains NaN
+  raises `cannot use NaN as a map key` (§4.8); missing key raises
+  `key not found: REPR`.
+- Any other indexable combination is a compile error, except `any` which must
+  be narrowed first.
 
 ### 5.5 Attribute access (`.name`)
 
-- On a **map**: equivalent to `map["name"]`. Missing key:
-  `key not found: "name"`. A map can be accessed with `m.name` only if the key
-  is the string `"name"`.
-- On a **record**: reads the declared field `name` (§4.10). Reading an
-  undeclared field raises `record Point has no field 'name'`. Dot access on a
-  record without a call is always a field read.
-- On an **enum type value**: `E.Variant` names a variant (§4.11). A nullary
-  variant yields that enum value (`Color.Red`); a payload variant read without
-  braces raises `variant Shape.Circle has fields; construct it with
-  Shape.Circle { ... }`; an unknown variant raises `enum Shape has no variant
-  'Circle'`. (Call syntax `E.copy()` is still the any-value method; a variant
-  named `copy` is written with braces in a construction literal or in a
-  pattern.)
-- On an **enum value**: attribute reads are always errors, even when the
-  value's current variant has that field:
-  `cannot access '.radius' on enum Shape (match the value to extract its fields)`.
-- On any **other type**: reading `x.name` is an error even for types with
-  methods: `TYPE has no attribute 'name' (methods must be called)`. To invoke a
-  method you must call it (`x.name(...)`); extracting it as a value is not
-  supported. Host types may opt into property reads (§10.3).
-- **Maps stay pure dictionaries:** `m.name(args)` is always a method call, never
-  a lookup of a function stored under key `"name"`. Call function-valued map
-  entries with `m["name"](args)` (or assign to a variable first). Records
+- On `map<string, V>`: `m.name` is field-like key access equivalent to
+  `m["name"]`, with result `V`; missing key raises `key not found: "name"`.
+  Maps with non-string key types reject `.name`.
+- On a **record**: reads the declared field `name` with its field type
+  (§4.10); unknown fields are compile errors.
+- On an **enum type path**: nullary variants are enum values (§4.11); payload
+  variants must be constructed with `{ ... }`; unknown variants are compile
+  errors. Enum paths are resolved statically (not ordinary runtime values).
+- On an **enum value**: direct attribute reads are compile errors, even when
+  the current variant declares the field; extract payloads with `match`.
+- On any **other type**: attribute reads are compile errors, even for types
+  with methods; invoke methods with `x.name(...)`. Host types may declare
+  statically typed properties (§10.3).
+- **Maps stay pure dictionaries:** `m.name(args)` is always a method call,
+  never a lookup of a function stored under key `"name"`. Call function-valued
+  map entries with `m["name"](args)` (or assign to a variable first). Records
   (§4.10) are the named, fixed-field data abstraction: `p.name` reads a
   declared field, and `p.name(args)` is still a method call, so a function
   stored in a field is called as `(p.name)(args)` or through a variable.
 
 ### 5.6 Slicing
 
-`base[start:stop:step]` supports **lists**, **strings**, and **bytes** only;
-otherwise `cannot slice REPR (type TYPE)`.
+`base[start:stop:step]` supports `list<T>`, `string`, and `bytes` only; other
+receiver types are compile errors.
 
-- `start`, `stop`, `step` are evaluated left-to-right when present and must be
-  integers under §5.7, with error labels `slice index` / `slice step`
-  (`must be an integer` / `must be a number, got TYPE`).
-- `step` defaults to `1`; `step == 0` → `slice step cannot be zero`.
+- Explicit `start`, `stop`, and `step` expressions must have static type
+  `int`, are evaluated left-to-right when present, and produce the same
+  container type (`list<T>`, `string`, or `bytes`).
+- `step` defaults to `1`; `step == 0` raises `slice step cannot be zero`.
 - Python-style bounds: explicit negative bounds add `len` (once).
 - Positive step: `start` defaults 0 and `stop` defaults `len`; both are
   clamped to `[0, len]`; yields elements at `i = start, start+step, …` while
@@ -1717,61 +1911,52 @@ otherwise `cannot slice REPR (type TYPE)`.
 - Result is a new list (elements cloned as handles), new string, or new bytes
   (selected bytes copied).
 
-### 5.7 Integer requirement (`to_i64`)
+### 5.7 Integer operands
 
-Operations needing an integer index/repeat count/range bound/slice bound/exit
-code accept a `number` under the integer rule:
-
-- an exact integer is accepted over the full `i64` range (subject to any
-  smaller limit of the specific operation, such as range/repeat limits or the
-  `i32` exit code);
-- a float is accepted only if it is finite, integral (`fract() == 0.0`), and
-  lies in `[-2^63, 2^63)`; it is converted to the exact integer it represents
-  (the same range and rule used for integer/float equality, §4.4). Non-finite,
-  fractional, or out-of-range floats fail.
-
-If it is a number but fails: `{what} must be an integer`.
-If it is not a number: `{what} must be a number, got TYPE`.
-(`what` is e.g. `index`, `insert index`, `repeat count`, `slice index`,
-`slice step`, `range() argument`, `exit() argument`, `bitwise operand`,
-`byte`.) A byte value (§4.12) additionally requires the resulting integer to
-lie in `0..255`; values outside that range raise
-`byte value must be in 0..255`.
+Operations requiring integer counts/bounds/indices — indexing, slicing bounds
+and steps, repetition counts, range bounds, `exit` codes, bitwise operands,
+byte values, and shift counts — statically require `int`. Because `int` and
+`float` never mix implicitly, there is no runtime float-to-integer coercion
+rule at these sites; use `integer(f)` explicitly when converting a `float`
+(§8). A byte value additionally requires the runtime value to lie in `0..255`;
+values outside that range raise `byte value must be in 0..255`. Runtime shift
+counts must satisfy `0 <= n < 64` else `shift count out of range`.
 
 ---
-
 ## 6. Statements and Evaluation Semantics
 
 ### 6.1 Program and block execution
 
 - Statements execute sequentially. The value of an expression statement is
-  evaluated and discarded (except REPL trailing result).
-- `if` executes its condition (truthiness), then exactly one branch.
-- `while` evaluates its condition before each iteration. Body control flow:
-  `break` exits the innermost loop, `continue` starts the next condition
+  evaluated and discarded (except the REPL trailing result).
+- `if` executes its condition (statically required `bool`), then exactly one
+  branch.
+- `while` evaluates its condition (`bool`) before each iteration. Body control
+  flow: `break` exits the innermost loop, `continue` starts the next condition
   check, `return` propagates out of the enclosing function (and through the
   loop).
 - `for` evaluates the iterable expression once and iterates according to its
-  type:
-  - **list:** elements of a snapshot of the list, in order;
-  - **map:** keys of a snapshot of the map, in insertion order;
-  - **string:** one-character strings for each Unicode scalar;
-  - **bytes:** exact byte integers 0–255 in order from a snapshot of the
-    bytes;
-  - **iterator host value (§10.3):** elements consumed lazily, one per
+  static type:
+  - **`list<T>`:** elements of a snapshot of the list, in order, binding the
+    loop pattern to `T`;
+  - **`map<K, V>`:** keys of a snapshot of the map, in insertion order, binding
+    `K`;
+  - **`string`:** one-character `string` values for each Unicode scalar;
+  - **`bytes`:** `int` byte values 0–255 in order from a snapshot of the bytes;
+  - **`iterator<T>` host value (§10.3):** `T` elements consumed lazily, one per
     iteration. No snapshot is taken and nothing is prefetched: each iteration
-    performs exactly one native next step on the iterator, and the loop ends
-    as soon as that step reports done. Advancing an alias of the same
-    iterator inside the loop body consumes elements from the same shared
-    position;
-  - otherwise: `cannot iterate over TYPE` (`host` for a host value that is
-    not an iterator).
+    performs exactly one native next step on the iterator, and the loop ends as
+    soon as that step reports done. Advancing an alias of the same iterator
+    inside the loop body consumes elements from the same shared position;
+  - any other type is a compile-time error (`cannot iterate over TYPE` at the
+    `any` boundary after narrowing failure).
   Mutating a source container inside the loop does not change the already
   captured snapshot items. Each iteration binds the loop pattern via
   assignment into the current binding scope, then executes the body. `break`
   exits, `continue` proceeds to the next item, `return` propagates. The loop
   variable remains bound after the loop (or retains its last value) because
-  there is no block scope.
+  there is no block scope; its static type is fixed across the loop and after
+  it.
 - **Iterator lifetime in `for`:** the iterator value is held for the duration
   of the loop and released when the loop exits by any path (completion,
   `break`, `return`, or an error). If the iterable expression produced the
@@ -1786,23 +1971,25 @@ lie in `0..255`; values outside that range raise
   blocks run, and the loop's iterator reference is released as above. A
   raised error is never treated as done and never silently ends the loop.
 - **Loop pattern binding** (`bind_pattern`): a variable binds directly; a list
-  pattern requires a **list** value of **exact same length**, recursively else:
-  - `cannot destructure REPR (type TYPE) as a list`
-  - `cannot destructure list of length {n} into {m} names`
-  Any other pattern is `invalid destructuring pattern`.
+  pattern over a value of static type `list<T>` binds each name to `T` and
+  requires a list of the **exact same length** at runtime (a list type does not
+  encode length), recursively; mismatches raise catchable
+  `cannot destructure REPR (type TYPE) as a list` /
+  `cannot destructure list of length {n} into {m} names`. Non-list element
+  types are compile errors. Any other pattern is `invalid destructuring
+  pattern`.
 
 ### 6.2 Flow control, errors, and exceptions
 
 **Flow control outside valid contexts**
 
-- `return` outside a function (top-level script): runtime error
-  `'return' outside a function` (in file mode with line 0, so displayed without
-  `line N:`; in REPL with the statement's line).
-- `break` outside a loop: `'break' outside a loop`.
-- `continue` outside a loop: `'continue' outside a loop`.
-- A `break`/`continue` inside a function body called from within a loop does
-  not break the caller's loop: the call returns the flow to `call_value`,
-  which reports `'break' outside a loop` / `'continue' outside a loop`.
+- `return` outside a function (top-level script): compile-time error
+  `'return' outside a function` (except top-level `await`/expressions are
+  allowed per §6.7; bare `return` is not).
+- `break` / `continue` outside a loop: compile-time errors
+  `'break' outside a loop` / `'continue' outside a loop`.
+- A `break`/`continue` cannot cross a function boundary; the checker rejects
+  it lexically inside the function that does not enclose it.
 
 **Error model**
 
@@ -1813,20 +2000,27 @@ lie in `0..255`; values outside that range raise
   `"parse"`, `"value"`, `"user"`, `"task"`, `"channel"`, `"cancelled"`,
   `"process"`); new kinds may be added, but existing kind meanings do not
   change.
-- **Catchable:** any runtime error raised while executing a `try` body or
-  function called from it — type errors, division by zero, missing key/index,
-  undefined variable, use-before-assignment, arity errors, integer overflow,
-  immutable/read-only mutation, host errors, and explicit `throw` (§3.2).
-- **Not catchable:** lex/parse/load errors (they occur before any module body
-  executes), import-resolution and native-module initialization errors (raised
-  during module initialization before the importing module's body runs, so no
-  user `try` is active), and `exit()` (terminates the process immediately). `return`,
-  `break`, and `continue` are control flow, not errors; they propagate through
-  `try`/`catch` normally, running intervening `finally` blocks.
+- **Compile errors are not catchable.** Lex, parse, type, definite-assignment,
+  exhaustiveness, import/export, and compile-gate errors reject the program
+  before any module body executes; `try`/`catch` cannot intercept them.
+- **Catchable runtime failures** are failures that remain after static
+  checking, such as integer overflow, division by zero, missing map keys,
+  out-of-range indices, slice step zero, out-of-range byte values, invalid
+  numeric conversions (`integer(float)`), invalid UTF-8 decode, JSON parse
+  errors, host/native errors, task/channel errors, narrowed `any` boundary
+  failures, and explicit `throw` (§3.2).
+- **Not catchable:** lex/parse/type/load errors (they occur before any module
+  body executes), import-resolution and native-module initialization errors
+  (raised during module initialization before the importing module's body
+  runs, so no user `try` is active), and `exit()` (terminates the process
+  immediately). `return`, `break`, and `continue` are control flow, not
+  errors; they propagate through `try`/`catch` normally, running intervening
+  `finally` blocks.
 - **`try` / `catch` / `finally`:**
-  - `catch` catches any error raised in its `try` block; the optional binding
-    receives the error value and is local under the function-wide rule
-    (§6.4). A `catch` body does not catch its own errors.
+  - `catch` catches any catchable error raised in its `try` block; the
+    optional binding receives the error value with static type `error` and is
+    local under the function-wide rule (§6.4). A `catch` body does not catch
+    its own errors.
   - `finally` runs exactly once on every exit from the `try`/`catch` construct:
     normal completion, caught or uncaught error, `return`, `break`, or
     `continue`. If `finally` itself completes normally, the pending completion
@@ -1836,84 +2030,92 @@ lie in `0..255`; values outside that range raise
     deterministically: local values and host handles held by the frame are
     dropped in reverse scope order (Rust RAII), closing/releasing resources even
     without `finally`.
-- **Uncaught errors:** in file mode an uncaught error prints `Error: line N:
-  MESSAGE` (or `Error: MESSAGE` when line is 0) to stderr and exits with code 1;
-  in the REPL it prints `Error: MESSAGE` to stderr and continues.
-- **`throw`:** `throw error_value` re-raises it unchanged; `throw "message"`
-  raises a new error with kind `"user"` and that message; throwing any other
-  value is a runtime error (`can only throw an error or string`).
+- **Uncaught errors:** in file mode an uncaught runtime error prints
+  `Error: line N: MESSAGE` (or `Error: MESSAGE` when line is 0) to stderr and
+  exits with code 1; in the REPL it prints `Error: MESSAGE` to stderr and
+  continues. Compile errors are reported with their own diagnostic format
+  (§11.6) and exit code 1 before execution.
+- **`throw`:** `throw expr` is statically checked: `expr` must have type
+  `error` or `string`. Throwing an `error` re-raises it unchanged; throwing a
+  `string` raises a new error with kind `"user"` and that message. `throw` has
+  type `never` and outlives the statement; throwing any other static type is a
+  compile error.
 
 ### 6.3 Functions and calls
 
 **Parameters and defaults**
 
-- A parameter is `name` (required) or `name = expr` (optional, with a default
-  value). Required parameters must precede parameters with defaults; the
-  parser reports `required parameter 'NAME' cannot follow parameter 'PREV'
-  with a default value`. Parameter names must be unique (`duplicate parameter
-  'NAME'` is a parse error). These rules apply to `function` definitions,
-  function expressions, and parenthesized arrow lambdas `(a, b = 1) => expr`;
-  the single-identifier arrow `x => expr` has no default.
-- **Defaults are evaluated at call time, not definition time.** When a call
-  omits an optional parameter (and no keyword argument supplies it), its
-  default expression is evaluated once for that call, left to right in
-  parameter declaration order, in the new call frame after earlier parameters
-  are already bound. Supplying an argument (positionally or by keyword) skips
-  evaluating that parameter's default. Defaults are never cached or shared
-  between calls: `function f(xs = []) { ... }` creates a fresh list for each
-  call that omits `xs`. For an `async function`, call-time evaluation of
-  defaults is deferred with the body until the returned task starts (§6.7);
+- A parameter is `name: Type` (required) or `name: Type = expr` / `name = expr`
+  (optional, with a default value); parameter types may be inferred in private/
+  local functions/lambdas where unambiguous, and must be annotated in exported
+  contracts and recursive declarations (§4.13). Required parameters must
+  precede parameters with defaults; the parser reports `required parameter
+  'NAME' cannot follow parameter 'PREV' with a default value`. Parameter names
+  must be unique (`duplicate parameter 'NAME'` is a parse error). These rules
+  apply to `function` definitions, function expressions, and parenthesized
+  arrow lambdas `(x: int, y = 1) => expr`; the single-identifier arrow
+  `x => expr` has no default and may rely on inference.
+- **Defaults are typed and evaluated at call time, not definition time.** A
+  default expression must be assignable to the parameter's type (with the
+  usual `T` widening to `T?`). When a call omits an optional parameter (and no
+  keyword argument supplies it), its default expression is evaluated once for
+  that call, left to right in parameter declaration order, in the new call
+  frame after earlier parameters are already bound. Supplying an argument
+  (positionally or by keyword) skips evaluating that parameter's default.
+  Defaults are never cached or shared between calls:
+  `function f(xs: list<int>? = none) -> ...` and `function f(xs: list<int> = [])` create
+  fresh values when applicable. For an `async function`, call-time evaluation
+  of defaults is deferred with the body until the returned task starts (§6.7);
   `await` is never allowed in a parameter default expression.
-- Default expressions may read earlier parameters (`function f(a, b = a + 1)`),
-  the function's own name (bound at frame entry), captured outer bindings,
-  module globals/imports, and builtins. Reading a later parameter, or a
-  function-wide local assigned only in the body, before it is initialized is
-  the ordinary uninitialized-local error
-  (`local variable 'NAME' is used before assignment`, §6.4). Default
-  expressions are part of the function for scoping: referenced outer locals
-  are captured by value at definition time exactly like body references
-  (§6.4), and names assigned anywhere in the function body are function-wide
-  locals there too.
+- Default expressions may read earlier parameters
+  (`function f(a: int, b: int = a + 1) -> int`), the function's own name (bound
+  at frame entry), captured outer bindings, module globals/imports, and
+  builtins, all with their static types. Reading a later parameter, or a
+  function-wide local assigned only in the body, before it is initialized is a
+  compile-time definite-assignment error (§6.4). Default expressions are part
+  of the function for scoping: referenced outer locals are captured by value
+  at definition time exactly like body references (§6.4), and names assigned
+  anywhere in the function body are function-wide locals there too.
 - A default expression may be any expression (literals, calls, lambdas,
-  `match`, `if`, container construction, ...) and may raise errors, which
-  propagate from the call site.
+  `match`, `if`, container construction, ...) of the parameter type and may
+  raise catchable runtime errors, which propagate from the call site.
 
 **Binding arguments**
 
 - User-defined functions and lambdas (including functions exported from
   modules) accept **positional arguments** followed by optional **keyword
-  arguments** matched by parameter name. Built-in functions, built-in
-  methods, and host-value methods are positional-only: passing any keyword
-  argument raises `NAME() does not accept keyword arguments` (kind `"arity"`),
-  where `NAME` is the built-in function or method name.
-- Native module functions accept keyword arguments when their module
-  descriptor declares parameter names (§10.6, §10.8), and are otherwise
-  positional-only: passing any keyword argument to an unnamed native module
-  function raises `native function MODULE.NAME() does not accept keyword
-  arguments` (kind `"arity"`). A named native function's parameter list gives
-  its positional slots in declaration order and must be compatible with its
-  bounded arity (the arity maximum equals the parameter count; the arity
-  minimum is the required prefix). Calls bind positional arguments first,
-  then keyword arguments in source order matched by name: an unknown name
-  raises `native function MODULE.NAME() got an unexpected keyword argument
-  'K'`, a name already bound positionally or by an earlier keyword raises
-  `native function MODULE.NAME() got multiple values for argument 'K'`, and
-  any unbound required parameter raises `native function MODULE.NAME()
-  missing required argument(s): 'a', 'b'` in declaration order (all kind
-  `"arity"`). The bound values are passed to the native function as one
-  positional slice in declaration order: an omitted optional parameter before
-  a supplied later parameter arrives as `none`, and trailing omitted optional
-  parameters are absent from the slice. Native functions have no default
-  expressions; too many positional arguments use the native arity error
-  `NAME() expects ... argument(s), got N`.
+  arguments** matched by parameter name. Calls are checked statically: arity,
+  duplicate/missing arguments, unknown keyword names, argument types, and
+  generic inference are resolved against the callee's function type. At
+  runtime, violations that can only arise across an `any`/host/embedding
+  boundary raise the catchable errors below.
+- Built-in functions, built-in methods, and host-value methods are
+  positional-only: passing any keyword argument is a compile error (and, at the
+  `any`/embedding boundary, raises `NAME() does not accept keyword arguments`,
+  kind `"arity"`), where `NAME` is the built-in function or method name.
+- Native module functions accept keyword arguments when their typed signature
+  declares parameter names (§10.6, §10.8), and are positional-only otherwise:
+  passing any keyword argument to an unnamed native module function is a
+  compile error (boundary runtime error `native function MODULE.NAME() does not
+  accept keyword arguments`, kind `"arity"`). A named native function's
+  parameter list gives its positional slots in declaration order and must be
+  compatible with its bounded arity. Calls bind positional arguments first,
+  then keyword arguments in source order matched by name; unknown names,
+  duplicate bindings, and missing required arguments are compile errors when
+  the signature is statically known, and retain the corresponding
+  `native function ...` runtime errors at untyped boundaries (all kind
+  `"arity"`). The bound values pass to the native function as one positional
+  slice in declaration order; native functions have no default expressions.
 - For a call to a synchronous user-defined function or lambda, a new frame is
   pushed with the function's own name bound to the function value (if named)
   and its `captured` map cloned from the function's captured snapshot.
   Arguments are then bound as follows (argument expressions were already
-  evaluated by the caller, under evaluation order below). For an async
-  function call, steps 1–3 are performed at the call site to validate and bind
-  the returned unstarted task's arguments; no frame executes, and step 4 plus
-  the body run only when the task starts (§6.7):
+  evaluated by the caller, under evaluation order below). For an async function
+  call, steps 1–3 are performed at the call site to validate and bind the
+  returned unstarted task's arguments; no frame executes, and step 4 plus the
+  body run only when the task starts (§6.7). For statically typed direct calls
+  the checker has already validated these conditions; the runtime checks remain
+  for values called through `any`/host/embedding boundaries:
   1. Positional arguments bind parameters in declaration order. If there are
      more positional arguments than parameters:
      `function 'NAME' expects at most N argument(s), got M` (anonymous shown
@@ -1930,21 +2132,24 @@ lie in `0..255`; values outside that range raise
      evaluating their default expressions in the frame (earlier parameters,
      including earlier defaults, are visible).
   Steps 1–3 complete before any default expression is evaluated or the body
-  runs, so a call with too many, unknown, duplicate, or missing required
-  arguments never evaluates defaults and never runs the body. Caller-side
-  argument expressions are still evaluated before the callee's binding checks,
-  as for any call.
+  runs. Caller-side argument expressions are still evaluated before the
+  callee's binding checks, as for any call.
 - Keyword arguments may be written in any order relative to each other, and
   positional arguments cover the leading parameters only: with
-  `function f(a, b = 2, c = 3)`, valid calls include `f(1)`, `f(1, 5)`,
-  `f(1, c=9)`, `f(a=1, c=9)`, and `f(c=9, a=1)`; `f(1, b=5, 6)` is a parse
-  error (positional after keyword).
-- Calling a non-callable value:
+  `function f(a: int, b: int = 2, c: int = 3) -> int`, valid calls include
+  `f(1)`, `f(1, 5)`, `f(1, c=9)`, `f(a=1, c=9)`, and `f(c=9, a=1)`;
+  `f(1, b=5, 6)` is a parse error (positional after keyword), and wrong names/
+  types are compile errors.
+- Calling a non-callable value is a compile error when the callee's static type
+  is known (`cannot call value of type TYPE`); at an `any` boundary it raises
   `cannot call value of type TYPE (SHORT)`, where `SHORT` is the value's repr
   truncated to the first 40 characters with `...` appended when longer.
-- The body runs as a block. Falling off the end returns `none`.
-  `return expr` returns the value; bare `return` returns `none`.
-  `return` inside nested blocks/loops returns from the function.
+- The body runs as a block. Its return type is checked from all `return`
+  statements; falling off the end returns `none` and is an error if the
+  declared/inferred return type does not admit `none` (i.e. is not `none` or
+  `T?`-like where `none` is allowed). `return expr` returns the value; bare
+  `return` returns `none`. `return` inside nested blocks/loops returns from
+  the function.
 - **Evaluation order for calls:** for non-method calls, the callee expression
   is evaluated first, then all argument expressions (positional arguments and
   keyword argument values) left to right in source order, before argument
@@ -1955,17 +2160,16 @@ lie in `0..255`; values outside that range raise
   semantics, mirroring place assignment where the RHS is evaluated before
   target index sub-expressions (§6.5).
 - Calls from native code through `HostContext::call(callee, args)` and the
-  embedding `call_function(value, args)` pass positional arguments only;
-  omitted optional user-function parameters take their defaults normally
-  (§10.6). Calling an `async` function through these APIs returns an
-  unstarted task value and does not execute its body.
-- **Async function calls are lazy.** Calling an async function evaluates the
-  callee and argument expressions, performs steps 1–3 of argument binding
-  immediately (arity, keyword, duplicate, and missing-required errors are
-  raised at the call site), and returns a new unstarted task value; step 4
-  (parameter defaults) and the body run only when the task is started.
-  See §6.7.
-
+  embedding `call_function(value, args)` cross an untyped `any` boundary: the
+  callee is dynamically checked for callability, arity, and runtime argument
+  types; positional arguments only; omitted optional user-function parameters
+  take their defaults normally (§10.6). Calling an `async` function through
+  these APIs returns an unstarted task value and does not execute its body.
+- **Async function calls are lazy.** An async function declared
+  `async function f(...) -> T` has call expression type `task<T>`. Calling it
+  evaluates the callee/arguments, performs the call-site binding checks, and
+  returns a new unstarted task value; defaults and the body run only when the
+  task is started. See §6.7.
 ### 6.4 Scoping and closures
 
 There is **no block scope**: `if`, `while`, `for`, `try`/`catch`, `match`
@@ -1977,10 +2181,10 @@ captures; top-level code uses the defining module's top-level bindings.
   - a parameter (including a parameter with a default value);
   - the function's own name (for named functions);
   - any name bound anywhere in the function body by a bare assignment
-    (`x = ...`), compound assignment (`x += ...`), destructuring assignment,
-    `for` loop pattern, `catch` binding, `match` pattern binding (§6.6), or
-    nested `function name(...)` definition (including inside nested
-    blocks/loops/try bodies).
+    (`x = ...`), typed binding (`x: T = ...`), compound assignment
+    (`x += ...`), destructuring assignment, `for` loop pattern, `catch`
+    binding, `match` pattern binding (§6.6), or nested `function name(...)`
+    definition (including inside nested blocks/loops/try bodies).
   Names bound inside a nested function body belong to the nested function, not
   the enclosing one; the nested function's own name belongs to the enclosing
   function. Local status is determined statically for the whole function,
@@ -1990,165 +2194,183 @@ captures; top-level code uses the defining module's top-level bindings.
   body is a function-wide local when read from a default expression, while
   free names not local to the function follow ordinary capture/global/builtin
   lookup.
-- **Uninitialized locals.** A local binding exists from function entry but is
-  uninitialized until first assigned; parameters and the function's own name are
-  initialized at entry. Reading an uninitialized local raises
-  `local variable 'NAME' is used before assignment`. It never falls back to a
-  captured variable, module global, or builtin. `lv lint` reports
-  definite cases (§12.4).
-- **Lookup order (`lookup`):** current call's local binding (error if
-  uninitialized), then the call's captured bindings; then the defining
-  module's top-level bindings (own globals and read-only imports, §9.6);
-  finally builtins. At top level there is no function call: lookup checks
-  module globals/imports, then builtins. Caller scopes are never consulted;
-  scoping is lexical.
+- **One static type per local.** Every local has one static type in the
+  function, unified across all assignments and pattern bindings. Assigning a
+  different type is a compile error. A local annotated at declaration
+  (`x: T = ...`) has type `T`; inferred locals take the unified type of their
+  assignments. `T?` is a distinct type, not a wildcard.
+- **Definite assignment.** A local binding exists from function entry but must
+  be initialized on every path before a read. Parameters and the function's own
+  name are initialized at entry. Reading a possibly-uninitialized local is a
+  **compile-time error** (including loop-carried reads and reads in parameter
+  defaults of later parameters); runtime never falls back to a captured
+  variable, module global, or builtin. `T?` does not replace definite
+  assignment.
+- **Lookup order (static):** current call's local binding (with type and
+  initialization checking), then the call's captured bindings (read-only,
+  typed), then the defining module's top-level bindings (own globals and
+  read-only typed imports, §9.6), finally builtins (typed). At top level there
+  is no function call: lookup checks module globals/imports, then builtins.
+  Caller scopes are never consulted; scoping is lexical and resolved before
+  execution.
 - **Bare assignment:** inside a function, writes the current function's local
   binding (function-wide rule) and never updates a captured binding or module
   global. At top level, writes the module's own top-level binding; assigning or
-  pattern-binding to a read-only imported binding is an error (§9.3).
-- **Capture is a by-value snapshot at definition time.** When a function value
-  is created (function definition statement, function expression, or arrow
-  desugaring), it captures by value the enclosing call's captured bindings plus
-  its initialized local values, with locals taking precedence: any name that is
-  a local of the current function — initialized or not — shadows a same-named
-  captured binding, and only initialized local values are added to the
-  snapshot. Top-level functions capture no locals; module globals and imports
-  are not copied into the snapshot (they are resolved through the defining
-  module environment). Caller scopes are never captured. Later reassignments
-  in the defining scope do not affect a closure's snapshot: the closure sees
-  values as of definition time. Snapshot values are handles: containers share
-  copy-on-write handles, cells/host values share identity. An outer local that
-  is still uninitialized when the closure is created is not captured (and
-  suppresses any same-named captured entry from an outer scope); reading that
-  name in the closure raises `local variable 'NAME' is used before assignment`.
-  Free variables referenced in parameter default expressions (§6.3) are
-  captured in the same snapshot as free variables referenced in the body.
+  pattern-binding to a read-only imported binding is a compile-time error
+  (§9.3).
+- **Capture is a by-value typed snapshot at definition time.** When a function
+  value is created (function definition statement, function expression, or
+  arrow desugaring), it captures by value the enclosing call's captured
+  bindings plus its initialized local values, with locals taking precedence:
+  any name that is a local of the current function — initialized or not —
+  shadows a same-named captured binding, and only initialized local values are
+  added to the snapshot. The closure's function type records the captured
+  environment implicitly; its parameter/return types are checked at definition.
+  Top-level functions capture no locals; module globals and imports are not
+  copied into the snapshot (they are resolved through the defining module
+  environment). Later reassignments in the defining scope do not affect a
+  closure's snapshot: the closure sees values as of definition time. Snapshot
+  values are handles: containers share copy-on-write handles, cells/host values
+  share identity. An outer local that is still uninitialized when the closure
+  is created is not captured; reading that name in the closure is a
+  compile-time definite-assignment error. Free variables referenced in
+  parameter default expressions (§6.3) are captured in the same snapshot as
+  free variables referenced in the body.
 - **Captured bindings are read-only.** A closure's captured bindings are a
-  read-only snapshot. Place assignment (`x[0] = v`, `x.a = v`) and mutating
-  methods of copy-on-write containers (`x.append(1)`, `x.pop()`,
-  `m.set(k, v)`, `sort()`, ...) on a captured binding raise `cannot mutate
-  captured binding 'NAME' (captured by value; use a cell)`. Read-only methods
-  (`length()`, `get()`, `keys()`, `copy()`, string methods, ...) evaluate the
-  receiver by value and remain allowed (§7.1). Shared mutable state is explicit
-  through `std.cell` and host values: a cell or host value is a shared handle,
-  so `c.set(v)` and mutating host-value methods act on the shared interior or
-  resource and work even when the binding is captured, imported, or otherwise
-  read-only (§7.1, §10.3, §10.5).
+  read-only snapshot. Bare assignment to a captured name, place assignment
+  (`x[0] = v`, `x.a = v`), and mutating methods of copy-on-write containers
+  (`x.append(1)`, `x.pop()`, `m.set(k, v)`, `sort()`, ...) on a captured
+  binding are **compile-time errors** (`cannot mutate captured binding 'NAME'
+  (captured by value; use a cell)`). Read-only methods (`length()`, `get()`,
+  `keys()`, `copy()`, string methods, ...) evaluate the receiver by value and
+  remain allowed (§7.1). Shared mutable state is explicit through `std.cell`
+  and host values: a cell or host value is a shared handle, so `c.set(v)` and
+  mutating host-value methods act on the shared interior or resource and work
+  even when the binding is captured, imported, or otherwise read-only (§7.1,
+  §10.3, §10.5).
 - **Module globals.** A name that is neither local nor captured resolves to the
-  defining module's top-level binding and is looked up dynamically in that
-  module environment. Reading globals is allowed. In-place place mutation of a
-  module global container from inside a function (`g.append(1)`,
-  `g["k"] = v`) is allowed and persists via copy-on-write; bare assignment to
-  `g` in that function would instead make `g` local for the whole function.
+  defining module's top-level binding (with its checked static type). In-place
+  place mutation of a module-global container from inside a function
+  (`g.append(1)`, `g["k"] = v`) is allowed and persists via copy-on-write; bare
+  assignment to `g` in that function would instead make `g` local for the whole
+  function. Imported top-level bindings are read-only typed values.
 - **Imported bindings and module namespaces are read-only.** Bare assignment,
   destructuring, place assignment, and mutating methods of copy-on-write
-  containers through an imported binding or namespace are errors (`§9.3`,
-  `§9.4`). Read-only methods evaluate the receiver by value and work; `copy()`
-  yields a local copy that can be modified locally. Mutating methods of a
-  captured/imported `cell` or host handle act through the shared handle and
-  remain allowed (§7.1, §10.3, §10.5).
+  containers through an imported binding or namespace are compile-time errors
+  (§9.3, §9.4). Read-only methods evaluate the receiver by value and work;
+  `copy()` yields a local copy that can be modified locally. Mutating methods
+  of a captured/imported `cell` or host handle act through the shared handle
+  and remain allowed (§7.1, §10.3, §10.5).
 - **Compound assignment (`x += v`).** The target is a bare assignment, so `x`
   is local to the function by the function-wide rule. It reads the current
-  local binding (must be initialized), applies the binary/bitwise operator, and
-  stores the result back into the same local binding. At top level it updates
-  the module binding; imported bindings reject it as read-only.
+  local binding (must be definitely initialized), applies the statically typed
+  binary operator (§5.2), and stores the result back into the same local
+  binding. At top level it updates the module binding; imported bindings reject
+  it as read-only. The result type must unify with the target's type.
 - **Recursion.** Named function values bind their own name in the call frame, so
   nested functions can recurse without self-referential cycles. Top-level
-  functions recurse and are mutually recursive through dynamic module-global
-  lookup (globals are not captured).
-- **Builtins.** Builtin names are resolved last in `lookup`. They can be
-  shadowed by locals/parameters/captured variables/imports/globals and are
-  first-class values (e.g. `p = print; p(1)`). Builtin names alone are not
-  mutable places.
-- **Static-resolution note.** Function-wide locals, captured bindings, and
-  read-only flags are determined statically across the body and parameter
-  default expressions; capture covers only the free names the function
-  actually references.
+  functions recurse and are mutually recursive through module-global lookup.
+  Recursive/mutually recursive declarations must have explicit signatures
+  (annotated parameters and return type) so checking has a contract before
+  bodies.
+- **Builtins.** Builtin names are resolved last in lookup with their typed
+  signatures (§8). They can be shadowed by locals/parameters/captured variables/
+  imports/globals and are first-class function values. Builtin names alone are
+  not mutable places.
+- **Static-resolution note.** Function-wide locals, captured bindings, their
+  types, and read-only flags are determined statically across the body and
+  parameter default expressions; capture covers only the free names the
+  function actually references.
 
 ### 6.5 Assignment and mutation places
 
 An assignment target is either a destructuring list pattern or a **place**.
+Every assignment is statically typechecked: the value (or compound operator
+result) must match the target's place type, and read-only roots are rejected at
+compile time.
 
 **Destructuring assignment** (`[a, [b, c]] = expr`):
 
 - Only plain `=` is allowed on list-literal targets (compound operators are
   parse errors `invalid assignment target`).
+- The RHS must have a `list<T>` static type; every destructured name receives
+  type `T` (nested list patterns require the nested element type be `list<U>`,
+  recursively). Other RHS static types are compile errors. Runtime length
+  mismatches remain catchable errors (`cannot destructure ...`, §6.1).
 - The RHS is evaluated first, then pattern binding assigns names recursively
   into the current function's local bindings (function-wide local rule, §6.4)
-  or, at top level, module globals; read-only imported bindings reject the
-  assignment. Errors as in §6.1. Match pattern bindings (§6.6) follow the same
-  assignment rules.
+  or, at top level, module globals; read-only imported bindings are rejected at
+  compile time. Match pattern bindings (§6.6) follow the same assignment rules.
 
 **Place assignment** (`x = v`, `x[i] = v`, `x.a.b[k] = v`, and compound
 forms):
 
-1. Evaluate the RHS expression **first**.
-2. If the target is a simple variable:
+1. The checker resolves the static types of root, path, RHS, and (for compound
+   assignment) the operator before accepting the statement. Runtime steps:
+2. Evaluate the RHS expression **first**.
+3. If the target is a simple variable:
    - `=`: store the value in that variable's binding.
    - compound: look up the old value, apply the binary operator, and store the
      result in that variable's binding.
-3. Otherwise, decompose the target into a root variable name plus path segments
+4. Otherwise, decompose the target into a root variable name plus path segments
    of `Index(expr)` / `Key(name)` from the outermost `Var` down. If the chain is
    not rooted at a variable, error `invalid assignment target`.
    All index sub-expressions along the path are evaluated **left-to-right**
    after the RHS. (For compound assignment, the old place value is then read
    before mutation.)
-4. For compound assignment, read the old value through the place and apply the
-   binary operator with the new value (via the same arithmetic rules as §5.2).
-5. Resolve the root binding:
-   - **local binding** (function-wide local rule, §6.4): must be initialized
-     (else `local variable 'ROOT' is used before assignment`); mutable place
+5. For compound assignment, read the old value through the place and apply the
+   binary operator with the new value under §5.2; the result type must match
+   the place type.
+6. Resolve the root binding (static resolution classifies the root before
+   execution):
+   - **local binding** (function-wide local rule, §6.4): must be definitely
+     initialized (else compile-time definite-assignment error); mutable place
      allowed;
-   - else **captured binding**: rejected as read-only
+   - else **captured binding**: compile-time read-only error
      (`cannot mutate captured binding 'ROOT' (captured by value; use a cell)`);
    - else **defining-module global**: mutable place allowed; mutation persists
      in the module environment via copy-on-write;
-   - else **imported binding or module namespace**: rejected as read-only
+   - else **imported binding or module namespace**: compile-time read-only error
      (§9.3, §9.4);
-   - else `undefined variable 'ROOT'`.
+   - else undefined-name compile error.
    A `cell` root is never a mutable place as a binding: `c.set(v)` mutates the
    cell interior through its handle and does not require a mutable place
-   (§10.5).
-6. Descend intermediate segments, path-copying each modified container on the
-   way so aliases never observe the mutation:
-   - **Index into list:** resolves integer index (negative allowed); index must
-     be in bounds (otherwise `index out of bounds`); descends into that element.
-   - **Index into map:** key must already exist and must not be or contain NaN
-     (`cannot use NaN as a map key`, §4.8); missing: `key not found: REPR`.
-     Descends into the value.
-   - **Key on map** (`.name` intermediate): key string `"name"` must already
-     exist; missing: `key not found: "name"`. Descends into the value.
+   (§10.5). Shared-handle exceptions (`cell.set`, channel/host mutating methods)
+   do not count as binding mutation.
+7. Descend intermediate segments, path-copying each modified container on the
+   way so aliases never observe the mutation. Static types guarantee the
+   container kind and index/key types:
+   - **Index into list:** `int` index (negative allowed); in-bounds at runtime
+     else `index out of bounds`; descends into the element.
+   - **Index into map:** key must match `K`; key must already exist at runtime
+     and must not be or contain NaN (`cannot use NaN as a map key`, §4.8);
+     missing: `key not found: REPR`. Descends into the value.
+   - **Key on `map<string, V>`** (`.name` intermediate): key string `"name"`
+     must already exist; missing: `key not found: "name"`. Descends into the
+     value.
    - **Key on record** (`.name` intermediate): field `name` must exist on the
-     record's type; missing: `record Point has no field 'name'`. Path-copies
-     the record and descends into the field value.
-   - **Key on enum** (`.name` intermediate): rejected as immutable:
-     `cannot access '.name' on enum NAME (match the value to extract its fields)`.
-   - **Index into string:** `cannot mutate through a string index (strings are
-     immutable)`.
-   - **Index into bytes:** `cannot mutate through a bytes index (bytes elements
-     are numbers)`.
-   - **Key on other type:** `cannot access '.name' on TYPE`.
-   - **Index on other type:** `cannot index REPR (type TYPE)`.
-7. Write the final segment with `set_final`:
-   - **Index on list:** integer index (negative allowed), must be in bounds
-     (otherwise `index out of bounds: {i} (length {len})`), replaces element.
-   - **Index on map:** validate the key is not or does not contain NaN
-     (`cannot use NaN as a map key`); `map_insert` replaces the value if an
-     equal key exists (keeping position, with integer and equal whole-number
-     float keys identified, §4.8), otherwise **inserts a new key at the end**.
-   - **Key on map:** inserts/replaces key string as above.
-   - **Key on record:** field `name` must exist on the record's type; missing:
-     `record Point has no field 'name'`. Replaces the field value. Unknown
-     fields are always errors and are never inserted.
-   - **Key on enum:** rejected as immutable:
-     `cannot assign '.name' on NAME (enum values are immutable; construct a new value)`.
-   - **Index on bytes:** integer index (negative allowed), must be in bounds
-     (otherwise `index out of bounds: {i} (length {len})`); the value must
-     satisfy the byte rule (§4.12: `byte must be an integer`, `byte must be a
-     number, got TYPE`, `byte value must be in 0..255`); replaces the byte.
-   - **Index on string:** `strings are immutable: cannot assign to a string index`.
-   - **Key on other type:** `cannot assign '.name' on TYPE`.
-   - **Index on other type:** `cannot assign index on REPR (type TYPE)`.
+     record type (checked statically); path-copies the record and descends
+     into the field value.
+   - **Key on enum** (`.name` intermediate): compile-time error; enum values are
+     immutable and fields are extracted by `match`.
+   - **Index into string:** compile-time error (strings are immutable).
+   - **Index into bytes:** compile-time error for intermediate traversal
+     (`cannot mutate through a bytes index (bytes elements are numbers)`).
+   - Any other static receiver/path is a compile error.
+8. Write the final segment with `set_final`; the static checker guarantees the
+   target place type matches the assigned value:
+   - **Index on list:** `int` index (negative allowed), runtime bounds check,
+     replaces element.
+   - **Index on map:** key type `K`, runtime NaN check (`cannot use NaN as a map
+     key`); replaces the value if an equal key exists (keeping position),
+     otherwise **inserts a new key at the end**.
+   - **Key on `map<string, V>`:** inserts/replaces key string as above.
+   - **Key on record:** field exists (checked statically); replaces the field
+     value. Unknown fields are compile errors and are never inserted.
+   - **Key on enum:** compile-time error (enum values are immutable).
+   - **Index on bytes:** `int` index and `int` value statically; runtime bounds
+     and `0..=255` byte-range check; replaces the byte.
+   - **Index on string:** compile-time error (`strings are immutable`).
 
 Notes:
 
@@ -2163,25 +2385,26 @@ Notes:
 - Place assignment to a local or module-global container is allowed and
   persistent (module global mutations persist in the defining module). Place
   assignment rooted at a captured binding, imported binding, or module
-  namespace is rejected as read-only (see step 5).
-- A root that is only a builtin name (not bound) is not mutable: assignment to
-  an unbound builtin place reports `undefined variable 'NAME'`.
+  namespace is a compile-time read-only error.
+- A root that is only a builtin name (not bound) is not mutable: it is an
+  undefined-name compile error.
 - Assignment itself has no value and cannot be used inside expressions.
 
 ### 6.6 Pattern matching (`match`)
 
-`match` is an expression (§3.3). It evaluates its scrutinee once, then tests
-its arms top to bottom and evaluates the body of the first arm whose pattern
-matches and whose optional guard is truthy:
+`match` is a typed expression (§3.3). It evaluates its scrutinee once, then
+tests its arms top to bottom and evaluates the body of the first arm whose
+pattern matches and whose optional guard is true. Pattern shapes, field types,
+bindings, and exhaustiveness are checked statically before execution.
 
 ```levitas
 enum Expr {
-    Num { value },
-    Add { left, right },
-    Neg { operand },
+    Num { value: int },
+    Add { left: Expr, right: Expr },
+    Neg { operand: Expr },
 }
 
-function eval(e) {
+function eval(e: Expr) -> int {
     return match e {
         Expr.Num { value } => value
         Expr.Add { left, right } => eval(left) + eval(right)
@@ -2190,31 +2413,49 @@ function eval(e) {
 }
 ```
 
-**Evaluation**
+**Static typing and evaluation**
 
-- The scrutinee is evaluated once, first.
-- **Pattern heads are resolved before any arm is tested**, left to right over
-  the arms. For a variant pattern, the path before the final name is evaluated
-  with ordinary lookup rules (locals, captured bindings, module globals and
-  imports; an undefined name raises `undefined variable 'NAME'`) and must
-  yield an enum type value; otherwise `variant pattern requires an enum type
-  value, got REPR (type TYPE)`. The final name must be a variant of that enum;
-  otherwise `enum Name has no variant 'V'`. Every field named in the pattern
-  must belong to that variant; otherwise `variant Name.V has no field 'f'`.
-  Head resolution errors are raised even if an earlier arm would have matched.
-  (Pattern heads have no side effects: they only read variables, namespaces,
-  and type values.)
-- Arms are then tested in source order. An arm is selected when its pattern
-  matches and its guard (if present) evaluates truthy under the usual
-  truthiness rules (§4.2). Only the selected arm's body executes.
-- A block arm body (`{ ... }`) executes its statements and evaluates to `none`
-  — blocks never produce values in Levitas. An expression arm body yields its
-  expression's value, which is the value of the `match`. `return`, `break`,
-  and `continue` inside a block arm act on the enclosing function or loop.
-- **No match:** if no arm matches (or every matching arm's guard is falsy), the
-  `match` raises a catchable runtime error of kind `"value"`: `no match for
-  value REPR` (for example `no match for value Shape.Circle { radius: -1 }`).
-  It never silently falls through or evaluates to `none` (contrast Python).
+- The scrutinee has a static type `S`. Pattern tests must be compatible with
+  `S`; statically impossible patterns are compile errors. All arm bodies must
+  unify to one result type; an expression arm's type is its expression type,
+  and a block arm body (`{ ... }`) executes statements and has type `none`.
+- All variant pattern paths are resolved statically through the module/import
+  namespace to a nominal enum declaration. Unknown names, wrong variant names,
+  wrong field names, and field type mismatches are compile errors. Pattern
+  resolution never depends on runtime values.
+- Guards must have static type `bool`; a guard is evaluated after its pattern
+  matches, with pattern bindings assigned. A failed guard falls through to the
+  next arm. Truthiness is not applied to guards.
+- Arms are tested in source order. An arm is selected when its pattern matches
+  and its guard (if present) is `true`. Only the selected arm's body executes.
+- **Exhaustiveness:** the checker requires a `match` to be exhaustive.
+  - For an enum scrutinee, every variant must be covered by an unguarded arm,
+    or by a wildcard/binding/typed-binding arm that covers it; guarded arms do
+    not count toward coverage (conservatively, a guard may be false).
+  - For `T?`/optional or union-with-`none` scrutinees, `none` and present-value
+    cases must both be covered (for example a `none` arm plus a binding/typed
+    pattern that accepts present values).
+  - A wildcard `_` or binding arm covers all remaining values.
+  - An `any` scrutinee requires a wildcard/binding arm or typed patterns that
+    are exhaustive over the declared type tests; type tests on `any` narrow in
+    the corresponding arm.
+  A non-exhaustive match is a compile error listing missing
+  variants/cases; unreachable arms after a total unguarded wildcard/binding are
+  reported as warnings (or errors for definitely impossible arms) (§11.6).
+- **No runtime no-match for exhaustive typed matches:** a statically exhaustive
+  match over a fully-known scrutinee type cannot fall through. If a match is
+  reached through an untyped `any` path and no arm matches (or every matching
+  arm's guard is false), it raises a catchable runtime error of kind
+  `"value"`: `no match for value REPR` (for example
+  `no match for value Shape.Circle { radius: -1.0 }`). It never silently falls
+  through or evaluates to `none`.
+- **Narrowing:** in an arm, a variant pattern narrows the scrutinee to that
+  variant's payload field types; a `none` pattern narrows away `none`; a typed
+  binding pattern `v: T` performs a runtime type test and binds `v: T` in that
+  arm; a guard sees the narrowed bindings. Flow narrowing is invalidated by
+  reassignment.
+- `return`, `break`, and `continue` inside a block arm act on the enclosing
+  function or loop; the block arm's static type remains `none`.
 
 **Patterns**
 
@@ -2224,15 +2465,19 @@ function eval(e) {
 - `name` — variable binding: matches any value and assigns it to the binding
   under the same rules as destructuring assignment (§6.5): inside a function to
   the function-wide local binding (§6.4); at top level to the module's top-level
-  binding; assigning to a read-only imported binding raises `cannot assign to
-  imported binding 'name'` when the pattern binds. A binding pattern is
-  irrefutable: it matches every value.
-- **Literal patterns:** `none`, `true`, `false`, number literals (including a
-  leading `-`, e.g. `-1`, `-2.5`), string literals, and bytes literals
-  (`b"..."`). A literal pattern matches only a value of the same type that is
-  equal to the literal under `==` (§4.4) — so `1` matches `1.0` (exact
-  integer/float equality), `-0.0` matches `0`, `true` never matches `1`, and
-  `b"a"` matches only bytes equal to `b"a"` (never `"a"` or `[97]`). Literal
+  binding; assigning to a read-only imported binding is a compile-time error.
+  The binding receives the narrowed scrutinee type; a binding pattern is
+  irrefutable.
+- `name: Type` — typed binding pattern: matches only when the runtime value
+  passes the type test for `Type`, then binds `name: Type` in that arm. It may
+  be used on `any` and `T?` (narrowing away `none` or dynamic values); testing
+  an unrelated concrete type is a compile error.
+- **Literal patterns:** `none`, `true`, `false`, integer literals, float
+  literals (including a leading `-`, e.g. `-1`, `-2.5`), string literals, and
+  bytes literals (`b"..."`). A literal pattern's type must be compatible with
+  the scrutinee type; the literal matches only a value of that same static
+  type equal under `==` (§4.4). `1` (int) does not match `1.0` (float);
+  `true` never matches `1`; `b"a"` matches only bytes equal to `b"a"`. Literal
   patterns are constants only: no expressions, variables, or dotted constants
   (use a guard for those).
 - **Variant patterns:** `Type.Variant { field: pattern, ... }` matches only an
@@ -2246,12 +2491,13 @@ function eval(e) {
   `{ radius }` is equivalent to `{ radius: radius }` (binds a local named
   `radius`); `{ radius: r }` binds `r`; `{ radius: _ }` ignores the field;
   subpatterns nest arbitrarily, e.g. `Expr.Add { left: Expr.Num { value: 0 },
-  right }`.
-- **Guards:** `pattern if expr => body`. The guard is evaluated after the
-  pattern matches, with the pattern's bindings assigned, and selects the arm
-  only when the guard's value is truthy (only `false` and `none` are falsy).
-  A failed guard falls through to the next arm. A guarded arm never counts as
-  covering its patterns for exhaustiveness.
+  right }`. Pattern field types are checked against the variant's declared
+  field types, and nested variant patterns must name the corresponding field
+  type's enum declaration.
+- **Guards:** `pattern if expr => body`. The guard expression must be `bool`;
+  it is evaluated after the pattern matches, with the pattern's bindings
+  assigned, and selects the arm only when the guard is `true`. A guarded arm
+  never counts as covering its patterns for exhaustiveness.
 - **Bindings and scope:** every name bound by any arm pattern is an ordinary
   function-wide local of the enclosing function (§6.4), or a module top-level
   binding at top level — there is no per-arm block scope. Duplicate bindings
@@ -2259,59 +2505,48 @@ function eval(e) {
   the same name bound in different arms refers to the same local binding.
   Bindings are assigned when their pattern matches, before the guard and body
   run, and may be reassigned like any local. Because bindings are function-wide
-  locals, a value bound in an arm remains bound after the `match`: if a
-  later arm is selected, names bound only by earlier tested arms keep the
-  values from those tests (including an arm whose guard failed); names no arm
-  assigned keep their previous value or stay uninitialized.
+  locals, a value bound in an arm remains bound after the `match`: if a later
+  arm is selected, names bound only by earlier tested arms keep the values from
+  those tests (including an arm whose guard failed); names no arm assigned keep
+  their previous value or stay uninitialized. All assignments to a binding
+  across arms must agree on the binding's static type.
 - Patterns never mutate or consume the scrutinee; matching reads a handle to
   the value. Containers match by value semantics (no partial moves, no
   references).
-
-**Static diagnostics**
-
-- At runtime, `match` accepts a scrutinee of any type and never requires
-  patterns to be exhaustive; dynamic values are governed by the catchable
-  no-match error above.
-- `lv lint` performs best-effort static analysis (§12.4): when the
-  scrutinee's possible shapes are statically known (for example a freshly
-  constructed enum variant, a comparison result, or a literal), it reports
-  **warnings** for arms that leave some variant or value unhandled (listing
-  the missing cases), for unreachable arms (for example arms after an
-  unguarded binding or `_`, or arms naming a variant a known scrutinee cannot
-  have),
-  and **definite errors** for matches that are statically certain to fail.
-  Warnings do not change the exit code; the runtime error remains the actual
-  guarantee for values whose shape is not statically known.
-
 ### 6.7 Async functions, tasks, and structured concurrency
 
 **Async functions and lazy calls**
 
 - An async function is declared with `async function` (statement, named or
   anonymous expression) or an `async` arrow lambda (`async x => expr`,
-  `async () => expr`, `async (a, b = 1) => expr`). It is an ordinary function
-  value (`type(f) == "function"`) with the same scoping, capture, parameter,
-  and display rules as a synchronous function, except that its body is
-  evaluated as a resumable task.
+  `async () => expr`, `async (a: int, b: int = 1) => expr`). Its declaration
+  `async function f(x: int) -> T` has body result type `T` and function type
+  `async (x: int) -> T`; calling it has expression type `task<T>`. It is an
+  ordinary function value (`type(f) == "function"`) with the same scoping,
+  capture, parameter, and display rules as a synchronous function, except that
+  its body is evaluated as a resumable task.
 - Calling an async function **does not execute its body immediately**. The
   call evaluates the callee and argument expressions in the ordinary order
   (§6.3), performs argument binding checks 1–3 (arity, keyword names,
   duplicates, missing required parameters), and returns a new **unstarted
-  `task` value** bound to the callable and arguments. An argument-binding
-  error is raised immediately at the call site. Parameter default expressions
-  and the body execute only when the task starts.
+  `task<T>` value** bound to the callable and arguments. Statically typed
+  calls check arity/keyword/argument types at compile time; binding errors
+  reachable only from `any`/embedding calls are raised at the call site.
+  Parameter default expressions and the body execute only when the task
+  starts.
 - `await` is permitted in the body of an async function (including nested
   blocks, loops, `try`/`catch`/`finally`, and expressions) and in top-level
   code of a script, module, or REPL input. It is a parse error inside a
   synchronous function or lambda (including one nested inside an async
   function or top-level code) and in any parameter default expression.
-- `await expr` evaluates `expr` once. The value must be a `task`
-  (`await expects a task, got TYPE`, kind `"type"`). If the task is already
-  completed, `await` returns its cached result or re-raises its cached error
-  immediately without suspending and without acting as a cancellation point.
-  Otherwise `await` suspends the current task until the target completes (see
-  ownership, cancellation, and scheduling below) and resumes with the result or
-  error.
+- `await expr` evaluates `expr` once; `expr` must have static type
+  `task<T>` and `await` yields `T`. (An untyped `any` operand that is not
+  a task raises `await expects a task, got TYPE`, kind `"type"`.) If the task
+  is already completed, `await` returns its cached result or re-raises its
+  cached error immediately without suspending and without acting as a
+  cancellation point. Otherwise `await` suspends the current task until the
+  target completes (see ownership, cancellation, and scheduling below) and
+  resumes with the result or error.
 - A task is **one-shot**: it starts at most once and caches its completed
   outcome (value or error). Multiple tasks may await the same task handle;
   all receive the same result or error. Awaiting the currently running task
@@ -2325,20 +2560,23 @@ function eval(e) {
 
 **Task values and structure**
 
-- `type(t) == "task"`; tasks are truthy, display/repr as `<task>`, compare
-  by handle identity, and `copy()` returns the same task handle (§4.1, §4.4,
-  §4.7). Task state is shared across aliases. Task handles are local to their
-  isolate and are not transferable across isolate or channel boundaries
-  (§10.7).
+- `type(t) == "task"`; a task value has static type `task<T>` and the
+  task's successful result has type `T`. Tasks display/repr as `<task>`,
+  compare by handle identity, and `copy()` returns the same task handle
+  (§4.1, §4.4, §4.7); boolean conditions require `bool`, not task truthiness.
+  Task state is shared across aliases. Task handles are local to their isolate
+  and are not transferable across isolate or channel boundaries (§10.7).
 - A task has state **unstarted**, **running** (including suspended), or
   **completed** (with a value or an error value). It is either started by
   `await` (if unstarted) or explicitly started with `std.task.spawn(task)`.
   Every task also has a sticky **pending cancellation request** state
   (initially false) and a **shielded** state (initially false; true for tasks
   created by `std.task.shield`; §6.7 Cancellation).
-- `std.task.spawn(task)` is a synchronous bundled function (§10.7):
-  - its argument must be a task; otherwise
-    `std.task.spawn() argument must be a task, got TYPE` (kind `"type"`);
+- `std.task.spawn<T>(task: task<T>) -> task<T>` is a synchronous bundled
+  function (§10.7):
+  - its argument must be a `task<T>` (a statically typed mismatch is a
+    compile error; at the `any` boundary a non-task raises
+    `std.task.spawn() argument must be a task, got TYPE`, kind `"type"`);
   - it requires an unstarted task; spawning a running task raises
     `task has already started`, and spawning a completed task raises
     `task has already completed` (kind `"task"`);
@@ -2348,15 +2586,18 @@ function eval(e) {
     current task has a pending cancellation request, the newly attached child
     records the pending request too and, unless it is shielded, completes
     with the cancellation error when started without running defaults or body.
-- `std.task.scope(callable, args...) -> task` and
-  `std.task.shield(callable, args...) -> task` are synchronous bundled
-  functions that create explicit nested structured-scope tasks:
+- `std.task.scope` and `std.task.shield` are synchronous bundled functions
+  with compiler-known generic signatures: given a typed callable
+  `(A1, ..., An) -> R` (or async `(A1, ..., An) -> R` giving `task<R>`),
+  they accept the callable followed by positional arguments `A1, ..., An` and
+  return `task<R>`. They create explicit nested structured-scope tasks:
   - `callable` must be a function value (user function, closure, builtin, or
-    native function); otherwise they raise
-    `std.task.scope() first argument must be callable, got TYPE` or
-    `std.task.shield() first argument must be callable, got TYPE` (kind
-    `"type"`). Extra arguments are passed positionally (keyword parameters of
-    `callable` are not accepted; wrap the call in a closure to fix keywords).
+    native function); a statically known non-callable or wrong argument tuple
+    is a compile error (at the `any` boundary: `std.task.scope() first
+    argument must be callable, got TYPE` or `std.task.shield() first argument
+    must be callable, got TYPE`, kind `"type"`). Extra arguments are passed
+    positionally (keyword parameters of `callable` are not accepted; wrap the
+    call in a closure to fix keywords).
   - Both return a new unstarted task bound to `callable` and `args`. When
     the task starts, it invokes `callable(args...)` as its body. If the
     invocation returns a `task` value (an async callable, or a synchronous
@@ -2366,7 +2607,7 @@ function eval(e) {
     fresh structured scope and drains its own owned children before reporting
     completion.
   - `std.task.scope` has no special cancellation behavior. `std.task.shield`
-    creates a task that is shielded for its entire lifetime, and its owned
+    creates a `task<R>` that is shielded for its entire lifetime, and its owned
     descendants inherit that shielded state (§6.7 Cancellation).
   - Async functions and async lambdas also act as structured scopes: their
     execution is a task with the same implicit ownership scope. Use a helper
@@ -2573,7 +2814,11 @@ the request.
 
 Method call syntax is `receiver.method(args...)` (a Call whose callee AST node
 is `Get`). There is no way to partially apply or retrieve a bound method as a
-value.
+value. Method names, receiver types, argument types, arity, return types, and
+mutation permissions are checked statically against the receiver's static type.
+A statically known method call never accepts keyword arguments (a compile
+error); at an untyped boundary the runtime error is
+`METHOD() does not accept keyword arguments` (kind `"arity"`).
 
 ### 7.1 Dispatch and mutation semantics
 
@@ -2583,276 +2828,253 @@ method is **read-only** or **mutating**.
 
 **Read-only methods** evaluate their receiver by value and never require a
 mutable place. They work on locals, module globals, captured bindings,
-imported bindings, module namespaces, and temporary values alike.
+imported bindings, module namespaces, and temporary values alike:
 
 - any value: `copy()`
-- record: only `copy()` (no other methods, §4.10)
-- record type: only `copy()` (no other methods)
-- enum value: only `copy()` (no other methods, no direct field access, §4.11)
-- enum type value: only `copy()` (no other methods)
-- task: only `copy()` (no other methods; use `std.task` and `await`, §6.7)
-- list: `length()`, `index()`, `count()`, `get()`
-- bytes: `length()`, `get()`, `contains()`, `find()`, `hex()`, `decode()`,
-  `to_list()`, `copy()`
-- map: `length()`, `keys()`, `values()`, `items()`, `get()`, `contains()`,
-  `has()`
+- record: only `copy()` (no other methods); enum value: only `copy()`
+- task: only `copy()` (use `std.task` and `await`, §6.7)
+- list<T>: `length`, `index`, `count`, `get`
+- bytes: `length`, `get`, `contains`, `find`, `hex`, `decode`, `to_list`, `copy`
+- map<K,V>: `length`, `keys`, `values`, `items`, `get`, `contains`, `has`
 - string: every string method (strings are immutable)
-- cell: `get()` (and `copy()`); host values: methods the host type marks
-  read-only (§10.3)
-- channel: `send(value)` and `receive()` are **async methods** (calling them
-  returns a task value; the operation runs when the task is awaited or
-  spawned, §10.7); they act through the shared channel handle and never
+- cell<T>: `get` (and `copy`); host values: methods the host type marks
+  read-only and declares in its host signature (§10.3)
+- channel<T>: `send(value)` and `receive()` are **async methods** (calling them
+  returns `task<none>` / `task<T>`); the operation runs when the task is awaited
+  or spawned (§10.7); they act through the shared channel handle and never
   require a mutable place
 
 **Mutating methods** either change a copy-on-write container binding in place
 or act through a shared handle:
 
-- list: `append()`, `push()`, `extend()`, `pop()`, `insert()`, `remove()`,
-  `clear()`, `sort()`
-- bytes: `append()`, `push()`, `extend()`, `pop()`, `clear()`, `reverse()`
-- map: `pop()`, `remove()`, `set()`, `clear()`
-- cell: `set()` — **shared-handle exception:** a cell is a shared handle, so
-  `set()` mutates the cell's interior through the handle, not the variable
+- `list<T>`: `append`, `push`, `extend`, `pop`, `insert`, `remove`, `clear`,
+  `sort`
+- `bytes`: `append`, `push`, `extend`, `pop`, `clear`, `reverse`
+- `map<K,V>`: `pop`, `remove`, `set`, `clear`
+- `cell<T>`: `set` — **shared-handle exception:** a cell is a shared handle,
+  so `set` mutates the cell's interior through the handle, not the variable
   binding. It never requires a mutable place and works on captured, imported,
   or otherwise read-only bindings and on temporaries (§10.5).
-- channel: `close()` — **shared-handle exception:** closes the channel through
-  the shared handle, never requires a mutable place, and is idempotent; works
-  on captured, imported, or otherwise read-only bindings and temporaries
-  (§10.7).
-- host values: methods the host type marks mutating (§10.3) —
-  **shared-handle exception:** like a cell, a host value is a shared handle, so
-  a mutating host method mutates the underlying resource through the handle,
-  never requires a mutable place, and works on captured, imported, or
-  otherwise read-only bindings and on temporaries (§10.3, §10.6).
+- `channel<T>`: `close` — **shared-handle exception:** closes the channel
+  through the shared handle, never requires a mutable place, and is idempotent;
+  works on captured/imported bindings and temporaries (§10.7).
+- host values: methods the host type marks mutating — **shared-handle
+  exception:** like a cell, a host value is a shared handle, so a mutating host
+  method mutates the underlying resource through the handle, never requires a
+  mutable place, and works on captured/imported bindings and temporaries
+  (§10.3, §10.6).
 
 For a mutating method of a copy-on-write container (list, map, or bytes) whose
 receiver is a place rooted at a variable (`Var`, `Index`, or `Get` rooted at
-`Var`), the root binding is resolved:
+`Var`), the root binding is resolved statically:
 
-- **local binding** (initialized) or **module global**: allowed. Each container
-  level on the path is path-copied on write, so the mutation affects that
-  binding's path only and persists (in the local, or in the defining module's
-  global) while preserving copy-on-write isolation from aliases.
-- **captured binding**: rejected with `cannot mutate captured binding 'NAME'
-  (captured by value; use a cell)`.
-- **imported binding or module namespace**: rejected as read-only (§9.3,
-  §9.4); read-only methods remain available by value. Shared-handle mutation
-  through a cell or host value is handled above and remains allowed.
-- **unbound builtin-only name**: `undefined variable 'NAME'` (e.g.
+- **local binding** or **module global**: allowed (the local must be definitely
+  initialized); each container level on the path is path-copied on write, so
+  the mutation affects that binding's path only and persists while preserving
+  copy-on-write isolation from aliases.
+- **captured binding**: compile-time error `cannot mutate captured binding
+  'NAME' (captured by value; use a cell)`.
+- **imported binding or module namespace**: compile-time read-only error
+  (§9.3, §9.4); read-only methods remain available by value.
+- **unbound builtin-only name**: compile-time undefined-name error (e.g.
   `print.append(1)` unless `print` was assigned first).
 
 If a copy-on-write container mutating method's receiver is not a place (a
 literal, call result, parenthesized expression, etc.), it is evaluated to an
 owned temporary and the method is applied to that temporary; any mutation is
 discarded. The method's return value is still returned (useful for `pop()`,
-`join()`, `copy()`, etc.).
+etc.).
 
 Additional rules:
 
-- `copy()` is accepted with **0 arguments on any value** (checked before
-  type-specific dispatch). For ordinary values it returns a handle clone
-  (copy-on-write snapshot); for cells, tasks, channels, and host values it
-  returns the same shared handle; for module namespaces it returns the same
+- `copy()` is accepted with **0 arguments on any value** and has the same static
+  type as its receiver (for `cell<T>` returns `cell<T>`, etc.). For ordinary
+  values it returns a handle clone; for cells, tasks, channels, and host values
+  it returns the same shared handle; for module namespaces it returns the same
   namespace.
-- Methods are positional-only: a keyword argument in a method call
-  (`recv.method(x=1)`) raises `METHOD() does not accept keyword arguments`
-  (kind `"arity"`), where `METHOD` is the method name. This applies to every
-  built-in and host-value method (keyword arguments for exported native
-  module functions are specified in §6.3).
-- Calling a method on a value of type `none`, `bool`, `number`, `error`, or
-  `function` (other than `copy`) yields `TYPE has no method 'NAME'`. A record
-  value accepts only `copy()`; any other method yields `Point has no method
-  'NAME'` using the declared record name. An enum value accepts only `copy()`;
-  any other method yields `Shape has no method 'NAME'` using the declared enum
-  name. A record type value or enum type value accepts only `copy()`; any
-  other method yields `type has no method 'NAME'`.
-- Unknown methods on a container type yield `list has no method 'NAME'`,
-  `map has no method 'NAME'`, `string has no method 'NAME'`, or
-  `bytes has no method 'NAME'`; tasks and channels yield
-  `task has no method 'NAME'` and `channel has no method 'NAME'`.
-- Every method checks arity; mismatches give
-  `NAME() expects ARITY argument(s), got N`, where ARITY lists allowed counts
-  joined by `" or "` (e.g. `pop() expects 0 or 1 argument(s), got 2`).
-- Map methods that take a key reject keys that are or contain NaN with
-  `cannot use NaN as a map key` (§4.8).
+- Methods are positional-only. A statically checked keyword argument in a
+  method call is a compile error; at an `any` boundary it raises
+  `METHOD() does not accept keyword arguments` (kind `"arity"`).
+- Calling a method on a value whose static type is `none`, `bool`, `int`,
+  `float`, `error`, or a function type (other than `copy`) is a compile error;
+  a record/enum value accepts only `copy()`; an `any` boundary receiver raises
+  the corresponding runtime `TYPE has no method 'NAME'` error until narrowed.
+- Method signatures for generic types are checked after generic instantiation:
+  list element operations require `T: Eq` where equality is used and `Ord`
+  where ordering is used; map keys require `K: Key`; map key arguments must
+  have type `K`.
+- All method arity/type mismatches at known types are compile errors. At an
+  `any` boundary, runtime arity errors use
+  `NAME() expects ARITY argument(s), got N`.
 
 ### 7.2 `sort()` (lists)
 
-`list.sort()` / `list.sort(key_function)`:
+`list<T>.sort()` / `list<T>.sort(key)`:
 
-- Arity 0 or 1 (`sort() expects 0 or 1 argument(s), got N`).
-- The receiver (after evaluating arguments) must evaluate to a **list**, else
-  `sort() must be called on a list, got TYPE`.
+- Arity 0 or 1. With no argument, `T` must satisfy `Ord`; with a key function
+  `key: (T) -> K`, `K` must satisfy `Ord`.
+- The receiver (after evaluating arguments) must be a `list<T>`; at an `any`
+  boundary otherwise `sort() must be called on a list, got TYPE`.
 - A snapshot of the receiver's items is taken, then keys are computed:
-  - no argument: keys are the items themselves;
-  - with argument: keys are produced by calling the key value with each item
-    as its single argument, in item order. Any call error propagates.
-- Non-empty keys must be **all numbers, all strings, or all bytes**; otherwise
-  `sort() keys must be all numbers, all strings, or all bytes` (empty lists
-  sort trivially).
-- Sorting is **stable ascending** using `compare_values`; ties preserve
-  original relative order. Any NaN number key raises `cannot compare NaN`
-  during key validation. Because keys are pre-validated, comparison cannot fail
-  during sorting (numbers use `partial_cmp`, strings lexicographic by scalar
-  order, bytes lexicographic by byte value).
-- `sort()` is a mutating method (§7.1). The sorted result is written back
-  into the receiver if the receiver is a mutable place rooted at a local
-  binding or module global; captured bindings, imported bindings, and namespaces reject
-  it as read-only. If the receiver is a temporary (literal, call result, etc.),
-  the sorted temporary is discarded.
-- Always returns `none`.
+  - no argument: keys are the items themselves (in `T` order);
+  - with argument: keys are produced by calling `key` with each item as its
+    single argument, in item order. Any call error propagates.
+- Keys must all be the same statically comparable key type `K` (`int`, `float`,
+  `string`, or `bytes`); at the `any` boundary mixed/incomparable keys raise
+  `sort() keys must be all numbers, all strings, or all bytes`. NaN number keys
+  raise `cannot compare NaN` during key validation. Sorting is **stable
+  ascending**.
+- `sort` is a mutating method (§7.1). The sorted result is written back into
+  the receiver if the receiver is a mutable place rooted at a local binding or
+  module global; captured/imported bindings and namespaces are rejected at
+  compile time. If the receiver is a temporary, the sorted temporary is
+  discarded. Always returns `none`.
 
 ### 7.3 List methods
 
-Read-only methods: `length`, `index`, `count`, `get`, `copy`. Mutating
-methods: `append`/`push`, `extend`, `pop`, `insert`, `remove`, `clear`,
-`sort` (§7.1).
+`list<T>` — read-only methods: `length`, `index`, `count`, `get`, `copy`;
+mutating methods: `append`/`push`, `extend`, `pop`, `insert`, `remove`,
+`clear`, `sort`.
 
-| Method | Arity | Returns | Semantics / errors |
-|---|---|---|---|
-| `length()` | 0 | number | Number of elements. |
-| `append(x)` / `push(x)` | 1 | none | Appends `x` at the end. |
-| `extend(list)` | 1 | none | Appends all elements of the argument; argument must be a list else `extend() expects a list, got TYPE`. |
-| `pop([index])` | 0 or 1 | element | Removes and returns last element by default, or element at integer index (negative allowed, bounds error). Empty list: `pop from empty list` (checked before index validation when no index). |
-| `insert(index, value)` | 2 | none | Inserts `value` before `index`. `index` must be integer (`to_i64`, label `insert index`). Negative index adds length, clamped to minimum 0; non-negative is clamped to at most length. Never out-of-bounds. |
-| `remove(value)` | 1 | none | Removes the first element equal (`==`) to `value`; if none: `remove: value not in list: REPR`. |
-| `clear()` | 0 | none | Removes all elements. |
-| `index(value)` | 1 | number | Zero-based index of first equal element; if absent: `index: value not in list: REPR`. |
-| `count(value)` | 1 | number | Number of elements equal (`==`) to `value`. |
-| `get(index)` | 1 | element | Same as indexing: integer index, negative allowed, bounds error. |
-| `sort([key])` | 0 or 1 | none | See §7.2. |
-| `copy()` | 0 | list | Handle clone (any-value method; read-only, works on captured/imported receivers). |
+| Method | Static signature | Semantics / errors |
+|---|---|---|
+| `length()` | `() -> int` | Number of elements. |
+| `append(x)` / `push(x)` | `(x: T) -> none` | Appends `x`. Mutating. |
+| `extend(other)` | `(other: list<T>) -> none` | Appends all elements of `other`. Mutating. |
+| `pop([index])` | `() -> T` / `(index: int) -> T` | Removes/returns last element, or element at `int` index (negative allowed). Runtime errors: `pop from empty list`, index out of bounds. Mutating. |
+| `insert(index, value)` | `(index: int, value: T) -> none` | Inserts before `index`; negative adds length, clamped to 0; non-negative clamped to at most length. Mutating. |
+| `remove(value)` | `(value: T) -> none` (generic `T: Eq`) | Removes first equal element; missing: `remove: value not in list: REPR`. Mutating. |
+| `clear()` | `() -> none` | Removes all elements. Mutating. |
+| `index(value)` | `(value: T) -> int` (generic `T: Eq`) | First equal index; absent: `index: value not in list: REPR`. |
+| `count(value)` | `(value: T) -> int` (generic `T: Eq`) | Number of equal elements. |
+| `get(index)` | `(index: int) -> T` | Same as indexing (negative allowed, bounds error). |
+| `sort([key])` | `() -> none` (`T: Ord`) / `(key: (T) -> K) -> none` (`K: Ord`) | See §7.2. Mutating. |
+| `copy()` | `() -> list<T>` | Handle clone. |
 
 ### 7.4 Map methods
 
-Read-only methods: `length`, `keys`, `values`, `items`, `get`,
-`contains`/`has`, `copy`. Mutating methods: `pop`/`remove`, `set`, `clear`
-(§7.1). All methods taking a key reject keys that are or contain NaN (§4.8).
+`map<K, V>` (`K: Key`) — read-only methods: `length`, `keys`, `values`,
+`items`, `get`, `contains`/`has`, `copy`; mutating methods: `pop`/`remove`,
+`set`, `clear`. All key arguments must have static type `K`; all methods taking
+a key retain the runtime NaN-key rejection (§4.8).
 
-| Method | Arity | Returns | Semantics / errors |
-|---|---|---|---|
-| `length()` | 0 | number | Number of key-value pairs. |
-| `keys()` | 0 | list | Keys in insertion order. |
-| `values()` | 0 | list | Values in insertion order. |
-| `items()` | 0 | list | List of `[key, value]` 2-element lists in insertion order. |
-| `get(key[, default])` | 1 or 2 | value | Value for key under map key equality (`==` with exact integer/float keys, §4.4), or `default` if provided, else `none`. Does not error on missing; NaN-containing keys raise `cannot use NaN as a map key`. |
-| `pop(key[, default])` / `remove(key[, default])` | 1 or 2 | value | If key exists: removes the pair and returns its value (order of remaining keys preserved). If missing: returns `default` if provided; otherwise error `key not found: REPR`. |
-| `set(key, value)` | 2 | none | Inserts key with value; existing equal key has its value replaced in place (keeps position); new key appended at end. |
-| `contains(key)` / `has(key)` | 1 | bool | Whether the key exists (map key equality §4.4; NaN-containing keys raise `cannot use NaN as a map key`). |
-| `clear()` | 0 | none | Removes all pairs. |
-| `copy()` | 0 | map | Handle clone (any-value method; read-only, works on captured/imported receivers). |
+`items()` returns `list<Pair<K, V>>`, where `Pair<A, B>` is the built-in
+prelude record `{ first: A, second: B }`; `enumerate` likewise returns typed
+`Pair` entries (§8).
 
-(Note: map has `has` as an alias of `contains`; list has no `has`.)
+| Method | Static signature | Semantics / errors |
+|---|---|---|
+| `length()` | `() -> int` | Number of key-value pairs. |
+| `keys()` | `() -> list<K>` | Keys in insertion order. |
+| `values()` | `() -> list<V>` | Values in insertion order. |
+| `items()` | `() -> list<Pair<K, V>>` | `Pair { first: key, second: value }` entries in insertion order. |
+| `get(key)` | `(key: K) -> V?` | Value for key, or `none` if absent. NaN-containing key raises `cannot use NaN as a map key`. |
+| `get(key, default)` | `(key: K, default: V) -> V` | Value for key, or `default` if absent. |
+| `pop(key)` / `remove(key)` | `(key: K) -> V` | Removes/returns value; missing key: `key not found: REPR`. Mutating. |
+| `pop(key, default)` / `remove(key, default)` | `(key: K, default: V) -> V` | Removes/returns value, or returns `default` if missing (no error). Mutating. |
+| `set(key, value)` | `(key: K, value: V) -> none` | Inserts/replaces, keeping existing key position. Mutating. |
+| `contains(key)` / `has(key)` | `(key: K) -> bool` | Whether key exists; NaN key error. |
+| `clear()` | `() -> none` | Removes all pairs. Mutating. |
+| `copy()` | `() -> map<K, V>` | Handle clone. |
 
 ### 7.5 String methods
 
-Strings are immutable; all string methods return new values and never mutate
-the receiver.
+Strings are immutable; all string methods are read-only and return new values:
 
-| Method | Arity | Returns | Semantics / errors |
-|---|---|---|---|
-| `upper()` | 0 | string | Unicode uppercase mapping. |
-| `lower()` | 0 | string | Unicode lowercase mapping. |
-| `strip()` / `trim()` | 0 | string | Trim Unicode whitespace both ends. |
-| `lstrip()` | 0 | string | Trim leading whitespace. |
-| `rstrip()` | 0 | string | Trim trailing whitespace. |
-| `length()` | 0 | number | Number of Unicode scalar values (`chars().count()`). |
-| `split()` | 0 | list | Split on runs of whitespace (`split_whitespace`), omitting empty parts and trimming ends. Result list of strings. |
-| `split(sep)` | 1 | list | `sep` must be a string (`split() separator must be a string, got TYPE`) and non-empty (`split() separator must not be empty`). Splits on separator with Rust `str::split`, preserving empty fields (leading/trailing/consecutive separators yield `""` parts). |
-| `join(list)` | 1 | string | Joins elements of `list` using the receiver string as separator. Argument must be a list (`join() expects a list, got TYPE`). String elements are inserted raw; non-string elements are formatted with Display (`format!("{}", v)`). |
-| `replace(from, to)` | 2 | string | Replaces all occurrences of `from` with `to`. Both must be strings (`replace() first argument must be a string, got TYPE` / `replace() second argument must be a string, got TYPE`). Empty `from` follows Rust `str::replace` behavior. |
-| `contains(s)` | 1 | bool | Substring test; argument must be string (`contains() argument must be a string, got TYPE`). |
-| `starts_with(s)` | 1 | bool | Prefix test; arg must be string (`starts_with() argument must be a string, got TYPE`). |
-| `ends_with(s)` | 1 | bool | Suffix test; arg must be string (`ends_with() argument must be a string, got TYPE`). |
-| `find(s)` | 1 | number | Character index of the first occurrence of string `s`, or `-1` if not found. Arg must be string (`find() argument must be a string, got TYPE`). |
-| `copy()` | 0 | string | Handle clone (any-value method; read-only). |
+| Method | Static signature | Semantics / errors |
+|---|---|---|
+| `upper()` / `lower()` | `() -> string` | Unicode case mapping. |
+| `strip()` / `trim()` / `lstrip()` / `rstrip()` | `() -> string` | Unicode whitespace trimming. |
+| `length()` | `() -> int` | Unicode scalar count. |
+| `split()` | `() -> list<string>` | Split on whitespace runs, omitting empty parts. |
+| `split(sep)` | `(sep: string) -> list<string>` | Split on non-empty separator (runtime error if empty). |
+| `join(list)` | `<T>(list: list<T>) -> string` | Joins elements with Display formatting (`T` must be a statically known type; `any` must be narrowed). |
+| `replace(from, to)` | `(from: string, to: string) -> string` | Replaces all occurrences. |
+| `contains(s)` | `(s: string) -> bool` | Substring test. |
+| `starts_with(s)` / `ends_with(s)` | `(s: string) -> bool` | Prefix/suffix tests. |
+| `find(s)` | `(s: string) -> int` | Character index of first occurrence, or `-1`. |
+| `copy()` | `() -> string` | Handle clone (identity of immutable string). |
 
 ### 7.6 Any-value method
 
-| Method | Arity | Semantics |
+| Method | Static signature | Semantics |
 |---|---|---|
-| `copy()` | 0 | Returns a clone of the receiver handle. For ordinary COW values (including records, lists, and bytes) this is a shared snapshot (later mutation copies on write); enum values are immutable, so copying returns a handle to the same value. Works on all value types, including lists, maps, strings, bytes, numbers, none, bool, functions, builtins, errors, records, record type values, enum values, enum type values, cells, host values, and namespaces. For cells, host values, and immutable record/enum type values it returns the same shared handle (so `c == c.copy()` for cells, `Point == Point.copy()`, `Shape == Shape.copy()`); for namespaces the same namespace. Read-only: works on captured/imported receivers. |
+| `copy()` | `<T>(self: T) -> T` | Returns a clone of the receiver handle with the same static type. For COW values this is a shared snapshot (later mutation copies); for cells/host/tasks/channels it returns the same shared handle; for immutable values it returns the same handle. Read-only; works on captured/imported receivers. |
 
 ### 7.7 Bytes methods
 
-Read-only methods: `length`, `get`, `contains`, `find`, `hex`, `decode`,
-`to_list`, `copy`. Mutating methods: `append`/`push`, `extend`, `pop`,
-`clear`, `reverse` (§7.1). Byte-value arguments follow the byte rule of §4.12
-(integer 0–255: `byte must be an integer`, `byte must be a number, got TYPE`,
-`byte value must be in 0..255`). Mutating methods follow the same place/COW
-and read-only-binding rules as list methods (§7.1); mutating a temporary
-receiver is discarded.
+`bytes` — read-only methods: `length`, `get`, `contains`, `find`, `hex`,
+`decode`, `to_list`, `copy`; mutating methods: `append`/`push`, `extend`,
+`pop`, `clear`, `reverse`. Byte-value arguments have static type `int` and are
+range-checked at runtime to `0..255` (`byte value must be in 0..255`).
 
-| Method | Arity | Returns | Semantics / errors |
-|---|---|---|---|
-| `length()` | 0 | number | Number of bytes. |
-| `get(index)` | 1 | number | Byte value as an exact integer 0–255; same as indexing: integer index, negative allowed, bounds error. |
-| `contains(x)` | 1 | bool | `x` is a byte integer (tests whether that byte occurs) or bytes (tests contiguous subsequence); other types: `contains() argument must be a byte integer or bytes, got TYPE`. |
-| `find(x)` | 1 | number | 0-based byte index of the first occurrence of byte integer or bytes `x`, or `-1` if absent (an empty bytes needle returns 0). Other types: `find() argument must be a byte integer or bytes, got TYPE`. |
-| `hex()` | 0 | string | Lowercase hexadecimal string, two characters per byte; `b""` → `""`. |
-| `decode()` | 0 | string | Strict UTF-8 decode; invalid input raises kind `"value"` `invalid UTF-8 at byte N` (0-based offset, §4.12). |
-| `to_list()` | 0 | list | New list of exact integers 0–255 in byte order. |
-| `append(x)` / `push(x)` | 1 | none | Appends one byte (byte rule). Mutating method. |
-| `extend(bytes)` | 1 | none | Appends all bytes of the argument; argument must be bytes else `extend() expects bytes, got TYPE`. Mutating method. |
-| `pop([index])` | 0 or 1 | number | Removes and returns last byte by default, or byte at integer index (negative allowed, bounds error). Empty bytes: `pop from empty bytes` (checked before index validation when no index). Mutating method. |
-| `clear()` | 0 | none | Removes all bytes. Mutating method. |
-| `reverse()` | 0 | none | Reverses bytes in place. Mutating method. |
-| `copy()` | 0 | bytes | Handle clone (any-value method; read-only, works on captured/imported receivers). |
+| Method | Static signature | Semantics / errors |
+|---|---|---|
+| `length()` | `() -> int` | Number of bytes. |
+| `get(index)` | `(index: int) -> int` | Byte value `0..255`; same as indexing (negative allowed, bounds error). |
+| `contains(x)` | `(x: int) -> bool` / `(x: bytes) -> bool` | Byte presence or contiguous substring. |
+| `find(x)` | `(x: int) -> int` / `(x: bytes) -> int` | 0-based byte index or `-1`. |
+| `hex()` | `() -> string` | Lowercase hex, two chars per byte. |
+| `decode()` | `() -> string` | Strict UTF-8; invalid raises `invalid UTF-8 at byte N`. |
+| `to_list()` | `() -> list<int>` | New list of byte values `0..255`. |
+| `append(x)` / `push(x)` | `(x: int) -> none` | Appends one byte; runtime range error if outside `0..255`. Mutating. |
+| `extend(other)` | `(other: bytes) -> none` | Appends all bytes of `other`. Mutating. |
+| `pop([index])` | `() -> int` / `(index: int) -> int` | Removes/returns byte; empty/bounds errors. Mutating. |
+| `clear()` | `() -> none` | Removes all bytes. Mutating. |
+| `reverse()` | `() -> none` | Reverses bytes in place. Mutating. |
+| `copy()` | `() -> bytes` | Handle clone. |
 
 ---
-
 ## 8. Builtin Functions
 
 Builtin names (resolved when no local/captured/global shadows them):
 
-```
+```text
 print  length  type  string  bytes   integer  float  boolean  enumerate
 range  input   args  now   abs     min      max      exit
 ```
 
-Builtin values are first-class: they can be stored in variables, passed as
-arguments, compared (by name), and printed (`<builtin name>`).
+Builtins are first-class values with compiler-known typed signatures (overloaded
+or generic where shown). Their calls are checked statically; builtins are
+positional-only, so any keyword argument is a compile error (at an `any`
+boundary: `NAME() does not accept keyword arguments`, kind `"arity"`). Runtime
+conversion/range errors remain catchable for values that pass static typing
+but fail at runtime (for example invalid numeric strings, out-of-range bytes,
+or `any`-boundary values).
 
-| Builtin | Arity | Returns | Semantics / errors |
-|---|---|---|---|
-| `print(...)` | any (0+) | none | Formats each argument with Display, joins with a single space, prints a newline to stdout. |
-| `length(x)` | 1 | number | String char count, bytes byte count, list length, or map pair count. Other types: `length() of REPR (type TYPE)`. |
-| `type(x)` | 1 | string | Type name: `none`, `bool`, `number`, `string`, `bytes`, `list`, `map`, `function` (for both user functions and builtins), `error`, `cell`, `host`, or `module`; for a record value the declared record name (for example `"Point"`, §4.10); for an enum value the declared enum name (for example `"Shape"`, §4.11); for a record type value or enum type value `"type"`. |
-| `string(x)` | 1 | string | Display formatting of `x` (strings unchanged; containers rendered in repr form; bytes rendered as `b"..."`). |
-| `bytes(x)` | 1 | bytes | Binary conversion (§4.12): string → UTF-8 encoded bytes (never fails); list → bytes whose elements satisfy the byte rule (`byte must be an integer`, `byte must be a number, got TYPE`, `byte value must be in 0..255`); bytes → bytes with the same content. Other types: `cannot convert TYPE to bytes`. |
-| `boolean(x)` | 1 | bool | Truthiness of `x` (only `false`/`none` false). |
-| `integer(x)` | 1 | number | Convert to an exact integer `number` (`i64` subtype): integer → itself; float → finite value truncated toward zero, error `cannot convert number to integer` if non-finite or outside `i64` range; bool → 0/1; string → trimmed text parsed as an exact integer if it is a plain decimal integer fitting `i64`, otherwise parsed as `f64` and truncated toward zero (must be finite and in range); parse failure `invalid integer: "TEXT"`. Other types: `cannot convert TYPE to integer`. |
-| `float(x)` | 1 | number | Convert to a float `number` (`f64` subtype): number → same value rounded to `f64` if integer (or itself if float); bool → 0.0/1.0; string → trimmed text parsed directly as `f64` (failure `invalid float: "TEXT"`; Rust's float parser accepts forms like `1e3`, `inf`, `NaN`). Other types: `cannot convert TYPE to float`. |
-| `abs(x)` | 1 | number | Absolute value preserving numeric kind: exact integer (checked; `abs(i64::MIN)` raises `integer overflow`) or float. Non-number: `abs() argument must be a number, got TYPE`. |
-| `min(a, ...)` / `max(a, ...)` | 1+ | value | Returns the smallest/largest argument (original value, not converted) using `compare_values` ordering (numbers with exact mixed integer/float ordering, strings lexicographic, bytes lexicographic by byte value; NaN/incomparable error). Zero args: `min() expects at least 1 argument, got 0` / `max() expects at least 1 argument, got 0`. Ties keep the earlier argument. |
-| `enumerate(x)` | 1 | list | Returns list of `[index, value]` pairs (0-based exact integers). `x` may be a list (elements), string (chars), bytes (byte integers 0–255), or map (keys in insertion order); otherwise `enumerate() expects a list, string, map or bytes, got TYPE`. |
-| `range(stop)` / `range(start, stop)` / `range(start, stop, step)` | 1–3 | list | All arguments must be integers under §5.7 (label `range() argument`). Defaults: start 0, step 1. `step == 0` → `range() step must not be zero`. Computes the sequence length with checked/overflow-safe arithmetic; if empty returns `[]`. If the count exceeds `10_000_000` → `range() is too large`. Produces half-open arithmetic sequence of exact integers `[start, start+step, ...]` while `step > 0 ? i < stop : i > stop`. |
-| `input([prompt])` | 0 or 1 | string | If prompt given, prints it via Display without newline and flushes stdout. Reads one line from stdin; strips trailing `\n` and `\r` characters (`trim_end_matches(['\n','\r'])`). EOF yields `""`. Read error: `input() failed: OS_ERROR`. |
-| `now()` | 0 | number | Monotonic milliseconds (f64) from a process-local epoch initialized once on the first `now()` call in the process. Not a wall-clock timestamp and not guaranteed to be `0` for any particular caller (a library may call `now()` first); use differences of `now()` values for elapsed time. |
-| `args()` | 0 | list | List of script arguments (strings) passed after the source file path on the command line. Empty in REPL or when none passed. |
-| `exit([code])` | 0 or 1 | (never returns) | Immediately terminates the process with the given exit code (integer via `to_i64`, label `exit() argument`, converted to `i32`; default 0). `exit()` is not catchable by `try`/`catch`. |
+| Builtin | Static signature | Semantics / errors |
+|---|---|---|
+| `print(...)` | `(any statically known types...) -> none` | Formats each argument with Display (§4.7), joins with one space, writes newline. 0+ args; `any` must be narrowed? Display is universal, so statically known values including narrowed `any` are accepted. |
+| `length(x)` | `(string) -> int`, `(bytes) -> int`, `(list<T>) -> int`, `(map<K,V>) -> int` | Character count, byte count, list length, or map pair count. Other static types are compile errors. |
+| `type(x)` | `<T>(T) -> string` | Runtime type-name string: `none`, `bool`, `int`, `float`, `string`, `bytes`, `list`, `map`, `function` (user functions and builtins), `error`, `cell`, `task`, `channel`, `host`, `module`; record/enum values return their declared name (e.g. `"Point"`, `"Shape"`). Type names are not first-class runtime values. |
+| `string(x)` | `<T>(T) -> string` | Display formatting of any statically known value (§4.7). |
+| `bytes(x)` | `(string) -> bytes`, `(bytes) -> bytes`, `(list<int>) -> bytes` | UTF-8 encode a string; copy bytes; convert `list<int>` elements range-checked at runtime to `0..255` (otherwise `byte value must be in 0..255`). Other static types are compile errors. |
+| `boolean(x)` | `<T>(T) -> bool` | Explicit truthiness conversion: only `false` and `none` are false; everything else true (§4.2). |
+| `integer(x)` | `(int) -> int`, `(float) -> int`, `(bool) -> int`, `(string) -> int` | Convert to exact `int`: float truncates toward zero (non-finite/out-of-range raises `cannot convert number to integer`); bool maps to 0/1; string parses as integer/decimal float per §4.6 old rule and truncates, with `invalid integer: "TEXT"` on failure. |
+| `float(x)` | `(int) -> float`, `(float) -> float`, `(bool) -> float`, `(string) -> float` | Convert to `float`: int rounds to `f64`; bool maps to 0.0/1.0; string parses with Rust f64 syntax (failure `invalid float: "TEXT"`). No implicit conversion at other sites. |
+| `abs(x)` | `(int) -> int`, `(float) -> float` | Absolute value preserving numeric type; `abs(i64::MIN)` raises `integer overflow`. Other static types are compile errors. |
+| `min(a, ...)` / `max(a, ...)` | `<T: Ord>(a: T, b: T, ...) -> T` (1+ args) | Returns the smallest/largest argument of same static type `T` using §4.5 ordering (NaN or incomparable raises runtime error). Ties keep the earlier argument. Zero args is a compile error (runtime `min() expects at least 1 argument, got 0` at an `any` boundary). |
+| `enumerate(x)` | `(list<T>) -> list<Pair<int, T>>`, `(string) -> list<Pair<int, string>>`, `(bytes) -> list<Pair<int, int>>`, `(map<K,V>) -> list<Pair<int, K>>` | List of typed `Pair { first: index, second: value }` entries (0-based `int` index; map yields keys in insertion order). Other static types are compile errors. |
+| `range(...)` | `(stop: int) -> list<int>`, `(start: int, stop: int) -> list<int>`, `(start: int, stop: int, step: int) -> list<int>` | Half-open arithmetic sequence of `int`; `step == 0` raises `range() step must not be zero`; overflow/size limit raises catchable errors. All arguments must be `int`. |
+| `input([prompt])` | `([prompt: string]) -> string` | Optionally prints prompt via Display without newline and flushes; reads one line stripping trailing `\n`/`\r`; EOF yields `""`; I/O error raises. 0 or 1 arg. |
+| `now()` | `() -> float` | Monotonic milliseconds from a process-local epoch (f64). |
+| `args()` | `() -> list<string>` | Script arguments after the source path; empty in REPL. |
+| `exit([code])` | `([code: int]) -> never` | Terminates process with exit code (converted to i32); not catchable. 0 or 1 arg; non-int compile error. |
 
-Builtin arity errors use `NAME() expects ARITY argument(s), got N` (for
-`min`/`max` special-cased as above). `length()`, `enumerate()`, and
-`range()` produce exact integer numbers; `length`, list/map/bytes indices, and
-bytes byte values are exact integers up to the `i64` range (implementation
-resource limits may cap allocation sizes, but no `2^53` limit applies to exact
-integers).
-
-Built-in functions are **positional-only**: any keyword argument in a call
-raises `NAME() does not accept keyword arguments` (kind `"arity"`), where
-`NAME` is the built-in name, checked before the built-in's own arity check.
-The same applies to built-in methods (§7.1). Native module functions accept
-keyword arguments when their descriptor declares parameter names (§6.3);
-unnamed native module functions raise `native function MODULE.NAME() does not
-accept keyword arguments` (§10.6).
+Builtins that are passed as first-class function values use their overloaded/
+generic signature: a use site must determine a unique instantiation (for
+example `f = length; f("hi")` uses the `string` overload; an ambiguous
+reference without context is a compile error asking for an annotated wrapper
+or lambda). Arguments through `any`/host/embedding boundaries are checked at
+runtime with the catchable error wording defined for these builtins.
 
 ---
-
 ## 9. Modules and Imports
 
-This section specifies the module and import system. The 0.1.0 reference
-interpreter implements it; the design below is normative.
+This section specifies the module, import, and checked module-interface system.
+Imports are resolved and typechecked in a static phase before any module body
+executes; exported declarations form typed module interfaces consumed by
+importers.
 
 `import`, `from`, and `as` are **reserved keywords** (§2.3).
 
@@ -2869,10 +3091,10 @@ Forms:
 
 | Form | Binds in the importing module |
 |---|---|
-| `import a.b.c` | `c` → read-only namespace of module `a.b.c` |
-| `import a.b.c as x` | `x` → read-only namespace of module `a.b.c` |
-| `from a.b.c import foo` | `foo` → exported value of `foo` in module `a.b.c` |
-| `from a.b.c import foo as bar, baz` | `bar` and `baz` → exported values |
+| `import a.b.c` | `c` → read-only typed namespace of module `a.b.c` |
+| `import a.b.c as x` | `x` → read-only typed namespace of module `a.b.c` |
+| `from a.b.c import foo` | `foo` → exported typed value (or type/constructor) `foo` |
+| `from a.b.c import foo as bar, baz` | `bar` and `baz` → exported typed values/types |
 
 Rules:
 
@@ -2883,10 +3105,15 @@ Rules:
 - Import declarations are **static and hoisted**: the entire file is scanned
   before any module body executes, and all imported bindings are installed and
   visible throughout the importing module regardless of where the declaration
-  appears textually.
+  appears textually. Their static types are known before checking any body.
 - One module per `import` declaration: `import a, b` is **not** supported (use
   two declarations). One or more items are allowed in a `from ... import`
   declaration; an optional trailing comma is allowed in the item list.
+- `from mod import Name` imports both the value and, for `record Name` / `enum
+  Name` declarations, the nominal type/constructor name in the type namespace;
+  a dotted namespace lets `mod.Name` appear in type positions and construction
+  forms (`mod.Point { ... }`, `mod.Shape.Circle { ... }`) as well as checked
+  value paths.
 - **No** wildcard import (`from x import *`), parenthesized item lists,
   relative dot imports (`.foo`, `..foo`), dynamic import expressions
   (`import(expr)`), default exports, re-export syntax (`export ...`), or
@@ -2900,18 +3127,19 @@ Rules:
   never relative to the importing file and never to the current working
   directory (unless that is the root).
   - A directory containing `levitas.toml` is a project manifest/root marker.
-    When the entry file contains at least one top-level `import`/`from`
-    declaration, the runtime searches upward from the entry file's directory
-    (including that directory) for the nearest ancestor containing
-    `levitas.toml`; if found, that directory is the project root. This search
-    is **lazy**: a single-file program with no imports performs no
-    `levitas.toml` filesystem probes, keeping cold start free of extra stat
-    calls (§13.3).
-  - If no manifest is found, `lv run` uses the
-    directory containing the entry file as the project root.
-  - Tool commands (`test`, `lint`, `fmt`) use the nearest ancestor
-    manifest from the current working directory; without a manifest the
-    project root is the current working directory (§12.1).
+    When the entry file (or a checked project) contains at least one top-level
+    `import`/`from` declaration, the loader searches upward from the entry
+    file's directory (including that directory) for the nearest ancestor
+    containing `levitas.toml`; if found, that directory is the project root.
+    Manifest discovery is **lazy**: a single-file program with no imports
+    performs no `levitas.toml` filesystem probes, keeping cold start free of
+    extra stat calls (§13.3).
+  - If no manifest is found, `lv run` uses the directory containing the entry
+    file as the project root.
+  - Tool commands (`check`, `test`, `lint`, `fmt`) use the nearest ancestor
+    manifest from the current working directory (or the nearest manifest for an
+    explicit file path); without a manifest the project root is the current
+    working directory (§12.1).
   - `--root <dir>` (or the embedder's project-root setting) overrides the
     project root for any command. For the REPL the project root is the process's
     current working directory at startup unless overridden.
@@ -2930,92 +3158,75 @@ Rules:
   lookup, no extension alternatives, no package `__init__`/index file
   convention, and no filesystem probing beyond the exact mapped path.
 - **Native modules:** the top-level segment `std` is reserved for bundled
-  native modules supplied by the runtime (§10.2), and an embedder may register
-  additional native modules by explicit registration. These resolve against
-  the runtime's native module registry rather than the filesystem, before file
-  mapping or dynamic-plugin probing is attempted; see §10.2 for naming and
-  collision rules.
+  native modules supplied by the runtime (§10.2) with checked type signatures;
+  an embedder may register additional native modules by explicit registration
+  with typed or `any`-boundary descriptors. These resolve against the runtime's
+  native module registry rather than the filesystem, before file mapping or
+  dynamic-plugin probing is attempted; see §10.2 for naming and collision
+  rules.
 - **Dynamic plugins:** when dynamic native plugin loading is enabled by policy
   (§10.8), a non-`std` module name consisting of a single identifier that has
   no source file mapping is resolved against the enabled plugin search
   directories in order. The official CLI's only search directory is
-  `<project-root>/src/`. Plugin probing never applies to dotted names and
-  never shadows a mapped `.lv` source file or registered native module.
+  `<project-root>/src/`. Plugins may provide checked type declarations; exports
+  without declared signatures surface as `any` boundary values that must be
+  narrowed before typed use (§4.13.6). Plugin probing never applies to dotted
+  names and never shadows a mapped `.lv` source file or registered native
+  module.
 - **Identity:** a file module's identity is its canonical file path. The same
   file imported via multiple paths/aliases is the **same module**, initialized
-  once. The entry file itself is the root module and participates in identity
-  resolution: an import that resolves to the entry file's path is a circular
-  import. Native modules (§10.2) are identified by their registered module
-  name instead of a path; dynamically loaded native modules (§10.8) are
-  likewise identified by module name.
+  once and typechecked once. The entry file itself is the root module and
+  participates in identity resolution: an import that resolves to the entry
+  file's path is a circular import. Native modules (§10.2) are identified by
+  their registered module name instead of a path; dynamically loaded native
+  plugins (§10.8) are likewise identified by module name.
 - **Display name:** the module's dotted name relative to the project root
   (e.g. `utils.math`); the entry file displays by its file stem (e.g. `main`).
-- Missing or unreadable module files are **load-time errors**, reported before
-  any code runs (§11.5).
+- Missing or unreadable module files are **compile/load-time errors**, reported
+  before any code runs (§11.5).
 
-Example layout:
-
-```levitas
-// main.lv
-import utils.math
-from utils.text import slugify, wrap as wrap_text
-
-print(utils.math.add(1, 2))       // utils.math namespace
-print(slugify("Hello World"))     // direct from-import binding
-print(wrap_text("hi", 20))
-```
-
-```levitas
-// utils/math.lv
-function add(a, b) { return a + b }
-
-function _internal() { return 42 }   // private: not exported
-```
-
-```levitas
-// utils/text.lv
-import utils.math                     // root-relative, like main.lv
-
-function slugify(s) { return s.lower().replace(" ", "-") }
-
-function wrap(s, width) {
-    return if s.length() > width { s } else { s }
-}
-```
-
-### 9.3 Visibility and Exports
+### 9.3 Visibility, Exports, and Contracts
 
 - **Enforced underscore privacy:** a top-level binding whose name begins with
   `_` is private to its module. Private names cannot be imported with
-  `from ... import` and do not appear in the module namespace.
+  `from ... import`, do not appear in the module namespace, and accessing them
+  through a namespace is a compile-time error.
 - **Exports** of a module are a frozen snapshot taken when the module finishes
   initialization, containing every **own** (non-imported) top-level binding
   whose name does not start with `_`. This includes top-level function
   definitions and top-level variable bindings created during module
-  initialization (assignments, destructuring, `for` loop variables at module
-  top level, `record` and `enum` declarations, `match` pattern bindings at top
-  level, etc.). Builtins are never exported.
+  initialization (typed bindings, assignments, destructuring, `for` loop
+  variables at module top level, `record` and `enum` declarations, `match`
+  pattern bindings at top level, etc.). Builtins are never exported.
+- **Exported contracts are annotated.** Exported functions must annotate every
+  parameter and return type; exported top-level variable bindings must use an
+  explicit type (`x: T = ...`) or have an annotated declaration; record/enum
+  field types are always annotated. Private top-level helpers and bindings
+  (leading `_`) may infer their types. Types of top-level bindings created by
+  destructuring/loop patterns in module initializers are inferred and recorded
+  in the checked interface. The entire exported interface is fixed before
+  importers are checked, so bodies cannot leak inferred implementation types
+  into the interface.
 - **Imported names are not re-exported.** If module `a` does
   `from b import foo`, then `foo` is private to `a` and is not part of `a`'s
   exports; another module must import `foo` from `b` directly. This is the
   Rust-like rule (importing does not re-export).
 - **Imported bindings are strictly read-only.** In the importing module's
   top-level scope, assigning to, redefining, or pattern-binding an imported
-  name is an error (load-time error when syntactically detectable, otherwise
-  runtime `cannot assign to imported binding 'NAME'`). Place assignment and
-  mutating methods of copy-on-write containers (lists, maps, bytes) through an
-  imported binding are also rejected (`cannot mutate imported binding 'NAME'
-  (read-only)`): e.g. `from utils.data import items; items.append(1)` and
-  `items[0] = v` are errors. Shared-handle mutation is the explicit exception:
-  `c.set(v)` on an imported `cell` and mutating host-value methods on an
-  imported host handle act through the handle and remain allowed (§10.3,
-  §10.5). Read-only methods (`items.length()`, `items.copy()`, `items.get(0)`,
-  string methods, ...) evaluate the receiver by value and remain allowed (§7.1).
-  `copy()` produces a local value that may be modified locally. Inside a
-  function, a bare assignment to an imported name is a bare assignment and is
-  therefore local to the whole function under §6.4, shadowing the import within
-  that function; it never rebinds the import and starts uninitialized until
-  assigned.
+  name is a **compile-time error** (`cannot assign to imported binding
+  'NAME'`). Place assignment and mutating methods of copy-on-write containers
+  (lists, maps, bytes) through an imported binding are compile-time read-only
+  errors (`cannot mutate imported binding 'NAME' (read-only)`): e.g.
+  `from utils.data import items; items.append(1)` and `items[0] = v` are
+  rejected. Shared-handle mutation is the explicit exception: `c.set(v)` on an
+  imported `cell` and mutating host-value methods on an imported host handle
+  act through the handle and remain allowed (§10.3, §10.5). Read-only methods
+  (`items.length()`, `items.copy()`, `items.get(0)`, string methods, ...)
+  evaluate the receiver by value and remain allowed (§7.1). `copy()` produces a
+  local value that may be modified locally. Inside a function, a bare
+  assignment to an imported name is a bare assignment and is therefore local to
+  the whole function under §6.4, shadowing the import within that function; it
+  never rebinds the import and starts uninitialized until assigned.
 - **No in-place mutation of copy-on-write values through imports or
   namespaces** (see also §9.4). Export snapshots and imported handles are
   frozen views for ordinary COW values; the exporter and other importers are
@@ -3035,53 +3246,55 @@ function wrap(s, width) {
 
 ### 9.4 Namespace Value
 
-A module namespace is a read-only first-class value:
+A module namespace is a read-only first-class value with a nominal module type
+listing its exported names and their checked static types:
 
-- **Type:** a distinct value type reported by `type(ns)` as `"module"`.
+- **Type:** each module has a distinct namespace type reported by `type(ns)` as
+  `"module"`. The type carries the exported members; unknown/private member
+  accesses are compile-time errors.
 - **Display / repr:** `<module DOTTED_NAME>` (e.g. `<module utils.math>`).
 - **Equality:** two namespace values are equal (`==`) iff they refer to the
   same module identity (same canonical module). A namespace is never equal to
   a value of another type. `copy()` is accepted (any-value method) and returns
-  the same namespace handle (so `ns == ns.copy()` is true).
-- **Attribute read:** `ns.name` returns the exported value bound to `name`.
-  Missing export → `module 'a.b' has no exported name 'name'`; a private
-  `_name` → `name '_name' in module 'a.b' is private`. Reading an exported
-  record type value is an ordinary read-only attribute read, so
-  `ns.Point { x: 1 }` constructs a record (§4.10). Reading an exported enum
-  type value likewise yields the enum type value: `ns.Shape.Circle { radius: 1 }`
-  constructs a variant and `ns.Color.Red` reads a nullary variant (§4.11).
+  the same namespace handle (so `ns == ns.copy()` is true). Module namespaces
+  satisfy `Eq` and `Key` by identity.
+- **Attribute read:** `ns.name` returns the exported value bound to `name` with
+  its declared static type. Missing/private names are compile-time errors
+  (`module 'a.b' has no exported name 'name'` /
+  `name '_name' in module 'a.b' is private`). Exported record/enum type names
+  are available in type positions and construction forms:
+  `ns.Point { x: 1 }` constructs a record (§4.10), `ns.Shape.Circle { radius: 1.0 }`
+  constructs a variant, and `ns.Color.Red` reads a nullary variant (§4.11).
 - **Attribute call:** `ns.name(args...)` **calls the exported function value**
   with no receiver/`self` binding — a module namespace is not a method
-  receiver. If the export is not callable, the normal non-callable error
-  applies. Reading `ns.name` without calling yields the function value
-  (functions remain first-class). `from`-imported functions are called as
-  ordinary variable callees. Keyword arguments follow §6.3: an exported
-  user-defined function accepts them according to its parameters, a native
-  export accepts them when its descriptor declares parameter names, and
-  built-in exports are positional-only.
+  receiver. The call is checked against the exported function's static
+  signature (arity, keyword names, argument types, generic inference). If the
+  export is not callable, it is a compile-time error (or the normal boundary
+  non-callable error on `any`). Reading `ns.name` without calling yields the
+  typed function value. `from`-imported functions are called as ordinary
+  variable callees. Keyword arguments follow §6.3: an exported user-defined
+  function accepts them according to its parameters, a native export accepts
+  them when its typed signature declares parameter names, and built-in exports
+  are positional-only.
 - **No mutation of the namespace or COW exports:** assigning or
-  compound-assigning an attribute (`ns.name = v`, `ns.name += v`) raises
-  `module 'a.b' is read-only: cannot assign '.name'`. Place-chained mutation
-  of copy-on-write containers through a namespace is also rejected as
-  read-only: `ns.items[0] = v`, `ns.items.append(1)`, `ns.items.set(...)`,
-  `ns.items.sort()` raise `module 'a.b' is read-only: cannot mutate '.name'`.
-  Shared-handle interior/resource mutation is the explicit exception: calling
-  `ns.c.set(v)` on an exported `cell` or a mutating method on an exported host
-  handle works through the handle without rebinding or mutating the namespace
-  (§7.1, §10.3, §10.5). Read-only access remains allowed: `ns.items[0]`,
+  compound-assigning an attribute (`ns.name = v`, `ns.name += v`) is a
+  compile-time error (`module 'a.b' is read-only: cannot assign '.name'`).
+  Place-chained mutation of copy-on-write containers through a namespace is
+  also a compile-time read-only error: `ns.items[0] = v`,
+  `ns.items.append(1)`, `ns.items.set(...)`, `ns.items.sort()` are rejected
+  (`module 'a.b' is read-only: cannot mutate '.name'`). Shared-handle
+  interior/resource mutation is the explicit exception: calling `ns.c.set(v)`
+  on an exported `cell` or a mutating method on an exported host handle works
+  through the handle without rebinding or mutating the namespace (§7.1, §10.3,
+  §10.5). Read-only access remains allowed: `ns.items[0]`,
   `ns.items.length()`, `ns.items.copy()`, and calling exported functions
-  `ns.fn()`. Indexing, slicing, iteration, membership, and container methods
-  on the namespace value itself are not supported (ordinary type errors for
-  `module`: `cannot index <module a.b> (type module)`, `cannot iterate over
-  module`, `module has no method 'name'`). Only `copy()` is accepted on the
-  namespace itself.
-- Namespaces can be stored in variables, passed as arguments, returned, and
-  placed in containers like any other value.
+  `ns.fn()`. Indexing, slicing, iteration, membership, and container methods on
+  the namespace value itself are unsupported and rejected statically.
 
-### 9.5 Static Loading, Validation, and Initialization
+### 9.5 Static Loading, Validation, Typechecking, and Initialization
 
-Loading is a separate **static phase** that completes before any module body
-executes. The order is:
+Loading and checking are a separate **static phase** that completes before any
+module body executes. The order is:
 
 1. **Parse entry:** lex/parse the entry file and collect its top-level import
    declarations.
@@ -3091,84 +3304,82 @@ executes. The order is:
    plugin search directories. Source modules are read as UTF-8, lexed, and
    parsed; each canonical file is parsed once. Dynamically loaded plugins are
    opened and their ABI version, module descriptor, and export metadata are
-   validated. Recursively collect each module's imports. Any missing module,
+   validated (typed declarations are used where available; otherwise exports
+   are `any`). Recursively collect each module's imports. Any missing module,
    read error, plugin load/ABI/validation error, or lex/parse error aborts
-   loading before any user code runs. Errors identify the offending
-   file/module. Manifest discovery for the project root happens here, only for
-   files that have import/from declarations (§9.2).
+   loading before any user code runs. Manifest discovery for the project root
+   happens here, only for files that have import/from declarations (§9.2).
 3. **Static validation:** check for:
    - circular imports (§ below);
    - duplicate imported binding names within a module
      (`duplicate import binding 'x'`);
    - imported binding names colliding with the module's own syntactically
      visible top-level declarations
-     (`cannot bind import name 'x': already defined in this module`). Because
-     Levitas has no block scope, this scan walks top-level `if`, `while`,
-     `for`, `match`, and `try`/`catch` bodies/arms recursively (they create
-     module bindings; `catch e` binds `e`, match arm patterns bind names) and
-     stops at `function` bodies.
-
-   (Checking that a `from` import names an existing exported binding happens
-   in step 4, immediately after the dependency's exports are frozen and before
-   the importing module's body runs — see below.)
-4. **Topological initialization:** execute module bodies once each in
+     (`cannot bind import name 'x': already defined in this module`).
+4. **Interface collection and typechecking:** collect each source module's
+   declared contracts (exported function signatures, top-level variable
+   annotations, record/enum declarations, generic parameters/constraints,
+   exported names) and build its checked module interface in dependency-first
+   order. Typecheck every module body against its interface and its imports'
+   checked interfaces, including generics, exhaustiveness, definite
+   assignment, read-only mutation, and `any` narrowing (§4.13). Any type error
+   rejects the program before any module body runs. Missing/private `from`
+   names and duplicate/conflicting imports are compile-time errors reported at
+   this stage (or earlier when statically detectable). Native module
+   signatures come from the signature catalog (§10); dynamic plugin exports
+   resolve to `any` unless typed declarations are supplied.
+5. **Topological initialization:** execute module bodies once each in
    deterministic dependency-first order. For each module, visit its import
-   declarations in source order (depth-first); initialize each not-yet-initialized
-   dependency recursively, then execute the module's own top-level statements
-   in order. Native modules — bundled, embedder-registered, or dynamically
-   loaded (§10.2, §10.8) — initialize once per interpreter through their init
-   hook (if any) when first reached, before the importing module's body runs.
-   All of the module's imports are bound before its body starts.
-   Already-initialized dependencies are skipped. After a dependency's exports
-   are frozen, every `from ... import` binding from that dependency is
-   resolved: a missing or private name aborts execution with the error from
-   §11.5 before the importing module's body runs (the dependency itself has
-   already initialized and may have run top-level statements). The entry module
-   executes last.
-5. **Freeze exports:** after a module's body completes, freeze its export
-   snapshot (§9.3) and mark the module initialized.
+   declarations in source order (depth-first); initialize each
+   not-yet-initialized dependency recursively, then execute the module's own
+   top-level statements in order. Native modules — bundled,
+   embedder-registered, or dynamically loaded (§10.2, §10.8) — initialize once
+   per interpreter through their init hook (if any) when first reached, before
+   the importing module's body runs. All of a module's imports are bound before
+   its body starts. Already-initialized dependencies are skipped. The entry
+   module executes last.
+6. **Freeze exports:** after a module's body completes, freeze its export
+   snapshot (§9.3) and mark the module initialized. Types are already erased
+   from the compiled bytecode; the runtime snapshot contains values only.
 
 - **Imported modules may contain arbitrary top-level statements** (in addition
   to function/variable definitions). Those statements run exactly once, in the
   deterministic dependency-first order above. They cannot contain import
   declarations inside nested blocks/functions; all import declarations are
-  top-level and are processed during the static phase. (A future stricter mode
-  could restrict library modules to declarations only, but the baseline design
-  allows top-level statements.)
+  top-level and are processed during the static phase.
 - **Top-level `await`:** module top-level code executes in the isolate's root
-  task (§6.7), so `await` is allowed at module top level. It suspends the root
-  task while already-ready tasks in the isolate may run; it never causes
-  another module's body to initialize early. Module initialization remains
-  sequential in dependency-first order, and an uncaught error from a top-level
-  await aborts initialization/execution like any other runtime error in the
-  module body.
+  task (§6.7), so `await` is allowed at module top level; its operand/result
+  types are checked like any expression. It suspends the root task while
+  already-ready tasks in the isolate may run; it never causes another module's
+  body to initialize early. Module initialization remains sequential in
+  dependency-first order, and an uncaught error from a top-level await aborts
+  initialization/execution like any other runtime error in the module body.
 - **Circular imports are rejected.** If resolution encounters a module that is
   currently being loaded (an in-progress ancestor in the DFS), loading fails
   with `circular import: a -> b -> a` showing the cycle using module display
   names. There is no partial initialization and no circular-import support.
-- **Failure ordering:** graph construction and static validation (missing
-  files, read/lex/parse errors, bad import placement, duplicate/conflicting
-  import bindings, cycles) all complete before step 4, so those errors never
-  leave half-initialized modules behind. Missing/private `from`-import names are
-  detected in step 4 after the dependency's exports are frozen and before the
-  importer body runs; already-initialized modules are not rolled back on that
-  error.
+- **Failure ordering:** graph construction, static validation, and
+  typechecking (missing files, read/lex/parse errors, bad import placement,
+  duplicate/conflicting import bindings, cycles, type/interface errors) all
+  complete before initialization, so those errors never leave half-initialized
+  modules behind and never execute any Levitas code.
 
 ### 9.6 Module Environments and Scoping
 
 - Every module (including the entry module) has its **own environment**: its
   own top-level bindings plus its read-only imported bindings and frozen
   exports. The entry module's globals are never visible to imported modules.
-- **Lookup** for code executing in a module follows the existing lexical rules
-  plus module isolation:
+- **Lookup** for code executing in a module follows the lexical rules plus
+  module isolation and is fully resolved statically for types:
 
-  1. the current call's local bindings (function-wide locals; error if
-     uninitialized), then its captured bindings (by-value, unchanged from
-     §6.4); caller scopes are never consulted;
-  2. the **defining module's** top-level bindings (own globals and read-only
-     imported bindings of the module where the currently executing function was
-     defined);
-  3. the builtin names (§8), resolved last.
+  1. the current call's local bindings (function-wide locals; uninitialized
+     reads are compile-time definite-assignment errors), then its captured
+     bindings (by-value typed snapshots, §6.4); caller scopes are never
+     consulted;
+  2. the **defining module's** top-level bindings with their checked static
+     types (own globals and read-only imported bindings of the module where
+     the currently executing function was defined);
+  3. the builtin names (§8) with their typed signatures, resolved last.
 
   Code never sees the importer's or caller's module globals; cross-module
   access happens only through explicit imports.
@@ -3178,90 +3389,99 @@ executes. The order is:
     function definitions bind function-wide locals (§6.4); they never write a
     module global or import;
   - at module top level, bare assignment writes the module's own top-level
-    binding table; attempting to assign/rebind an imported binding is an error
-    as described in §9.3;
+    binding table (checking the assigned type against its annotated/established
+    type); attempting to assign/rebind an imported binding is a compile-time
+    error as described in §9.3;
   - place assignment and mutating methods of copy-on-write containers resolve
-    the root against the current call first: a local binding (initialized) or
-    the defining module's own global is mutable (path-copied per §6.5);
-    captured bindings, imported bindings, and namespaces are read-only and
-    rejected for these mutations. Place mutation never crosses into another
-    module's environment. Shared-handle mutation (`cell.set()`, mutating
-    host-value methods) acts through the handle and remains allowed wherever
-    the handle is reachable (§7.1, §10.3, §10.5).
+    the root against the current call first: a local binding (definitely
+    initialized) or the defining module's own global is mutable (path-copied
+    per §6.5); captured bindings, imported bindings, and namespaces are
+    compile-time read-only errors for these mutations. Place mutation never
+    crosses into another module's environment. Shared-handle mutation
+    (`cell.set()`, mutating host-value methods) acts through the handle and
+    remains allowed wherever the handle is reachable (§7.1, §10.3, §10.5).
 - **Function values carry their defining module identity.** When a function is
   defined in module `m`, its value is bound to `m`. Calling it from any other
-  module still resolves globals and captures relative to `m`. This allows
-  module functions to recurse, call other functions in their module, and use
-  module-level bindings and imports regardless of who calls them, without
-  copying the module environment into each function value or creating
-  ownership cycles.
+  module still resolves globals/captures relative to `m`, with types checked
+  against `m`'s interface. This allows module functions to recurse, call other
+  functions in their module, and use module-level bindings and imports
+  regardless of who calls them, without copying the module environment into
+  each function value or creating ownership cycles.
 - **Builtins** are resolved last in every module; each module may shadow them
   independently through its own bindings/imports.
 - **Capture semantics are unchanged:** function definitions/expressions take a
-  by-value snapshot of the current call's captured bindings and initialized
-  locals at definition time (§6.4). Module top-level bindings are not copied into that
-  snapshot; they are resolved dynamically through the defining module's
-  environment.
+  by-value typed snapshot of the current call's captured bindings and
+  initialized locals at definition time (§6.4). Module top-level bindings are
+  not copied into that snapshot; they are resolved through the defining
+  module's environment.
 
 ### 9.7 REPL Behavior
 
 - The REPL runs inside one persistent root module whose project root is the
-  process working directory at startup.
+  process working directory at startup. It keeps a persistent typed global
+  environment.
+- Each REPL input is parsed and typechecked against the accumulated environment
+  before evaluation; type errors are reported and the input is rejected without
+  changing the environment. Successful bindings extend the typed environment
+  for later inputs.
 - Top-level `import`/`from` declarations entered in the REPL use the same
-  static resolution, validation, and initialization rules; a loaded module is
-  cached for the REPL session and initialized at most once.
+  static resolution, validation, typechecking, and initialization rules; a
+  loaded module is cached for the REPL session and initialized at most once.
 - Modules are not hot-reloaded: editing an imported file on disk and importing
   it again reuses the already-initialized module. (Restart the REPL to reload.)
 - Import bindings created in the REPL root are read-only like any other
   module's imported bindings; REPL globals/functions persist as root-module
-  top-level bindings across inputs.
+  top-level bindings across inputs and may be redeclared/reassigned in new
+  inputs with type compatibility checks.
 - Multi-line input joining (`... ` prompt / `is_eof`) is unchanged; an import
   declaration is a complete statement once its dotted/import list is complete.
 - **Async input:** each REPL input executes as the isolate root task (§6.7), so
-  top-level `await` is allowed. Before the next prompt, the root task's scope
-  has closed and drained: every task started by the input has completed or was
-  cancelled, so tasks never leak across inputs. The root module and its
-  globals persist as before.
+  top-level `await` is allowed and typed. Before the next prompt, the root
+  task's scope has closed and drained: every task started by the input has
+  completed or was cancelled, so tasks never leak across inputs. The root
+  module and its globals persist as before.
 
 ### 9.8 Interaction with Existing Semantics
 
-- The value types, truthiness, equality, ordering, operators, slicing, and
-  methods of §§4–7 apply unchanged except for the new `module` value described
-  in §9.4.
+- The static types, value semantics, equality, ordering, operators, slicing,
+  and methods of §§4–7 apply unchanged; module namespaces are typed values
+  described in §9.4.
 - `print(ns)` prints `<module NAME>`; `string(ns)` produces the same Display
-  text; `type(ns)` returns `"module"`; `ns == ns2` follows identity rule;
-  `boolean(ns)` is true (only `none`/`false` are falsy); namespaces are valid
-  map keys/container elements (compared by identity).
-- `length(ns)` is an error (`length() of <module ...> (type module)`).
+  text; `type(ns)` returns `"module"`; `ns == ns2` follows identity rules;
+  boolean conditions require `bool` (use `boolean(ns)` for the explicit
+  truthiness conversion, which is `true`); namespaces satisfy `Eq`/`Key` by
+  identity and may be container elements/map keys.
+- `length(ns)` is a compile-time type error (`length() of <module ...> (type
+  module)` at an `any` boundary).
 - The `copy()` method works on namespaces; no other methods do.
 - When a program contains no import declarations, the entry file is simply the
-  only module and no manifest discovery or module machinery runs. The specified
-  core semantics (newline-aware parsing, function-wide locals, non-associative
-  comparisons, NaN-key rejection, integer model, error handling) still apply to
-  single-file programs.
+  only module and no manifest discovery or module machinery runs; the compile
+  gate still typechecks the entry file before execution. The specified static
+  and runtime semantics still apply to single-file programs.
 
 ---
-
 ## 10. Standard Library and Native Modules
 
 This section specifies the Rust-backed standard library, native modules, host
-values, cells, the concurrency runtime and modules, and the embedding API. The
-0.1.0 reference interpreter implements the host-value, native-module, and
-embedding APIs (§§10.3, 10.4, 10.6), the bundled `std.cell`, `std.math`,
-`std.json`, `std.task`, `std.channel`, `std.isolate`, `std.time`, `std.fs`,
-`std.env`, and `std.process` modules (§10.5), and the concurrency runtime
-including its async host-operation ABI (§10.7). `std.test` and the remaining
-planned modules at the end of §10.5 are specified design not yet implemented
-(§14.4).
+values, cells, the concurrency runtime and modules, and the embedding API. All
+standard-library and native-module exports have checked static type signatures
+collected in the compiler's signature catalog (§10.5); untyped embedder/plugin
+boundaries surface as `any` and require explicit narrowing (§4.13.6). The
+concurrency runtime includes its async host-operation ABI (§10.7). `std.test`
+and the remaining planned modules at the end of §10.5 are specified design not
+yet implemented (§14.4).
 
 ### 10.1 Principles
 
 - **Batteries included, no install step.** Core functionality ships in the
   single `lv` binary. Scripts do not need a package manager for the
   standard library.
+- **Statically typed interfaces.** Every bundled module, builtin, and method
+  has a compiler-known signature; `import` consumes checked module interfaces
+  exactly like source modules (§9.5).
 - **Native is an implementation detail.** Scripts import native and
   Levitas-written modules through the same `import` syntax and consume them
-  through the same namespace values (§9.4).
+  through the same typed namespace values (§9.4).
 - **Rust-backed, narrowly exposed.** Native functionality is written in Rust
   and exposed through a small host interface rather than ad-hoc hidden
   builtins.
@@ -3286,9 +3506,11 @@ planned modules at the end of §10.5 are specified design not yet implemented
   namespace host modules (for example `myapp.fs`) to avoid shadowing project
   files. Host-registered modules never resolve by filesystem probing.
 - Native modules participate in the static loading model of §9: resolved and
-  validated as part of the module graph, initialized once, exported through a
-  frozen namespace, with `_` privacy and read-only imports. They are not live
-  bindings; shared state is carried by host values and `std.cell` handles.
+  validated as part of the module graph, assigned checked interfaces (built-in
+  catalog signatures for bundled modules; declared signatures or `any` exports
+  for embedder modules), initialized once, exported through a frozen namespace,
+  with `_` privacy and read-only imports. They are not live bindings; shared
+  state is carried by host values and `std.cell` handles.
 - Native modules are declared in Rust through the native-module definitions
   of §10.6. Bundled and embedder-registered modules are compiled into the
   interpreter binary or embedding application; external plugins are loaded on
@@ -3297,9 +3519,11 @@ planned modules at the end of §10.5 are specified design not yet implemented
 - Dynamically loaded native plugins are not registered ahead of time. When
   dynamic loading is enabled by policy (§10.8), a non-`std` single-identifier
   module name with no project source file resolves to a plugin library in the
-  enabled search directories. The native registry and project source files
-  always take precedence, and plugin files are never probed by filesystem
-  scanning at startup.
+  enabled search directories. Exports without declared type signatures surface
+  as `any` boundary values and must be narrowed before typed use; typed plugin
+  declarations provide precise interfaces. The native registry and project
+  source files always take precedence, and plugin files are never probed by
+  filesystem scanning at startup.
 - Only modules actually imported by the program are initialized, and only
   imported plugin libraries are loaded.
 
@@ -3307,29 +3531,40 @@ planned modules at the end of §10.5 are specified design not yet implemented
 
 A distinct value category represents Rust-owned resources and objects that are
 not plain Levitas data: file handles, sockets, regex objects, iterators,
-database connections, or embedder-defined objects. Its type name is
+database connections, or embedder-defined objects. Its runtime type name is
 `"host"` as specified:
 
-- `type(x) == "host"`; host values are truthy.
+- `type(x) == "host"`. Each host type is a **nominal static type** declared by
+  its host signature (`MyHostType` or a module-qualified name); operations on
+  it are checked statically. Values from untyped host APIs surface as `any`
+  and must be narrowed (for example with `is`) before use.
+- **Truthiness:** static conditions require `bool`; `boolean(x)` is
+  `true` for host values.
 - **Equality:** identity by default; immutable value-like host
   types may opt into value equality, which must stay consistent with map-key
   lookup (§4.4). NaN rejection applies only to numeric keys, not host handles.
-- **Display:** declared by the host type (default `<host TYPE>`).
+  Host types declare whether they satisfy `Eq`/`Key`; mutating handles do not
+  satisfy value-key constraints unless declared safe.
+- **Display:** declared by the host type (default `<host TYPE>`), available to
+  formatting for all statically known host types.
 - **First-class:** can be stored in variables/containers, passed, returned,
-  captured by closures, and used as map keys according to their equality policy.
+  captured by closures, and used as map keys according to their declared
+  equality policy.
 
-A host value type declares:
+A host value type declares a typed signature:
 
 - **Display** — how the value prints and converts with `string()`.
 - **Methods** — callable as `receiver.method(args...)` through the same method
-  syntax as built-in types. Each method is classified read-only (evaluates the
-  receiver by value, works on captured/imported bindings) or mutating
-  (mutates the resource through the shared handle, like `cell.set`, without
-  requiring a mutable place; §7.1). Property-style reads (`x.name` without a
-  call) are available only if the host type opts in.
+  syntax as built-in types, each with a statically checked parameter/return
+  signature. Each method is classified read-only (evaluates the receiver by
+  value, works on captured/imported bindings) or mutating (mutates the
+  resource through the shared handle, like `cell.set`, without requiring a
+  mutable place; §7.1). Property-style reads (`x.name` without a call) are
+  available only if the host type declares typed properties.
 - **Explicit conversions** — the native API converts between Levitas values
   and Rust types explicitly, with errors reported as ordinary catchable Levitas
-  errors (kind `"host"`/`"io"`, §6.2) rather than implicit coercions.
+  errors (kind `"host"`/`"io"`, §6.2) rather than implicit coercions. Untyped
+  conversions produce `any` and require narrowing on the script side.
 - **Safety at the boundary** — host handles are validated on every native
   call. Operations on a closed or invalid resource return an ordinary Levitas
   error rather than causing undefined behavior. Native code must uphold the
@@ -3337,48 +3572,51 @@ A host value type declares:
   encapsulated and audited.
 
 The Rust-side descriptor surface that declares these capabilities (methods,
-property reads, equality policy, iterator opt-in, optional close) and the
-reentrancy rule are specified in §10.6.
+property reads, equality policy, iterator opt-in, optional close, and static
+type signatures) and the reentrancy rule are specified in §10.6.
 
 **Iterator protocol (opt-in).** A host value type may declare itself an
-*iterator*: a stateful handle over a sequence of Levitas values. An iterator
-host value has `type(it) == "host"`, is truthy, compares by identity, and
-`copy()` returns the handle to the same iterator; every alias shares the same
-iteration position (§10.4). It may be used as the iterable of `for` (§6.1)
-and exposes the protocol method:
+*iterator* over element type `T`, with static type `iterator<T>`: a stateful
+handle over a sequence of `T` values. An iterator host value has
+`type(it) == "host"`, compares by identity, and `copy()` returns the handle to
+the same iterator; every alias shares the same iteration position (§10.4). It
+may be used as the iterable of `for` (§6.1) and exposes the protocol method:
 
 - `it.next()` — 0 arguments. It is a mutating host method through the shared
   handle (like `cell.set`), so it works on captured, imported, or otherwise
   read-only bindings and on temporaries without requiring a mutable place
-  (§7.1). Each call advances the iterator by one step:
-  - **element produced:** returns the 2-element list `[true, value]`. `value`
-    may be any Levitas value, including `none`.
-  - **exhausted:** returns `[false, none]`. Exhaustion is sticky: every later
-    call returns `[false, none]` (unless the iterator is closed).
+  (§7.1). Each call advances the iterator by one step and returns a typed step
+  record `IteratorStep<T> { done: bool, value: T? }` (or an equivalent typed
+  step value): `done == false` with a present `value: T` when an element is
+  produced, or `done == true` with `value == none` when exhausted. `none` is
+  never overloaded as a done marker. `value` may itself be `none` when
+  `T = none` or an optional type.
+  - **exhausted:** returns `done: true, value: none`. Exhaustion is sticky:
+    every later call reports done (unless the iterator is closed).
   - **failure:** raises an ordinary catchable error (for example kind `"io"`
-    or `"host"`, §6.2). A failure is never reported as a done pair.
+    or `"host"`, §6.2). A failure is never reported as a done step.
   - **closed or invalid handle:** raises an ordinary catchable error (§10.4);
     in particular `next()` on an iterator after an explicit `close()` (for
     host types that provide one) is an error, not done.
-  - Arity errors follow the method convention of §7.1.
+  - Arity errors follow the method convention of §7.1; wrong argument types
+    are compile-time errors.
 
-The `[ok, value]` pair is the script-facing shape only, designed for the
-existing list/destructuring conventions: `[ok, v] = it.next()`, then
-`if ok { ... }`. `none` is never overloaded as a done marker. The native
-iterator step returns an optional value plus a possible error
+For `for x in it { ... }` over `iterator<T>`, `x` binds with type `T`; the
+native iterator step returns an optional value plus a possible error
 (`Option<Value>` / `Result<...>` in Rust), and `for` drives the native step
-directly without allocating a pair per element.
+directly without allocating a step per element. Script-level typed steps use
+the `IteratorStep<T>` shape above rather than a homogeneous list.
 
 Iterators are single-pass and stateful: there is no restart, rewind, length,
-or membership operation. `length(it)` is an ordinary type error and
-`enumerate(it)` rejects host values like any other
-non-list/string/map/bytes argument. Language-level generators (`yield`) are not part of the language yet
-(§14.2); if added, a generator value implements this same protocol, so `for`
-and iterator consumers accept it without new rules. The exact standard-library
-helpers built on top of this protocol (for example collecting an iterator to a
-list, or lazy `map`/`filter`/`take` adapters) are part of the standard-library
-API, not of this protocol.
-
+or membership operation. `length(it)` is a compile-time type error and
+`enumerate(it)` rejects `iterator<T>` like any other non-list/string/map/bytes
+argument. Language-level generators (`yield`) are not part of the language yet
+(§14.2); if added, a generator value implements this same protocol with a
+statically known element type, so `for` and iterator consumers accept it
+without new rules. The exact standard-library helpers built on top of this
+protocol (for example collecting an iterator to a list, or lazy
+`map`/`filter`/`take` adapters) are part of the standard-library API, not of
+this protocol.
 ### 10.4 Identity, copy, mutation, and cycles
 
 - **Handles, not deep copies.** Assigning, passing, capturing, storing, or
@@ -3422,124 +3660,141 @@ and cost nothing when unused.
 
 **Bundled modules**
 
+Static signatures for bundled modules live in the compiler's signature catalog;
+calls are checked like source-module calls. Generic type arguments are inferred
+from expected types and arguments.
+
 - **`std.cell`** — explicit shared mutable boxes:
-  - Construction: `from std.cell import cell`; `c = cell(initial)` returns a new
-    cell handle containing `initial` (any value, including lists/maps/closures/
-    other cells).
-  - Methods: `c.get()` (read-only) returns the current value; `c.set(v)`
-    (returns `none`) stores `v` in the cell's interior. `set` mutates through
-    the shared handle, not through the variable binding, so `c.set(v)` works on
-    captured, imported, or otherwise read-only bindings and on temporaries
-    without requiring a mutable place (§7.1).
-  - Type, display, truthiness: `type(c) == "cell"`; truthy (only `false`/`none`
-    are falsy); Display and Repr are always the atomic `<cell>` and never
-    descend into the contents, so `c.set([c]); print(c)` is cycle-safe.
-  - Identity and copy: cells compare by handle identity:
-    `c == c.copy()` is true, two separately created cells are never equal even
-    with equal contents. Assignment, parameter passing, returning, closure
-    capture, and `copy()` copy the handle to the same cell; all aliases observe
-    `set()` changes.
-  - **Cycle collection:** every possible reference cycle in Levitas must pass
-    through at least one shared handle: a `cell`, a `task` (its state,
-    result, or awaiters), or a `channel` (its queue, queued messages, or
-    waiters). Copy-on-write lists, maps, records, enums, bytes, strings, errors,
-    and by-value closures form a strict DAG without shared handles. Scripts
-    that never create a cell, task, or channel therefore pay **zero**
-    collection cost and normal values carry **zero** collector metadata
-    overhead.
-    - The isolate-local **scoped collector** reclaims cycles rooted at cells
-      and local tasks, including cycles through containers, records, enums,
-      closures, or task results reachable from them (for example
-      `b = [c]; c.set(b)`, `c.set([c])`, a cell stored in a record field, a
-      closure stored in the cell it captures, or a task result holding a
-      cell). Channel handles held by an isolate keep the shared channel alive
-      and are released when no longer held by that isolate.
-    - Cycles spanning isolate boundaries can only pass through shared
-      **channels**; they are reclaimed by the thread-safe channel-graph
-      collector specified in §10.7, while both isolates and channel cycles
-      share the same "no general tracing GC, no collector metadata on ordinary
-      values" discipline.
-    - Host values remain opaque leaves: neither collector traces through their
-      internal state, and host objects keep script callbacks via
-      weak/scope-owned handles (§10.4) so they cannot form hidden cycles.
-  - A language-level capture sugar over cells is not committed; `std.cell`
-    remains the only shared-state surface besides host values, tasks, and
-    channels.
+  - Construction: `from std.cell import cell`; `cell<T>(initial: T) -> cell<T>`
+    returns a new cell handle containing `initial`.
+  - Methods: `c.get() -> T` (read-only) returns the current value;
+    `c.set(v: T) -> none` stores `v` in the cell's interior. `set` mutates
+    through the shared handle, not through the variable binding, so `c.set(v)`
+    works on captured, imported, or otherwise read-only bindings and on
+    temporaries without requiring a mutable place (§7.1).
+  - Type/display: `type(c) == "cell"`; Display and Repr are always the atomic
+    `<cell>` and never descend into the contents, so `c.set([c]); print(c)` is
+    cycle-safe. Conditions require `bool` (use `boolean(c)` for truthiness;
+    cells are true).
+  - Identity and copy: cells compare by handle identity: `c == c.copy()` is
+    true, two separately created cells are never equal even with equal
+    contents. Assignment, parameter passing, returning, closure capture, and
+    `copy()` copy the handle to the same cell; all aliases observe `set()`
+    changes.
+  - Cycles and collection: every possible reference cycle in Levitas passes
+    through at least one shared handle — a `cell`, a `task` (state, result, or
+    awaiters), or a `channel` (queue, queued messages, or waiters). COW lists,
+    maps, records, enums, bytes, strings, errors, and by-value closures form a
+    strict DAG without shared handles. Scripts that never create a cell, task,
+    or channel pay **zero** collection cost and normal values carry **zero**
+    collector metadata overhead. The isolate-local scoped collector reclaims
+    cycles rooted at cells and local tasks (including through containers,
+    records, enums, closures, or task results); cross-isolate channel cycles
+    are reclaimed by the thread-safe channel-graph collector (§10.7). Host
+    values remain opaque leaves: neither collector traces through their
+    internal state, and host objects keep script callbacks via weak/scope-owned
+    handles (§10.4) so they cannot form hidden cycles.
 - **`std.task`** — cooperative async task control within the current isolate
   (§6.7, §10.7):
-  - `spawn(task) -> task` starts an unstarted task as an owned child of the
-    current task and queues it on the current isolate's FIFO ready queue.
-  - `scope(callable, args...) -> task` returns a new unstarted task that runs
-    `callable(args...)` as an explicit nested structured scope, adopting a
-    returned task value as its result.
-  - `shield(callable, args...) -> task` is like `scope`, but the task and its
-    owned descendants are shielded from cancellation delivery for their
-    lifetime; requests are recorded but masked, and awaiting a shielded task
-    is not an interrupting cancellation point.
-  - `cancel(task) -> none` records persistent (sticky) cooperative cancellation
-    on a task and its owned descendants; unstarted tasks become cancelled
-    without running, and repeated requests are idempotent. Each later
+  - `spawn<T>(task: task<T>) -> task<T>` starts an unstarted task as an owned
+    child of the current task and queues it on the current isolate's FIFO
+    ready queue.
+  - `scope` / `shield` have compiler-known generic signatures: for a typed
+    callable `(A1, ..., An) -> R` (or async callable returning `task<R>`), they
+    accept the callable followed by positional arguments `A1..An` and return
+    `task<R>`. `scope` runs it as an explicit nested structured scope, adopting
+    a returned task value as its result; `shield` is the same but the task and
+    its owned descendants are shielded from cancellation delivery for their
+    lifetime (requests recorded but masked; awaiting a shielded task is not an
+    interrupting cancellation point).
+  - `cancel<T>(task: task<T>) -> none` records persistent cooperative
+    cancellation on a task and its owned descendants; unstarted tasks become
+    cancelled without running, and repeated requests are idempotent. Each later
     unmasked cancellation point raises a fresh `"cancelled"` error.
-  - `yield_now()` is an async operation resolving to `none`; awaiting it lets
+  - `yield_now() -> task<none>` is an async operation; awaiting it lets
     already-ready tasks in the isolate run first, unless the caller has a
     pending unmasked cancellation request, which raises cancellation instead.
 - **`std.channel`** — bounded thread-safe communication channels (§10.7):
-  - `channel([capacity]) -> channel` creates a channel; omitted/zero capacity
-    is a rendezvous channel and a positive capacity is a bounded FIFO buffer.
-    There are no unbounded channels.
-  - Channel methods: `send(value)` (async), `receive()` (async, returns
-    `[true, value]` or `[false, none]` once closed and drained), and
-    `close()` (synchronous, idempotent).
+  - `channel<T>([capacity: int]) -> channel<T>` creates a typed channel;
+    omitted/zero capacity is rendezvous and positive capacity is a bounded FIFO
+    buffer. `T` is inferred from context/use (the buffer element type). There
+    are no unbounded channels.
+  - Channel methods: `send(value: T) -> task<none>` (async),
+    `receive() -> task<RecvResult<T>>` (async; `RecvResult<T>` is a built-in
+    generic result record with `done: bool` and `value: T?` — `done == false`
+    with a present `value` when a message is received, `done == true` with
+    `value == none` once closed and drained), and `close() -> none`
+    (synchronous, idempotent).
   - Channel handles are shared handles usable within an isolate and across
     isolates; every send is a value-transfer boundary whose message is copied
-    into an isolate-neutral snapshot according to §10.7, even when sender and
-    receiver share an isolate (cells in a message become independent copies).
-  - Channel send/receive operations are lazy tasks like other async methods,
-    and they are the single-endpoint form of the runtime's atomic multi-wait
-    registration capability; future select/race/timeout combinators use that
-    capability rather than racing separate operation tasks (§14.2).
+    into an isolate-neutral snapshot according to §10.7, even within one
+    isolate (cells in a message become independent copies).
+  - Send/receive operations are lazy tasks like other async methods, and are
+    the single-endpoint form of the runtime's atomic multi-wait registration
+    capability; future select/race/timeout combinators use that capability
+    rather than racing separate operation tasks (§14.2).
 - **`std.isolate`** — parallel isolate capability (§10.7):
-  - `spawn(callable, args...) -> task` creates a new isolate (fresh heap and
+  - `spawn` has a compiler-known generic signature: for a typed callable
+    `(A1, ..., An) -> R` (or async callable returning `task<R>`), it accepts
+    the callable followed by positional arguments of types `A1..An` and returns
+    `task<R>` in the caller's isolate. It creates a new isolate (fresh heap and
     module/native state) on a lazily created OS thread, transfers the callable
-    and arguments by value, starts `callable(args...)` as the child isolate's
-    root task, and returns a task handle in the caller's isolate representing
-    its result or error. The returned task is owned by the caller's current
-    task and obeys the same structured scope, `await`, and cancellation rules.
-- **`std.time`** — wall-clock access (`unix`, `unix_ms`) and `sleep(ms)`,
-  because the builtin `now()` is monotonic timing only; date
-  formatting/parsing can be added later. `sleep(ms)` is an asynchronous
-  bundled function returning a lazy task backed by a host async timer
-  operation (not a blocking native call); awaiting it is a cancellation point
-  and cancellation cancels the timer. It is the first concrete async
-  standard-library capability for dogfooding the concurrency runtime; the CLI
-  runtime supplies a small std-only timer driver lazily so no thread runs at
-  startup when no sleep or other async host operation is pending.
+    and arguments by value (runtime transferability checks apply), starts
+    `callable(args...)` as the child isolate's root task, and returns a typed
+    task handle representing its result or error. The returned task is owned by
+    the caller's current task and obeys structured scope, `await`, and
+    cancellation rules. Non-transferable values are rejected at runtime at the
+    transfer boundary; static types do not guarantee transferability.
+- **`std.time`** — wall-clock access (`unix() -> float`, `unix_ms() -> int`)
+  and `sleep` with overloaded signatures `sleep(ms: int) -> task<none>` and
+  `sleep(ms: float) -> task<none>` (negative durations are a catchable
+  `"value"` error; sleep delegates to the std timer host async operation;
+  awaiting it is a cancellation point and cancellation cancels the timer). The
+  builtin `now()` remains monotonic timing only. Date formatting/parsing may
+  be added later.
 - **`std.test`** — test registration and assertions used by `lv test`
-  (§12.5): `from std.test import test, assert, assert_eq`; tests are
-  `test("name", function() { ... })` (or an expression-bodied lambda such as
-  `test("name", () => assert_eq(1 + 1, 2))`). Available only in test runs;
-  never loaded or paid for during normal script startup. Not yet implemented in
-  0.1.0 (§14.4).
-- **`std.env`** — process-environment access: `get(name[, default])`,
-  `has(name)`, `set(name, value)`, `remove(name)`, and `vars()`; see the
+  (§12.5): `test(name: string, body: () -> none) -> none`, `assert(condition:
+  bool) -> none`, `assert_eq<T: Eq>(actual: T, expected: T) -> none` (failure
+  details are rendered with Display). `from std.test import test, assert,
+  assert_eq`; available only in test runs and never loaded or paid for during
+  normal script startup. Not yet implemented in the reference tree (§14.4).
+- **`std.env`** — process-environment access with typed exports:
+  `get(name: string) -> string?`, `get(name: string, default: string) -> string`,
+  `has(name: string) -> bool`, `set(name: string, value: string) -> none`,
+  `remove(name: string) -> bool`, `vars() -> map<string, string>`; see the
   detailed section below.
 - **`std.process`** — running other programs as separate OS processes:
-  `run(program[, args][, options])` and `shell(command[, options])` capture
-  stdout/stderr as `bytes` and return a `ProcessResult` record;
-  `spawn(program[, args][, options])` returns a local streaming `process`
-  host handle; `which(program)` locates executables and `pid()` returns the
+  `run(program: string, ...)` / `shell(command: string, ...)` capture
+  stdout/stderr as `bytes` and return a typed `ProcessResult` record;
+  `spawn(...)` returns a local streaming `process` host handle; `which(program:
+  string) -> string?` locates executables and `pid() -> int` returns the
   current process id; see the detailed section below.
 
 **`std.fs`**
 
-Filesystem capability. Paths are strings interpreted with the platform's
-native path rules; relative paths resolve against the process working
-directory. All filesystem failures are catchable errors of kind `"io"`;
+Filesystem capability. Paths have static type `string` and are
+interpreted with the platform's native path rules; relative paths resolve
+against the process working directory. Typed signatures: `join(first: string,
+rest...: string) -> string`; `basename/dirname/extension(path: string) ->
+string`; `read_text(path: string) -> string`;
+`write_text(path: string, text: string) -> none`;
+`append_text(path: string, text: string) -> none`;
+`read_bytes(path: string) -> bytes`;
+`write_bytes(path: string, data: bytes) -> none`;
+`append_bytes(path: string, data: bytes) -> none`;
+`exists(path: string) -> bool`; `remove(path: string) -> none`;
+`rename(from: string, to: string) -> none`;
+`list_dir(path: string) -> list<string>` (alias `read_dir`);
+`mkdir(path: string) -> none`; `mkdir_all(path: string) -> none`;
+`cwd() -> string`; `stderr(args...) -> none`;
+`open(path: string, [mode: string]) -> file`;
+`lines(path: string) -> iterator<string>`;
+`chunks(path: string, size: int) -> iterator<bytes>`. All filesystem failures are catchable errors of kind `"io"`;
 argument validation uses kinds `"type"`, `"value"`, and `"arity"`. Host
 values created by this module use the local transfer policy: they are not
 transferable across isolates or channels (§10.6, §10.7).
 
-- **Path helpers:** `join(first, rest...) -> string` joins one or more path
+- **Path helpers:** `join(first: string, rest...: string) -> string` joins one or more path
   components with native separators; `basename(path) -> string` returns the
   final component (`""` for a root or empty path); `dirname(path) -> string`
   returns the parent path (`""` for a bare filename); `extension(path) ->
@@ -3554,7 +3809,7 @@ transferable across isolates or channels (§10.6, §10.7).
   bytes requires `bytes`).
 - **Paths and directories:** `exists(path) -> bool`; `remove(path) -> none`
   removes a file, symlink, or empty directory; `rename(from, to) -> none`;
-  `list_dir(path) -> list` (also exported as `read_dir`) returns the
+  `list_dir(path: string) -> list<string>` (also exported as `read_dir`) returns the
   directory entry names sorted lexicographically; `mkdir(path) -> none`
   creates one directory and `mkdir_all(path) -> none` creates missing
   parents; `cwd() -> string` returns the process current directory.
@@ -3562,29 +3817,30 @@ transferable across isolates or channels (§10.6, §10.7).
   `print` (Display form joined by spaces, trailing newline, flushed) and
   writes them to the interpreter's standard error instead of standard output.
   Console stdout/stdin remain the builtins `print` and `input`.
-- **File handles:** `open(path[, mode]) -> file` opens a local host value
-  with `type(f) == "host"`, identity equality, display `<file PATH>`, and
-  property `path`. The optional mode is `"r"` (default, read-only),
+- **File handles:** `open(path: string, [mode: string]) -> file` opens a local
+host value with nominal static type `file`, runtime `type(f) == "host"`,
+identity equality, display `<file PATH>`, and typed property `path: string`. The optional mode is `"r"` (default, read-only),
   `"w"` (write-only, create/truncate), `"a"` (write-only, create/append),
   `"r+"`, `"w+"`, or `"a+"` (read/write); any other mode is a
-  `"value"` error. Methods: `read([count]) -> bytes` reads at most
-  `count` bytes (all remaining bytes when omitted; `count` follows the
-  integer rule and must be non-negative); `read_text() -> string`;
-  `read_bytes() -> bytes`; `read_line() -> string | none` returns one line
+  `"value"` error. Typed methods: `read([count: int]) -> bytes` reads at most
+  `count` bytes (all remaining bytes when omitted; `count` must be
+  non-negative `int`); `read_text() -> string`;
+  `read_bytes() -> bytes`; `read_line() -> string?` returns one line
   without its `\n` or `\r\n` terminator, or `none` at EOF;
-  `write_text(text) -> none`; `write_bytes(data) -> none`;
-  `flush() -> none`; `lines()` and `chunks(size)` return streaming
-  iterators sharing the handle's current position; and `close() -> none`
+  `write_text(text: string) -> none`; `write_bytes(data: bytes) -> none`;
+  `flush() -> none`; `lines() -> iterator<string>` and
+  `chunks(size: int) -> iterator<bytes>` return streaming iterators sharing
+  the handle's current position; and `close() -> none`
   is idempotent and releases the OS file. After `close()` every method or
   property read through any alias raises a `"host"` error; reading a
   write-only handle or writing a read-only handle raises an `"io"` error.
   Text reads and `read_line()` reject invalid UTF-8 with `"io"`.
-- **Streaming reads:** `lines(path) -> host` and
-  `chunks(path, size) -> host` return iterator host values (§10.3) that own
-  their read file. `lines` yields each line as a string with the trailing
+- **Streaming reads:** `lines(path: string) -> iterator<string>` and
+  `chunks(path: string, size: int) -> iterator<bytes>` return typed iterator
+  host values (§10.3) that own their read file. `lines` yields each line as a string with the trailing
   `\n` or `\r\n` removed (an empty file yields nothing; a final line
   without a newline is yielded). `chunks` requires a positive integer
-  `size` under the integer rule and yields `bytes` chunks of at most
+  `size: int` (positive) and yields `bytes` chunks of at most
   `size` bytes, with a shorter final chunk at EOF and no empty trailing
   chunk. Both iterators expose `next()` and `close()`; exhaustion is
   sticky, a read or UTF-8 failure raises `"io"` from the next step rather
@@ -3593,37 +3849,43 @@ transferable across isolates or channels (§10.6, §10.7).
 
 **`std.math`**
 
-Exact integer helpers and a few rounding functions that the core operators
-and builtins do not provide. Pure value functions; no host values.
+Exact integer helpers and rounding functions that the core operators and
+builtins do not provide. Pure value functions; no host values. The static
+signatures below are checked at compile time; integer helpers require `int`
+operands (no implicit float conversion — use `integer(f)` explicitly).
 
-| Export | Arity | Returns | Semantics / errors |
-|---|---|---|---|
-| `pi` | — | number | Constant π as a float (exported constant value). |
-| `e` | — | number | Constant e as a float (exported constant value). |
-| `idiv(a, b)` | 2 | number | Exact floor division. Both arguments must satisfy the integer rule (§5.7, label `idiv() argument`). Returns the exact integer `floor(a / b)` (rounded toward negative infinity). Zero divisor: `division by zero` (kind `"zero_division"`). `idiv(i64::MIN, -1)` raises `integer overflow` (kind `"value"`). |
-| `divmod(a, b)` | 2 | list | Floor-division pair `[q, r]` of exact integers with `q = idiv(a, b)` and `r = a - q * b`, so `r` has the sign of `b` (or is 0). Argument, zero-divisor, and overflow rules as for `idiv` with label `divmod() argument`. |
-| `floor(x)` | 1 | number | Exact integer greatest integer ≤ `x`; integers are returned unchanged. Non-number: `floor() argument must be a number, got TYPE` (kind `"type"`). A float that is NaN, infinite, or whose result lies outside the `i64` range: `cannot convert number to integer` (kind `"value"`). |
-| `ceil(x)` | 1 | number | Exact integer least integer ≥ `x`; same rules and errors as `floor`, with `ceil()` in messages. |
-| `round(x)` | 1 | number | Exact integer nearest to `x`, ties rounding away from zero (`round(2.5) == 3`, `round(-2.5) == -3`); same rules and errors as `floor`, with `round()` in messages. |
+| Export | Static signature | Semantics / errors |
+|---|---|---|
+| `pi` | `float` | Constant π as a float (exported constant). |
+| `e` | `float` | Constant e as a float (exported constant). |
+| `idiv(a, b)` | `(a: int, b: int) -> int` | Exact floor division: `floor(a / b)` rounded toward negative infinity, exact `int`. Zero divisor raises `division by zero` (kind `"zero_division"`); `idiv(i64::MIN, -1)` raises `integer overflow` (kind `"value"`). |
+| `divmod(a, b)` | `(a: int, b: int) -> Pair<int, int>` | Floor-division `Pair { first: q, second: r }` with `q = idiv(a, b)` and `r = a - q * b` (sign of `b` or 0). Zero-divisor/overflow rules as `idiv`. |
+| `floor(x)` | `(x: int) -> int`, `(x: float) -> int` | Greatest integer ≤ `x`; `int` is returned unchanged. For `float`: NaN, infinite, or out-of-range results raise `cannot convert number to integer` (kind `"value"`). |
+| `ceil(x)` | `(x: int) -> int`, `(x: float) -> int` | Least integer ≥ `x`; same rules/errors as `floor`, with `ceil()` in messages. |
+| `round(x)` | `(x: int) -> int`, `(x: float) -> int` | Nearest integer, ties away from zero (`round(2.5) == 3`, `round(-2.5) == -3`); same rules/errors as `floor`, with `round()` in messages. |
 
-- Examples: `idiv(7, 2) == 3`, `idiv(-7, 2) == -4`, `divmod(-7, 2) == [-4, 1]`,
-  `divmod(7, -2) == [-4, -1]`, `[q, r] = divmod(a, b)`.
-- Integral floats are accepted by the integer rule: `idiv(7.0, 2) == 3`.
-  Fractional or non-finite floats fail with `idiv() argument must be an
-  integer` (kind `"type"`).
+- Examples: `idiv(7, 2) == 3`, `idiv(-7, 2) == -4`,
+  `d = divmod(-7, 2); d.first == -4; d.second == 1` (a `Pair<int,int>`, not a
+  heterogeneous list), `divmod(7, -2) == Pair { first: -4, second: -1 }`.
+- Floats are not accepted by integer helpers; write `idiv(integer(7.0), 2)`.
+  Static type mismatches are compile errors; runtime failures are the
+  catchable errors above (also reachable via `any`-boundary values).
 - Further float functions (trigonometry, logarithms, `is_nan`, ...) are not
-  part of the v1 surface; they can be added later without breaking existing
-  code.
-
+  part of the v1 surface; exact integer powering can be provided by
+  library helpers using explicit `int` multiplication.
 **`std.json`**
 
-JSON parsing and serialization over core values. Exports: `parse` and
-`stringify`.
+JSON parsing and serialization over core values. Exports have boundary
+signatures: `parse(text: string) -> any` returns a dynamic JSON value that
+must be narrowed before typed use (or passed to `stringify`), and
+`stringify(value: any) -> string` accepts any statically known value or
+boundary value and validates its shape at runtime.
 
-**`parse(text)`** — 1 argument, must be a string (`parse() argument must be a
-string, got TYPE`, kind `"type"`). Accepts any RFC 8259 JSON value as the
-top-level value, with optional surrounding JSON whitespace (space, tab, LF,
-CR); trailing non-whitespace is an error.
+**`parse(text)`** — static signature `(text: string) -> any`; a non-string
+argument is a compile error (runtime `parse() argument must be a string, got
+TYPE`, kind `"type"`, at the `any` boundary). Accepts any RFC 8259 JSON value
+as the top-level value, with optional surrounding JSON whitespace (space, tab,
+LF, CR); trailing non-whitespace is an error.
 
 - JSON → Levitas mapping:
   - `null` → `none`; `true`/`false` → bool;
@@ -3635,14 +3897,17 @@ CR); trailing non-whitespace is an error.
     control characters U+0000–U+001F are errors; non-ASCII characters pass
     through as-is;
   - number: a token with no fraction and no exponent (`0`, `-12`, `42`) that
-    fits the `i64` range becomes an exact integer; any other number becomes a
-    float parsed to the nearest `f64`. An integer token outside the `i64`
-    range, or a float that overflows to infinity, is an error (no silent
-    precision loss).
+    fits the `i64` range becomes runtime `int`; any other number becomes
+    runtime `float` parsed to the nearest `f64`. An integer token outside the
+    `i64` range, or a float that overflows to infinity, is an error (no silent
+    precision loss). Because the result is `any`, tests such as `x is int` /
+    `x is float` distinguish them after narrowing.
 - Duplicate object keys follow the map-literal folding rule (§4.8): the key
   keeps its first position and the last value wins.
-- `parse` always returns core values: lists, maps, strings, numbers, bools,
-  and `none`. It never creates records or other types.
+- `parse` returns core runtime values (lists, maps, strings, `int`, `float`,
+  bools, and `none`) with static type `any`. It never creates records or
+  other types. Narrow the result (outer type tests such as `raw is map<string,
+  any>` are permitted at boundary narrowing sites, §4.13.6) before typed use.
 - **Errors:** every failure to produce a value raises a catchable error of
   kind `"parse"` (a non-string argument is kind `"type"`): syntax errors, bad
   escapes, lone surrogates, unescaped control characters, out-of-range
@@ -3654,9 +3919,11 @@ CR); trailing non-whitespace is an error.
   `"parse"`) instead of risking stack exhaustion; it is always a catchable
   error, never a crash.
 
-**`stringify(value)`** — 1 argument of any type. Produces compact JSON text
-with no insignificant whitespace (no spaces after `,` or `:`); object keys
-keep their insertion or declaration order.
+**`stringify(value)`** — static signature `(value: any) -> string`, where the
+compiler passes any statically known value or narrowed/boundary value and
+runtime shape validation applies. Produces compact JSON text with no
+insignificant whitespace (no spaces after `,` or `:`); object keys keep their
+insertion or declaration order.
 
 - Levitas → JSON mapping:
   - `none` → `null`; bool → `true`/`false`;
@@ -3673,10 +3940,9 @@ keep their insertion or declaration order.
     be strings** (any other key type is an error); record → JSON object with
     its field names as keys in declaration order, recursively serializing
     field values;
-  - values with no JSON form — errors, functions/builtins, record type
-    values, enum values, enum type values, bytes, cells, tasks, channels, host
-    values, module namespaces — are errors; cells, tasks, channels, and host
-    handles are never traversed. Enums have no JSON form because JSON has no
+  - values with no JSON form — errors, functions/builtins, enum values, bytes,
+    cells, tasks, channels, host values, module namespaces — are errors; cells,
+    tasks, channels, and host handles are never traversed. Enums have no JSON form because JSON has no
     sum type: pattern-match and build a map or record explicitly to serialize
     one. Bytes have no JSON form: convert them explicitly (for example with
     `b.hex()` or `b.decode()`) before serializing.
@@ -3701,10 +3967,16 @@ Example:
 ```levitas
 from std.json import parse, stringify
 
-data = parse('{"name": "ada", "scores": [1, 2.5, null]}')
-print(data.name)                          // ada
+raw = parse('"ada"')                      // raw: any (JSON boundary)
+if raw is string {
+    print(raw.upper())                    // ADA
+}
 print(stringify(Point { x: 1, y: 2 }))    // {"x":1,"y":2}
 ```
+
+Nested JSON containers are narrowed outer-shape first
+(`raw is map<string, any>` / `raw is list<any>`) and then inspected element
+by element with further `is`/typed-match tests (§4.13.6).
 
 **`std.env`**
 
@@ -3723,11 +3995,13 @@ update the environment raises kind `"host"`.
   enforces this rule (`"value"` error when violated). Values are strings;
   they may be empty but must not contain NUL. There is no implicit coercion
   to or from strings.
-- **`get(name[, default]) -> string | any`:** returns the value of `name` as
-  a string. When `name` is absent, returns `default` unchanged if supplied
-  (of any type), or `none` otherwise. An existing empty variable returns
-  `""`, not the default. If the stored value is not valid Unicode, raises
-  kind `"io"`.
+- **`get(name: string) -> string?` and `get(name: string, default: string) -> string`:**
+  returns the value of `name` as a string. With no default, an absent variable
+  returns `none` (result type `string?`); with a string default, an absent
+  variable returns that default (result type `string`). An existing empty
+  variable returns `""`, not the default. Non-string defaults are compile-time
+  type errors (use an explicit `match`/`is` if another fallback type is
+  desired). If the stored value is not valid Unicode, raises kind `"io"`.
 - **`has(name) -> bool`:** returns `true` when `name` exists in the
   environment (including a variable with an empty or non-Unicode value), and
   `false` otherwise.
@@ -3739,8 +4013,9 @@ update the environment raises kind `"host"`.
 - **`remove(name) -> bool`:** removes `name` if present and returns `true`;
   returns `false` without error when `name` is absent. Removal is
   idempotent.
-- **`vars() -> map`:** returns a fresh snapshot map from variable names to
-  their string values, with keys sorted in ascending Unicode code-point order
+- **`vars() -> map<string, string>`:** returns a fresh snapshot map from
+  variable names to their string values, with keys sorted in ascending Unicode
+  code-point order
   (the same order as sorted UTF-8 strings). Later environment changes do not
   affect the snapshot, and mutating the returned map does not affect the
   environment. Entries whose names violate the name rule (for example
@@ -3762,7 +4037,7 @@ Example:
 ```levitas
 from std.env import get, has, set, remove, vars
 
-home = get("HOME", "")          // "" when unset; any default value works
+home = get("HOME", "")          // string; "" when unset (default must be string)
 set("APP_MODE", "debug")        // string value only; process-global
 print(has("APP_MODE"))          // true
 print(get("APP_MODE"))          // debug
@@ -3801,7 +4076,7 @@ map (no `args` option). Options are a map with string keys; unknown options are
 | `clear_env` | all | Bool (default `false`). When true, the child starts with an empty environment before `env` is applied. |
 | `stdin` | `run`, `shell` | String or `bytes` data written to the child's stdin, which is then closed; `none` or omission gives the child a closed (null) stdin. Child output capture is always concurrent with stdin writing. |
 | `stdin`, `stdout`, `stderr` | `spawn` | Stream mode: `"pipe"` (default), `"inherit"` (the parent OS process's standard stream), or `"null"`. Any other string is a `"value"` error. |
-| `timeout_ms` | `run`, `shell` | Non-negative integer (integer rule, §5.7) in milliseconds. If it expires, the child process tree is killed and reaped and the result has `timed_out: true`, `exit_code: none`, and `success: false`; already-captured output is retained. |
+| `timeout_ms` | `run`, `shell` | Non-negative `int` in milliseconds. If it expires, the child process tree is killed and reaped and the result has `timed_out: true`, `exit_code: none`, and `success: false`; already-captured output is retained. |
 | `check` | `run`, `shell` | Bool (default `false`). When true and the result is not successful (non-zero exit, signal termination, or timeout), raises a catchable error of kind `"process"` describing the failure. |
 
 Without `clear_env`, the child inherits the current process environment,
@@ -3818,9 +4093,9 @@ timeout, and `check` behavior. No other function ever uses a shell.
 **`ProcessResult` record.** `run` and `shell` (and `wait_with_output`) return
 a record whose type name is `ProcessResult` with fields, in order:
 
-- `exit_code`: exact integer exit code for a normal exit, or `none` when
+- `exit_code`: `int?` — the exit code for a normal exit, or `none` when
   terminated by a signal or when `timed_out` is true.
-- `signal`: the terminating Unix signal number (exact integer), or `none`
+- `signal`: `int?` — the terminating Unix signal number, or `none`
   otherwise (always `none` on Windows).
 - `success`: bool, true only for a normal exit with code 0 and not timed out.
 - `timed_out`: bool, true when a timeout expired and killed the child.
@@ -3871,17 +4146,17 @@ Methods:
 a stream through any alias closes it for all aliases; close is idempotent.
 After close, stream operations raise kind `"host"`.
 
-- `process_input`: `write_text(text) -> none` (string), `write_bytes(data) ->
-  none` (`bytes`), `flush() -> none`, and `close() -> none`. Writing after
+- `process_input`: `write_text(text: string) -> none`,
+  `write_bytes(data: bytes) -> none`, `flush() -> none`, and `close() -> none`. Writing after
   the child closes its end is a catchable `"io"` error.
-- `process_output`: `read([count]) -> bytes` reads at most `count` bytes
-  (omitted reads all remaining bytes; `count` follows the integer rule and
-  must be non-negative), `read_bytes() -> bytes` reads to EOF,
+- `process_output`: `read([count: int]) -> bytes` reads at most `count` bytes
+  (omitted reads all remaining bytes; `count` must be non-negative `int`), `read_bytes() -> bytes` reads to EOF,
   `read_text() -> string` reads to EOF and rejects invalid UTF-8 with
-  `"io"`, `read_line() -> string | none` returns one line without its `\n`
+  `"io"`, `read_line() -> string?` returns one line without its `\n`
   or `\r\n` terminator (or `none` at EOF; invalid UTF-8 is `"io"`),
-  `lines()` yields string lines and `chunks(size)` yields `bytes` chunks of at
-  most `size` bytes (`size` is a positive integer), and `close() -> none`.
+  `lines() -> iterator<string>` yields string lines and
+  `chunks(size: int) -> iterator<bytes>` yields `bytes` chunks of at most
+  `size` bytes (`size` is a positive `int`), and `close() -> none`.
   `lines()` and `chunks(size)` return local host iterators with the `next()`
   / `close()` protocol of §10.3, like `std.fs` iterators; they share the
   output handle's position, closing them closes the underlying output stream,
@@ -3900,7 +4175,7 @@ cancellation request kills/reaps the process tree and raises the standard
 `"cancelled"` error (`task cancelled`). Process calls create OS reader/writer
 threads only when invoked; module registration starts no threads or children.
 
-**`which(program) -> string | none`.** Locates an executable without running
+**`which(program: string) -> string?`.** Locates an executable without running
 it. `program` must be a non-empty string without NUL. A program containing a
 path separator (or a Windows drive/root) is checked directly; otherwise each
 `PATH` directory is searched in order. On Windows a name without an extension
@@ -3909,7 +4184,7 @@ Unix-like systems the candidate must be a regular file with an execute bit.
 Returns the first matching path string, or `none`. A matching non-Unicode path
 raises `"io"`.
 
-**`pid() -> number`.** Returns the current process id as an exact integer.
+**`pid() -> int`.** Returns the current process id as an exact integer.
 
 Examples:
 
@@ -3979,6 +4254,22 @@ no `unsafe` code (§1.3). Native modules depend only on `levitas-core`, never on
 execution-engine internals, keeping native modules decoupled from
 implementation details. The engine supplies the implementation of the
 contract; native code never constructs or touches engine state directly.
+
+**Static typing at the embedding boundary.** The compile gate (§4.13.7) runs
+before any embedded program executes. The embedding API adds explicit
+check/compile entry points (for example `check_source`/`check_file` returning
+type/syntax diagnostics and `compile_source`/`compile_file` returning a
+verified compiled program) in addition to `run_source`/`run_file`, which
+typecheck the full reachable module graph before executing. Native callables and
+host types may declare static signatures (parameter/return types, host nominal
+type names, property/method signatures) consumed by the checker; untyped native
+exports and dynamic host values surface as `any` and must be narrowed by
+script code. Calls from Rust through `HostContext::call` and the embedding
+`call_function`/`await_task` cross an untyped `any` boundary: the runtime
+validates callability, arity, and argument runtime types and reports failures
+as catchable errors. The Rust-side `Value` enum remains the dynamic runtime
+representation; static types exist only in the front end and are erased before
+compiled bytecode.
 
 **Call contract**
 
@@ -4063,14 +4354,14 @@ contract; native code never constructs or touches engine state directly.
     `"host"` error. Storing a strong closure `Value` inside a host object is
     not possible through the API.
 - **Explicit, checked conversions.** Converting between `Value` and Rust types
-  is explicit and never coerces: `i64` accepts exact integers only, `f64`
-  numbers, `bool` booleans, `String`/`&str` strings, `Vec<u8>`/`&[u8]` bytes
-  (strings and bytes never convert into each other implicitly); lists and maps
-  go through validating helpers. A failed conversion returns `HostError` of kind
-  `"type"` following the wording conventions of builtins. Construction uses
-  runtime-checked constructors so value invariants hold (NaN-containing map
-  keys are rejected, §4.8; whole-number float keys identify with equal
-  integers, §4.4). Conversions never panic.
+  is explicit and never coerces: `i64` accepts `int` values only, `f64`
+  accepts `float` values, `bool` accepts booleans, `String`/`&str` strings,
+  `Vec<u8>`/`&[u8]` bytes (strings and bytes never convert into each other
+  implicitly); lists and maps go through validating helpers. A failed
+  conversion returns `HostError` of kind `"type"` following the wording
+  conventions of builtins. Construction uses runtime-checked constructors so
+  value invariants hold (NaN-containing map keys are rejected, §4.8; `int`
+  and `float` keys never identify, §4.4). Conversions never panic.
 
 **Host type descriptors**
 
@@ -4266,19 +4557,22 @@ external async-runtime dependency and no `unsafe` code in the core runtime.
 
 **Channels (`std.channel`)**
 
-- `channel([capacity]) -> channel` creates a new channel. The optional
-  capacity must be a non-negative exact integer: omitted or `0` creates a
-  **rendezvous** channel (a send completes only when matched by a receive);
-  positive `n` creates a **bounded** channel holding at most `n` messages
-  (send waits while the buffer is full). There are no unbounded channels;
-  backpressure is explicit and bounded. Errors at construction:
-  `channel() capacity must be a number, got TYPE` (kind `"type"`),
-  `channel() capacity must be an integer` (kind `"type"`), and
-  `channel() capacity must not be negative` (kind `"value"`).
-- A channel is a shared handle: `type(ch) == "channel"`, truthy, Display/Repr
-  `<channel>`, equality and hashing by handle identity, and `copy()` returns
-  the same handle. Channel handles may be copied freely within an isolate and
-  across isolate boundaries (including in transfer graphs and channel
+- `channel<T>([capacity: int]) -> channel<T>` creates a new typed channel;
+  `T` is inferred from context/use. The optional capacity must be a
+  non-negative `int` (a non-`int` static argument is a compile error; at the
+  `any` boundary: `channel() capacity must be a number, got TYPE` and
+  `channel() capacity must be an integer`, kind `"type"`). Omitted or `0`
+  creates a **rendezvous** channel (a send completes only when matched by a
+  receive); positive `n` creates a **bounded** channel holding at most `n`
+  messages (send waits while the buffer is full). Negative capacity raises
+  `channel() capacity must not be negative` (kind `"value"`). There are no
+  unbounded channels; backpressure is explicit and bounded.
+- A channel is a shared handle of static type `channel<T>`:
+  `type(ch) == "channel"`, Display/Repr `<channel>`, equality by handle
+  identity (satisfies `Eq`/`Key` by identity), and `copy()` returns the
+  same handle (`channel<T>`). Conditions require `bool` (use `boolean(ch)`;
+  channels are true). Channel handles may be copied freely within an isolate
+  and across isolate boundaries (including in transfer graphs and channel
   messages): every alias refers to the same thread-safe channel. Closing does
   not invalidate the handle; operations on a closed channel follow the rules
   below.
@@ -4291,10 +4585,11 @@ external async-runtime dependency and no `unsafe` code in the core runtime.
   cells through a channel. A receiver obtains an independent value in its own
   isolate's heap (or an equivalent value-semantics copy in the same isolate),
   so even a send and receive within one isolate copy cells in the message.
-- **`ch.send(value)`** is an async method. Calling it performs ordinary
-  method-call evaluation (arguments then receiver), validates arity/keyword
-  rules, and returns a lazy task holding the receiver handle and argument;
-  the send operation executes when the task starts. When executed:
+- **`ch.send(value: T) -> task<none>`** is an async method. Calling it checks
+  the argument type statically against `T`, performs ordinary method-call
+  evaluation (arguments then receiver), and returns a lazy `task<none>`
+  holding the receiver handle and argument; the send operation executes when
+  the task starts. When executed:
   - if the task has an unmasked pending cancellation request, it raises the
     cancellation error before committing or enqueueing anything;
   - if capacity is available, or a receiver is waiting for a rendezvous, the
@@ -4310,25 +4605,31 @@ external async-runtime dependency and no `unsafe` code in the core runtime.
     enqueued; if the send already committed, completion is success and
     cancellation is not retroactively applied. Persistent cancellation
     continues to apply at later cancellation points after the task resumes.
-- **`ch.receive()`** is an async method. Calling it returns a lazy task; when
-  executed it waits for a message or closure:
+- **`ch.receive() -> task<RecvResult<T>>`** is an async method, where
+  `RecvResult<T>` is the built-in generic result record `{ done: bool,
+  value: T? }`. Calling it returns a lazy task; when executed it waits for a
+  message or closure:
   - if the task has an unmasked pending cancellation request, it raises the
     cancellation error before consuming anything;
   - if a message is available (including a value from a waiting rendezvous
-    sender or buffered message), it yields `[true, value]` and the receive
-    task completes;
+    sender or buffered message), it yields `RecvResult { done: false, value:
+    present }` (a `T` value; the result type remains `T?` with a statically
+    present value narrowed via the `done` flag/matching) and the receive task
+    completes;
   - if the channel is closed and no buffered message remains, it yields
-    `[false, none]`. Buffered messages are still delivered in FIFO order
-    after `close()` before the closed-and-empty result;
+    `RecvResult { done: true, value: none }`. Buffered messages are still
+    delivered in FIFO order after `close()` before the closed-and-empty
+    result;
   - if cancellation is delivered while waiting, the waiter is removed; no
     message is consumed or lost, and the task resumes with the cancellation
     error. Persistent cancellation continues to apply at later cancellation
     points after the task resumes.
-- **`ch.close()`** is a synchronous mutating shared-handle method; it marks
-  the channel closed so no further send can commit, wakes all waiting receivers
-  with `[false, none]` if no buffered message can be delivered (after draining
-  buffered messages in order), and wakes waiting senders with `send on closed
-  channel`. Repeated `close()` is an idempotent no-op returning `none`.
+- **`ch.close() -> none`** is a synchronous mutating shared-handle method; it
+  marks the channel closed so no further send can commit, wakes all waiting
+  receivers with `done: true, value: none` if no buffered message can be
+  delivered (after draining buffered messages in order), and wakes waiting
+  senders with `send on closed channel`. Repeated `close()` is an idempotent
+  no-op returning `none`.
   Channel methods follow the arity/keyword rules of §7.1; unknown methods
   yield `channel has no method 'NAME'`. Messages queued in a channel are
   bounded by its capacity and bounded waiting senders; dropping the last
@@ -4346,13 +4647,16 @@ external async-runtime dependency and no `unsafe` code in the core runtime.
 
 **Isolates (`std.isolate`)**
 
-- `spawn(callable, args...) -> task` is a synchronous bundled function.
-  `callable` must be a function value (user function, closure, builtin, or
-  native function); otherwise it raises
-  `std.isolate.spawn() first argument must be callable, got TYPE` (kind
-  `"type"`). Extra arguments are transferred by value and passed positionally;
-  keyword parameters of `callable` are not accepted by this native entry point
-  (wrap a call with an ordinary function or closure to fix keywords).
+- `std.isolate.spawn` has a compiler-known generic signature: for a typed
+  callable `(A1, ..., An) -> R` (or async callable returning `task<R>`), it
+  accepts the callable followed by positional arguments `A1..An` and returns
+  `task<R>` in the caller's isolate. A statically known non-callable or wrong
+  argument tuple is a compile error; at the `any` boundary a non-callable
+  raises `std.isolate.spawn() first argument must be callable, got TYPE`
+  (kind `"type"`). Extra arguments are transferred by value and passed
+  positionally; keyword parameters of `callable` are not accepted by this
+  native entry point (wrap a call with an ordinary function or closure to fix
+  keywords).
 - `std.isolate.spawn` validates and performs the whole transfer of callable,
   arguments, and the reachable module environments (see **Module environment
   transfer** below) **before** creating the isolate. If any value in the
@@ -4452,8 +4756,8 @@ failure leaves no partial isolate or queued message.
   and destination heaps never alias. Channel messages in queues or waiting
   sender entries are transferred this way; isolate results and errors cross
   back as transfers as well.
-- **Ordinary values** — `none`, bool, number, string, bytes, list, map,
-  record, enum, error — are copied by value into the destination isolate's
+- **Ordinary values** — `none`, `bool`, `int`, `float`, `string`, `bytes`,
+  `list`, `map`, record, enum, error — are copied by value into the destination isolate's
   heap. Copy-on-write data keeps its value semantics; no reference-counted
   handle for ordinary values is shared between heaps. Structural equality and
   content identity remain unchanged.
@@ -4542,12 +4846,17 @@ implements the same host contract as compiled-in native modules (§10.6: host
 values, synchronous and asynchronous callables, `Arity` metadata, error and
 `HostContext` rules, frozen exports, and per-interpreter identity) across a
 stable, versioned C ABI boundary. The boundary is wrapped by a safe Rust SDK
-for plugin authors.
+for plugin authors. Checked type metadata/signatures may be supplied by the
+plugin; exports without declared signatures surface in script code as `any`
+boundary values and require explicit narrowing before typed use (§4.13.6).
+The compile gate loads and validates plugin descriptors/type metadata during
+the static phase (§9.5) before any plugin function is called.
 
 **Enabled by policy, not by the script.**
 
 - The official CLI enables dynamic plugin loading by default for commands that
-  execute scripts (`run`, `repl`, and `test`) and accepts `--no-plugins` to
+  check, compile, or execute scripts (`check`, `build`, `run`, `repl`, and
+  `test`) and accepts `--no-plugins` to
   disable it for an invocation (§12.1). When disabled, no plugin search
   directory is consulted and no plugin library is loaded; imports that only a
   plugin could satisfy fail as module-not-found.
@@ -4645,15 +4954,23 @@ for plugin authors.
 
 - **Lex error display:** `line:col: msg` (`LexError::fmt`).
 - **Parse error display:** `line:col: msg` (`ParseError::fmt`).
+- **Compile/type error display:** `PATH: line:col: error: MESSAGE`, optionally
+  followed by notes/labels with secondary source locations (expected/found
+  types, declaration site, missing match cases). Multiple independent type
+  errors are reported in source order in one compile pass. Exit code 1 in file
+  mode; the REPL prints `Error: MESSAGE` and rejects that input.
 - **Runtime error display:** `line N: msg` if `line > 0`, else `msg`
   (`RuntimeError::fmt`).
 - **File wrapper output:**
   - read failure: `Error: cannot read 'PATH': ...`
   - lex/parse: `PATH: line:col: msg`
+  - compile/type errors: one or more `PATH: line:col: error: MESSAGE`
+    diagnostics (notes may follow); no program code runs
   - runtime: `Error: line N: msg` (or `Error: msg` for line 0)
-- **REPL errors:** `Error: MESSAGE` on stderr.
+- **REPL errors:** compile errors report `Error: MESSAGE` without evaluating
+  the input; runtime errors report `Error: MESSAGE` on stderr and continue.
 - All runtime expression errors carry the expression/statement line where
-  raised.
+  raised. Compile errors carry spans/lines from the checker.
 
 ### 11.2 Lexical errors
 
@@ -4683,7 +5000,9 @@ for plugin authors.
   `expected end of input, found ...`).
 - `expected function name after 'function', found ...` (only in fn-def path;
   in practice the statement-level check distinguishes by lookahead)
-- `expected parameter name, found ...`
+- `expected parameter name, found ...` / `expected type` /
+  `expected '->', found ...` / `expected '>', found ...` (type syntax and
+  generic parameter lists)
 - `expected field name, found ...`
 - `duplicate field 'NAME' in record NAME`
 - `record declarations are only allowed at the top level`
@@ -4715,7 +5034,19 @@ for plugin authors.
 - `expected expression, found ...`
 - Parse errors are flagged `is_eof` when the offending/found token is `Eof`.
 
-### 11.4 Runtime error catalogue
+### 11.4 Runtime and boundary error catalogue
+
+Entries that are statically decidable (undefined names, wrong static types,
+bad field/method names, arity/keyword mismatches at known signatures, invalid
+read-only mutations, non-exhaustive matches) are **compile errors** reported
+before execution (§11.6). The catalogue below remains normative for runtime
+failures that survive static checking and for errors reachable when values
+cross an `any`/host/embedding boundary:
+
+Entries below that mention runtime dynamic type names, record/enum type
+values, or truthiness describe boundary-only checks; their statically
+decidable equivalents are compile errors under §11.6, and runtime `type()`
+names use `int`/`float` rather than `number`.
 
 **Variables / calls / flow**
 
@@ -4944,18 +5275,18 @@ code 1 in file mode):
 Dynamic plugin load/ABI/descriptor errors are detected while resolving the
 module graph (§9.5 step 2, §10.8) before any module body runs.
 
-**Import-resolution errors during initialization** (detected in §9.5 step 4
-after the dependency's exports are frozen and before the importing module's
-body runs; exit code 1 in file mode; the dependency has already initialized
-and is not rolled back):
+**Import/interface resolution errors** (detected during interface collection
+and typechecking in §9.5 step 4, before any module body runs; exit code 1 in
+file mode):
 
 - `module 'a.b' has no exported name 'x'`
 - `name 'x' in module 'a.b' is private`
 
-**Runtime / top-level binding errors:**
+**Compile-time read-only/type errors** (statically rejected before execution;
+retained as catchable runtime errors only at untyped boundary paths):
 
 - `cannot assign to imported binding 'x'` (bare, compound, or destructuring
-  assignment at module top level)
+  assignment to an imported binding)
 - `cannot mutate imported binding 'x' (read-only)` (place assignment or a
   mutating method of a copy-on-write container through a `from`-imported
   binding; shared-handle `cell`/host mutation remains allowed, §7.1)
@@ -4966,21 +5297,61 @@ and is not rolled back):
   container, e.g. `ns.items.append(1)`; shared-handle calls such as
   `ns.c.set(v)` on an exported cell or mutating host methods are allowed,
   §9.4)
-- ordinary type errors mention `module` where a namespace is used as an
-  unsupported operand/receiver (`cannot index <module a.b> (type module)`,
+- unsupported operations involving a module namespace at an `any` boundary
+  remain catchable runtime errors (`cannot index <module a.b> (type module)`,
   `cannot iterate over module`, `module has no method 'name'`, etc.).
+
+### 11.6 Compile-time type and contract errors
+
+All errors in this section are detected by the compile gate (§4.13.7) before
+any module body executes. They are not catchable by `try`/`catch`.
+
+**Typing and inference**
+
+- type mismatch (expected/found types in the diagnostic): assignment,
+  argument, return, container element, field, branch unification, operator
+  operands;
+- `cannot infer type of ...; add a type annotation` for unresolved type
+  variables (empty collections, unannotated ambiguous lambdas/helpers);
+- non-boolean condition/guard/boolean operand (`condition must be bool` etc.);
+- generic constraint violation (`type T does not satisfy Eq/Ord/Key`);
+- comparison/ordering/equality on incompatible types; split numeric mixing
+  (`cannot mix int and float; use float(...) or integer(...)`);
+- immutable/read-only operation: string index assignment, enum place
+  assignment, captured/imported binding mutation, namespace mutation;
+- call errors at statically known signatures: wrong arity, unknown/missing/
+  duplicate keyword argument, non-callable callee, unknown field/method,
+  wrong method argument types.
+
+**Flow and declarations**
+
+- definite-assignment error: `local variable 'NAME' is used before
+  assignment` (possibly-uninitialized path);
+- `'return' outside a function`, `'break' outside a loop`,
+  `'continue' outside a loop`;
+- missing return on a path for a non-`none` return type;
+- non-exhaustive `match` (lists missing variants/cases); unreachable arm
+  warnings/errors as specified in §6.6;
+- duplicate/invalid module declarations, missing private/exported module
+  names, imported binding conflicts, and module interface mismatches (§9).
+
+**Boundary narrowing**
+
+- use of an `any` value in an operation that requires a concrete type
+  (`cannot use value of type any here; narrow it first with 'is' or match`);
+- impossible type test between unrelated concrete types;
+- top-level export missing a required contract annotation (§4.13.1).
 
 ---
 
 ## 12. CLI and Tooling
 
-The `lv` binary is the single entry point for running scripts, the REPL,
-linting, testing, and formatting. All subcommands share the same lexer, parser,
-resolver, and diagnostics engine, and tooling adds zero startup cost to normal
-script execution (§12.7). The 0.1.0 reference implementation provides the runner
-and REPL plus initial `lint`, `test`, and `fmt` subcommands with a small
-rule/format subset (§14.4); the full tooling interface below is the specified
-design.
+The `lv` binary is the single entry point for checking, compiling, running
+scripts, the REPL, linting, testing, and formatting. All subcommands share the
+same lexer, parser, module resolver, static type checker, and diagnostics
+engine (§4.13, §9.5); the compile gate is mandatory for checking, building,
+running, testing, and REPL input. Tooling subcommands other than `check`/`build`
+do not add cost to normal execution beyond the compile gate (§12.7).
 
 ### 12.1 Command model
 
@@ -4988,6 +5359,10 @@ Invocation forms:
 
 ```
 lv                                     start the REPL
+lv check [--root DIR] [--no-plugins] [paths...]
+                                       parse + typecheck without executing
+lv build [--root DIR] [--no-plugins] [paths...]
+                                       full compile: typecheck + IR/bytecode verify
 lv run [--root DIR] [--no-plugins] [--] <file.lv> [args...]
 lv <file.lv> [args...]                 shorthand for 'lv run <file.lv> [args...]'
 lv repl [--root DIR] [--no-plugins]
@@ -5002,54 +5377,62 @@ lv --version | -V                      print lv VERSION
 lv version                             same as --version
 ```
 
-- A first argument matching one of the reserved subcommands (`run`, `repl`,
-  `lint`, `test`, `fmt`, `disasm`, `help`, `version`) selects that command.
-  Any other first argument not starting with `-` is treated as a script path
-  and runs as shorthand for `lv run` (arguments after it are passed to the
-  script). An unknown option or other invalid first argument is a usage error
-  and exits 2. A source file whose name collides with a subcommand is run
-  explicitly with `lv run ./lint`.
+- A first argument matching one of the reserved subcommands (`check`, `build`,
+  `run`, `repl`, `lint`, `test`, `fmt`, `disasm`, `help`, `version`) selects
+  that command. Any other first argument not starting with `-` is treated as
+  a script path and runs as shorthand for `lv run` (arguments after it are
+  passed to the script). An unknown option or other invalid first argument is
+  a usage error and exits 2. A source file whose name collides with a
+  subcommand is run explicitly with `lv run ./lint`.
 - `--no-plugins` disables dynamic native plugin loading for that invocation.
-  It is accepted by `run`, `repl`, and `test` (before the source file path);
-  when given, no plugin search directory is consulted and no plugin library
-  is loaded (§10.8). Without it, those commands have dynamic plugin loading
-  enabled by default and search only `<project-root>/src/`. `lint` and `fmt`
+  It is accepted by `check`, `build`, `run`, `repl`, and `test` (before source
+  paths); when given, no plugin search directory is consulted and no plugin
+  library is loaded (§10.8). Without it, those commands enable dynamic plugin
+  loading by default and search only `<project-root>/src/`. `lint` and `fmt`
   never load plugins.
 - `lv` with no arguments starts the REPL.
 - `--help` / `-h` and `help` print help and exit 0; `--version` / `-V` and
-  `version` print `lv VERSION` (for this release, `lv 0.1.0`) and
-  exit 0. Any of these combined with extra arguments prints the usage line to
-  stderr and exits 2. Help lists the invocation forms; its exact wording is
+  `version` print `lv VERSION` (for this release, `lv 0.2.0`) and exit 0. Any
+  of these combined with extra arguments prints the usage line to stderr and
+  exits 2. Help lists the invocation forms; its exact wording is
   non-contractual.
 - `--root <dir>` overrides the project root for that invocation (§9.2).
-  Without it, tool commands (`lint`, `test`, `fmt`) use the nearest
-  ancestor `levitas.toml` from the current working directory, falling back to
-  the current working directory. `run` and `repl` resolve the project root as
-  specified in §9.2 (manifest search is lazy and only runs for files that
-  contain top-level `import`/`from` declarations).
+  Without it, tool commands (`check`, `build`, `lint`, `test`, `fmt`) use the
+  nearest ancestor `levitas.toml` from the current working directory or the
+  nearest manifest for explicit file paths, falling back to the current
+  working directory. `run` and `repl` resolve the project root as specified
+  in §9.2 (manifest search is lazy and only runs for files that contain
+  top-level `import`/`from` declarations).
 - `--` ends option parsing before the source file path, allowing files whose
   names start with `-`.
 - `paths...` accepts files and directories resolved from the current working
   directory; directories are scanned recursively for `*.lv`, skipping hidden
-  directories and `target/`. When no path is given, `lint` and `fmt`
-  scan the project root, and `test` scans `<project-root>/tests/` if that
-  directory exists, otherwise the project root.
-- Diagnostics are printed to stderr as `PATH:LINE:COL: MESSAGE` (with an
-  optional severity prefix). Exit codes are: `0` clean; `1` errors (including
-  definite lint errors), lint warnings under `--deny-warnings`, or failing
-  tests; `2` usage/internal error.
-  Machine-readable output and stable diagnostic identifiers are extensions of
-  this interface.
-- *0.1.0 reference detail:* the current binary implements the invocation forms
-  above, including `run`, the bare-script shorthand, `repl`, `lint`, `test`,
-  `fmt`, `disasm`, `help`, `version`, `--root`, `--deny-warnings`,
-  `--check`, `--filter`, `--stage`, `--no-plugins`, and dynamic native plugin loading
-  (§10.8); the tool subcommands provide the initial subsets listed in §14.4,
-  and arguments after the script path become `args()`.
-- `lv disasm [--stage STAGE] <paths...>` is a diagnostic tooling command
-  that prints a non-contractual program dump. `STAGE` selects `hir`, `ssa`,
-  `lir`, or `bytecode` (the default); its output format is not part of the
-  language or CLI compatibility contract.
+  directories and `target/`. When no path is given, `check`, `build`, `lint`,
+  and `fmt` scan the project root, and `test` scans
+  `<project-root>/tests/` if that directory exists, otherwise the project
+  root. For `check`/`build`, each explicit file or each `.lv` file under a
+  directory is checked as an entry (its reachable import graph is checked
+  once per unique canonical module).
+- **`lv check`** runs the compile gate only: lex/parse, module graph
+  resolution/validation, interface collection, and whole-program typechecking
+  with inference/constraint solving. It executes no code, generates no
+  bytecode, and reports all syntax/type/contract diagnostics; exit 0 when
+  clean, 1 on errors. It is the fast verification command for editors and CI.
+- **`lv build`** runs the full front end and compiler: the compile gate plus
+  HIR normalization, SSA construction/optimization, LIR lowering, and core
+  bytecode encoding/verification (§13.4). In this pivot release it writes no
+  on-disk artifact yet; success means the whole reachable graph typechecked
+  and compiled to verified bytecode. Exit 0 when clean, 1 on errors.
+- **Diagnostics** are printed to stderr as `PATH:LINE:COL: error: MESSAGE`
+  (or `warning: MESSAGE` for lint warnings), with optional notes/labels.
+  Exit codes are: `0` clean; `1` errors (compile/type/load/runtime errors,
+  definite lint errors, lint warnings under `--deny-warnings`, or failing
+  tests); `2` usage/internal error. Machine-readable output and stable
+  diagnostic identifiers are extensions of this interface.
+- `lv disasm [--stage STAGE] <paths...>` is a diagnostic tooling command that
+  prints a non-contractual program dump. `STAGE` selects `hir`, `ssa`, `lir`,
+  or `bytecode` (the default); its output format is not part of the language
+  or CLI compatibility contract. It typechecks the input first.
 
 ### 12.2 Running files
 
@@ -5058,12 +5441,17 @@ lv version                             same as --version
    code 1.
 2. Lexes and parses. Lex/parse error: prints `PATH: line:col: MESSAGE` to
    stderr, exit code 1.
-3. Creates a fresh interpreter (root module) with dynamic native plugin
+3. Runs the **compile gate** for the whole reachable module graph (§9.5):
+   resolves imports/plugins, builds checked interfaces, typechecks all bodies,
+   and rejects any compile/type/contract/interface error before any module body
+   runs. Compile errors print `PATH: line:col: error: MESSAGE` diagnostics to
+   stderr, exit code 1.
+4. Creates a fresh interpreter (root module) with dynamic native plugin
    loading enabled by default unless `--no-plugins` was given (§10.8), sets
-   script arguments from the arguments after the file path (`args()`), and
-   executes the program in the project root environment (§9.2). Success exit
-   code is 0. Expression statement results are discarded (nothing prints
-   except via `print`).
+   script arguments from the arguments after the file path (`args()`), compiles
+   the checked AST through HIR/SSA/LIR/bytecode, and executes the program in
+   the project root environment (§9.2). Success exit code is 0. Expression
+   statement results are discarded (nothing prints except via `print`).
    Uncaught runtime error: prints `Error: MESSAGE` to stderr (runtime message
    includes `line N: ` when line > 0), exit code 1. `exit(code)` terminates
    immediately with `code` and is not catchable.
@@ -5074,10 +5462,10 @@ Started by `lv` with no arguments or by `lv repl`.
 
 - Runs inside one persistent root module whose project root is the process's
   current working directory at startup unless `--root` is given (§9.7).
-  Globals and function definitions persist across inputs.
+  Globals, function definitions, and their static types persist across inputs.
 - Prints banner `lv <version> - type 'exit' to quit, multi-line blocks are
-  joined automatically` (for 0.1.0:
-  `lv 0.1.0 - type 'exit' to quit, multi-line blocks are joined automatically`).
+  joined automatically` (for 0.2.0:
+  `lv 0.2.0 - type 'exit' to quit, multi-line blocks are joined automatically`).
 - Prompts `lv> `; continuation prompt is `... `.
 - Reads lines from stdin. EOF exits with code 0 after printing a newline.
 - Empty/whitespace-only buffered input is cleared and re-prompted. A line whose
@@ -5087,77 +5475,69 @@ Started by `lv` with no arguments or by `lv repl`.
   - **Incomplete input** (unclosed brace/paren/bracket, trailing continuation
     token expecting an operand, unterminated string or block comment at EOF)
     keeps the buffer and switches to `... ` so the next line is appended.
-  - **Complete valid program:** clears the buffer, executes the statements
-    against the persistent interpreter. The trailing expression statement's
-    value is displayed with `repr()` when it is not `none`; any non-expression
-    statement resets the trailing result to `none`. Top-level strings therefore
-    appear quoted.
+  - **Complete program:** the input is typechecked against the accumulated
+    typed environment before evaluation. A type/compile error clears the
+    buffer, prints `Error: MESSAGE` diagnostics to stderr, leaves the
+    environment unchanged, and continues.
+  - **Checked program:** clears the buffer, compiles and executes the
+    statements against the persistent interpreter. The trailing expression
+    statement's value is displayed with `repr()` when it is not `none`; any
+    non-expression statement resets the trailing result to `none`. Top-level
+    strings therefore appear quoted. Successful bindings extend the typed
+    environment for later inputs.
   - **Lex/parse error:** clears the buffer and prints `Error: MESSAGE` to
     stderr; the REPL continues.
   - **Runtime error:** prints `Error: MESSAGE` to stderr; the REPL continues.
     Top-level `return`/`break`/`continue` outside their valid contexts are
-    reported the same way.
+    compile errors reported without evaluation.
 - Imports entered at the REPL follow the static rules of §9.7 (loaded modules
-  are cached for the session and not hot-reloaded).
+  are cached for the session and not hot-reloaded; imports are typechecked
+  before loading/caching initialization state).
 
-### 12.4 `lint` — static analysis, style and quality warnings
+### 12.4 `lint` — style and quality warnings
 
-- Lints without executing code: it lexes, parses, resolves imports and names,
-  and reports **definite** errors before the program runs. Nothing with side
-  effects is evaluated, and dynamic plugin libraries are never loaded: an
-  import that resolves to a plugin is opaque to export-name validation
-  (§10.8).
-- Definite errors include syntax errors, misplaced `return`/`break`/`continue`,
-  undefined variable references where resolution is definite, reads of
-  uninitialized function-wide locals, invalid assignment targets, place or
-  mutating-method writes to captured/imported/read-only bindings, unresolvable
-  or circular imports, import-name conflicts under §9, and variant pattern
-  heads that statically resolve to an unknown enum variant or field. Definite
-  errors fail the lint run (exit code `1`).
-- Respects dynamic language semantics: because functions can refer to module
-  globals and dynamically dispatched values, it reports only diagnostics that
-  are certain to fail; it never rejects a program that would run.
-- **Match analysis (advisory):** when the scrutinee's possible shapes are
-  statically known (for example a freshly constructed enum variant, a boolean
-  expression, or `none`), `lint` warns about non-exhaustive matches, naming
-  the missing variants or values (guarded arms never count as coverage), and
-  about arms that can never be reached (for example arms after an unguarded
-  binding or `_`, or arms naming a variant a known scrutinee cannot have).
-  These warnings carry stable diagnostic codes, print with a severity
-  prefix, and do not change the exit code. A match that is statically certain
-  to fail (a known scrutinee no arm can match, with no wildcard or binding
-  arm) is a definite error. Runtime failure remains governed by §6.6.
-- Uses the same static scoping rules as execution (§6.4, §13.4), so lint and
-  runtime agree on names and captures; parameter default expressions are
-  included in function-wide local analysis and free-variable capture sets
-  (§6.3, §6.4).
-- Style and quality rules are warnings by default and do not change the exit
-  code; `--deny-warnings` makes them exit `1`. They flag likely mistakes and
-  style drift, for example unused bindings, shadowed builtins, suspicious
-  float equality, or redundant conditions. Each rule has a stable identifier
-  so message wording can evolve; rules can be enabled, disabled, or configured
-  in `levitas.toml` (for example under a `[lint]` table).
-- Lint rules must not contradict the language's deliberate semantics (§1.4).
+- Lints without executing code: it lexes, parses, resolves imports/names, and
+  runs syntax/control-flow/style rules. Nothing with side effects is evaluated,
+  and dynamic plugin libraries are never loaded. Type errors are owned by
+  `lv check`/`lv run`/`lv build` (the checker), not lint; lint may reuse
+  checked facts for type-aware style rules when available.
+- Lint reports warnings by default and does not change the exit code;
+  `--deny-warnings` makes warnings exit `1`. Syntax errors are always errors
+  (exit `1`).
+- Style and quality rules flag likely mistakes and style drift, for example
+  unused bindings, shadowed builtins, suspicious float equality, redundant
+  conditions, or unnecessary annotations. Each rule has a stable identifier so
+  message wording can evolve; rules can be enabled, disabled, or configured in
+  `levitas.toml` (for example under a `[lint]` table).
+- Lint rules must not contradict the language's deliberate semantics (§1.4)
+  or duplicate hard compile errors already enforced by the type checker
+  (undefined names, non-exhaustive matches, invalid read-only mutations, etc.).
+- When lint is run on a project with type errors, it reports its own style/
+  syntax findings and notes that `lv check` is needed for full verification;
+  it does not claim the program is type-correct.
 
 ### 12.5 `test` — built-in test runner
 
 - Discovers test files by convention (`*_test.lv`; default
   `<project-root>/tests/` when it exists, otherwise the project root or the
-  explicit paths given), each run in an isolated module environment under §9 so
-  top-level state does not leak between test files. Imports resolve from the
-  project root (§9.2), so `tests/math_test.lv` can `import utils.math`.
+  explicit paths given), each typechecked by the compile gate and run in an
+  isolated module environment under §9 so top-level state does not leak between
+  test files. Imports resolve from the project root (§9.2), so
+  `tests/math_test.lv` can `import utils.math`.
 - Tests are registered through `std.test` (§10.5):
   `from std.test import test, assert, assert_eq`; a test is
-  `test("name", function() { ... })` (or an expression-bodied lambda such as
-  `test("name", () => assert_eq(1 + 1, 2))`). Assertion failures and uncaught
-  runtime errors inside a test fail that test; each test reports pass/fail,
-  source location, and expected vs actual values on failure.
+  `test("name", function() { ... })` or an expression-bodied lambda such as
+  `test("name", () => assert_eq(1 + 1, 2))` (static types checked against the
+  `std.test` signatures). Compile/type errors in a test file fail that file
+  before any test body runs; assertion failures and uncaught runtime errors
+  inside a test fail that test; each test reports pass/fail, source location,
+  and expected vs actual values on failure.
 - Output is deterministic, with a summary of passed, failed, and skipped tests
-  and a non-zero exit code if any test fails or no tests are found. `--filter`
-  selects tests by name.
+  and a non-zero exit code if any test fails, fails to compile, or no tests are
+  found. `--filter` selects tests by name.
 - Test-only functionality (`std.test`, test discovery) is never loaded during
-  normal script execution; the runner adds no startup cost to
-  `lv run`.
+  normal script execution; the runner adds no startup cost to `lv run` beyond
+  the shared compile gate.
 
 ### 12.6 `fmt` — canonical formatter
 
@@ -5179,43 +5559,54 @@ Started by `lv` with no arguments or by `lv repl`.
     are never split. When a list/map literal, call argument list, or parameter
     list is forced multiline, it uses one element per line with a trailing
     comma.
-  - Single spaces around binary/assignment operators and after commas and map
-    colons; no padding inside parentheses/brackets. Unary `-` and `~` bind
-    directly to their operand with no space; `not` takes one space (`not x`);
-    lambdas use `x => expr`.
+  - Single spaces around binary/assignment operators, type arrows `->`, and
+    after commas and map colons; no padding inside parentheses/brackets. Unary
+    `-` and `~` bind directly to their operand with no space; `not` takes one
+    space (`not x`); lambdas use `x => expr`; `is` uses single spaces
+    (`value is int`).
+  - Type syntax: `name: Type` in parameters, typed bindings, record/enum
+    fields, `-> ReturnType` in functions and function types, generic parameter
+    lists `<T: Eq + Ord>` without spaces inside `<...>`, type arguments
+    `list<T>`/`map<K, V>` without space before `<`, optional suffix directly
+    after the type (`Point?`), and function types formatted as
+    `(x: int, y: string = ...) -> bool` / `async (x: int) -> int`. Typed match
+    patterns format as `name: Type`.
   - `enum` declarations put each variant on its own line with a trailing comma
-    when multiline; variant field lists use the comma-separated record style
-    and `{ field: value }` construction literals keep single spaces inside
-    braces. `match` puts one arm per line as `pattern [if guard] => body`; a
-    block arm's `{` stays on the arm line (`pattern => {`), and a zero-field
-    variant is formatted without braces (`Color.Red`).
+    when multiline; typed variant field lists use the comma-separated record
+    style (`Circle { radius: float }`) and `{ field: value }` construction
+    literals keep single spaces inside braces. `record Name<T> { x: int, y:
+    int }` follows the same comma-separated record style. `match` puts one arm
+    per line as `pattern [if guard] => body`; a block arm's `{` stays on the
+    arm line (`pattern => {`), and a zero-field variant is formatted without
+    braces (`Color.Red`).
   - `elif` clauses follow the closing-brace style (`} elif cond {`,
     `} else {`). `else if` chains are written canonically with `elif`;
     reformatting the result reproduces the same text.
   - Parameter defaults and keyword arguments use single spaces around `=`:
-    `function f(a, b = 10) {`, `f(1, timeout = 30)`.
+    `function f(a: int, b: int = 10) -> int {`, `f(1, timeout = 30)`.
   - Runs of blank lines collapse to at most one; comments keep their text and
     are placed on their own line or remain at end of line.
-- `lv fmt <paths...>` rewrites files in place; `lv fmt --check
-  <paths...>` writes nothing and exits `1` if any file would change, printing
-  the file names.
-- Formatting never depends on evaluation.
+- `lv fmt <paths...>` rewrites files in place; `lv fmt --check <paths...>`
+  writes nothing and exits `1` if any file would change, printing the file
+  names. Formatting never typechecks or evaluates code (it must accept any
+  syntactically valid file, including one with type errors).
 
 ### 12.7 Shared front end and zero runtime cost
 
-- All tools share one lexer, parser, diagnostics engine, and module resolver.
-  The parser retains trivia (comments and spacing) for the formatter and
-  linter.
-- Tooling code is compiled into the same binary, but parsing for tools,
-  resolver tables, and diagnostic rendering run only when the corresponding
-  subcommand is invoked. Runner and REPL startup paths must not initialize
-  tooling state (see §13.3).
+- All tools share one lexer, parser, module resolver, type checker, and
+  diagnostics engine. The parser retains trivia (comments and spacing) for the
+  formatter and linter.
+- The compiler front end (including the type checker) always runs as the
+  compile gate for `check`, `build`, `run`, `test`, and the REPL; its cost is
+  part of cold start and is measured in §13. Tooling-only code (lint rules,
+  formatter layout, test discovery) is compiled into the same binary but runs
+  only when the corresponding subcommand is invoked; runner and REPL startup
+  paths must not initialize tooling state beyond the shared compile gate.
 - A stable diagnostic code accompanies each diagnostic so scripts, editors,
   and CI can key on codes while human-readable wording remains non-contractual
   (§15.2).
 
 ---
-
 ## 13. Performance, Footprint, and Execution Model
 
 This section specifies Levitas's performance goals, the 2026-12 reference
@@ -5226,8 +5617,9 @@ requirements (§13.4).
 
 Levitas aims at the opposite end of the spectrum from heavyweight runtimes:
 
-1. **Fastest cold start** among mainstream dynamic scripting languages in the
-   benchmark class: process launch to the first printed line after typical
+1. **Fastest cold start** among mainstream statically typed scripting
+   languages in the benchmark class: process launch, parse, whole-graph type
+   check/compile gate, and execution to the first printed line after typical
    initial setup (standard-library imports, constants, helper and type
    definitions, and config parsing), measured as time to first print rather
    than process exit—not an empty script and not a bare `print`.
@@ -5284,7 +5676,17 @@ guarantee.
 
 - **Nothing heavy on the startup path.** No prelude scripts, no eagerly
   initialized native modules, no background threads or runtime services, and
-  no tooling initialization unless a tooling subcommand is invoked.
+  no tooling initialization unless a tooling subcommand is invoked. The compile
+  gate (parse + whole-graph type check) is part of the startup path for
+  `run`/`test`/REPL, but it allocates no AST/type data at runtime: types are
+  erased before bytecode execution, and the builtin/stdlib signature catalog is
+  compact and loaded with the binary rather than interpreted. `lv check` and
+  `lv build` reuse the same lean front end; there is no external toolchain or
+  daemon.
+- **Static checking is compile-time work, not runtime reflection.** Runtime
+  values carry no type tags beyond the existing value kind needed for exact
+  semantics and `any`/host boundaries; type-driven checks are resolved by the
+  checker and do not add per-operation dispatch overhead to typed code.
 - **Lazy concurrency.** No OS thread, thread pool, task scheduler thread, or
   host async loop is started at startup. The root task executes on the calling
   thread; async executor state is allocated only when async operations/tasks
@@ -5312,18 +5714,27 @@ guarantee.
 - **Cheap values.** Preserve copy-on-write so copies stay pointer copies;
   avoid eager container copies, per-call captures beyond what semantics
   require, and unnecessary allocations in hot paths.
-- **Compile only what is needed.** Tooling features (`fmt`, `lint`, `test`)
-  and program preparation must fit inside the cold-start budget; the benchmark
-  harness gates this.
+- **Compile only what is needed.** Tooling features (`fmt`, `lint`, `test`),
+  the compile gate, and program preparation must fit inside the cold-start
+  budget; the benchmark harness gates this.
 - **Measure every change.** Cold start, total time, warm time, and peak memory
   are compared before and after performance-sensitive changes.
 
 ### 13.4 Execution model and conformance
 
-Levitas is defined by its observable semantics in §§2–11. Internal execution
-strategy, program representation, memory layout, and optimization techniques
-are implementation details, not part of the language contract (see §15.4).
-Any implementation must satisfy these requirements:
+Levitas is defined by its observable static and runtime semantics in §§2–11.
+Internal execution strategy, program representation, memory layout, and
+optimization techniques are implementation details, not part of the language
+contract (see §15.4). Any implementation must satisfy these requirements:
+- **Compile-gate conformance.** Every implementation must parse, resolve, and
+  typecheck the whole reachable module graph before executing any module body;
+  programs with compile/type/contract errors are rejected with diagnostics and
+  never partially run. Static types are erased before runtime execution and do
+  not change runtime value semantics except where specified (split `int`/
+  `float`, runtime `type()`, `any` boundary checks, typed module/task/collection
+  boundary validation). Runtime checks that remain (overflow, bounds, missing
+  keys, byte ranges, NaN, `any` narrowing casts, host/embedding argument
+  validation) are observable and must match §§4–11.
 
 - **Observable conformance.** Evaluation order, scoping and capture rules,
   diagnostics, copy-on-write isolation, equality/ordering, error conditions
@@ -5393,19 +5804,35 @@ Any implementation must satisfy these requirements:
 All design sections (§§2–13) are normative; there is no core-versus-future
 split. This section records the stable commitments, candidates still under
 consideration, deliberate non-goals, and the current implementation status and
-remaining gaps of the 0.1.0 reference implementation.
+migration gaps of the reference tree.
 
 ### 14.1 Stable core commitments
 
 The following are not expected to change as Levitas grows:
 
+- **Strict static typing with a mandatory compile gate.** Whole reachable
+  module graphs are parsed, resolved, and typechecked before any module body
+  executes; compile/type errors reject the program before runtime. Exported
+  declarations carry explicit contracts; locals, lambdas, and unambiguous
+  private helpers infer. Records/enums are nominal with explicit generics and
+  compiler-known `Eq`/`Ord`/`Key` constraints; `int` and `float` are distinct
+  with no implicit numeric coercion; equality/ordering/conditions require
+  matching operator types; `any` is confined to declared dynamic boundaries
+  and requires explicit narrowing (§4.13).
+- **Compile gate, not a heavy build system.** `lv check` runs the front end,
+  `lv build` runs the front end plus verified IR/bytecode compilation, and
+  `lv run`/`lv test`/REPL typecheck before execution; no external compiler
+  toolchain or daemon is required. There is no mandatory on-disk artifact to
+  run a script (§12, §13).
 - Copy-on-write value semantics by default for containers and bytes,
   structural equality for containers, bytes, and errors, and explicit shared
   mutation only through `std.cell` handles and native host values.
-- Nominal data types with value semantics: `record` product types and closed
-  `enum` sum types with named fields and qualified variants; runtime-checked
-  `match` expressions with guards, bindings, and a catchable no-match error,
-  with static exhaustiveness advice only (§4.10, §4.11, §6.6).
+- **Nominal data types and statically exhaustive pattern matching.**
+  `record` product types and closed `enum` sum types with named, typed fields,
+  optional generic parameters, and qualified variants; `match` expressions are
+  statically checked for variant/field correctness and exhaustiveness, with
+  guards accounting conservatively. Runtime no-match errors remain only for
+  untyped `any` boundary scrutinees (§4.10, §4.11, §6.6).
 - Explicit text/binary separation: `string` is an immutable Unicode scalar
   sequence, `bytes` is a COW byte buffer with integer byte values 0–255;
   conversions are explicit UTF-8 (`bytes(s)`, `b.decode()`), never implicit,
@@ -5415,39 +5842,52 @@ The following are not expected to change as Levitas grows:
   normal values, and a scoped collector only for cycles rooted at shared
   handles (`cell`, `task`, `channel`; zero cost for scripts that never create
   one). Leak-free ownership for host values and callbacks.
-- Lexical scoping with function-wide locals, by-value closure capture,
-  read-only captured/imported bindings, and module-global place mutation.
-- Explicit truthiness (only `false` and `none`) and explicit type rules with no
-  silent coercion; exact integer/float equality without lossy `i64`-to-`f64`
-  casts.
+- **Lexical scoping, definite assignment, and read-only captures.** Function-
+  wide locals have one static type per binding; reads of possibly-uninitialized
+  locals are compile errors; closures capture by value with checked types;
+  captured/imported bindings are statically read-only; module-global COW place
+  mutation remains allowed.
+- **Explicit semantics with no coercion.** No implicit numeric/string
+  conversion; `int`/`float` never mix; conditions/`and`/`or`/`not` require
+  `bool`; equality/ordering require same-type operands; `boolean(x)` is the
+  explicit truthiness conversion; exact integer arithmetic with checked
+  overflow and distinct `int`/`float` values (§4.1, §4.2, §5).
 - Explicit formatting and call ergonomics: opt-in `f"..."` formatted strings
-  with `{expr}` Display interpolation; `elif` as `else if` sugar; default
-  parameter values evaluated at call time and keyword arguments for
-  user-defined functions and named native module exports, with positional-only
-  built-in/method callables and unnamed native exports (§2.6, §3.2, §6.3).
-- Catchable runtime errors as structured `error` values with deterministic
-  unwinding and `finally` execution on every exit path.
-- Single-binary, no-build-step execution with fast cold start and small peak
-  memory (§13).
-- Deterministic execution whose observable semantics conform to this
-  specification, independent of internal execution strategy.
-- Concurrency architecture (settled and implemented, validated by the
-  conformance and leak-regression suites of §13.5): isolates with private
-  heaps execute in parallel, each isolate runs a cooperative single-threaded
-  FIFO executor, async calls are lazy, tasks are structured under owners with
-  persistent cooperative cancellation and explicit shielding, and values cross
-  isolate boundaries by value transfer (cells become independent copies;
-  channels and shared host values are the only shared concurrent handles)
-  (§6.7, §10.7).
+  with `{expr}` Display interpolation; `elif` as `else if` sugar; typed default
+  parameter values evaluated at call time and keyword arguments checked
+  statically for user-defined functions and named native module exports, with
+  positional-only built-in/method callables and unnamed native exports (§2.6,
+  §3.2, §6.3).
+- **Catchable runtime failures** as structured `error` values with deterministic
+  unwinding and `finally` execution on every exit path; compile errors are not
+  catchable. Unchecked `try`/`catch`/`finally`/`throw` remains (§6.2).
+- Single-binary toolchain with fast cold start and small peak memory; the
+  compile gate stays lean and is measured with startup (§12, §13).
+- Deterministic execution whose observable static and runtime semantics
+  conform to this specification, independent of internal execution strategy.
+- Concurrency architecture (settled and retained from the runtime baseline,
+  validated by the conformance and leak-regression suites of §13.5): isolates
+  with private heaps execute in parallel, each isolate runs a cooperative
+  single-threaded FIFO executor, async calls are lazy and typed as `task<T>`,
+  tasks are structured under owners with persistent cooperative cancellation
+  and explicit shielding, and values cross isolate boundaries by value transfer
+  (cells become independent copies; channels and shared host values are the
+  only shared concurrent handles) (§6.7, §10.7).
 - Explicit channels are bounded (rendezvous or positive capacity; no unbounded
-  channel) and all cross-boundary transfer is explicit and atomic.
-- Readable word-form boolean operators and teaching-oriented diagnostics.
+  channel), typed `channel<T>`, and all cross-boundary transfer is explicit and
+  atomic.
+- Readable word-form boolean operators and teaching-oriented diagnostics,
+  including type diagnostics with expected/found types and source locations.
 
 ### 14.2 Under consideration (no commitment)
 
 These are candidate ergonomics and features that may be adopted after
 evaluation against §1.2 and §1.3. Appearance here is not a promise:
 
+- User-defined traits/interfaces beyond the compiler-known `Eq`/`Ord`/`Key`
+  constraints, and explicit call-site generic type arguments (`f<T>(...)`).
+- An on-disk serialized build artifact format for `lv build` and cross-invocation
+  caching (the 0.2.0 compilation pipeline runs in memory without serialization).
 - String literal extensions: raw strings, triple-quoted/multi-line strings,
   `\u{...}` and `\xNN` escapes in string literals, and format specifications
   or conversion flags inside formatted-string interpolations.
@@ -5466,16 +5906,16 @@ evaluation against §1.2 and §1.3. Appearance here is not a promise:
   patterns, or-patterns, binding patterns with `@`, range patterns, and
   pattern tests in `if`/`while` conditions (`if`-`let`-style).
 - Additional enum and record ergonomics: first-class variant constructors,
-  positional payloads, default field values, field type annotations, methods
-  on records or enums, and open/extensible enums. Records and enums
-  themselves are settled (§4.10, §4.11, §6.6).
+  positional payloads, default field values, methods on records or enums, and
+  open/extensible enums. Typed fields and generic parameters are settled
+  (§4.10, §4.11, §6.6).
 - Binary ergonomics beyond §4.12: zero-copy byte views/slices, bit-level
   `<<...>>`-style construction and binary pattern matching, split/join/replace
   and other byte-string methods, base64 helpers, additional text encodings
   (for example a `std.encoding` module), and typed numeric views over bytes.
 - A `set` type, comprehensions, generators. If language-level generators are
-  added, a generator value implements the iterator protocol of §10.3 so `for`
-  and iterator consumers need no new rules.
+  added, a generator value implements the typed iterator protocol of §10.3 so
+  `for` and iterator consumers need no new rules.
 - Channel select (waiting on multiple channels), task race/any combinators,
   and async timeout helpers. The v1 concurrency primitives provide explicit
   `spawn`, `scope`, `shield`, `await`, `cancel`, and bounded channel
@@ -5493,18 +5933,24 @@ evaluation against §1.2 and §1.3. Appearance here is not a promise:
 These are deliberately excluded from the core language. Revisiting one
 requires an explicit spec revision; they are not merely unimplemented:
 
+- **Implicit dynamic typing, untyped bypasses, or `any` as a general opt-out.**
+  Strict static types are mandatory; `any` exists only at declared host/JSON/
+  plugin/embedding boundaries and must be narrowed explicitly. No implicit
+  truthiness of non-boolean values, no implicit numeric/string coercion, and no
+  implicit `int`/`float` mixing.
 - **Reference semantics for every value / shared mutable aliasing by default.**
-  Shared mutation is opt-in through \`std.cell\`, channels, and host values;
+  Shared mutation is opt-in through `std.cell`, channels, and host values;
   ordinary assignment, capture, and imports stay value-semantic or read-only,
   and cells are copied independently across isolate boundaries.
 - **A general tracing garbage collector for ordinary values.** Normal COW
   values carry no collector metadata overhead and never enter a tracing
-  collector. A
-  scoped cycle collector exists only for cycles rooted at shared handles
-  (\`cell\`, \`task\`, \`channel\`; every possible cycle must pass through one);
-  scripts that create none pay zero cost (§1.3, §10.5, §10.7).
-- **A mandatory compile or build step to run a script**, a daemon, or heavy
-  runtime services on the startup path.
+  collector. A scoped cycle collector exists only for cycles rooted at shared
+  handles (`cell`, `task`, `channel`; every possible cycle must pass through
+  one); scripts that create none pay zero cost (§1.3, §10.5, §10.7).
+- **A mandatory on-disk build artifact or external build toolchain to run a
+  script**, a daemon, or heavy runtime services on the startup path. The
+  compile gate is mandatory and runs in-process; no artifact is required to
+  exist before `lv run` and no external compiler/build system is required.
 - **Eager loading of the standard library or tooling** on the startup path for
   scripts that do not use them.
 - **Macros or metaprogramming in the core**, user-defined operators, and
@@ -5531,51 +5977,65 @@ requires an explicit spec revision; they are not merely unimplemented:
   cancellation but never schedule another task. CPU-bound work uses isolates or
   explicit `await std.task.yield_now()` (§6.7).
 
-### 14.4 Current 0.1.0 implementation status
+### 14.4 Current implementation status and 0.2.0 migration
 
-The 0.1.0 reference implementation implements the language semantics of
-§§2–11. The implemented language and runtime surface includes newline-aware
-parsing, function-wide locals and by-value captures, read-only
-captured/imported bindings and place semantics, exact integer/float numbers and
-bitwise operators, NaN-key rejection, bytes, formatted strings, `elif`,
-defaults and keyword arguments, records, enums, pattern matching, catchable
-errors with `try`/`catch`/`finally`/`throw`, modules and imports with
+Version 0.2.0 of this specification is the static-typing pivot. The reference
+tree currently in this repository is the 0.1.0 dynamic implementation; the
+normative static semantics of §§2–11 are ahead of it, and the compile gate,
+type checker, split-number runtime semantics, typed standard-library signature
+catalog, and migrated corpus are the active implementation gaps. Where the
+tree and this specification disagree, this specification is authoritative.
+
+**Retained implementation baseline (0.1.0 runtime features being preserved):**
+newline-aware parsing, function-wide locals and by-value captures, COW value
+semantics and places, NaN-key rejection, bytes, formatted strings, `elif`,
+defaults and keyword arguments, nominal records/enums and pattern matching,
+catchable errors with `try`/`catch`/`finally`/`throw`, modules and imports with
 project-root resolution, host values and native modules (including dynamically
 loaded plugins through the versioned C ABI, §10.8), the embedding API, the
 scoped cycle collector for `std.cell`/`task`/`channel` shared-handle cycles,
-the concurrency runtime of §§6.7 and 10.7 (async/await syntax,
-per-isolate FIFO task executors and structured scope closing, persistent
-cooperative cancellation and shielding, nested `std.task.scope`/`std.task.shield`
-tasks, bounded channels with atomic multi-wait registration, isolates with
-transfer snapshots and reachable module-environment transfer, the channel-graph
-cycle collector, the async host-operation ABI, and `std.time.sleep`), and the
+the concurrency runtime of §§6.7 and 10.7 (async/await syntax, per-isolate FIFO
+task executors and structured scope closing, persistent cooperative
+cancellation and shielding, nested `std.task.scope`/`std.task.shield` tasks,
+bounded channels with atomic multi-wait registration, isolates with transfer
+snapshots and reachable module-environment transfer, the channel-graph cycle
+collector, the async host-operation ABI, and `std.time.sleep`), and the
 bundled `std.cell`, `std.math`, `std.json`, `std.task`, `std.channel`,
-`std.isolate`, `std.time`, `std.fs`, `std.env`, and `std.process` modules.
-Features listed under Under consideration (§14.2) or as non-goals (§14.3) are
-not implementation gaps.
-
-The execution engine satisfies the layered optimization and stable-core
+`std.isolate`, `std.time`, `std.fs`, `std.env`, and `std.process` modules. The
+execution engine satisfies the layered optimization and stable-core
 requirements of §13.4; compiled program code is immutable and shared across
 isolates.
 
-The following gaps remain in 0.1.0; the specification is authoritative.
+**0.2.0 migration gaps (not yet implemented in the tree):**
 
-- **Standard library:** `std.test` and the remaining planned bundled modules
-  (`std.random`, `std.regex`) are not yet implemented.
-  (Specified in §10.5, §12.5.)
-- **Tooling:** the runner and REPL are complete. `lint` implements syntax,
-  control-flow, and undefined-variable errors plus an initial style warning
-  set (`shadowed-builtin`, `empty-block`, `float-equality`) and
-  `--deny-warnings`; import-aware diagnostics, uninitialized-local and
-  read-only-mutation checks, match exhaustiveness analysis, lint configuration,
-  and additional rules remain to be built. `test` discovers `*_test.lv` files
-  and runs each in a fresh interpreter environment with filename filtering and
-  project-root-aware imports; `std.test` registration and assertions,
-  per-test reporting, and skip support remain to be built. `fmt` validates syntax and performs conservative
-  whitespace normalization (line endings, trailing whitespace, blank-line runs,
-  trailing newline) with in-place and `--check` modes; the full canonical
-  layout pass and comment placement rules remain to be built. (Specified in
-  §12.)
+- **Static type system and compile gate:** no `levitas-types`/checker crate,
+  type syntax in AST/parser, inference/constraint solver, exhaustiveness
+  checker, `any` narrowing, or whole-graph typechecking yet; `lv run` currently
+  executes the dynamic semantics without a compile gate.
+- **Split `int`/`float` semantics:** the runtime still uses the unified
+  `number` type (`type(1) == "number"`, mixed numeric arithmetic/equality,
+  runtime float-to-integer coercion); all operator, conversion, builtin,
+  stdlib, formatting, and diagnostic updates required by §§4–10 remain.
+- **Typed stdlib/host catalog:** builtins, methods, and bundled/native module
+  signatures, host nominal types, typed plugin declarations, and `any` boundary
+  marking are not yet wired into a compiler signature catalog.
+- **Collection/API updates:** homogeneous containers require replacing
+  heterogeneous pairs (`enumerate`/`map.items()`/channel receive results) with
+  typed `Pair`/`Record`/`Result` step shapes as specified in §§7, 8, 10.5–10.7;
+  optional-return APIs (`map.get`, `std.env.get`, `std.process.which`, etc.)
+  are not yet marked `T?`.
+- **CLI/embedding:** `lv check`/`lv build` commands, typecheck-gated `lv run`/
+  `test`/REPL, typed embedding check/compile APIs, typed formatter/lint
+  updates, and compile-fail diagnostics are not yet implemented; `lv lint`
+  still contains checks that move to the type checker.
+- **Corpus migration:** the 391 `.lv` fixtures and 1,351 Rust tests still use
+  dynamic/type-error runtime expectations and mixed-number semantics; they
+  need annotation updates, compile-fail conversion, and split-number rewrites
+  as described in §1.5 and §12.
+- **Pre-existing 0.1.0 library/tooling gaps still apply:** `std.test` and the
+  remaining planned bundled modules (`std.random`, `std.regex`) are not yet
+  implemented; formatter canonical layout/comment placement and the full lint
+  rule registry remain to be built.
 
 ---
 
@@ -5584,30 +6044,36 @@ The following gaps remain in 0.1.0; the specification is authoritative.
 ### 15.1 Versioning
 
 - The specification is kept ahead of the implementation; the version number
-  tracks the reference implementation release, while this document is the
-  design target for the next implementation work. Pre-1.0 releases may add
-  features and revise behavior, but each change is reflected in this document
-  and noted in the changelog.
-- Patch releases fix bugs and diagnostics without intentional semantic change.
-  1.0 is expected to freeze the language contract, standard-library surface,
+  tracks the language design/release line, while this document is the design
+  target for the next implementation work. Version 0.2.0 is a deliberate
+  breaking pivot from the 0.1.0 dynamically typed design to strict static
+  typing, split `int`/`float`, and a mandatory compile gate; the migration
+  status is tracked in §14.4.
+- Pre-1.0 releases may add features and revise behavior, but each change is
+  reflected in this document and noted in the changelog. Patch releases fix
+  bugs and diagnostics without intentional semantic change. 1.0 is expected to
+  freeze the language contract, static type system, standard-library surface,
   embedding API, and CLI command interface.
 - The specified language in §§2–11 is the semantic reference that conformance
   tests must match; remaining implementation gaps are tracked in §14.4.
 
 ### 15.2 Contract and reference details
 
-- **Contractual:** values and their semantics, evaluation rules, error
-  conditions and exit codes, error value `kind` categories (new kinds may be
-  added; existing meanings stay stable), supported syntax, module resolution
-  (including dynamic plugin search order and policy, §10.8),
-  `levitas.toml` root discovery behavior, and tool subcommand exit codes. The
-  exact C ABI layouts, symbol names, and version
-  constants for dynamic plugins are defined by the separate versioned
+- **Contractual:** static types and compile-gate behavior (including exported
+  contracts, inference rules, generic constraints, narrowing, and rejection of
+  type/contract errors before execution), values and their semantics,
+  evaluation rules, error conditions and exit codes, error value `kind`
+  categories (new kinds may be added; existing meanings stay stable), supported
+  syntax, module resolution and checked interfaces (including dynamic plugin
+  search order and policy, §10.8), `levitas.toml` root discovery behavior, and
+  tool subcommand exit codes. The exact C ABI layouts, symbol names, and
+  version constants for dynamic plugins are defined by the separate versioned
   `levitas-abi` interface reference (§10.8).
-- **Non-contractual:** exact diagnostic message wording, incidental
-  implementation ordering not stated as a guarantee (for example the order in
-  which independent diagnostics are emitted), benchmark numbers, and API names
-  explicitly listed as remaining implementation choices (§15.4).
+- **Non-contractual:** exact diagnostic message wording (including exact
+  wording of type errors beyond the expected/found types and source spans),
+  incidental implementation ordering not stated as a guarantee (for example the
+  order in which independent diagnostics are emitted), benchmark numbers, and
+  API names explicitly listed as remaining implementation choices (§15.4).
 - When in doubt, a behavior is part of the contract only if this document
   states it as such or tests depend on it as language semantics.
 
@@ -5622,38 +6088,44 @@ deprecation period where feasible.
 
 ### 15.4 Remaining implementation choices
 
-All previously tracked language-design questions (binding/mutation rules,
-cells and cycle collection, newline termination, operator chaining, NaN keys,
-map dot-calls, error handling, integers, host values, the iterator protocol,
-records, enums and pattern matching, bytes, formatted strings, `elif`, default
-and keyword parameters, the Rust host API, module root and imports,
-namespace/import mutation, async/await semantics, task isolation/structured
-scopes/cancellation, channel capacity/ordering, isolate transfer rules,
-scheduler ordering, the concurrency module APIs, test API, and formatter style)
-are settled and integrated into the relevant sections. Concurrency semantics
-in §§6.7, 10.6, and 10.7 are settled and implemented, covered by the
-conformance and leak-regression tests (§13.5); refinements follow §15.3. The
-remaining choices are implementation details that do not change the language
-contract:
+All tracked language-design questions (the static type system and inference,
+generics/constraints, optional `T?`, split `int`/`float`, compile gate,
+binding/mutation rules, cells and cycle collection, newline termination,
+operator chaining, NaN keys, map dot-calls, error handling, host values, the
+typed iterator protocol, records, enums and pattern matching, bytes, formatted
+strings, `elif`, default and keyword parameters, the Rust host API, module root
+and imports, namespace/import mutation, async/await semantics, task
+isolation/structured scopes/cancellation, channel capacity/ordering, isolate
+transfer rules, scheduler ordering, the concurrency module APIs, test API, and
+formatter style) are settled and integrated into the relevant sections.
+Concurrency semantics in §§6.7, 10.6, and 10.7 are settled and implemented in
+the baseline, covered by the conformance and leak-regression tests (§13.5);
+refinements follow §15.3. The remaining choices are implementation details that
+do not change the language contract:
 
 - **Execution strategy and representation:** the execution engine,
   compilation/interpretation strategy, program representation, value layout,
-  and optimization thresholds are internal implementation details; they may
-  evolve as long as the observable semantics and guarantees of §§2–13 hold.
+  type-checker algorithm internals, and optimization thresholds are internal
+  implementation details; they may evolve as long as the observable static and
+  runtime semantics and guarantees of §§2–13 hold.
+- **Build artifact format:** serialization of checked/compiled bytecode and
+  module interfaces for an on-disk `lv build` artifact is deferred; the
+  in-memory pipeline and exit behavior of `lv build` are specified in §12.1.
 - **Remaining standard-library APIs:** exact exports and signatures of the
   planned modules `std.random` and `std.regex`, and the remaining assertion
   helper set in `std.test` (§10.5). `std.fs`, `std.math`, `std.json`,
   `std.time`, `std.env`, `std.process`, and the concurrency module APIs
-  `std.task`, `std.channel`, and `std.isolate` (including their settled
-  functions/methods of §§6.7, 10.5, 10.7) are settled; exact Rust
-  trait/type names for host async operations and isolate factory hooks remain
+  `std.task`, `std.channel`, and `std.isolate` (including their settled typed
+  functions/methods of §§6.7, 10.5, 10.7) are settled; exact Rust trait/type
+  names for host async operations and isolate factory hooks remain
   implementation details of §10.6.
 - **Formatter edge cases:** layout details within the fixed canonical style
   (2-space indentation, K&R braces, 100-column target, semicolon-free
-  statements) that preserve the same syntax tree and comments (§12.6).
+  statements, and type-annotation formatting rules of §12.6) that preserve the
+  same syntax tree and comments.
 - **Lint rule catalogue:** exact rule identifiers and default severities,
   configurable through `levitas.toml` (§12.4).
-- **Rust host API names:** exact public type, method, and module-path names of
-  the host and embedding API (§10.6) may be refined before 1.0; its semantics
-  are settled.
-
+- **Rust host API names and signature-catalog representation:** exact public
+  type, method, and module-path names of the host/embedding API (§10.6) and
+  how the compiler stores builtin/stdlib/host signatures internally may be
+  refined before 1.0; their language semantics are settled.
