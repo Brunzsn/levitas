@@ -1,0 +1,17 @@
+// Runtime key error from a missing map lookup, caught at the call boundary.
+function f() -> none {
+  m: map<string, int> = {}
+  x = m["missing"]
+}
+function run() -> int {
+  s = 0
+  for i in range(1000) {
+    try {
+      f()
+    } catch e {
+      s += 1
+    }
+  }
+  return s
+}
+run()

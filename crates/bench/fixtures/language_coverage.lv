@@ -16,58 +16,167 @@ from std.isolate import spawn
 from std.fs import read_text as read_text2
 from std.time import unix
 
-// ---- top-level literal globals ----
-g_none = none
-g_bool = true
-g_false = false
-g_int = 42000
-g_large = 9223372036854775807
-g_zero = 0
-g_float = 3.141592
-g_leading_dot = .5
-g_exp = 1.25e-3
-g_str = "line\n\ttab \"quote\" \\ end"
-g_single = 'single quoted'
-g_bytes = b"hello\x00world"
-g_list = [1, 2, 3, "four", none, true]
-g_map = {"a": 1, "b": [2, 3], 4: "num"}
-g_fmt = f"int={g_int} large={g_large} float={g_float} dot={g_leading_dot}"
+// ---- declaration types ----
+record Point { x: int, y: int }
+record Rect { origin: Point, size: list<int> }
 
-// ---- declarations ----
-record Point { x, y }
-record Rect { origin, size }
-
-enum Shape { Circle { radius }, Rect { width, height }, Empty }
-enum Token { Num { value }, Add { left, right }, Neg { value } }
+enum Shape { Circle { radius: int }, Rect { width: int, height: int }, Empty }
+enum Token { Num { value: int }, Add { left: Token, right: Token }, Neg { value: int } }
 enum Color { Red, Green, Blue }
 
+record LiteralResults {
+  x: int,
+  bits: int,
+  cmp: list<bool>,
+  logic: bool,
+  truth: list<bool>,
+  unary_ints: list<int>,
+  conv_ints: list<int>,
+  conv_floats: list<float>,
+  conv_strings: list<string>,
+  conv_bytes: bytes,
+  ranges: list<list<int>>,
+  enum_list: list<Pair<int, int>>,
+  fmt: string
+}
+
+record StringsBytesResult {
+  lower: string,
+  upper: string,
+  trimmed: string,
+  parts_ws: list<string>,
+  parts_sep: list<string>,
+  joined: string,
+  replaced: string,
+  found: int,
+  starts: bool,
+  ends: bool,
+  idx: string,
+  sl: string,
+  rev: string,
+  ln: int,
+  b2: bytes,
+  b3: bytes,
+  b4: bytes,
+  b5: bytes,
+  b6: int,
+  b7: string,
+  b8: string,
+  b9: int,
+  b10: bool,
+  b11: bool,
+  b12: bytes,
+  b13: bytes,
+  b14: int
+}
+
+record ListsMapsResult {
+  xs: list<int>,
+  popped: int,
+  popped0: int,
+  ys: list<int>,
+  count1: int,
+  index2: int,
+  get0: int,
+  ylen: int,
+  has_a: bool,
+  has_b: bool,
+  keys: list<string>,
+  vals: list<int>,
+  items: list<Pair<string, int>>,
+  got: int,
+  removed: int,
+  mcopy: map<string, int>,
+  mlen: int
+}
+
+record EnumCheckResult {
+  p2: Point,
+  eq: bool,
+  type_name: string,
+  area: int,
+  token_result: string,
+  lit: string,
+  color: Color,
+  color_map: map<Color, string>
+}
+
+record ModulesStdResult {
+  a: int,
+  b: string,
+  c_ok: bool,
+  d: int,
+  e: int,
+  f: int,
+  cell_value: int,
+  t: float,
+  content: string
+}
+
+// ---- top-level literal globals ----
+g_none: none = none
+g_bool: bool = true
+g_false: bool = false
+g_int: int = 42000
+g_large: int = 9223372036854775807
+g_zero: int = 0
+g_float: float = 3.141592
+g_leading_dot: float = .5
+g_exp: float = 1.25e-3
+g_str: string = "line\n\ttab \"quote\" \\ end"
+g_single: string = 'single quoted'
+g_bytes: bytes = b"hello\x00world"
+g_list: list<int> = [1, 2, 3]
+g_words: list<string> = ["four", "five"]
+g_flags: list<bool> = [true, false]
+g_opt: list<int?> = [1, none]
+g_map: map<string, int> = {"a": 1, "b": 2}
+g_nested_map: map<string, list<int>> = {"b": [2, 3]}
+g_keyed: map<int, string> = {4: "num"}
+g_fmt: string = f"int={g_int} large={g_large} float={g_float} dot={g_leading_dot}"
+
 // ---- literals, operators, builtins ----
-function fn_literals_and_operators(a, b) {
+function fn_literals_and_operators(a: int, b: int) -> LiteralResults {
   scaled = 3 * 4 / 2
   x = 10 + 20 - integer(scaled) % integer(5 ** 2)
   bits = (a & 255) | ((b << 2) ^ (a >> 1)) & ~b
   cmp = [a == b, a != b, a < b, a <= b, a > b, a >= b, a in [1, 2, 3]]
   logic = (a > 0 and not (b > 0)) or (a == 0 or b == 0)
-  truth = [boolean(0), boolean(""), boolean([]), not true, -a, ~b]
-  conv = [
+  empty: list<int> = []
+  truth = [boolean(0), boolean(""), boolean(empty), not true]
+  unary_ints = [-a, ~b]
+  conv_ints = [
     integer("42"),
-    float("1.5"),
-    string(42),
-    bytes("hi"),
-    type(a),
     length("hello"),
     abs(-7),
     min(a, b, 1),
     max(a, b, 2)
   ]
+  conv_floats = [float("1.5")]
+  conv_strings = [string(42), type(a)]
+  conv_bytes = bytes("hi")
   ranges = [range(3), range(1, 4), range(5, 0, -2)]
   enum_list = enumerate([10, 20, 30])
   fmt = f"{a}:{b}:{a + b}"
-  return [x, bits, cmp, logic, truth, conv, ranges, enum_list, fmt]
+  return LiteralResults {
+    x: x,
+    bits: bits,
+    cmp: cmp,
+    logic: logic,
+    truth: truth,
+    unary_ints: unary_ints,
+    conv_ints: conv_ints,
+    conv_floats: conv_floats,
+    conv_strings: conv_strings,
+    conv_bytes: conv_bytes,
+    ranges: ranges,
+    enum_list: enum_list,
+    fmt: fmt
+  }
 }
 
 // ---- strings and bytes ----
-function fn_strings_bytes(s, data) {
+function fn_strings_bytes(s: string, data: bytes) -> StringsBytesResult {
   lower = s.lower()
   upper = s.upper()
   trimmed = s.strip().lstrip().rstrip()
@@ -97,15 +206,39 @@ function fn_strings_bytes(s, data) {
   b12 = b5[:3]
   b13 = b5[::-1]
   b14 = length(b5)
-  return [
-    lower, upper, trimmed, parts_ws, parts_sep, joined, replaced, found,
-    starts, ends, idx, sl, rev, ln, b2, b3, b4, b5, b6, b7, b8, b9, b10,
-    b11, b12, b13, b14
-  ]
+  return StringsBytesResult {
+    lower: lower,
+    upper: upper,
+    trimmed: trimmed,
+    parts_ws: parts_ws,
+    parts_sep: parts_sep,
+    joined: joined,
+    replaced: replaced,
+    found: found,
+    starts: starts,
+    ends: ends,
+    idx: idx,
+    sl: sl,
+    rev: rev,
+    ln: ln,
+    b2: b2,
+    b3: b3,
+    b4: b4,
+    b5: b5,
+    b6: b6,
+    b7: b7,
+    b8: b8,
+    b9: b9,
+    b10: b10,
+    b11: b11,
+    b12: b12,
+    b13: b13,
+    b14: b14
+  }
 }
 
 // ---- lists and maps ----
-function fn_lists_maps(xs, m) {
+function fn_lists_maps(xs: list<int>, m: map<string, int>) -> ListsMapsResult {
   xs.append(10)
   xs.push(11)
   xs.extend([12, 13])
@@ -115,7 +248,7 @@ function fn_lists_maps(xs, m) {
   xs.remove(99)
   ys = xs.copy()
   ys.sort()
-  ys.sort(x => -x)
+  ys.sort((x: int) => -x)
   count1 = ys.count(1)
   index2 = ys.index(2)
   get0 = ys.get(0)
@@ -128,19 +261,34 @@ function fn_lists_maps(xs, m) {
   items = m.items()
   got = m.get("a", 0)
   m.set("z", 9)
-  removed = m.pop("z", none)
-  m.remove("a", none)
+  removed = m.pop("z", 0)
+  m.remove("a", 0)
   mcopy = m.copy()
   mlen = m.length()
   m.clear()
-  return [
-    xs, popped, popped0, ys, count1, index2, get0, ylen, has_a, has_b,
-    keys, vals, items, got, removed, mcopy, mlen
-  ]
+  return ListsMapsResult {
+    xs: xs,
+    popped: popped,
+    popped0: popped0,
+    ys: ys,
+    count1: count1,
+    index2: index2,
+    get0: get0,
+    ylen: ylen,
+    has_a: has_a,
+    has_b: has_b,
+    keys: keys,
+    vals: vals,
+    items: items,
+    got: got,
+    removed: removed,
+    mcopy: mcopy,
+    mlen: mlen
+  }
 }
 
 // ---- control flow, loops, and assignment places ----
-function fn_control_flow(n, xs, m) {
+function fn_control_flow(n: int, xs: list<int>, m: map<string, int>) -> int {
   total = 0
   if n < 0 {
     total = -1
@@ -163,17 +311,17 @@ function fn_control_flow(n, xs, m) {
   for ch in "abc" { total += 1 }
   for byte in b"abc" { total += byte }
   for k in m { total += 1 }
-  for entry in enumerate(xs) {
-    idx = entry.first
-    val = entry.second
+  for pair_entry in enumerate(xs) {
+    idx = pair_entry.first
+    val = pair_entry.second
     total += idx + val
   }
-  for entry in m.items() {
-    k = entry.first
-    v = entry.second
-    total += v
+  for item_entry in m.items() {
+    key = item_entry.first
+    value = item_entry.second
+    total += value
   }
-  for [a, [b, c]] in [[1, [2, 3]]] { total += a + b + c }
+  for [a, [b, c]] in [[[1], [2, 3]]] { total += a[0] + b + c }
 
   xs[0] = 5
   xs[-1] += 1
@@ -193,59 +341,59 @@ function fn_control_flow(n, xs, m) {
 }
 
 // ---- destructuring assignment and compound operators ----
-function fn_destructuring_and_ops(a, b, c) {
-  [a, [b, c]] = [a + 1, [b + 2, c + 3]]
-  a = float(a)
-  a += 1.0
-  a -= 1.0
-  a *= 2.0
-  a /= 2.0
-  a %= 5.0
-  a **= 2.0
+function fn_destructuring_and_ops(a: int, b: int, c: int) -> list<float> {
+  [[a], [b, c]] = [[a + 1], [b + 2, c + 3]]
+  af = float(a)
+  af += 1.0
+  af -= 1.0
+  af *= 2.0
+  af /= 2.0
+  af %= 5.0
+  af **= 2.0
   b += c
-  c = float(c)
-  c -= a
-  return [a, b, c]
+  cf = float(c)
+  cf -= af
+  return [af, float(b), cf]
 }
 
 // ---- functions, defaults, keyword args, closures, arrows, recursion ----
-function fn_with_defaults(a, b = 2, c = 3) {
+function fn_with_defaults(a: int, b: int = 2, c: int = 3) -> int {
   return a + b + c
 }
 
-function fn_keyword_call(x) {
+function fn_keyword_call(x: int) -> int {
   return fn_with_defaults(c=9, a=x) + fn_with_defaults(1, c=3) + fn_with_defaults(1, 2, 3)
 }
 
-function fn_closures(a, b) {
-  inner = function(c) {
-    return function(d) {
+function fn_closures(a: int, b: int) -> int {
+  inner = function(c: int) -> (d: int) -> int {
+    return function(d: int) -> int {
       return a + b + c + d
     }
   }
-  arrow1 = x => x * 2
-  arrow2 = (x, y = 1) => x + y
+  arrow1 = (x: int) => x * 2
+  arrow2 = (x: int, y: int = 1) => x + y
   f = inner(3)
   return f(4) + arrow1(5) + arrow2(6, 7)
 }
 
-function fact(n) {
+function fact(n: int) -> int {
   if n <= 1 { return 1 }
   return n * fact(n - 1)
 }
 
-function mutual_even(n) {
+function mutual_even(n: int) -> bool {
   if n == 0 { return true }
   return mutual_odd(n - 1)
 }
 
-function mutual_odd(n) {
+function mutual_odd(n: int) -> bool {
   if n == 0 { return false }
   return mutual_even(n - 1)
 }
 
 // ---- records, enums, and pattern matching ----
-function fn_records_enums(pt, shape, token) {
+function fn_records_enums(pt: Point, shape: Shape, token: Token) -> EnumCheckResult {
   p2 = Point { x: pt.y, y: pt.x }
   eq = p2 == pt
   t = type(p2)
@@ -253,16 +401,14 @@ function fn_records_enums(pt, shape, token) {
     Shape.Circle { radius } => radius * radius * 3
     Shape.Rect { width, height } => width * height
     Shape.Empty => 0
-    _ => -1
   }
   r2 = match token {
     Token.Num { value: 0 } => "zero"
     Token.Num { value } if value > 100 => "big"
-    Token.Num { value } => value
-    Token.Add { left: Token.Num { value: 1 }, right } => 1
-    Token.Add { left, right } => 2
-    Token.Neg { value } => -value
-    _ => none
+    Token.Num { value } => string(value)
+    Token.Add { left: Token.Num { value: 1 }, right: _ } => "one"
+    Token.Add { left: _, right: _ } => "add"
+    Token.Neg { value } => string(-value)
   }
   lit = match 5 {
     0 => "zero"
@@ -272,11 +418,20 @@ function fn_records_enums(pt, shape, token) {
   }
   color = if shape == Shape.Empty { Color.Red } elif t == "Point" { Color.Green } else { Color.Blue }
   color_map = {Color.Red: "r", Color.Green: "g", Color.Blue: "b"}
-  return [p2, eq, t, r, r2, lit, color, color_map]
+  return EnumCheckResult {
+    p2: p2,
+    eq: eq,
+    type_name: t,
+    area: r,
+    token_result: r2,
+    lit: lit,
+    color: color,
+    color_map: color_map
+  }
 }
 
 // ---- try / catch / finally / throw / control flow through finally ----
-function fn_exceptions(x) {
+function fn_exceptions(x: int) -> int {
   out = 0
   try {
     if x < 0 { throw "negative" }
@@ -315,7 +470,7 @@ function fn_exceptions(x) {
   return out
 }
 
-function fn_return_through_finally(x) {
+function fn_return_through_finally(x: int) -> int {
   try {
     if x > 0 { return x }
     return 0
@@ -327,63 +482,81 @@ function fn_return_through_finally(x) {
 }
 
 // ---- async/await, tasks, channels, isolates ----
-function fn_worker(a, b) {
+function fn_worker(a: int, b: int) -> int {
   return a + b
 }
 
-async function async_chain(x) {
+async function async_chain(x: int) -> int {
   return x + 1
 }
 
-async function fn_async_await(n) {
+async function fn_async_await(n: int) -> int {
   s = 0
   for i in range(n) {
     s = await async_chain(s)
     await yield_now()
   }
-  add = async (a, b = 1) => a + b
-  mul = async x => x * 2
+  add = async (a: int, b: int = 1) => a + b
+  mul = async (x: int) => x * 2
   s += await mul(await add(s))
   ch = channel(4)
   await ch.send(s)
   pair = await ch.receive()
-  s += pair.value
+  value = pair.value
+  if value != none {
+    s += value
+  }
   result = await spawn(fn_worker, s, 1)
   s += result
   return s
 }
 
 // ---- modules and std library calls ----
-function fn_modules_and_std(text) {
+function fn_modules_and_std(text: string) -> ModulesStdResult {
   a = floor2(1.5)
   b = js.stringify({"n": 1})
   c = json_parse("{\"a\": 1}")
+  c_ok = false
+  if c is map<string, any> {
+    c_ok = c.contains("a")
+  }
   d = floor2(2.25)
   e = ceil(2.25)
   f = abs(-3)
   cell_value = cell(0)
   cell_value.set(cell_value.get() + 1)
   t = unix()
-  try { content = read_text2("missing.txt") } catch e { content = e.kind }
-  return [a, b, c, d, e, f, cell_value.get(), t, content]
+  content = ""
+  try { content = read_text2("missing.txt") } catch err { content = err.kind }
+  return ModulesStdResult {
+    a: a,
+    b: b,
+    c_ok: c_ok,
+    d: d,
+    e: e,
+    f: f,
+    cell_value: cell_value.get(),
+    t: t,
+    content: content
+  }
 }
 
 // ---- top-level usage (all prototypes compiled; execution not needed for disasm) ----
-g_point = Point { x: 1, y: 2 }
-g_rect = Rect { origin: g_point, size: [3, 4] }
-g_shape = Shape.Circle { radius: 3 }
-g_token = Token.Add { left: Token.Num { value: 1 }, right: Token.Neg { value: 2 } }
-g_color = Color.Red
-g_lit_result = fn_literals_and_operators(3, 4)
-g_str_result = fn_strings_bytes("  Hello,World  ", b"abc")
-g_list_result = fn_lists_maps([1, 2, 3], {"a": 1, "b": 2})
-g_flow_result = fn_control_flow(12, [1, 2, 3], {"a": 1})
-g_destruct_result = fn_destructuring_and_ops(1, 2, 3)
-g_call_result = fn_keyword_call(5) + fn_closures(1, 2) + fact(5)
-g_bool_result = mutual_even(4) and not mutual_odd(4)
-g_enum_result = fn_records_enums(g_point, g_shape, g_token)
-g_exc_result = fn_exceptions(1) + fn_return_through_finally(2)
-g_mod_result = fn_modules_and_std("x")
+g_point: Point = Point { x: 1, y: 2 }
+g_rect: Rect = Rect { origin: g_point, size: [3, 4] }
+g_shape: Shape = Shape.Circle { radius: 3 }
+g_token: Token = Token.Add { left: Token.Num { value: 1 }, right: Token.Neg { value: 2 } }
+g_color: Color = Color.Red
+g_lit_result: LiteralResults = fn_literals_and_operators(3, 4)
+g_str_result: StringsBytesResult = fn_strings_bytes("  Hello,World  ", b"abc")
+g_list_result: ListsMapsResult = fn_lists_maps([1, 2, 3], {"a": 1, "b": 2})
+g_flow_result: int = fn_control_flow(12, [1, 2, 3], {"a": 1})
+g_destruct_result: list<float> = fn_destructuring_and_ops(1, 2, 3)
+g_call_result: int = fn_keyword_call(5) + fn_closures(1, 2) + fact(5)
+g_bool_result: bool = mutual_even(4) and not mutual_odd(4)
+g_enum_result: EnumCheckResult = fn_records_enums(g_point, g_shape, g_token)
+g_exc_result: int = fn_exceptions(1) + fn_return_through_finally(2)
+g_mod_result: ModulesStdResult = fn_modules_and_std("x")
 await fn_async_await(3)
 print(g_fmt, g_lit_result, g_str_result, g_list_result, g_flow_result)
 print(g_destruct_result, g_call_result, g_bool_result, g_enum_result)

@@ -1,8 +1,8 @@
 from std.task import cancel, shield, spawn, yield_now
-async function cleanup() {
+async function cleanup() -> none {
   await yield_now()
 }
-async function victim() {
+async function victim() -> none {
   try {
     await yield_now()
     await yield_now()
@@ -10,7 +10,7 @@ async function victim() {
     await shield(cleanup)
   }
 }
-async function main() {
+async function main() -> int {
   caught = 0
   for i in range(100) {
     t = victim()

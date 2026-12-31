@@ -1,4 +1,4 @@
-function run() {
+function run() -> int {
   xs = range(64)
   s = 0
   for i in range(3000) {

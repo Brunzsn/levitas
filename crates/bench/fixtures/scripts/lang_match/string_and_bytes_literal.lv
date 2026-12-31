@@ -1,21 +1,30 @@
-function pick(x) {
+function pick_string(x: string?) -> int {
   return match x {
     "a" => 1
-    b"b" => 2
     none => 3
-    true => 4
-    false => 5
     _ => 6
   }
 }
-function run() {
+function pick_bytes(x: bytes) -> int {
+  return match x {
+    b"b" => 2
+    _ => 6
+  }
+}
+function pick_bool(x: bool) -> int {
+  return match x {
+    true => 4
+    false => 5
+  }
+}
+function run() -> int {
   s = 0
   for i in range(5000) {
-    s += pick("a")
-    s += pick(b"b")
-    s += pick(none)
-    s += pick(true)
-    s += pick(false)
+    s += pick_string("a")
+    s += pick_bytes(b"b")
+    s += pick_string(none)
+    s += pick_bool(true)
+    s += pick_bool(false)
   }
   return s
 }

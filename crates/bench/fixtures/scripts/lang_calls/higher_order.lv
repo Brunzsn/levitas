@@ -1,8 +1,8 @@
-function apply(f, x) {
+function apply(f: (x: int) -> int, x: int) -> int {
   return f(x)
 }
-function run() {
-  g = x => x + 1
+function run() -> int {
+  g = (x: int) => x + 1
   s = 0
   for i in range(10000) {
     s += apply(g, i)

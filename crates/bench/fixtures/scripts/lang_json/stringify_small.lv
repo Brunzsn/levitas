@@ -1,6 +1,8 @@
 from std.json import stringify
-function run() {
-  v = {"a": 1, "b": [true, false, none], "c": "text"}
+record Small { a: int, b: list<bool?>, c: string }
+function run() -> int {
+  b: list<bool?> = [true, false, none]
+  v = Small { a: 1, b: b, c: "text" }
   s = 0
   for i in range(1000) {
     text = stringify(v)

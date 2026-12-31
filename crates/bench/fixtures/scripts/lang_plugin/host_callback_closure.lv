@@ -1,10 +1,13 @@
 import lvtestplugin as p
-function run() {
+function run() -> int {
   k = 2
-  f = x => x + k
+  f = (x: int) => x + k
   s = 0
   for i in range(2000) {
-    s = p.call_with_script(f, s)
+    r = p.call_with_script(f, s)
+    if r is int {
+      s = r
+    }
   }
   return s
 }

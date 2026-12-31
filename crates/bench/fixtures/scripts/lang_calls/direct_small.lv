@@ -1,7 +1,7 @@
-function inc(x) {
+function inc(x: int) -> int {
   return x + 1
 }
-function run() {
+function run() -> int {
   s = 0
   for i in range(10000) {
     s = inc(s)

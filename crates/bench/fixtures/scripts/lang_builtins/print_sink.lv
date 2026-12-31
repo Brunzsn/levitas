@@ -1,4 +1,4 @@
-function run() {
+function run() -> int {
   for i in range(1000) {
     print("x", i)
   }

@@ -1,5 +1,5 @@
 enum Color { Red, Green, Blue }
-function run() {
+function run() -> int {
   s = 0
   for i in range(10000) {
     c = Color.Red

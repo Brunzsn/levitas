@@ -1,4 +1,4 @@
-function run() {
+function run() -> int {
   s = 0
   for i in range(5000) {
     xs = [1, 2, 3, 4]

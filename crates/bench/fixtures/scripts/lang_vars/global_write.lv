@@ -1,4 +1,4 @@
-G = 0
+G: int = 0
 for i in range(20000) {
   G += 1
 }

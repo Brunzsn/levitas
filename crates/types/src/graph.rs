@@ -78,8 +78,18 @@ struct Loader {
 
 impl Loader {
     fn new(root: PathBuf, options: CheckOptions) -> Self {
+        let mut world = World::new();
+        for signature in &options.native_modules {
+            for host_type in &signature.host_types {
+                world.register_host_type(host_type.clone());
+            }
+            world
+                .catalog
+                .modules
+                .insert(signature.name.clone(), signature.interface.clone());
+        }
         Loader {
-            world: World::new(),
+            world,
             options,
             root,
             modules: Vec::new(),
@@ -351,17 +361,7 @@ impl Loader {
         importer_line: usize,
     ) -> Option<(usize, u32, String)> {
         let segments: Vec<&str> = dotted.split('.').collect();
-        if segments.first() == Some(&"std") {
-            let Some(interface) = self.world.catalog.modules.get(dotted).cloned() else {
-                self.error(
-                    importer_path,
-                    importer_line,
-                    1,
-                    format!("module '{}' not found", dotted),
-                );
-                self.load_failed = true;
-                return None;
-            };
+        if let Some(interface) = self.world.catalog.modules.get(dotted).cloned() {
             let key = format!("native:{}", dotted);
             if let Some(&id) = self.native_cache.get(&key) {
                 let m = &self.modules[id];
@@ -389,6 +389,16 @@ impl Loader {
             self.native_cache.insert(key, id);
             self.order.push(id);
             return Some((id, namespace_id, dotted.to_string()));
+        }
+        if segments.first() == Some(&"std") {
+            self.error(
+                importer_path,
+                importer_line,
+                1,
+                format!("module '{}' not found", dotted),
+            );
+            self.load_failed = true;
+            return None;
         }
         let mapped = mapped_module_path(&self.root, &segments);
         let mapped_display = mapped.display().to_string();
@@ -1063,6 +1073,7 @@ fn plugin_module_interface(
                     arity,
                     is_async: method.kind
                         == levitas_plugin_loader::PluginHostMethodKind::Async,
+                    sig: None,
                 }
             })
             .collect();
@@ -1071,6 +1082,11 @@ fn plugin_module_interface(
             name: host.name.clone(),
             methods,
             properties: host.properties.clone(),
+            property_types: host
+                .properties
+                .iter()
+                .map(|p| (p.clone(), Ty::Any))
+                .collect(),
             is_iterator: host.is_iterator,
         });
         types.insert(

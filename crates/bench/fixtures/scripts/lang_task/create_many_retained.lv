@@ -1,8 +1,8 @@
-async function work(x) {
+async function work(x: int) -> int {
   return x * 2
 }
-function run() {
-  tasks = []
+function run() -> int {
+  tasks: list<task<int>> = []
   for i in range(2000) {
     tasks.append(work(i))
   }

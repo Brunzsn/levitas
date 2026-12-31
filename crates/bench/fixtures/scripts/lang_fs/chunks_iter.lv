@@ -1,5 +1,5 @@
 import std.fs as fs
-function fs_root() {
+function fs_root() -> string {
   dir = fs.cwd()
   for i in range(6) {
     here = fs.join(dir, "fixtures", "fs")
@@ -14,7 +14,7 @@ function fs_root() {
   }
   return ""
 }
-function run() {
+function run() -> int {
   path = fs.join(fs_root(), "sample.txt")
   s = 0
   for i in range(30) {

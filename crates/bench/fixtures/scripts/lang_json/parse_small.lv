@@ -1,10 +1,15 @@
 from std.json import parse
-function run() {
+function run() -> int {
   text = '{"a": 1, "b": [true, false, null], "c": "text"}'
   s = 0
   for i in range(1000) {
     v = parse(text)
-    s += v["a"]
+    if v is map<string, any> {
+      a = v["a"]
+      if a is int {
+        s += a
+      }
+    }
   }
   return s
 }

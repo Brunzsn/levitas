@@ -1,4 +1,10 @@
-function build_tree(lo, hi) {
+record TreeNode {
+  value: int,
+  left: TreeNode?,
+  right: TreeNode?,
+}
+
+function build_tree(lo: int, hi: int) -> TreeNode? {
   if lo > hi {
     return none
   }
@@ -6,20 +12,20 @@ function build_tree(lo, hi) {
   left = build_tree(lo, mid - 1)
   right = build_tree(mid + 1, hi)
   value = (mid * 37 + mid * mid * 5 + 11) % 997
-  return [value, left, right]
+  return TreeNode { value: value, left: left, right: right }
 }
 
-function subtree_sum(node, depth) {
+function subtree_sum(node: TreeNode?, depth: int) -> int {
   if node == none {
     return 0
   }
-  total = node[0] * (depth + 1)
-  total += subtree_sum(node[1], depth + 1)
-  total += subtree_sum(node[2], depth + 1)
+  total = node.value * (depth + 1)
+  total += subtree_sum(node.left, depth + 1)
+  total += subtree_sum(node.right, depth + 1)
   return total
 }
 
-function run_once() {
+function run_once() -> string {
   total = 0
   for round in range(100) {
     tree = build_tree(0, 1022)
@@ -28,14 +34,19 @@ function run_once() {
   return f"{total}"
 }
 
-function bench(run_once) {
+record BenchResult {
+  result: string,
+  median: float,
+}
+
+function bench(run_once: () -> string) -> BenchResult {
   run_once()
   run_once()
   run_once()
-  times = []
+  times: list<float> = []
   started = now()
   count = 0
-  result = none
+  result = ""
   while true {
     t0 = now()
     result = run_once()
@@ -55,13 +66,13 @@ function bench(run_once) {
   } else {
     (times[mid - 1] + times[mid]) / 2.0
   }
-  return [result, median]
+  return BenchResult { result: result, median: median }
 }
 
 if "--warm" in args() {
-  [result, warm_ms] = bench(run_once)
-  print(result)
-  print(f"warm_ms {warm_ms}")
+  warm: BenchResult = bench(run_once)
+  print(warm.result)
+  print(f"warm_ms {warm.median}")
 } else {
   print(run_once())
 }

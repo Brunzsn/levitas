@@ -1,5 +1,5 @@
 from std.json import parse, stringify
-function run() {
+function run() -> int {
   text = '{"a": 1, "b": [true, false, null], "c": "text"}'
   s = 0
   for i in range(500) {

@@ -1382,7 +1382,7 @@ impl<'w> Checker<'w> {
                     return Ty::Never;
                 };
                 if decl.properties.iter().any(|p| p == field) {
-                    Ty::Any
+                    decl.property_types.get(field).cloned().unwrap_or(Ty::Any)
                 } else {
                     self.error_at(site, format!("{} has no property '{}'", name, field));
                     Ty::Never

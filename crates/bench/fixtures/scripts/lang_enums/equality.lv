@@ -1,5 +1,5 @@
-enum Expr { Num { value }, Add { left, right } }
-function run() {
+enum Expr { Num { value: int }, Add { left: Expr, right: Expr } }
+function run() -> int {
   a = Expr.Num { value: 1 }
   b = Expr.Num { value: 1 }
   s = 0

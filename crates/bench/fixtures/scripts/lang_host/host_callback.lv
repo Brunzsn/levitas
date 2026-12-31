@@ -1,8 +1,8 @@
 import bench.host as h
-function inc(x) {
-  return x + 1
+function inc(n: int) -> int {
+  return n + 1
 }
-function run() {
+function run() -> int {
   s = 0
   for i in range(3000) {
     s = h.apply(inc, s)

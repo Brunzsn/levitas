@@ -1,12 +1,12 @@
-enum Expr { Num { value }, Add { left, right } }
-function is_zero(expr) {
+enum Expr { Num { value: int }, Add { left: Expr, right: Expr } }
+function is_zero(expr: Expr) -> int {
   return match expr {
     Expr.Add { left: Expr.Num { value: 0 }, right: _ } => 1
     Expr.Num { value: 0 } => 2
     _ => 0
   }
 }
-function run() {
+function run() -> int {
   e = Expr.Add { left: Expr.Num { value: 0 }, right: Expr.Num { value: 5 } }
   s = 0
   for i in range(10000) {

@@ -1,6 +1,6 @@
 from std.cell import cell
-function run() {
-  cells = []
+function run() -> int {
+  cells: list<cell<int>> = []
   for i in range(2000) {
     cells.append(cell(i))
   }

@@ -1,4 +1,4 @@
-function run() {
+function run() -> int {
   s = "the quick brown fox jumps over the lazy dog"
   n = 0
   for i in range(10000) {

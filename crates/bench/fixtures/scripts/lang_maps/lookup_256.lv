@@ -1,4 +1,4 @@
-function run() {
+function run() -> int {
   m = {}
   for i in range(256) {
     m[i] = i * 2

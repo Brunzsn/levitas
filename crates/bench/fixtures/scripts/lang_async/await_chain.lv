@@ -1,7 +1,7 @@
-async function inc(x) {
+async function inc(x: int) -> int {
   return x + 1
 }
-async function main() {
+async function main() -> int {
   s = 0
   for i in range(1000) {
     s = await inc(s)

@@ -1,11 +1,11 @@
-enum Expr { Num { value }, Add { left, right } }
-function run() {
+enum Expr { Num { value: int }, Add { left: Expr, right: Expr } }
+function run() -> int {
   e = Expr.Num { value: 1 }
   s = 0
   for i in range(10000) {
     q = e.copy()
     if q == e { s += 1 }
-    if Expr == Expr.copy() { s += 1 }
+    if type(e) == type(q) { s += 1 }
   }
   return s
 }

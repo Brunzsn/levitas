@@ -1,4 +1,4 @@
-function run() {
+function run() -> int {
   keys = []
   m = {}
   for i in range(64) {

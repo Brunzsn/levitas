@@ -1,5 +1,5 @@
-enum Expr { Num { value }, Add { left, right }, Neg { operand } }
-function run() {
+enum Expr { Num { value: int }, Add { left: Expr, right: Expr }, Neg { operand: Expr } }
+function run() -> int {
   s = 0
   for i in range(5000) {
     e = Expr.Num { value: i }

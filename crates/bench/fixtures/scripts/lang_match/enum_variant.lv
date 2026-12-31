@@ -1,12 +1,12 @@
-enum Shape { Circle { radius }, Rect { width, height }, Empty }
-function area(shape) {
+enum Shape { Circle { radius: int }, Rect { width: int, height: int }, Empty }
+function area(shape: Shape) -> int {
   return match shape {
     Shape.Circle { radius } => radius * radius * 3
     Shape.Rect { width, height } => width * height
     Shape.Empty => 0
   }
 }
-function run() {
+function run() -> int {
   shapes = [Shape.Circle { radius: 2 }, Shape.Rect { width: 3, height: 4 }, Shape.Empty]
   s = 0
   for r in range(3000) {

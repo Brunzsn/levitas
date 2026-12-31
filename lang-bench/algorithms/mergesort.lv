@@ -1,11 +1,11 @@
-function merge_sort(values) {
+function merge_sort(values: list<int>) -> list<int> {
   if length(values) <= 1 {
     return values
   }
   mid = length(values) >> 1
   left = merge_sort(values[:mid])
   right = merge_sort(values[mid:])
-  merged = []
+  merged: list<int> = []
   i = 0
   j = 0
   while i < length(left) and j < length(right) {
@@ -28,8 +28,8 @@ function merge_sort(values) {
   return merged
 }
 
-function run_once() {
-  values = []
+function run_once() -> string {
+  values: list<int> = []
   seed = 12345
   for i in range(4000) {
     seed = (seed * 48271) % 1000003
@@ -47,14 +47,14 @@ function run_once() {
   return f"{length(sorted)} {first} {last} {checksum}"
 }
 
-function bench(run_once) {
+function bench(run_once: () -> string) -> Pair<string, float> {
   run_once()
   run_once()
   run_once()
-  times = []
+  times: list<float> = []
   started = now()
   count = 0
-  result = none
+  result: string = ""
   while true {
     t0 = now()
     result = run_once()
@@ -74,13 +74,13 @@ function bench(run_once) {
   } else {
     (times[mid - 1] + times[mid]) / 2.0
   }
-  return [result, median]
+  return Pair { first: result, second: median }
 }
 
 if "--warm" in args() {
-  [result, warm_ms] = bench(run_once)
-  print(result)
-  print(f"warm_ms {warm_ms}")
+  outcome: Pair<string, float> = bench(run_once)
+  print(outcome.first)
+  print(f"warm_ms {outcome.second}")
 } else {
   print(run_once())
 }

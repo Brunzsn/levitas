@@ -1,9 +1,9 @@
 from std.task import cancel, shield, yield_now
-async function work(x) {
+async function work(x: int) -> int {
   await yield_now()
   return x + 1
 }
-async function main() {
+async function main() -> int {
   s = 0
   for i in range(200) {
     t = shield(work, i)

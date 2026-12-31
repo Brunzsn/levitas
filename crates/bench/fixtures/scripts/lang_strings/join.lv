@@ -1,4 +1,4 @@
-function run() {
+function run() -> string {
   xs = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p"]
   t = ""
   for i in range(2000) {

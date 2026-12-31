@@ -1,6 +1,6 @@
-function noop() {
+function noop() -> none {
 }
-function run() {
+function run() -> int {
   s = 0
   for i in range(10000) {
     noop()
