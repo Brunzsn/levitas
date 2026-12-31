@@ -7,6 +7,68 @@ use super::*;
 use levitas_syntax::ast::Stmt;
 
 impl Interpreter {
+    pub(in crate::interpreter) fn module_init_checkpoint(
+        &self,
+        module_id: usize,
+    ) -> crate::interpreter::loader::ModuleInitCheckpoint {
+        let generation_identity = self.loader.modules[module_id].identity.to_string();
+        let had_generation = self
+            .module_compile_generations
+            .contains_key(&generation_identity);
+        let generation_before = *self
+            .module_compile_generations
+            .get(&generation_identity)
+            .unwrap_or(&0);
+        let nominal_checkpoint = self.nominal_types.borrow().checkpoint();
+        crate::interpreter::loader::ModuleInitCheckpoint {
+            proto_start: self.vm_core_protos.len(),
+            nominal_checkpoint,
+            generation_identity,
+            had_generation,
+            generation_before,
+            next_dynamic_compile_serial: self.next_dynamic_compile_serial,
+        }
+    }
+
+    pub(in crate::interpreter) fn rollback_module_compile(
+        &mut self,
+        module_id: usize,
+        checkpoint: &crate::interpreter::loader::ModuleInitCheckpoint,
+    ) {
+        if self.vm_core_protos.len() > checkpoint.proto_start {
+            self.vm_core_protos.truncate(checkpoint.proto_start);
+            if self.core_leaf_inline.len() > checkpoint.proto_start {
+                self.core_leaf_inline.truncate(checkpoint.proto_start);
+            }
+            if self.core_closure_names.len() > checkpoint.proto_start {
+                self.core_closure_names.truncate(checkpoint.proto_start);
+            }
+            if self
+                .shared_program_cache
+                .as_ref()
+                .is_some_and(|cache| cache.core_len > checkpoint.proto_start)
+            {
+                self.shared_program_cache = None;
+            }
+        }
+        self.nominal_types
+            .borrow_mut()
+            .rollback(checkpoint.nominal_checkpoint);
+        if checkpoint.had_generation {
+            self.module_compile_generations.insert(
+                checkpoint.generation_identity.clone(),
+                checkpoint.generation_before,
+            );
+        } else {
+            self.module_compile_generations
+                .remove(&checkpoint.generation_identity);
+        }
+        self.next_dynamic_compile_serial = checkpoint.next_dynamic_compile_serial;
+        if let Some(env) = self.loader.modules.get_mut(module_id) {
+            env.init_checkpoint = None;
+        }
+    }
+
     /// Compile one source unit through the layered IR pipeline into immutable
     /// core protos and append them to the interpreter's core proto table.
     pub(in crate::interpreter) fn vm_compile_unit(

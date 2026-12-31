@@ -129,23 +129,124 @@ fn failed_import_retries_reuse_module_env_slots() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp project");
     std::fs::write(dir.join("b.lv"), "value: int = 1\n").expect("write b");
-    std::fs::write(dir.join("a.lv"), "import b\nthrow \"a-boom\"\n").expect("write a");
+    std::fs::write(
+        dir.join("a.lv"),
+        "import b\nrecord RetryRec { value }\nenum RetryEnum { One }\nthrow \"a-boom\"\n",
+    )
+    .expect("write a");
     let mut interp = Interpreter::new();
     interp.set_project_root(dir.clone());
     let tokens = lexer::lex("import a\n").expect("lex");
     let stmts = parser::parse(tokens).expect("parse");
-    for _ in 0..5 {
+    let mut baseline = None;
+    for attempt in 0..5 {
         assert!(interp.run_repl(&stmts).is_err());
         assert_eq!(
             interp.module_env_count(),
             3,
             "failed imports must reuse reclaimed module env slots"
         );
+        let observed = (
+            interp.core_proto_count(),
+            interp.nominal_type_count(),
+            interp.module_env_count(),
+        );
+        if let Some(expected) = baseline {
+            assert_eq!(
+                observed, expected,
+                "failed import retry {} must not leak protos or nominal types",
+                attempt
+            );
+        } else {
+            baseline = Some(observed);
+        }
     }
     std::fs::write(dir.join("a.lv"), "value: int = 2\n").expect("fix a");
     interp.run_repl(&stmts).expect("import a after fix");
     assert_eq!(interp.module_env_count(), 3);
     assert!(interp.get_global("a").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn failed_import_with_escaped_closure_keeps_original_module_env() {
+    let dir = std::env::temp_dir().join(format!(
+        "levitas-executor-module-escape-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp project");
+    std::fs::write(
+        dir.join("b.lv"),
+        "from std.cell import cell\nstore: cell<(x: int) -> int> = cell((x: int) => x)\n",
+    )
+    .expect("write b");
+    std::fs::write(
+        dir.join("a.lv"),
+        "import b\n_offset: int = 10\nfunction _f(x: int) -> int { return x + _offset }\nb.store.set(_f)\nthrow \"a-boom\"\n",
+    )
+    .expect("write a");
+    std::fs::write(dir.join("c.lv"), "value: int = 1\n").expect("write c");
+    let mut interp = Interpreter::new();
+    interp.register_bundled_modules().expect("bundled modules");
+    interp.set_project_root(dir.clone());
+    let run = |interp: &mut Interpreter, src: &str| {
+        let tokens = lexer::lex(src).expect("lex");
+        let stmts = parser::parse(tokens).expect("parse");
+        interp.run_repl(&stmts)
+    };
+    run(&mut interp, "import b\n").expect("import b");
+    assert!(run(&mut interp, "import a\n").is_err());
+    run(&mut interp, "import c\n").expect("import c");
+    let value = run(&mut interp, "b.store.get()(1)\n")
+        .expect("call escaped closure")
+        .expect("trailing value");
+    assert_eq!(
+        value,
+        Value::int(11),
+        "escaped closure must keep a's globals rather than reading c's env"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn failed_import_with_channel_escaped_closure_keeps_original_module_env() {
+    let dir = std::env::temp_dir().join(format!(
+        "levitas-executor-module-channel-escape-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp project");
+    std::fs::write(
+        dir.join("b.lv"),
+        "from std.channel import channel\nch = channel(1)\n",
+    )
+    .expect("write b");
+    std::fs::write(
+        dir.join("a.lv"),
+        "import b\n_offset: int = 10\nfunction _f(x: int) -> int { return x + _offset }\nawait b.ch.send(_f)\nthrow \"a-boom\"\n",
+    )
+    .expect("write a");
+    std::fs::write(dir.join("c.lv"), "value: int = 1\n").expect("write c");
+    let mut interp = Interpreter::new();
+    interp.register_bundled_modules().expect("bundled modules");
+    interp.set_project_root(dir.clone());
+    let run = |interp: &mut Interpreter, src: &str| {
+        let tokens = lexer::lex(src).expect("lex");
+        let stmts = parser::parse(tokens).expect("parse");
+        interp.run_repl(&stmts)
+    };
+    run(&mut interp, "import b\n").expect("import b");
+    assert!(run(&mut interp, "import a\n").is_err());
+    run(&mut interp, "import c\n").expect("import c");
+    let value = run(&mut interp, "pair = await b.ch.receive()\nf = pair.value\nf(1)\n")
+        .expect("call channel escaped closure")
+        .expect("trailing value");
+    assert_eq!(
+        value,
+        Value::int(11),
+        "channel-escaped closure must keep a's globals rather than reading c's env"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

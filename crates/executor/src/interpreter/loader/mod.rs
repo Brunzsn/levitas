@@ -14,7 +14,7 @@ pub(in crate::interpreter) use loading::{
 pub(in crate::interpreter) use paths::{
     absolutize_path, canonical_identity, find_project_root_from, strip_verbatim_prefix,
 };
-pub(in crate::interpreter) use registry::ModuleEnv;
+pub(in crate::interpreter) use registry::{ModuleEnv, ModuleInitCheckpoint};
 
 use crate::interpreter::Interpreter;
 use levitas_core::error::{err_kind, IResult};
@@ -141,13 +141,17 @@ impl ModuleLoader {
     /// shares the identity.
     pub(in crate::interpreter) fn resolve_module_identity(&self, identity: &str) -> Option<usize> {
         if let Some(&id) = self.module_cache.get(identity) {
-            return Some(id);
+            if id == 0 || self.modules.get(id).is_some_and(|env| env.initialized) {
+                return Some(id);
+            }
         }
         let mut matches = self
             .modules
             .iter()
             .enumerate()
-            .filter(|(_, env)| &*env.identity == identity)
+            .filter(|(id, env)| {
+                &*env.identity == identity && (*id == 0 || env.initialized)
+            })
             .map(|(id, _)| id);
         let first = matches.next()?;
         if first == 0 {
@@ -327,7 +331,20 @@ impl ModuleLoader {
         let mut freed: Vec<usize> = targets.into_iter().collect();
         freed.sort_unstable();
         for id in freed {
-            if id != 0 && !self.free_module_slots.contains(&id) {
+            if id == 0 {
+                continue;
+            }
+            let Some(env) = self.modules.get(id) else {
+                continue;
+            };
+            // Executed or checkpointed modules may have escaped closures bound
+            // to this module id; keep their environment quarantined instead of
+            // overwriting the slot.
+            if env.body_started || env.init_checkpoint.is_some() {
+                continue;
+            }
+            self.modules[id] = ModuleEnv::new(String::new(), Rc::from(""));
+            if !self.free_module_slots.contains(&id) {
                 self.free_module_slots.push(id);
             }
         }

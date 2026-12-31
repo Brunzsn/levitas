@@ -110,6 +110,20 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+impl ChannelShared {
+    /// Read-only snapshot of messages currently queued or held by waiting
+    /// senders. Used by the executor to detect module-bound values that
+    /// escaped into shared channel state before discarding a failed module.
+    pub fn queued_snapshots(&self) -> Vec<TransferSnapshot> {
+        let state = lock(&self.inner.state);
+        let mut out: Vec<TransferSnapshot> = state.queue.iter().cloned().collect();
+        for sender in &state.senders {
+            out.push(sender.snapshot.clone());
+        }
+        out
+    }
+}
+
 fn atomic_inc(counter: &AtomicU64) -> u64 {
     counter.fetch_add(1, SeqCst) + 1
 }

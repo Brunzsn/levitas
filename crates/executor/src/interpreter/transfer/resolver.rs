@@ -14,15 +14,39 @@ use levitas_core::value::{EnumTypeVal, RecordTypeVal};
 pub(crate) struct NominalTypeRegistry {
     records: HashMap<RecordTypeKey, Rc<RecordTypeVal>>,
     enums: HashMap<EnumTypeKey, Rc<EnumTypeVal>>,
+    record_order: Vec<RecordTypeKey>,
+    enum_order: Vec<EnumTypeKey>,
 }
 
 impl NominalTypeRegistry {
+    pub(crate) fn len(&self) -> usize {
+        self.records.len() + self.enums.len()
+    }
+
+    pub(crate) fn checkpoint(&self) -> (usize, usize) {
+        (self.record_order.len(), self.enum_order.len())
+    }
+
+    pub(crate) fn rollback(&mut self, checkpoint: (usize, usize)) {
+        while self.record_order.len() > checkpoint.0 {
+            if let Some(key) = self.record_order.pop() {
+                self.records.remove(&key);
+            }
+        }
+        while self.enum_order.len() > checkpoint.1 {
+            if let Some(key) = self.enum_order.pop() {
+                self.enums.remove(&key);
+            }
+        }
+    }
+
     pub(crate) fn resolve_record(&mut self, key: &RecordTypeKey) -> Rc<RecordTypeVal> {
         if let Some(existing) = self.records.get(key) {
             return existing.clone();
         }
         let typ = key.to_type();
         self.records.insert(key.clone(), typ.clone());
+        self.record_order.push(key.clone());
         typ
     }
 
@@ -32,6 +56,7 @@ impl NominalTypeRegistry {
         }
         let typ = key.to_type();
         self.enums.insert(key.clone(), typ.clone());
+        self.enum_order.push(key.clone());
         typ
     }
 
@@ -43,7 +68,8 @@ impl NominalTypeRegistry {
         if let Some(existing) = self.records.get(&key) {
             return existing.clone();
         }
-        self.records.insert(key, typ.clone());
+        self.records.insert(key.clone(), typ.clone());
+        self.record_order.push(key);
         typ
     }
 
@@ -55,16 +81,23 @@ impl NominalTypeRegistry {
         if let Some(existing) = self.enums.get(&key) {
             return existing.clone();
         }
-        self.enums.insert(key, typ.clone());
+        self.enums.insert(key.clone(), typ.clone());
+        self.enum_order.push(key);
         typ
     }
 
     pub(crate) fn seed_record(&mut self, key: RecordTypeKey, typ: Rc<RecordTypeVal>) {
-        self.records.entry(key).or_insert(typ);
+        if !self.records.contains_key(&key) {
+            self.record_order.push(key.clone());
+            self.records.insert(key, typ);
+        }
     }
 
     pub(crate) fn seed_enum(&mut self, key: EnumTypeKey, typ: Rc<EnumTypeVal>) {
-        self.enums.entry(key).or_insert(typ);
+        if !self.enums.contains_key(&key) {
+            self.enum_order.push(key.clone());
+            self.enums.insert(key, typ);
+        }
     }
 }
 

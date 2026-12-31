@@ -4,6 +4,16 @@ use levitas_core::fast_hash::FastHashMap;
 use levitas_core::value::Value;
 use std::rc::Rc;
 
+#[derive(Debug, Clone)]
+pub(in crate::interpreter) struct ModuleInitCheckpoint {
+    pub proto_start: usize,
+    pub nominal_checkpoint: (usize, usize),
+    pub generation_identity: String,
+    pub had_generation: bool,
+    pub generation_before: u64,
+    pub next_dynamic_compile_serial: u64,
+}
+
 pub(in crate::interpreter) struct ModuleEnv {
     pub(in crate::interpreter) display: String,
     /// Interned once per module environment so every closure defined
@@ -46,6 +56,14 @@ pub(in crate::interpreter) struct ModuleEnv {
     pub(in crate::interpreter) export_slot_names: Vec<String>,
     pub(in crate::interpreter) export_index: FastHashMap<String, u16>,
     pub(in crate::interpreter) initialized: bool,
+    /// True once this module's body frame has begun execution (or is
+    /// suspended at top-level await). Executed-but-uninitialized modules may
+    /// have escaped module-bound function values, so their environment slot
+    /// must never be overwritten or reused.
+    pub(in crate::interpreter) body_started: bool,
+    /// Compile-side state to roll back if this module fails before any
+    /// escaped values exist.
+    pub(in crate::interpreter) init_checkpoint: Option<ModuleInitCheckpoint>,
 }
 
 impl ModuleEnv {
@@ -64,6 +82,8 @@ impl ModuleEnv {
             export_slot_names: Vec::new(),
             export_index: FastHashMap::default(),
             initialized: false,
+            body_started: false,
+            init_checkpoint: None,
         }
     }
 

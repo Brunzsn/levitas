@@ -7,7 +7,7 @@ use levitas_core::host::{
 };
 use levitas_core::value::{validate_map_key, write_repr, Captures, ModuleVal, Value};
 use levitas_core::Number;
-use levitas_core::transfer::TransferSnapshot;
+use levitas_core::transfer::{TransferNode, TransferSnapshot};
 use levitas_core::{ChannelGraph, ChannelGraphSweepReport};
 use levitas_stdlib::call_builtin_with_stdio;
 use std::collections::{HashMap, HashSet};
@@ -393,6 +393,16 @@ impl Interpreter {
         }
     }
     pub fn set_script_args(&mut self, args: Vec<String>) { self.script_args = args; }
+
+    /// Number of compiled core proto units currently retained.
+    pub fn core_proto_count(&self) -> usize {
+        self.vm_core_protos.len()
+    }
+
+    /// Number of canonical nominal record/enum declarations currently retained.
+    pub fn nominal_type_count(&self) -> usize {
+        self.nominal_types.borrow().len()
+    }
 
     /// Deterministic VM execution counters (`vm-counters` feature).
     #[cfg(feature = "vm-counters")]
@@ -817,8 +827,224 @@ impl Interpreter {
         self.loader.bind_import_decl(importer_id, decl, self.id)
     }
 
+    fn module_env_has_escaped_values(&self, failed_id: usize) -> bool {
+        let Some(failed_identity) = self
+            .loader
+            .modules
+            .get(failed_id)
+            .map(|env| env.identity.clone())
+        else {
+            return false;
+        };
+        let mut visited = HashSet::new();
+        for (id, env) in self.loader.modules.iter().enumerate() {
+            if id == failed_id || env.identity.is_empty() {
+                continue;
+            }
+            for value in env.global_slots.iter().flatten() {
+                if self.value_references_failed_module(
+                    value,
+                    failed_id,
+                    &failed_identity,
+                    &mut visited,
+                ) {
+                    return true;
+                }
+            }
+            for value in env.import_slots.iter().flatten() {
+                if self.value_references_failed_module(
+                    value,
+                    failed_id,
+                    &failed_identity,
+                    &mut visited,
+                ) {
+                    return true;
+                }
+            }
+            for value in &env.export_slots {
+                if self.value_references_failed_module(
+                    value,
+                    failed_id,
+                    &failed_identity,
+                    &mut visited,
+                ) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn snapshot_references_failed_module(
+        &self,
+        snapshot: &TransferSnapshot,
+        failed_id: usize,
+        failed_identity: &str,
+    ) -> bool {
+        snapshot.nodes().iter().any(|node| match node {
+            TransferNode::VmFunction { identity, .. } => {
+                identity.source_interpreter_id == self.id
+                    && (identity.module_id == failed_id
+                        || identity.module_identity.as_deref() == Some(failed_identity))
+            }
+            _ => false,
+        })
+    }
+
+    fn value_references_failed_module(
+        &self,
+        value: &Value,
+        failed_id: usize,
+        failed_identity: &str,
+        visited: &mut HashSet<(u8, usize)>,
+    ) -> bool {
+        match value {
+            Value::VmFunction(func) => {
+                if func.interpreter_id == self.id
+                    && (func.module_id == failed_id
+                        || func.module_identity.as_deref() == Some(failed_identity))
+                {
+                    return true;
+                }
+                let key = (0u8, Rc::as_ptr(func) as usize);
+                if !visited.insert(key) {
+                    return false;
+                }
+                func.captures.iter().flatten().any(|capture| {
+                    self.value_references_failed_module(
+                        capture,
+                        failed_id,
+                        failed_identity,
+                        visited,
+                    )
+                })
+            }
+            Value::Module(module) => {
+                module.interpreter_id == self.id && module.id == failed_id
+            }
+            Value::List(list) => {
+                let key = (1u8, Rc::as_ptr(list) as usize);
+                if !visited.insert(key) {
+                    return false;
+                }
+                list.iter().any(|item| {
+                    self.value_references_failed_module(item, failed_id, failed_identity, visited)
+                })
+            }
+            Value::Map(map) => {
+                let key = (2u8, Rc::as_ptr(map) as usize);
+                if !visited.insert(key) {
+                    return false;
+                }
+                map.pairs().iter().any(|(key_value, value)| {
+                    self.value_references_failed_module(
+                        key_value,
+                        failed_id,
+                        failed_identity,
+                        visited,
+                    ) || self.value_references_failed_module(
+                        value,
+                        failed_id,
+                        failed_identity,
+                        visited,
+                    )
+                })
+            }
+            Value::Record(record) => {
+                let key = (3u8, Rc::as_ptr(record) as usize);
+                if !visited.insert(key) {
+                    return false;
+                }
+                record.fields.iter().any(|field| {
+                    self.value_references_failed_module(field, failed_id, failed_identity, visited)
+                })
+            }
+            Value::EnumValue(enum_value) => {
+                let key = (4u8, Rc::as_ptr(enum_value) as usize);
+                if !visited.insert(key) {
+                    return false;
+                }
+                enum_value.iter_fields().any(|(_, field)| {
+                    self.value_references_failed_module(field, failed_id, failed_identity, visited)
+                })
+            }
+            Value::Cell(cell) => {
+                let key = (5u8, Rc::as_ptr(cell) as usize);
+                if !visited.insert(key) {
+                    return false;
+                }
+                let inner = cell.get();
+                self.value_references_failed_module(&inner, failed_id, failed_identity, visited)
+            }
+            Value::Channel(channel) => {
+                let key = (6u8, Rc::as_ptr(channel) as usize);
+                if !visited.insert(key) {
+                    return false;
+                }
+                channel
+                    .shared()
+                    .queued_snapshots()
+                    .iter()
+                    .any(|snapshot| {
+                        self.snapshot_references_failed_module(
+                            snapshot,
+                            failed_id,
+                            failed_identity,
+                        )
+                    })
+            }
+            Value::None
+            | Value::Bool(_)
+            | Value::Number(_)
+            | Value::Str(_)
+            | Value::Bytes(_)
+            | Value::NativeFunction(_)
+            | Value::Host(_)
+            | Value::Builtin(_)
+            | Value::BuiltinRef(_)
+            | Value::EnumType(_)
+            | Value::Task(_)
+            | Value::RecordType(_)
+            | Value::HostType(_)
+            | Value::Error(_) => false,
+        }
+    }
+
     fn evict_uninitialized_from_module_cache(&mut self, candidate_ids: &[usize]) {
-        self.loader.evict_uninitialized_from_module_cache(candidate_ids)
+        let targets: Vec<usize> = candidate_ids
+            .iter()
+            .copied()
+            .filter(|id| {
+                *id != 0
+                    && self
+                        .loader
+                        .modules
+                        .get(*id)
+                        .is_some_and(|env| !env.initialized)
+            })
+            .collect();
+        for id in targets {
+            let (body_started, checkpoint) = {
+                let env = &self.loader.modules[id];
+                (env.body_started, env.init_checkpoint.clone())
+            };
+            if body_started && self.module_env_has_escaped_values(id) {
+                // Quarantine: escaped closures keep this module_id, so keep the
+                // environment, compiled protos, and nominal declarations alive.
+                if let Some(env) = self.loader.modules.get_mut(id) {
+                    env.init_checkpoint = None;
+                }
+                continue;
+            }
+            if let Some(checkpoint) = checkpoint {
+                self.rollback_module_compile(id, &checkpoint);
+            }
+            if let Some(env) = self.loader.modules.get_mut(id) {
+                env.body_started = false;
+                env.init_checkpoint = None;
+            }
+        }
+        self.loader.evict_uninitialized_from_module_cache(candidate_ids);
     }
 
     // Mutating-method classification lives on the interned MethodId:
