@@ -311,6 +311,10 @@ pub(crate) struct Checker<'w> {
     /// Incremental REPL root module mode: top-level functions may be
     /// redeclared with a compatible signature across inputs.
     pub(crate) repl_mode: bool,
+    /// Names already declared by top-level function definitions in the
+    /// current REPL input (so same-input duplicates are rejected even
+    /// though cross-input redeclarations are allowed).
+    pub(crate) repl_declared: HashSet<String>,
 }
 
 impl<'w> Checker<'w> {
@@ -348,6 +352,7 @@ impl<'w> Checker<'w> {
             never_results: 0,
             suppress_completions: 0,
             repl_mode: false,
+            repl_declared: HashSet::new(),
         }
     }
 
@@ -380,6 +385,7 @@ impl<'w> Checker<'w> {
         self.checking_module_id = input.id;
         self.suppress_completions = 0;
         self.repl_mode = false;
+        self.repl_declared.clear();
     }
 
     pub fn path_string(&self) -> Option<String> {

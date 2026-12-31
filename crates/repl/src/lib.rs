@@ -118,6 +118,15 @@ pub fn run_io<R: BufRead, W: Write, E: Write>(
                     }
                     Ok(_) => {}
                     Err(e) => {
+                        // Runtime execution can fail before every declaration
+                        // or import in this input is installed in the root
+                        // module. Reconcile the persistent typed environment
+                        // with the bindings actually present at runtime so
+                        // compile checks never accept a binding that does not
+                        // exist at runtime.
+                        checker.retain_installed_bindings(|name| {
+                            interp.get_global(name).is_some()
+                        });
                         let _ = writeln!(err, "Error: {}", e.msg());
                     }
                 }

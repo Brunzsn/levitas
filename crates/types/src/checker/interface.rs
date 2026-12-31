@@ -1,10 +1,12 @@
 use super::{Checker, GlobalKind, ImportDeclSpec, ModuleInput, Site};
 use crate::bindings::{collect_bindings, collect_expr_var_refs, collect_function_locals, collect_stmt_var_refs};
 use crate::result::ModuleKind;
+use crate::solve::{assign, Solver, UnifyError};
 use crate::ty::{
     Constraints, EnumDecl, FieldDef, FuncType, GenericFnInfo, ModuleInterface, ParamSig,
     RecordDecl, TypeExport, TypeParamDef, Ty, VariantDef,
 };
+use crate::world::subst;
 use levitas_syntax::ast::{
     EnumVariantDecl, Expr, ExprKind, FnTypeParam, FormattedPart, MatchBody, Param, Stmt, StmtKind,
     TypeParam, TypedField,
@@ -27,6 +29,7 @@ pub(crate) struct PendingFn {
     pub line: usize,
     pub function_ty: Ty,
     pub missing_annotation_reported: bool,
+    pub redeclared_old: Option<Ty>,
 }
 
 #[derive(Debug, Clone)]
@@ -203,6 +206,7 @@ impl<'w> Checker<'w> {
     /// context (accumulated globals, functions, types, and imports). Only the
     /// new statements are predeclared and checked; existing bindings remain.
     pub(crate) fn check_repl_input(&mut self, stmts: &[Stmt], imports: &[ImportDeclSpec]) {
+        self.repl_declared.clear();
         self.register_import_bindings(imports);
         self.module.own_names.extend(collect_bindings(stmts));
         let mut pending_types: Vec<PendingTypeDecl> = Vec::new();
@@ -243,8 +247,200 @@ impl<'w> Checker<'w> {
         for p in &pending {
             self.check_pending_function(p);
         }
+        for p in &pending {
+            if let Some(old_ty) = &p.redeclared_old {
+                let _ = self.function_redeclaration_compatible(
+                    &p.name,
+                    old_ty,
+                    &p.function_ty,
+                    Site::line(p.line),
+                );
+            }
+        }
         self.report_unresolved_vars();
+        // Resolve every persisted binding before publishing the interface so
+        // no solver-local type variables escape the input's solver.
+        self.resolve_module_globals_deep();
         let _ = self.finish_repl_interface();
+    }
+
+    pub(crate) fn resolve_module_globals_deep(&mut self) {
+        let keys: Vec<String> = self.module.globals.keys().cloned().collect();
+        for key in keys {
+            let Some(ty) = self.module.globals.get(&key).map(|binding| binding.ty.clone()) else {
+                continue;
+            };
+            let resolved = self.resolve_deep(&ty);
+            if let Some(binding) = self.module.globals.get_mut(&key) {
+                binding.ty = resolved;
+            }
+        }
+    }
+
+    /// Rebuild and publish the module interface from the current globals and
+    /// type declarations (used after runtime-error binding reconciliation).
+    pub(crate) fn refresh_repl_interface(&mut self) {
+        let _ = self.finish_repl_interface();
+    }
+
+    /// True if any persisted global or exported interface type still contains
+    /// a solver-local type variable.
+    pub(crate) fn persisted_types_have_var(&self) -> bool {
+        self.module
+            .globals
+            .values()
+            .any(|binding| ty_contains_var(&binding.ty))
+            || self
+                .module
+                .interface
+                .exports
+                .values()
+                .any(ty_contains_var)
+    }
+
+    fn function_redeclaration_compatible(
+        &mut self,
+        name: &str,
+        old_ty: &Ty,
+        new_ty: &Ty,
+        site: Site,
+    ) -> bool {
+        let old_resolved = self.resolve_deep(old_ty);
+        let new_resolved = self.resolve_deep(new_ty);
+        if old_resolved == new_resolved {
+            return true;
+        }
+        match (&old_resolved, &new_resolved) {
+            (Ty::GenericFn(old_g), Ty::GenericFn(new_g)) => {
+                self.generic_redeclaration_compatible(name, old_g, new_g, site)
+            }
+            (Ty::GenericFn(_), _) | (_, Ty::GenericFn(_)) => {
+                self.emit_redeclaration_mismatch(&old_resolved, &new_resolved, site);
+                false
+            }
+            _ => self.require_assign(&new_resolved, &old_resolved, site),
+        }
+    }
+
+    fn emit_redeclaration_mismatch(&mut self, old_ty: &Ty, new_ty: &Ty, site: Site) {
+        let (expected, found) = match (old_ty, new_ty) {
+            (Ty::GenericFn(old_g), Ty::GenericFn(new_g)) => (
+                Ty::Function(Rc::new(old_g.sig.clone())),
+                Ty::Function(Rc::new(new_g.sig.clone())),
+            ),
+            (Ty::GenericFn(old_g), _) => (
+                Ty::Function(Rc::new(old_g.sig.clone())),
+                new_ty.clone(),
+            ),
+            (_, Ty::GenericFn(new_g)) => (
+                old_ty.clone(),
+                Ty::Function(Rc::new(new_g.sig.clone())),
+            ),
+            _ => (old_ty.clone(), new_ty.clone()),
+        };
+        self.emit_type_error(site, UnifyError::Mismatch(expected, found));
+    }
+
+    fn generic_redeclaration_compatible(
+        &mut self,
+        name: &str,
+        old: &GenericFnInfo,
+        new: &GenericFnInfo,
+        site: Site,
+    ) -> bool {
+        if old.sig.is_async != new.sig.is_async
+            || old.sig.allow_keywords != new.sig.allow_keywords
+            || old.sig.params.len() != new.sig.params.len()
+            || old.sig.variadic.is_some() != new.sig.variadic.is_some()
+            || old.type_params.len() != new.type_params.len()
+        {
+            self.emit_redeclaration_mismatch(
+                &Ty::GenericFn(Rc::new(old.clone())),
+                &Ty::GenericFn(Rc::new(new.clone())),
+                site,
+            );
+            return false;
+        }
+        for (old_p, new_p) in old.sig.params.iter().zip(new.sig.params.iter()) {
+            if old_p.optional != new_p.optional {
+                self.emit_redeclaration_mismatch(
+                    &Ty::GenericFn(Rc::new(old.clone())),
+                    &Ty::GenericFn(Rc::new(new.clone())),
+                    site,
+                );
+                return false;
+            }
+        }
+        if old.special != new.special {
+            self.emit_redeclaration_mismatch(
+                &Ty::GenericFn(Rc::new(old.clone())),
+                &Ty::GenericFn(Rc::new(new.clone())),
+                site,
+            );
+            return false;
+        }
+        for (old_tp, new_tp) in old.type_params.iter().zip(new.type_params.iter()) {
+            if !new_tp.constraints.contains(old_tp.constraints) {
+                self.error_at(
+                    site,
+                    format!(
+                        "generic function '{}' redeclaration weakens constraints on type parameter '{}': expected at least {}, found {}",
+                        name,
+                        old_tp.name,
+                        old_tp.constraints.describe(),
+                        new_tp.constraints.describe()
+                    ),
+                );
+                return false;
+            }
+        }
+        let old_map: HashMap<u32, Ty> = old
+            .type_params
+            .iter()
+            .map(|p| {
+                (
+                    p.id,
+                    Ty::GenericParam {
+                        id: p.id,
+                        name: p.name.clone(),
+                        constraints: p.constraints,
+                    },
+                )
+            })
+            .collect();
+        let new_map: HashMap<u32, Ty> = old
+            .type_params
+            .iter()
+            .zip(new.type_params.iter())
+            .map(|(old_p, new_p)| {
+                (
+                    new_p.id,
+                    Ty::GenericParam {
+                        id: old_p.id,
+                        name: old_p.name.clone(),
+                        constraints: old_p.constraints,
+                    },
+                )
+            })
+            .collect();
+        let old_sig = normalize_generic_sig(&old.sig, &old_map);
+        let new_sig = normalize_generic_sig(&new.sig, &new_map);
+        let mut trial = Solver::default();
+        let check = assign(
+            &Ty::Function(Rc::new(new_sig)),
+            &Ty::Function(Rc::new(old_sig)),
+            &mut trial,
+            &*self.world,
+        );
+        if check.is_err() {
+            self.emit_redeclaration_mismatch(
+                &Ty::GenericFn(Rc::new(old.clone())),
+                &Ty::GenericFn(Rc::new(new.clone())),
+                site,
+            );
+            return false;
+        }
+        true
     }
 
     fn parse_type_params_defs(&mut self, params: &[TypeParam]) -> Vec<TypeParamDef> {
@@ -695,6 +891,10 @@ impl<'w> Checker<'w> {
     ) {
         let exported = !name.starts_with('_');
         let mut repl_redeclared: Option<Ty> = None;
+        let already_declared_in_input = self.repl_mode && self.repl_declared.contains(name);
+        if self.repl_mode {
+            self.repl_declared.insert(name.to_string());
+        }
         if let Some(existing) = self.module.globals.get(name).cloned() {
             if matches!(
                 existing.kind,
@@ -704,7 +904,10 @@ impl<'w> Checker<'w> {
                     Site::line(line),
                     format!("cannot bind '{}': already bound by an import", name),
                 );
-            } else if self.repl_mode && existing.kind == GlobalKind::OwnFunction {
+            } else if self.repl_mode
+                && !already_declared_in_input
+                && existing.kind == GlobalKind::OwnFunction
+            {
                 // REPL root functions may be redeclared in a later input when
                 // the new signature is compatible with the persisted one.
                 repl_redeclared = Some(existing.ty);
@@ -806,27 +1009,25 @@ impl<'w> Checker<'w> {
                 special: None,
             }))
         };
-        if let Some(old_ty) = repl_redeclared {
-            let new_resolved = self.resolve_deep(&function_ty);
-            let old_resolved = self.resolve_deep(&old_ty);
-            if new_resolved != old_resolved {
-                let _ = self.require_assign(&function_ty, &old_ty, Site::line(line));
-            }
-        } else {
-            self.module.globals.insert(
-                name.to_string(),
-                super::GlobalBinding {
-                    ty: function_ty.clone(),
-                    kind: GlobalKind::OwnFunction,
-                    type_export: None,
-                    namespace_id: None,
-                    namespace_display: None,
-                    namespace_boundary: false,
-                    annotated: all_params_annotated && ret_annotated,
-                    line,
-                },
-            );
-        }
+        // Install the new signature before checking the body so recursive
+        // references in the body (and later statements in the input) resolve
+        // against the new declaration. Compatibility with the persisted
+        // signature is checked after the body resolves its type variables;
+        // any mismatch rejects and rolls back the whole input transactionally.
+        let redeclared_old = repl_redeclared.clone();
+        self.module.globals.insert(
+            name.to_string(),
+            super::GlobalBinding {
+                ty: function_ty.clone(),
+                kind: GlobalKind::OwnFunction,
+                type_export: None,
+                namespace_id: None,
+                namespace_display: None,
+                namespace_boundary: false,
+                annotated: all_params_annotated && ret_annotated,
+                line,
+            },
+        );
         self.module.predeclared_functions.insert(name.to_string());
         pending.push(PendingFn {
             name: name.to_string(),
@@ -842,6 +1043,7 @@ impl<'w> Checker<'w> {
             line,
             function_ty,
             missing_annotation_reported: missing_reported,
+            redeclared_old,
         });
     }
 
@@ -904,5 +1106,55 @@ impl<'w> Checker<'w> {
                 );
             }
         }
+    }
+}
+
+fn normalize_generic_sig(sig: &FuncType, map: &HashMap<u32, Ty>) -> FuncType {
+    let mut out = sig.clone();
+    for p in &mut out.params {
+        p.ty = subst(&p.ty, map);
+    }
+    if let Some(rest) = &mut out.variadic {
+        rest.ty = subst(&rest.ty, map);
+    }
+    out.ret = subst(&out.ret, map);
+    out
+}
+
+fn sig_contains_var(sig: &FuncType) -> bool {
+    sig.params.iter().any(|p| ty_contains_var(&p.ty))
+        || sig
+            .variadic
+            .as_ref()
+            .is_some_and(|rest| ty_contains_var(&rest.ty))
+        || ty_contains_var(&sig.ret)
+}
+
+fn ty_contains_var(ty: &Ty) -> bool {
+    match ty {
+        Ty::Var(_) => true,
+        Ty::List(t)
+        | Ty::Task(t)
+        | Ty::Channel(t)
+        | Ty::Cell(t)
+        | Ty::Iterator(t)
+        | Ty::Optional(t) => ty_contains_var(t),
+        Ty::Map(k, v) => ty_contains_var(k) || ty_contains_var(v),
+        Ty::Record(_, _, args) | Ty::Enum(_, _, args) => args.iter().any(ty_contains_var),
+        Ty::Function(sig) => sig_contains_var(sig),
+        Ty::GenericFn(info) => sig_contains_var(&info.sig),
+        Ty::Overload(info) => info.candidates.iter().any(|c| sig_contains_var(&c.sig)),
+        Ty::None
+        | Ty::Bool
+        | Ty::Int
+        | Ty::Float
+        | Ty::String
+        | Ty::Bytes
+        | Ty::Error
+        | Ty::Never
+        | Ty::Any
+        | Ty::Host(_)
+        | Ty::GenericParam { .. }
+        | Ty::Module { .. } => false,
     }
 }

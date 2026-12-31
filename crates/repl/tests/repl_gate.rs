@@ -213,3 +213,109 @@ fn plugin_policy_gates_repl_imports() {
     assert!(stdout.contains("2\n"), "stdout={stdout}");
     assert!(stderr.contains("dynamic plugin loading disabled"), "stderr={stderr}");
 }
+
+#[test]
+fn generic_function_signature_resolves_without_stale_solver_variables() {
+    let project = TempProject::new("generic_persist");
+    let input = "\
+function _f<T>(a, b) -> T { if true { return a } else { return b } }
+_f(1, 2)
+_f(\"a\", \"b\")
+exit
+";
+    let (code, stdout, stderr) = run_repl(Some(&project.dir), true, input);
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert!(stdout.contains("1\n"), "stdout={stdout}");
+    assert!(stdout.contains("\"a\"\n"), "stdout={stdout}");
+    assert_eq!(stderr, "");
+}
+
+#[test]
+fn generic_function_redeclaration_checks_structure_and_constraints() {
+    let project = TempProject::new("generic_redeclare");
+    let input = "\
+function id<T>(x: T) -> T { return x }
+id(5)
+function id<T>(x: T) -> T { return x }
+id(6)
+function id<T: Eq>(x: T) -> T { return x }
+id(7)
+function id<T: Eq>(x: T) -> string { return \"no\" }
+id(8)
+function id<T>(x: T) -> T { return x }
+id(9)
+id(10)
+exit
+";
+    let (code, stdout, stderr) = run_repl(Some(&project.dir), true, input);
+    assert_eq!(code, 0, "stderr={stderr}");
+    for expected in ["5\n", "6\n", "7\n", "8\n", "9\n", "10\n"] {
+        assert!(stdout.contains(expected), "missing {expected:?} in stdout={stdout}");
+    }
+    assert!(!stdout.contains("no\n"), "incompatible body must not run: {stdout}");
+    assert!(stderr.contains("type mismatch"), "stderr={stderr}");
+    assert!(stderr.contains("weakens constraints"), "stderr={stderr}");
+}
+
+#[test]
+fn duplicate_function_declaration_in_one_input_is_rejected() {
+    let project = TempProject::new("duplicate_same_input");
+    let input = "\
+function dup() -> int { return 1 }; function dup() -> int { return 2 }; 999
+4 + 4
+exit
+";
+    let (code, stdout, stderr) = run_repl(Some(&project.dir), true, input);
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert!(!stdout.contains("999"), "stdout={stdout}");
+    assert!(stdout.contains("8\n"), "stdout={stdout}");
+    assert!(
+        stderr.contains("duplicate declaration 'dup' in this module"),
+        "stderr={stderr}"
+    );
+}
+
+#[test]
+fn runtime_error_reconciles_typed_bindings_with_installed_runtime_state() {
+    let project = TempProject::new("runtime_reconcile");
+    let input = "\
+x: int = 1; function f() -> int { return 5 }; throw \"boom\"; y: int = 2
+x
+f()
+y
+y: int = 3
+y
+exit
+";
+    let (code, stdout, stderr) = run_repl(Some(&project.dir), true, input);
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert!(stdout.contains("1\n"), "stdout={stdout}");
+    assert!(stdout.contains("5\n"), "stdout={stdout}");
+    assert!(stdout.contains("3\n"), "stdout={stdout}");
+    assert!(stderr.contains("Error: boom"), "stderr={stderr}");
+    assert!(stderr.contains("undefined name 'y'"), "stderr={stderr}");
+    assert!(stderr.contains("<source>:"), "compile diagnostic expected: {stderr}");
+}
+
+#[test]
+fn failed_import_runtime_error_does_not_leave_typed_import_binding() {
+    let project = TempProject::new("import_runtime_reconcile");
+    project.write(
+        "boommod.lv",
+        "v: int = 1\nthrow \"module-boom\"\n",
+    );
+    let input = "\
+import boommod
+boommod.v
+2 + 2
+exit
+";
+    let (code, stdout, stderr) = run_repl(Some(&project.dir), true, input);
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert!(stdout.contains("4\n"), "stdout={stdout}");
+    assert!(stderr.contains("module-boom"), "stderr={stderr}");
+    assert!(
+        stderr.contains("undefined name 'boommod'"),
+        "failed import must not leave typed binding: {stderr}"
+    );
+}

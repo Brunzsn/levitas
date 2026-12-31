@@ -1,6 +1,6 @@
 use crate::bindings::collect_bindings;
 use crate::checker::interface::ModuleCheckOutput;
-use crate::checker::{Checker, ImportDeclSpec, ImportSpecKind, LineMap, ModuleCtx, ModuleInput};
+use crate::checker::{Checker, GlobalKind, ImportDeclSpec, ImportSpecKind, LineMap, ModuleCtx, ModuleInput};
 use crate::diag::TypeDiagnostic;
 use crate::result::{
     CheckOptions, CheckResult, CheckedModule, ImportBindingInfo, ModuleKind,
@@ -966,10 +966,16 @@ fn collect_nested_imports_expr(expr: &Expr, out: &mut Vec<usize>) {
 /// and dependency modules/plugins loaded by earlier valid inputs stay cached
 /// (no hot reload). Top-level `await` is allowed and typed like any module
 /// top-level expression.
+#[derive(Clone)]
 pub struct CheckerSession {
     loader: Loader,
     root_module: ModuleCtx,
     checked_order: usize,
+    /// Root import binding name -> graph module id of its dependency.
+    import_deps: HashMap<String, usize>,
+    /// Dependency module graph ids newly loaded by the most recently accepted
+    /// input (used to evict caches if that input fails at runtime).
+    last_input_module_ids: Vec<usize>,
 }
 
 impl CheckerSession {
@@ -980,7 +986,13 @@ impl CheckerSession {
         let mut loader = Loader::new(root, options);
         let namespace_id = loader.world.alloc_module_id();
         let root_module = ModuleCtx::empty(0, namespace_id, "main".to_string());
-        CheckerSession { loader, root_module, checked_order: 0 }
+        CheckerSession {
+            loader,
+            root_module,
+            checked_order: 0,
+            import_deps: HashMap::new(),
+            last_input_module_ids: Vec::new(),
+        }
     }
 
     /// Checked interface of the persistent REPL root module after all accepted
@@ -1009,6 +1021,106 @@ impl CheckerSession {
             modules: Vec::new(),
             entry_ids: Vec::new(),
         }
+    }
+
+    /// Reconcile the persistent typed environment after a runtime error in the
+    /// most recently checked input. Runtime execution may fail before some
+    /// declared/imported bindings are installed in the interpreter root
+    /// module; remove typed bindings for which `installed` is false and evict
+    /// dependency cache entries newly loaded by that failed input that are no
+    /// longer reachable from any remaining root import.
+    pub fn retain_installed_bindings<F: Fn(&str) -> bool>(&mut self, installed: F) {
+        let keys: Vec<String> = self.root_module.globals.keys().cloned().collect();
+        let mut removed_imports: Vec<String> = Vec::new();
+        for name in keys {
+            let Some(binding) = self.root_module.globals.get(&name) else {
+                continue;
+            };
+            let value_binding = matches!(
+                binding.kind,
+                GlobalKind::OwnValue
+                    | GlobalKind::OwnFunction
+                    | GlobalKind::OwnInferred
+                    | GlobalKind::ImportValue
+                    | GlobalKind::ImportNamespace
+                    | GlobalKind::ImportType
+            );
+            if !value_binding {
+                continue;
+            }
+            if !installed(&name) {
+                let imported = matches!(
+                    binding.kind,
+                    GlobalKind::ImportValue
+                        | GlobalKind::ImportNamespace
+                        | GlobalKind::ImportType
+                );
+                self.root_module.globals.remove(&name);
+                if imported {
+                    removed_imports.push(name);
+                }
+            }
+        }
+        for name in removed_imports {
+            self.import_deps.remove(&name);
+        }
+        self.root_module
+            .import_bindings
+            .retain(|name| self.root_module.globals.contains_key(name));
+        self.root_module
+            .imported_types
+            .retain(|name, _| self.root_module.globals.contains_key(name));
+        self.root_module
+            .namespaces
+            .retain(|name, _| self.root_module.globals.contains_key(name));
+        self.import_deps
+            .retain(|name, _| self.root_module.globals.contains_key(name));
+
+        let kept_roots: Vec<usize> = self
+            .root_module
+            .import_bindings
+            .iter()
+            .filter_map(|name| self.import_deps.get(name).copied())
+            .collect();
+        let mut reachable: HashSet<usize> = HashSet::new();
+        let mut stack = kept_roots;
+        while let Some(id) = stack.pop() {
+            if !reachable.insert(id) {
+                continue;
+            }
+            if let Some(module) = self.loader.modules.get(id) {
+                for import in &module.resolved_imports {
+                    stack.push(import.dep_graph_id);
+                }
+            }
+        }
+        let evicted: HashSet<usize> = self
+            .last_input_module_ids
+            .iter()
+            .copied()
+            .filter(|id| !reachable.contains(id))
+            .collect();
+        if !evicted.is_empty() {
+            self.loader.by_canonical.retain(|_, id| !evicted.contains(id));
+            self.loader.native_cache.retain(|_, id| !evicted.contains(id));
+            self.loader.plugin_cache.retain(|_, id| !evicted.contains(id));
+        }
+        self.last_input_module_ids.clear();
+
+        let mut root_ctx = std::mem::replace(
+            &mut self.root_module,
+            ModuleCtx::empty(0, 0, String::new()),
+        );
+        {
+            let mut checker = Checker::new(&mut self.loader.world);
+            checker.module = root_ctx;
+            checker.refresh_repl_interface();
+            root_ctx = std::mem::replace(
+                &mut checker.module,
+                ModuleCtx::empty(0, 0, String::new()),
+            );
+        }
+        self.root_module = root_ctx;
     }
 
     fn check_input_inner(&mut self, source: &str) -> bool {
@@ -1130,10 +1242,11 @@ impl CheckerSession {
         if self.loader.validation_failed {
             return false;
         }
+        let old_checked = self.checked_order;
         let order_len = self.loader.order.len();
         let mut outputs: Vec<(usize, crate::checker::interface::ModuleCheckOutput)> = Vec::new();
         {
-            let checker_inputs: Vec<ModuleInput> = self.loader.order[self.checked_order..order_len]
+            let checker_inputs: Vec<ModuleInput> = self.loader.order[old_checked..order_len]
                 .iter()
                 .filter_map(|&id| {
                     let m = &self.loader.modules[id];
@@ -1187,24 +1300,21 @@ impl CheckerSession {
         checker.var_start = 0;
         checker.checking_module_id = checker.module.id;
         checker.check_repl_input(&stmts, &resolved);
+        if checker.persisted_types_have_var() {
+            checker.diagnostics.push(TypeDiagnostic::error(
+                None,
+                1,
+                1,
+                None,
+                "internal error: unresolved type variable remained in the REPL environment",
+            ));
+        }
         let has_errors = checker.diagnostics.iter().any(|d| d.is_error());
         let diagnostics = std::mem::take(&mut checker.diagnostics);
         if has_errors {
             drop(checker);
             self.loader.diagnostics.extend(diagnostics);
             return false;
-        }
-        // Persist only fully resolved types: the next input gets a fresh
-        // solver, so no solver-local type variable may remain in globals.
-        let keys: Vec<String> = checker.module.globals.keys().cloned().collect();
-        for key in keys {
-            let Some(ty) = checker.module.globals.get(&key).map(|b| b.ty.clone()) else {
-                continue;
-            };
-            let resolved = checker.resolve_deep(&ty);
-            if let Some(binding) = checker.module.globals.get_mut(&key) {
-                binding.ty = resolved;
-            }
         }
         let module = std::mem::replace(
             &mut checker.module,
@@ -1213,6 +1323,20 @@ impl CheckerSession {
         drop(checker);
         self.root_module = module;
         self.checked_order = order_len;
+        self.import_deps.retain(|name, _| self.root_module.globals.contains_key(name));
+        for decl in &resolved {
+            match &decl.kind {
+                ImportSpecKind::Namespace { binding } => {
+                    self.import_deps.insert(binding.clone(), decl.dep_graph_id);
+                }
+                ImportSpecKind::From { items } => {
+                    for (_, binding) in items {
+                        self.import_deps.insert(binding.clone(), decl.dep_graph_id);
+                    }
+                }
+            }
+        }
+        self.last_input_module_ids = self.loader.order[old_checked..order_len].to_vec();
         self.loader.diagnostics.extend(diagnostics);
         true
     }
