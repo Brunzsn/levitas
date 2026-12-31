@@ -39,6 +39,9 @@ impl ParsedImport {
 struct ModuleData {
     id: usize,
     namespace_id: u32,
+    /// Exact module identity matching the runtime loader's cache identity
+    /// (canonical source path identity or `native:<dotted>`).
+    identity: String,
     dotted: String,
     display: String,
     path: Option<PathBuf>,
@@ -202,6 +205,7 @@ impl Loader {
         let id = self.push_module(ModuleData {
             id: 0,
             namespace_id,
+            identity: identity.clone(),
             dotted: dotted.clone(),
             display: dotted.clone(),
             path: Some(raw_path.to_path_buf()),
@@ -280,6 +284,7 @@ impl Loader {
         let id = self.push_module(ModuleData {
             id: 0,
             namespace_id,
+            identity: identity.clone(),
             dotted: dotted.to_string(),
             display: dotted.to_string(),
             path: Some(path.to_path_buf()),
@@ -373,6 +378,7 @@ impl Loader {
             let id = self.push_module(ModuleData {
                 id: 0,
                 namespace_id,
+                identity: key.clone(),
                 dotted: dotted.to_string(),
                 display: dotted.to_string(),
                 path: None,
@@ -435,6 +441,7 @@ impl Loader {
                                         let id = self.push_module(ModuleData {
                                             id: 0,
                                             namespace_id,
+                                            identity: format!("native:{}", dotted),
                                             dotted: dotted.to_string(),
                                             display: dotted.to_string(),
                                             path: Some(plugin_path),
@@ -768,6 +775,7 @@ pub fn check_source(source: &str, options: &CheckOptions) -> CheckResult {
     let id = loader.push_module(ModuleData {
         id: 0,
         namespace_id,
+        identity: "source:entry".to_string(),
         dotted: "<source>".to_string(),
         display: "<source>".to_string(),
         path: None,
@@ -1159,6 +1167,76 @@ impl CheckerSession {
             next
         };
         self.root_module = next_root;
+
+        // Match checker module retention with interpreter initialized state by
+        // exact module identity (display names are ambiguous across plugins
+        // and source files).
+        let mut evicted: HashSet<usize> = HashSet::new();
+        for id in &self.last_input_module_ids {
+            if let Some(module) = self.loader.modules.get(*id) {
+                if !module_initialized(&module.identity) {
+                    evicted.insert(*id);
+                }
+            }
+        }
+
+        // Nominal IDs that are about to be removed: new root declarations from
+        // a failed input plus allocations owned by evicted modules.
+        let mut dropped_records: Vec<(u32, u32)> = Vec::new();
+        let mut dropped_enums: Vec<(u32, u32)> = Vec::new();
+        if runtime_error {
+            let records_end = self.loader.world.records.len();
+            let records_start = self.last_root_records_start.min(records_end);
+            if records_start < records_end {
+                dropped_records.push((records_start as u32, records_end as u32));
+            }
+            let enums_end = self.loader.world.enums.len();
+            let enums_start = self.last_root_enums_start.min(enums_end);
+            if enums_start < enums_end {
+                dropped_enums.push((enums_start as u32, enums_end as u32));
+            }
+        }
+        for id in &evicted {
+            if let Some(range) = self.module_nominals.get(id) {
+                if range.records_start < range.records_end {
+                    dropped_records.push((range.records_start as u32, range.records_end as u32));
+                }
+                if range.enums_start < range.enums_end {
+                    dropped_enums.push((range.enums_start as u32, range.enums_end as u32));
+                }
+            }
+        }
+        if !dropped_records.is_empty() || !dropped_enums.is_empty() {
+            let keys: Vec<String> = self.root_module.globals.keys().cloned().collect();
+            for name in keys {
+                if before.root_module.globals.contains_key(&name) {
+                    continue;
+                }
+                let Some(binding) = self.root_module.globals.get(&name) else {
+                    continue;
+                };
+                let mut bad_type = ty_references_ranges(
+                    &binding.ty,
+                    &dropped_records,
+                    &dropped_enums,
+                );
+                if let Some(export) = &binding.type_export {
+                    match export {
+                        TypeExport::Record(id, _) => {
+                            bad_type |= id_in_ranges(*id, &dropped_records);
+                        }
+                        TypeExport::Enum(id, _) => {
+                            bad_type |= id_in_ranges(*id, &dropped_enums);
+                        }
+                        TypeExport::Host { .. } => {}
+                    }
+                }
+                if bad_type {
+                    self.root_module.globals.remove(&name);
+                }
+            }
+        }
+
         let own_names = std::mem::take(&mut self.root_module.own_names);
         self.root_module.own_names = own_names
             .into_iter()
@@ -1194,19 +1272,9 @@ impl CheckerSession {
             self.root_module.import_bindings.iter().cloned().collect();
         self.import_deps.retain(|name, _| import_names.contains(name));
 
-        // Match checker module retention with interpreter initialized state.
-        let mut evicted: HashSet<usize> = HashSet::new();
-        for id in &self.last_input_module_ids {
-            if let Some(module) = self.loader.modules.get(*id) {
-                if !module_initialized(&module.dotted) {
-                    evicted.insert(*id);
-                }
-            }
-        }
-
         // Drop nominal allocations that belong only to evicted/unexecuted
-        // failed inputs. This is a suffix truncation guarded so kept module
-        // ranges are never cut.
+        // failed inputs. Never truncate below any nominal ID still referenced
+        // by persisted root bindings/types or retained module interfaces.
         if runtime_error {
             let mut cut_records = self.last_root_records_start;
             let mut cut_enums = self.last_root_enums_start;
@@ -1216,8 +1284,54 @@ impl CheckerSession {
                     cut_enums = cut_enums.min(range.enums_start);
                 }
             }
+            let mut referenced_records: HashSet<u32> = HashSet::new();
+            let mut referenced_enums: HashSet<u32> = HashSet::new();
+            for binding in self.root_module.globals.values() {
+                collect_ty_nominal_ids(
+                    &binding.ty,
+                    &mut referenced_records,
+                    &mut referenced_enums,
+                );
+                if let Some(export) = &binding.type_export {
+                    collect_type_export_nominal_ids(
+                        export,
+                        &mut referenced_records,
+                        &mut referenced_enums,
+                    );
+                }
+            }
+            for export in self
+                .root_module
+                .own_types
+                .values()
+                .chain(self.root_module.imported_types.values())
+            {
+                collect_type_export_nominal_ids(
+                    export,
+                    &mut referenced_records,
+                    &mut referenced_enums,
+                );
+            }
+            for (id, module) in self.loader.modules.iter().enumerate() {
+                if evicted.contains(&id) {
+                    continue;
+                }
+                collect_interface_nominal_ids(
+                    &module.interface,
+                    &mut referenced_records,
+                    &mut referenced_enums,
+                );
+            }
+            if let Some(max_id) = referenced_records.iter().max() {
+                cut_records = cut_records.max(*max_id as usize + 1);
+            }
+            if let Some(max_id) = referenced_enums.iter().max() {
+                cut_enums = cut_enums.max(*max_id as usize + 1);
+            }
             let records_len = self.loader.world.records.len();
             let enums_len = self.loader.world.enums.len();
+            cut_records = cut_records.min(records_len);
+            cut_enums = cut_enums.min(enums_len);
             let records_safe = cut_records >= records_len
                 || self.module_nominals.iter().all(|(id, range)| {
                     evicted.contains(id) || range.records_end <= cut_records
@@ -1317,6 +1431,49 @@ impl CheckerSession {
         }
         self.checked_order = self.loader.order.len();
         self.last_input_module_ids.clear();
+
+        // Final safety net: root bindings/interfaces must never retain a
+        // nominal ID that no longer exists in the world arenas.
+        let records_len = self.loader.world.records.len() as u32;
+        let enums_len = self.loader.world.enums.len() as u32;
+        let keys: Vec<String> = self.root_module.globals.keys().cloned().collect();
+        for name in keys {
+            let Some(binding) = self.root_module.globals.get(&name) else {
+                continue;
+            };
+            let mut valid = type_in_bounds(&binding.ty, records_len, enums_len);
+            if let Some(export) = &binding.type_export {
+                valid &= type_export_in_bounds(export, records_len, enums_len);
+            }
+            if !valid {
+                self.root_module.globals.remove(&name);
+            }
+        }
+        self.root_module
+            .own_types
+            .retain(|_, export| type_export_in_bounds(export, records_len, enums_len));
+        self.root_module
+            .imported_types
+            .retain(|_, export| type_export_in_bounds(export, records_len, enums_len));
+        self.root_module.import_bindings.retain(|name| {
+            matches!(
+                self.root_module.globals.get(name).map(|b| b.kind),
+                Some(
+                    GlobalKind::ImportValue
+                        | GlobalKind::ImportNamespace
+                        | GlobalKind::ImportType
+                )
+            )
+        });
+        self.root_module
+            .imported_types
+            .retain(|name, _| self.root_module.globals.contains_key(name));
+        self.root_module
+            .namespaces
+            .retain(|name, _| self.root_module.globals.contains_key(name));
+        let import_names: HashSet<String> =
+            self.root_module.import_bindings.iter().cloned().collect();
+        self.import_deps.retain(|name, _| import_names.contains(name));
 
         let mut root_ctx = std::mem::replace(
             &mut self.root_module,
@@ -1572,6 +1729,123 @@ impl CheckerSession {
         self.loader.diagnostics.extend(diagnostics);
         true
     }
+}
+
+fn collect_func_sig_nominal_ids(
+    sig: &FuncType,
+    records: &mut HashSet<u32>,
+    enums: &mut HashSet<u32>,
+) {
+    for param in &sig.params {
+        collect_ty_nominal_ids(&param.ty, records, enums);
+    }
+    if let Some(rest) = &sig.variadic {
+        collect_ty_nominal_ids(&rest.ty, records, enums);
+    }
+    collect_ty_nominal_ids(&sig.ret, records, enums);
+}
+
+fn collect_ty_nominal_ids(ty: &Ty, records: &mut HashSet<u32>, enums: &mut HashSet<u32>) {
+    match ty {
+        Ty::Record(id, _, args) => {
+            records.insert(*id);
+            for arg in args {
+                collect_ty_nominal_ids(arg, records, enums);
+            }
+        }
+        Ty::Enum(id, _, args) => {
+            enums.insert(*id);
+            for arg in args {
+                collect_ty_nominal_ids(arg, records, enums);
+            }
+        }
+        Ty::List(t)
+        | Ty::Task(t)
+        | Ty::Channel(t)
+        | Ty::Cell(t)
+        | Ty::Iterator(t)
+        | Ty::Optional(t) => collect_ty_nominal_ids(t, records, enums),
+        Ty::Map(k, v) => {
+            collect_ty_nominal_ids(k, records, enums);
+            collect_ty_nominal_ids(v, records, enums);
+        }
+        Ty::Function(sig) => collect_func_sig_nominal_ids(sig, records, enums),
+        Ty::GenericFn(info) => collect_func_sig_nominal_ids(&info.sig, records, enums),
+        Ty::Overload(info) => {
+            for candidate in &info.candidates {
+                collect_func_sig_nominal_ids(&candidate.sig, records, enums);
+            }
+        }
+        Ty::None
+        | Ty::Bool
+        | Ty::Int
+        | Ty::Float
+        | Ty::String
+        | Ty::Bytes
+        | Ty::Error
+        | Ty::Never
+        | Ty::Any
+        | Ty::Host(_)
+        | Ty::GenericParam { .. }
+        | Ty::Module { .. }
+        | Ty::Var(_) => {}
+    }
+}
+
+fn collect_type_export_nominal_ids(
+    export: &TypeExport,
+    records: &mut HashSet<u32>,
+    enums: &mut HashSet<u32>,
+) {
+    match export {
+        TypeExport::Record(id, _) => {
+            records.insert(*id);
+        }
+        TypeExport::Enum(id, _) => {
+            enums.insert(*id);
+        }
+        TypeExport::Host { .. } => {}
+    }
+}
+
+fn collect_interface_nominal_ids(
+    interface: &ModuleInterface,
+    records: &mut HashSet<u32>,
+    enums: &mut HashSet<u32>,
+) {
+    for ty in interface.exports.values() {
+        collect_ty_nominal_ids(ty, records, enums);
+    }
+    for export in interface.types.values() {
+        collect_type_export_nominal_ids(export, records, enums);
+    }
+}
+
+fn id_in_ranges(id: u32, ranges: &[(u32, u32)]) -> bool {
+    ranges.iter().any(|(start, end)| id >= *start && id < *end)
+}
+
+fn ty_references_ranges(ty: &Ty, record_ranges: &[(u32, u32)], enum_ranges: &[(u32, u32)]) -> bool {
+    let mut records = HashSet::new();
+    let mut enums = HashSet::new();
+    collect_ty_nominal_ids(ty, &mut records, &mut enums);
+    records.iter().any(|id| id_in_ranges(*id, record_ranges))
+        || enums.iter().any(|id| id_in_ranges(*id, enum_ranges))
+}
+
+fn type_export_in_bounds(export: &TypeExport, records_len: u32, enums_len: u32) -> bool {
+    match export {
+        TypeExport::Record(id, _) => *id < records_len,
+        TypeExport::Enum(id, _) => *id < enums_len,
+        TypeExport::Host { .. } => true,
+    }
+}
+
+fn type_in_bounds(ty: &Ty, records_len: u32, enums_len: u32) -> bool {
+    let mut records = HashSet::new();
+    let mut enums = HashSet::new();
+    collect_ty_nominal_ids(ty, &mut records, &mut enums);
+    records.iter().all(|id| *id < records_len) && enums.iter().all(|id| *id < enums_len)
 }
 
 fn remap_dep_cache(cache: &mut HashMap<String, usize>, id_map: &HashMap<usize, usize>) {

@@ -419,13 +419,20 @@ impl Interpreter {
     }
 
     /// Whether this interpreter currently holds an initialized module with
-    /// the given display/dotted name. A failed module initialization leaves
-    /// no initialized cache entry; initialized dependencies remain cached.
-    pub fn is_module_initialized(&self, dotted: &str) -> bool {
+    /// the exact loader identity (canonical source path identity or
+    /// `native:<dotted>`). Display names alone are ambiguous when a source
+    /// module and plugin share a base name.
+    pub fn is_module_identity_initialized(&self, identity: &str) -> bool {
         self.loader
             .modules
             .iter()
-            .any(|env| env.display == dotted && env.initialized)
+            .any(|env| &*env.identity == identity && env.initialized)
+    }
+
+    /// Number of retained module environments (including the root module).
+    /// Failed imports reclaim their slots, so repeated retries stay bounded.
+    pub fn module_env_count(&self) -> usize {
+        self.loader.modules.len()
     }
 
     /// Read exported binding 'name' from a module namespace value owned

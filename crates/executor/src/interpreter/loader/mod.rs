@@ -39,6 +39,8 @@ pub(in crate::interpreter) struct ModuleLoader {
     /// Ordered plugin search directories. Relative entries resolve against
     /// the active project root; absolute entries are used as supplied.
     pub(in crate::interpreter) plugin_search_dirs: Vec<PathBuf>,
+    /// Module environment slots reclaimed from evicted uninitialized modules.
+    free_module_slots: Vec<usize>,
 }
 
 impl ModuleLoader {
@@ -54,7 +56,24 @@ impl ModuleLoader {
             project_root_override: None,
             dynamic_plugins: false,
             plugin_search_dirs: Vec::new(),
+            free_module_slots: Vec::new(),
         }
+    }
+
+    pub(in crate::interpreter) fn alloc_module_env(
+        &mut self,
+        display: String,
+        identity: Rc<str>,
+    ) -> usize {
+        while let Some(id) = self.free_module_slots.pop() {
+            if id != 0 && id < self.modules.len() {
+                self.modules[id] = ModuleEnv::new(display, identity);
+                return id;
+            }
+        }
+        let id = self.modules.len();
+        self.modules.push(ModuleEnv::new(display, identity));
+        id
     }
 
     pub(in crate::interpreter) fn set_dynamic_plugin_loading(&mut self, enabled: bool) {
@@ -305,6 +324,13 @@ impl ModuleLoader {
         for key in stale {
             self.module_cache.remove(&key);
         }
+        let mut freed: Vec<usize> = targets.into_iter().collect();
+        freed.sort_unstable();
+        for id in freed {
+            if id != 0 && !self.free_module_slots.contains(&id) {
+                self.free_module_slots.push(id);
+            }
+        }
     }
 }
 
@@ -383,8 +409,10 @@ impl Interpreter {
         for value in exports.values() {
             self.register_cells_deep(value);
         }
-        let id = self.loader.modules.len();
-        let mut env = ModuleEnv::new(dotted.to_string(), Rc::from(identity.as_str()));
+        let id = self
+            .loader
+            .alloc_module_env(dotted.to_string(), Rc::from(identity.as_str()));
+        let env = &mut self.loader.modules[id];
         env.set_exports(
             exports
                 .into_iter()
@@ -392,7 +420,6 @@ impl Interpreter {
                 .collect(),
         );
         env.initialized = true;
-        self.loader.modules.push(env);
         self.loader.module_cache.insert(identity, id);
         id
     }

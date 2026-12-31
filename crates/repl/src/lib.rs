@@ -128,7 +128,7 @@ pub fn run_io<R: BufRead, W: Write, E: Write>(
                             &before,
                             false,
                             |name| interp.get_global(name).is_some(),
-                            |dotted| interp.is_module_initialized(dotted),
+                            |identity| interp.is_module_identity_initialized(identity),
                             |name| {
                                 runtime_before
                                     .get(name)
@@ -152,7 +152,7 @@ pub fn run_io<R: BufRead, W: Write, E: Write>(
                             &before,
                             true,
                             |name| interp.get_global(name).is_some(),
-                            |dotted| interp.is_module_initialized(dotted),
+                            |identity| interp.is_module_identity_initialized(identity),
                             |_| false,
                         );
                         let _ = writeln!(err, "Error: {}", e.msg());

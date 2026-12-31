@@ -510,3 +510,29 @@ exit
         "failed import must not leave typed binding: {stderr}"
     );
 }
+
+#[test]
+fn failed_input_nominal_ids_are_not_reused_by_retained_bindings() {
+    let project = TempProject::new("nominal_reuse");
+    let input = "\
+record R { x: int }; r: R = R { x: 1 }; throw \"boom\"
+record R { y: string }
+r.y
+r: R = R { y: \"ok\" }; r.y
+enum E { A, B }; e: E = E.A; throw \"boom\"
+enum E { C }
+e
+e: E = E.C; e == E.C
+record Q { z: int }; function make(v: Q) -> int { return v.z }; 1 + 1; throw \"boom\"
+make
+exit
+";
+    let (code, stdout, stderr) = run_repl(Some(&project.dir), true, input);
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert!(stdout.contains("\"ok\"\n"), "stdout={stdout}");
+    assert!(stdout.contains("true\n"), "stdout={stdout}");
+    assert!(stderr.contains("undefined name 'r'"), "stderr={stderr}");
+    assert!(stderr.contains("undefined name 'e'"), "stderr={stderr}");
+    assert!(stderr.contains("undefined name 'make'"), "stderr={stderr}");
+    assert_eq!(stderr.matches("nominal").count(), 0, "stderr={stderr}");
+}

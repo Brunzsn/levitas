@@ -119,6 +119,36 @@ fn evict_uninitialized_from_module_cache_keeps_initialized_and_root() {
 }
 
 
+
+#[test]
+fn failed_import_retries_reuse_module_env_slots() {
+    let dir = std::env::temp_dir().join(format!(
+        "levitas-executor-module-env-reuse-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp project");
+    std::fs::write(dir.join("b.lv"), "value: int = 1\n").expect("write b");
+    std::fs::write(dir.join("a.lv"), "import b\nthrow \"a-boom\"\n").expect("write a");
+    let mut interp = Interpreter::new();
+    interp.set_project_root(dir.clone());
+    let tokens = lexer::lex("import a\n").expect("lex");
+    let stmts = parser::parse(tokens).expect("parse");
+    for _ in 0..5 {
+        assert!(interp.run_repl(&stmts).is_err());
+        assert_eq!(
+            interp.module_env_count(),
+            3,
+            "failed imports must reuse reclaimed module env slots"
+        );
+    }
+    std::fs::write(dir.join("a.lv"), "value: int = 2\n").expect("fix a");
+    interp.run_repl(&stmts).expect("import a after fix");
+    assert_eq!(interp.module_env_count(), 3);
+    assert!(interp.get_global("a").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn nursery_sweep_reclaims_new_cycle_under_large_retained_heap() {
     let mut interp = Interpreter::new();
