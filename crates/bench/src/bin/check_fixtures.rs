@@ -80,6 +80,7 @@ fn main() -> ExitCode {
         let options = CheckOptions::new()
             .root(root)
             .dynamic_plugins(true)
+            .plugin_search_dir("src")
             .native_module(bench_host_signature());
         let result = check_file(path, &options);
         if result.has_errors() {

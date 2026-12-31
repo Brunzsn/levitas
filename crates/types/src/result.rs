@@ -1,5 +1,6 @@
 use crate::diag::TypeDiagnostic;
 use crate::ty::{HostTypeDecl, ModuleInterface, Ty};
+use levitas_core::host::NativeModule;
 use levitas_syntax::ast::Stmt;
 use std::path::PathBuf;
 
@@ -31,14 +32,24 @@ impl NativeModuleSignature {
 
 /// Options for a compile-gate check. `root` overrides project-root discovery;
 /// otherwise tool/embedding callers fall back to the manifest search rules of
-/// SPEC §9.2. `dynamic_plugins` mirrors the CLI `--no-plugins` policy.
+/// SPEC §9.2. `dynamic_plugins` mirrors the CLI `--no-plugins` policy;
+/// `plugin_search_dirs` is the ordered list of directories probed for
+/// single-identifier dynamic plugin imports (relative paths resolve against
+/// the checker root). When `native_modules` is set, only those native/bundled
+/// modules resolve from the native registry (matching the executor's
+/// enabled-module set); when `None`, the built-in standard signature catalog
+/// remains available for standalone checker use. `native_signatures` adds
+/// explicit typed module signatures (for embedders and test harnesses) on top
+/// of the native registry, matching [`NativeModuleSignature`].
 #[derive(Debug, Clone)]
 pub struct CheckOptions {
     pub root: Option<PathBuf>,
     pub dynamic_plugins: bool,
-    /// Native module signatures registered by an embedder (in addition to the
-    /// built-in catalog modules).
-    pub native_modules: Vec<NativeModuleSignature>,
+    pub plugin_search_dirs: Vec<PathBuf>,
+    pub native_modules: Option<Vec<NativeModule>>,
+    /// Typed native module signatures registered by an embedder (in addition
+    /// to the built-in catalog and actual native module descriptors).
+    pub native_signatures: Vec<NativeModuleSignature>,
 }
 
 impl Default for CheckOptions {
@@ -46,8 +57,31 @@ impl Default for CheckOptions {
         CheckOptions {
             root: None,
             dynamic_plugins: true,
-            native_modules: Vec::new(),
+            plugin_search_dirs: Vec::new(),
+            native_modules: None,
+            native_signatures: Vec::new(),
         }
+    }
+}
+
+/// Entry accepted by [`CheckOptions::native_module`]: either an actual
+/// native module descriptor or a typed [`NativeModuleSignature`].
+pub trait CheckNativeModule {
+    fn register_check_native(self, options: &mut CheckOptions);
+}
+
+impl CheckNativeModule for NativeModule {
+    fn register_check_native(self, options: &mut CheckOptions) {
+        options
+            .native_modules
+            .get_or_insert_with(Vec::new)
+            .push(self);
+    }
+}
+
+impl CheckNativeModule for NativeModuleSignature {
+    fn register_check_native(self, options: &mut CheckOptions) {
+        options.native_signatures.push(self);
     }
 }
 
@@ -66,8 +100,48 @@ impl CheckOptions {
         self
     }
 
-    pub fn native_module(mut self, signature: NativeModuleSignature) -> Self {
-        self.native_modules.push(signature);
+    pub fn plugin_search_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.plugin_search_dirs.push(dir.into());
+        self
+    }
+
+    pub fn plugin_search_dirs<I, P>(mut self, dirs: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: Into<PathBuf>,
+    {
+        self.plugin_search_dirs = dirs.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn clear_plugin_search_dirs(mut self) -> Self {
+        self.plugin_search_dirs.clear();
+        self
+    }
+
+    /// Register a native module entry: either a typed
+    /// [`NativeModuleSignature`] (bench/embedder interface) or an actual
+    /// [`NativeModule`] descriptor.
+    pub fn native_module<M: CheckNativeModule>(mut self, module: M) -> Self {
+        module.register_check_native(&mut self);
+        self
+    }
+
+    pub fn native_signatures<I>(mut self, signatures: I) -> Self
+    where
+        I: IntoIterator<Item = NativeModuleSignature>,
+    {
+        self.native_signatures = signatures.into_iter().collect();
+        self
+    }
+
+    /// Register actual native module descriptors (enabled module set from the
+    /// executor/embedding runtime).
+    pub fn native_modules<I>(mut self, modules: I) -> Self
+    where
+        I: IntoIterator<Item = NativeModule>,
+    {
+        self.native_modules = Some(modules.into_iter().collect());
         self
     }
 }

@@ -223,5 +223,6 @@ pub fn bench_host_signature() -> NativeModuleSignature {
         properties: vec!["value".to_string()],
         property_types: BTreeMap::from([("value".to_string(), Ty::Int)]),
         is_iterator: false,
+        has_close: false,
     })
 }

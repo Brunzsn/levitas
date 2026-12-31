@@ -39,7 +39,7 @@ print(env.get("LEVITAS_ENV_DYNAMIC") == "")
 print(env.get("LEVITAS_ENV_DYNAMIC", "fallback") == "")
 env.set("LEVITAS_ENV_UNICODE", "héllo 🌍")
 print(env.get("LEVITAS_ENV_UNICODE"))
-m = env.vars()
+m: map<string, string> = env.vars()
 print(type(m))
 print(m["LEVITAS_ENV_SEED"])
 print(m.has("LEVITAS_ENV_EMPTY"))
@@ -102,23 +102,42 @@ fn cli_std_env_validation_errors_are_catchable() {
     let entry = project.write(
         "main.lv",
         r#"import std.env
-seen = []
-try { env.get("") } catch e { seen.append(e.kind) }
-try { env.set("A=B", "v") } catch e { seen.append(e.kind) }
-try { env.set("LEVITAS_ENV_ERR", 1) } catch e { seen.append(e.kind) }
-try { env.set("LEVITAS_ENV_ERR", "a\0b") } catch e { seen.append(e.kind) }
-try { env.has(1) } catch e { seen.append(e.kind) }
-print(seen)
-print(env.has("LEVITAS_ENV_ERR"))
+function main() -> none {
+    seen: list<string> = []
+    try { env.get("") } catch e { seen.append(e.kind) }
+    try { env.set("A=B", "v") } catch e { seen.append(e.kind) }
+    try { env.set("LEVITAS_ENV_ERR", "a\0b") } catch e { seen.append(e.kind) }
+    print(seen)
+    print(env.has("LEVITAS_ENV_ERR"))
+}
+main()
 "#,
     );
     let out = run_cli_with_env(&["run", entry.to_str().expect("path")], &[], &["LEVITAS_ENV_ERR"]);
     assert!(out.status.success(), "stderr={}", stderr(&out));
-    let stdout = stdout(&out);
+    let text = stdout(&out);
     assert_eq!(
-        stdout.lines().collect::<Vec<_>>(),
-        ["[\"value\", \"value\", \"type\", \"value\", \"type\"]", "false"]
+        text.lines().collect::<Vec<_>>(),
+        ["[\"value\", \"value\", \"value\"]", "false"]
     );
+
+    // Statically typed argument mismatches are compile-gate rejections.
+    for (name, source) in [
+        (
+            "set_type.lv",
+            "import std.env\nfunction main() -> none { env.set(\"LEVITAS_ENV_ERR\", 1) }\n",
+        ),
+        (
+            "has_type.lv",
+            "import std.env\nfunction main() -> none { print(env.has(1)) }\n",
+        ),
+    ] {
+        let file = project.write(name, source);
+        let out = run_cli_with_env(&["run", file.to_str().expect("path")], &[], &["LEVITAS_ENV_ERR"]);
+        assert_eq!(out.status.code(), Some(1), "{name}: {}", stderr(&out));
+        assert_eq!(stdout(&out), "", "{name}: no body may run");
+        assert!(stderr(&out).contains("error:"), "{name}: {}", stderr(&out));
+    }
 }
 
 
@@ -129,7 +148,7 @@ fn cli_std_env_named_keyword_mutation_and_readback_roundtrip() {
     let entry = project.write(
         "main.lv",
         r#"import std.env
-key = "LEVITAS_ENV_KW_ROUNDTRIP"
+key: string = "LEVITAS_ENV_KW_ROUNDTRIP"
 print(env.has(name=key))
 print(env.get(name=key, default="absent"))
 env.set(name=key, value="first")

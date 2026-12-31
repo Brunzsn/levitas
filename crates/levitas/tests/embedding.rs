@@ -78,7 +78,8 @@ fn counter_add(_ctx: &mut dyn HostContext, c: &Counter, args: &[Value]) -> Nativ
     Ok(Value::int(*v))
 }
 fn counter_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
-    HostType::<Counter>::new("counter")
+    HostType::<Counter>::new("counter_value")
+        .module_name("myapp.hosts")
         .read_only_method("get", Arity::exact(0), counter_get)
         .mutating_method("inc", Arity::exact(0), counter_inc)
         .mutating_method("add", Arity::exact(1), counter_add)
@@ -104,7 +105,10 @@ fn seq_step(s: &Seq) -> Result<Option<Value>, HostError> {
     }
 }
 fn seq_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
-    HostType::<Seq>::new("seq").iterator(seq_step).build()
+    HostType::<Seq>::new("seq_value")
+        .module_name("myapp.hosts")
+        .iterator(seq_step)
+        .build()
 }
 fn make_seq(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
     seq_descriptor()?.wrap(Seq {
@@ -113,11 +117,61 @@ fn make_seq(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
     })
 }
 
+struct Closable {
+    closed: Cell<bool>,
+}
+fn closable_close(c: &Closable) -> Result<(), HostError> {
+    c.closed.set(true);
+    Ok(())
+}
+fn closable_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
+    HostType::<Closable>::new("closable_value")
+        .module_name("myapp.hosts")
+        .close(closable_close)
+        .build()
+}
+fn make_closable(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
+    closable_descriptor()?.wrap(Closable {
+        closed: Cell::new(false),
+    })
+}
+
+fn cross_module_descriptor(module: Option<&str>) -> Result<Rc<HostDescriptor>, HostError> {
+    let mut builder = HostType::<Counter>::new("shared_handle")
+        .read_only_method("get", Arity::exact(0), counter_get);
+    if let Some(module) = module {
+        builder = builder.module_name(module);
+    }
+    builder.build()
+}
+
+fn make_cross_a(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
+    cross_module_descriptor(Some("myapp.a"))?.wrap(Counter {
+        value: RefCell::new(1),
+    })
+}
+
+fn make_cross_b(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
+    cross_module_descriptor(Some("myapp.b"))?.wrap(Counter {
+        value: RefCell::new(2),
+    })
+}
+
+fn make_cross_c(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
+    cross_module_descriptor(None)?.wrap(Counter {
+        value: RefCell::new(3),
+    })
+}
+
 fn hosts_module() -> NativeModule {
     NativeModule::new("myapp.hosts")
         .function("counter", Arity::exact(1), make_counter)
         .function("seq", Arity::exact(1), make_seq)
         .function("apply", Arity::exact(2), apply_fn)
+        .function("closable", Arity::exact(0), make_closable)
+        .host_type(counter_descriptor().expect("counter handle descriptor"))
+        .host_type(seq_descriptor().expect("seq handle descriptor"))
+        .host_type(closable_descriptor().expect("closable handle descriptor"))
 }
 
 // ---- callback capture ----------------------------------------------------
@@ -159,7 +213,7 @@ fn run_source_prints_to_configured_output() {
 fn default_interpreter_new_runs_quiet_source() {
     let mut interp = Interpreter::new();
     assert_eq!(interp.project_root(), std::env::current_dir().expect("cwd").as_path());
-    interp.run_source("x = 1\n").expect("run");
+    interp.run_source("x: int = 1\n").expect("run");
 }
 
 #[test]
@@ -174,7 +228,7 @@ fn args_are_seen_by_script() {
 fn run_file_discovers_project_root_and_passes_args() {
     let project = TempProject::new("runfile-root");
     project.write("levitas.toml", "");
-    project.write("util.lv", "v = 77\n");
+    project.write("util.lv", "v: int = 77\n");
     project.write("sub/main.lv", "import util\nprint(util.v)\nprint(args())\n");
     let (builder, out) = captured();
     let mut interp = builder.args(["x"]).build().expect("build");
@@ -198,7 +252,7 @@ fn run_file_read_error_report() {
 #[test]
 fn project_root_setting_resolves_file_imports_from_source() {
     let project = TempProject::new("root-source");
-    project.write("util.lv", "v = 55\n");
+    project.write("util.lv", "v: int = 55\n");
     let (builder, out) = captured();
     let mut interp = builder.project_root(&project.dir).build().expect("build");
     interp
@@ -218,7 +272,7 @@ fn input_uses_configured_reader_with_prompt_flush() {
         .build()
         .expect("build");
     interp
-        .run_source("a = input(\"Name? \")\nb = input()\nprint(a)\nprint(b)\nprint(length(a))\n")
+        .run_source("a: string = input(\"Name? \")\nb: string = input()\nprint(a)\nprint(b)\nprint(length(a))\n")
         .expect("run");
     assert_eq!(out.text(), "Name? alice\nbob\n5\n");
     assert!(out.flushes.get() >= 1, "prompt must be flushed before reading");
@@ -241,7 +295,7 @@ fn input_read_error_is_catchable_io_error() {
     let (builder, out) = captured();
     let mut interp = builder.input(FailReader).build().expect("build");
     interp
-        .run_source("try { x = input() } catch e { print(e.kind); print(e.message) }\n")
+        .run_source("function main() -> none {\n  try { x = input() } catch e { print(e.kind); print(e.message) }\n}\nmain()\n")
         .expect("run");
     assert_eq!(out.text(), "io\ninput() failed: boom\n");
 }
@@ -316,7 +370,7 @@ fn bundled_default_is_none_sandboxed() {
     let err = interp
         .run_source("import std.fakea\n")
         .expect_err("unenabled bundled module must not resolve");
-    assert_eq!(err.kind(), "io");
+    assert_eq!(err.kind(), "compile");
     assert!(err.message().contains("module 'std.fakea' not found"), "{}", err.message());
 }
 
@@ -331,7 +385,9 @@ fn bundled_subset_enables_only_named_modules() {
         .build()
         .expect("build");
     interp
-        .run_source("import std.fakea\nprint(fakea.v)\nprint(fakea.inc(41))\n")
+        .run_source(
+            "import std.fakea\nfunction main() -> none {\n    v = fakea.v\n    if v is int { print(v) }\n    r = fakea.inc(41)\n    if r is int { print(r) }\n}\nmain()\n",
+        )
         .expect("subset member resolves");
     assert_eq!(out.text(), "1\n42\n");
     let err = interp
@@ -351,7 +407,9 @@ fn bundled_all_enables_every_registered_module() {
         .build()
         .expect("build");
     interp
-        .run_source("import std.fakea\nimport std.fakeb\nprint(fakea.v)\nprint(fakeb.v)\n")
+        .run_source(
+            "import std.fakea\nimport std.fakeb\nfunction main() -> none {\n    a = fakea.v\n    if a is int { print(a) }\n    b = fakeb.v\n    if b is int { print(b) }\n}\nmain()\n",
+        )
         .expect("all bundled resolve");
     assert_eq!(out.text(), "1\n2\n");
 }
@@ -365,7 +423,11 @@ fn bundled_enable_bundled_module_chains() {
         .enable_bundled_module("std.fakea")
         .build()
         .expect("build");
-    interp.run_source("from std.fakea import v\nprint(v)\n").expect("run");
+    interp
+        .run_source(
+            "from std.fakea import v\nfunction main() -> none {\n    if v is int { print(v) }\n}\nmain()\n",
+        )
+        .expect("run");
     assert_eq!(out.text(), "1\n");
 }
 
@@ -397,11 +459,49 @@ fn bundled_registry_is_lazy_until_imported() {
         .build()
         .expect("build");
     assert_eq!(INIT_CALLS.load(Ordering::SeqCst), 0, "no init at build");
-    interp.run_source("x = 1\n").expect("run without import");
+    interp.run_source("x: int = 1\n").expect("run without import");
     assert_eq!(INIT_CALLS.load(Ordering::SeqCst), 0, "no init without import");
-    interp.run_source("import std.lazyfake\nprint(lazyfake.v)\n").expect("import");
+    interp
+        .run_source(
+            "import std.lazyfake\nfunction main() -> none {\n    v = lazyfake.v\n    if v is int { print(v) }\n}\nmain()\n",
+        )
+        .expect("import");
     assert_eq!(out.text(), "9\n");
     assert_eq!(INIT_CALLS.load(Ordering::SeqCst), 1, "init once on first import");
+    // From-import narrowing also works against the untyped init-hook boundary.
+    interp
+        .run_source(
+            "from std.lazyfake import v\nfunction main() -> none {\n    if v is int { print(v) }\n}\nmain()\n",
+        )
+        .expect("from import");
+    assert_eq!(out.text(), "9\n9\n");
+}
+
+#[test]
+fn init_hook_only_and_private_static_export_modules_are_boundary_any() {
+    fn init_only(_ctx: &mut dyn HostContext) -> Result<Vec<levitas::NativeExport>, HostError> {
+        Ok(vec![levitas::NativeExport::constant("value", Value::int(9))])
+    }
+    fn init_private(_ctx: &mut dyn HostContext) -> Result<Vec<levitas::NativeExport>, HostError> {
+        Ok(vec![levitas::NativeExport::constant("value", Value::int(11))])
+    }
+    let init_only_module = NativeModule::new("std.lazyonly").init(init_only);
+    let private_module = NativeModule::new("std.lazypriv")
+        .constant("_hidden", Value::int(0))
+        .init(init_private);
+    let (builder, out) = captured();
+    let mut interp = builder
+        .register_bundled_module(init_only_module)
+        .register_bundled_module(private_module)
+        .enable_all_bundled_modules()
+        .build()
+        .expect("build");
+    interp
+        .run_source(
+            "import std.lazyonly\nfrom std.lazyonly import value as v1\nfrom std.lazypriv import value as v2\nfunction main() -> none {\n    a = lazyonly.value\n    if a is int { print(a) }\n    if v1 is int { print(v1) }\n    if v2 is int { print(v2) }\n}\nmain()\n",
+        )
+        .expect("init-hook-only boundary imports");
+    assert_eq!(out.text(), "9\n9\n11\n");
 }
 
 // ---- native module registration -------------------------------------------
@@ -412,7 +512,7 @@ fn registered_native_module_imports_and_calls() {
     let mut interp = builder.native_module(calc_module()).build().expect("build");
     interp
         .run_source(
-            "import myapp.calc\nprint(calc.add(20, 22))\nprint(calc.answer)\nprint(type(calc.add))\nprint(calc.add)\nfrom myapp.calc import add\nprint(add(1, 2))\n",
+            "import myapp.calc\nfrom myapp.calc import add\nfunction main() -> none {\n    r = calc.add(20, 22)\n    if r is int { print(r) }\n    v = calc.answer\n    if v is int { print(v) }\n    print(type(calc.add))\n    print(calc.add)\n    r2 = add(1, 2)\n    if r2 is int { print(r2) }\n}\nmain()\n",
         )
         .expect("run");
     assert_eq!(out.text(), "42\n42\nfunction\n<native myapp.calc.add>\n3\n");
@@ -437,7 +537,7 @@ fn native_registration_rejects_std_and_duplicates_at_build() {
 #[test]
 fn native_registry_takes_precedence_over_filesystem() {
     let project = TempProject::new("native-first");
-    project.write("myapp/calc.lv", "answer = 999\n");
+    project.write("myapp/calc.lv", "answer: int = \"bad\"\n");
     let (builder, out) = captured();
     let mut interp = builder
         .project_root(&project.dir)
@@ -445,7 +545,9 @@ fn native_registry_takes_precedence_over_filesystem() {
         .build()
         .expect("build");
     interp
-        .run_source("import myapp.calc\nprint(calc.answer)\n")
+        .run_source(
+            "import myapp.calc\nfunction main() -> none {\n    v = calc.answer\n    if v is int { print(v) }\n}\nmain()\n",
+        )
         .expect("run");
     assert_eq!(out.text(), "42\n", "registered native module wins over the file");
 }
@@ -456,7 +558,7 @@ fn script_calls_function_through_native_apply() {
     let mut interp = builder.native_module(hosts_module()).build().expect("build");
     interp
         .run_source(
-            "import myapp.hosts\nfunction double(x) { return x * 2 }\nprint(hosts.apply(double, 21))\n",
+            "import myapp.hosts\nfunction double(x: int) -> int { return x * 2 }\nfunction main() -> none {\n    r = hosts.apply(double, 21)\n    if r is int { print(r) }\n}\nmain()\n",
         )
         .expect("run");
     assert_eq!(out.text(), "42\n");
@@ -470,7 +572,7 @@ fn host_value_methods_work_through_embedding() {
     let mut interp = builder.native_module(hosts_module()).build().expect("build");
     interp
         .run_source(
-            "import myapp.hosts\nc = hosts.counter(10)\nprint(c.get())\nc.inc()\nprint(c.add(5))\nprint(type(c))\nprint(c.get())\n",
+            "import myapp.hosts\nfunction main() -> none {\n    c = hosts.counter(10)\n    if c is hosts.counter_value {\n        g = c.get()\n        if g is int { print(g) }\n        c.inc()\n        a = c.add(5)\n        if a is int { print(a) }\n        print(type(c))\n        g2 = c.get()\n        if g2 is int { print(g2) }\n    }\n}\nmain()\n",
         )
         .expect("run");
     assert_eq!(out.text(), "10\n16\nhost\n16\n");
@@ -482,7 +584,7 @@ fn host_iterator_drives_for_loop() {
     let mut interp = builder.native_module(hosts_module()).build().expect("build");
     interp
         .run_source(
-            "import myapp.hosts\nfor x in hosts.seq(3) { print(x) }\nprint(hosts.seq(2).next())\n",
+            "import myapp.hosts\nfunction main() -> none {\n    s = hosts.seq(3)\n    if s is hosts.seq_value {\n        for x in s {\n            if x is int { print(x) }\n        }\n    }\n    s2 = hosts.seq(2)\n    if s2 is hosts.seq_value {\n        n = s2.next()\n        print(n)\n    }\n}\nmain()\n",
         )
         .expect("run");
     assert_eq!(out.text(), "0\n1\n2\nIteratorStep { done: false, value: 0 }\n");
@@ -496,7 +598,7 @@ fn callback_invokes_while_alive_and_is_host_error_after_interpreter_dropped() {
         let mut interp = builder.native_module(cb_module()).build().expect("build");
         interp
             .run_source(
-                "import myapp.cb\ncb.store_cb(function() { return 42 })\nprint(cb.invoke_stored())\n",
+                "import myapp.cb\nfunction main() -> none {\n    cb.store_cb(function() -> int { return 42 })\n    r = cb.invoke_stored()\n    if r is int { print(r) }\n}\nmain()\n",
             )
             .expect("run");
         assert_eq!(out.text(), "42\n");
@@ -512,7 +614,7 @@ fn callback_invokes_while_alive_and_is_host_error_after_interpreter_dropped() {
     let mut interp2 = builder.native_module(cb_module()).build().expect("build");
     interp2
         .run_source(
-            "import myapp.cb\ntry { print(cb.invoke_stored()) } catch e { print(e.kind); print(e.message) }\n",
+            "import myapp.cb\nfunction main() -> none {\n    try {\n        r = cb.invoke_stored()\n        if r is int { print(r) }\n    } catch e {\n        print(e.kind)\n        print(e.message)\n    }\n}\nmain()\n",
         )
         .expect("run");
     assert_eq!(out.text(), "host\ncallback belongs to a different interpreter\n");
@@ -523,10 +625,10 @@ fn callback_invokes_while_alive_and_is_host_error_after_interpreter_dropped() {
 #[test]
 fn load_module_by_name_returns_namespace_and_exports() {
     let project = TempProject::new("loadmod");
-    project.write("base.lv", "v = 100\n");
+    project.write("base.lv", "v: int = 100\n");
     project.write(
         "mod.lv",
-        "import base\nfunction double(x) { return x * 2 + base.v }\nanswer = 21\n_priv = 1\n",
+        "import base\nfunction double(x: int) -> int { return x * 2 + base.v }\nanswer: int = 21\n_priv: int = 1\n",
     );
     let (builder, _out) = captured();
     let mut interp = builder.project_root(&project.dir).build().expect("build");
@@ -557,9 +659,9 @@ fn load_module_native_and_missing_and_invalid() {
     );
 
     let err = interp.load_module("nope").expect_err("missing module must fail");
-    assert_eq!(err.kind(), "io");
+    assert_eq!(err.kind(), "compile");
     assert!(err.message().contains("module 'nope' not found"), "{}", err.message());
-    assert!(err.render().starts_with("Error: module 'nope' not found"), "{}", err.render());
+    assert!(err.render().contains("error: module 'nope' not found"), "{}", err.render());
 
     for bad in ["", "a..b", ".a", "a.", "1abc"] {
         let err = interp.load_module(bad).expect_err("invalid name must fail");
@@ -571,7 +673,7 @@ fn load_module_native_and_missing_and_invalid() {
 #[test]
 fn load_module_initializes_once() {
     let project = TempProject::new("loadonce");
-    project.write("counted.lv", "print(\"init-counted\")\nv = 3\n");
+    project.write("counted.lv", "print(\"init-counted\")\nv: int = 3\n");
     let (builder, out) = captured();
     let mut interp = builder.project_root(&project.dir).build().expect("build");
     interp.load_module("counted").expect("first load");
@@ -591,7 +693,7 @@ fn lex_error_report_has_path_line_column() {
     assert_eq!(err.line(), 1);
     assert!(err.column() >= 1);
     assert_eq!(err.path(), Some("<source>"));
-    assert!(err.render().starts_with("<source>:1:"), "{}", err.render());
+    assert!(err.render().starts_with("<source>: 1:"), "{}", err.render());
     assert!(err.message().contains("unterminated string"), "{}", err.message());
 }
 
@@ -607,7 +709,7 @@ fn parse_error_report_file_wrapper_form() {
     assert_eq!(err.line(), 2);
     assert_eq!(err.column(), 1);
     assert_eq!(err.path(), Some(entry.display().to_string()).as_deref());
-    assert!(err.render().starts_with(&format!("{}:2:1: ", entry.display())), "{}", err.render());
+    assert!(err.render().starts_with(&format!("{}: 2:1: ", entry.display())), "{}", err.render());
     assert!(err.message().contains("expected expression"), "{}", err.message());
 }
 
@@ -616,7 +718,7 @@ fn runtime_error_reports_line_kind_message() {
     let (builder, out) = captured();
     let mut interp = builder.build().expect("build");
     let err = interp
-        .run_source("x = 1\ny = 1 / 0\n")
+        .run_source("_x: int = 1\n_y: float = 1 / 0\n")
         .expect_err("runtime must fail");
     assert_eq!(err.kind(), "zero_division");
     assert_eq!(err.line(), 2);
@@ -630,9 +732,9 @@ fn line_zero_runtime_error_report() {
     let (builder, _out) = captured();
     let mut interp = builder.build().expect("build");
     let err = interp.run_source("return 1\n").expect_err("return outside function");
-    assert_eq!(err.kind(), "value");
-    assert_eq!(err.line(), 0);
-    assert_eq!(err.render(), "Error: 'return' outside a function");
+    assert_eq!(err.kind(), "compile");
+    assert_eq!(err.line(), 1);
+    assert!(err.render().contains(": error: 'return' outside a function"), "{}", err.render());
 }
 
 #[test]
@@ -643,7 +745,7 @@ fn module_not_found_and_dependency_parse_reports() {
     let mut interp = builder.project_root(&project.dir).build().expect("build");
 
     let err = interp.run_source("import nope.mod\n").expect_err("missing module");
-    assert_eq!(err.kind(), "io");
+    assert_eq!(err.kind(), "compile");
     let expected = project.dir.join("nope").join("mod.lv");
     assert_eq!(
         err.message(),
@@ -655,7 +757,7 @@ fn module_not_found_and_dependency_parse_reports() {
         .expect_err("dependency parse error");
     assert_eq!(err.kind(), "parse");
     assert_eq!(err.path(), Some(project.path("bad.lv").display().to_string()).as_deref());
-    assert!(err.render().starts_with(&format!("{}:2:1: ", project.path("bad.lv").display())), "{}", err.render());
+    assert!(err.render().starts_with(&format!("{}: 2:1: ", project.path("bad.lv").display())), "{}", err.render());
     assert_eq!(out.text(), "", "load errors abort before any user code runs");
 }
 
@@ -663,10 +765,10 @@ fn module_not_found_and_dependency_parse_reports() {
 fn uncaught_error_kinds_are_preserved() {
     let (builder, _out) = captured();
     let mut interp = builder.build().expect("build");
-    let err = interp.run_source("print(nope)\n").expect_err("undefined variable");
-    assert_eq!(err.kind(), "undefined");
-    assert_eq!(err.message(), "undefined variable 'nope'");
-    assert_eq!(err.render(), "Error: line 1: undefined variable 'nope'");
+    let err = interp.run_source("print(nope)\n").expect_err("undefined name");
+    assert_eq!(err.kind(), "compile");
+    assert!(err.message().contains("undefined name 'nope'"), "{}", err.message());
+    assert!(err.render().contains(": error: undefined name 'nope'"), "{}", err.render());
 
     let err = interp.run_source("throw \"boom\"\n").expect_err("throw");
     assert_eq!(err.kind(), "user");
@@ -681,7 +783,7 @@ fn call_function_positional_and_defaults() {
     let mut interp = builder.build().expect("build");
     interp
         .run_source(
-            "function add(a, b = 10) { return a + b }\nfunction greet(name, punct = \"!\") { return \"hi \" + name + punct }\n",
+            "function add(a: int, b: int = 10) -> int { return a + b }\nfunction greet(name: string, punct: string = \"!\") -> string { return \"hi \" + name + punct }\n",
         )
         .expect("run");
     let add = interp.get_global("add").expect("add global");
@@ -702,7 +804,7 @@ fn call_function_arity_and_type_errors_preserve_kind_and_message() {
     let (builder, _out) = captured();
     let mut interp = builder.build().expect("build");
     interp
-        .run_source("function add(a, b = 10) { return a + b }\n")
+        .run_source("function add(a: int, b: int = 10) -> int { return a + b }\n")
         .expect("run");
     let add = interp.get_global("add").expect("add");
 
@@ -726,7 +828,9 @@ fn call_function_script_errors_cross_as_host_error_with_original_kind() {
     let (builder, _out) = captured();
     let mut interp = builder.build().expect("build");
     interp
-        .run_source("function boom() { return 1 / 0 }\nfunction bad() { return nope }\n")
+        .run_source(
+            "function boom() -> float { return 1 / 0 }\nfunction bad() -> none { throw \"boom\" }\n",
+        )
         .expect("run");
     let boom = interp.get_global("boom").expect("boom");
     let err = interp.call_function(&boom, &[]).expect_err("division by zero");
@@ -734,9 +838,9 @@ fn call_function_script_errors_cross_as_host_error_with_original_kind() {
     assert_eq!(err.message(), "division by zero");
 
     let bad = interp.get_global("bad").expect("bad");
-    let err = interp.call_function(&bad, &[]).expect_err("undefined");
-    assert_eq!(err.kind(), "undefined");
-    assert_eq!(err.message(), "undefined variable 'nope'");
+    let err = interp.call_function(&bad, &[]).expect_err("user throw crosses boundary");
+    assert_eq!(err.kind(), "user");
+    assert_eq!(err.message(), "boom");
 }
 
 #[test]
@@ -745,7 +849,7 @@ fn call_function_on_async_returns_unstarted_task_without_running_body() {
     let mut interp = builder.enable_all_bundled_modules().build().expect("build");
     interp
         .run_source(
-            "from std.task import spawn\nasync function af(a, b = 10) { print(\"af-body\", a + b); return a + b }\nfunction spawn_it(t) { spawn(t); return none }\n",
+            "from std.task import spawn\nasync function af(a: int, b: int = 10) -> int { print(\"af-body\", a + b); return a + b }\nfunction spawn_it(t: task<int>) -> none { spawn(t); return none }\n",
         )
         .expect("run");
     let af = interp.get_global("af").expect("af global");
@@ -784,7 +888,7 @@ fn run_source_top_level_await_and_std_task() {
     let mut interp = builder.enable_all_bundled_modules().build().expect("build");
     interp
         .run_source(
-            "from std.task import spawn, yield_now\nlog = []\nasync function worker(name) { log.append(name + \"1\"); await yield_now(); log.append(name + \"2\") }\na = worker(\"a\")\nb = worker(\"b\")\nspawn(a)\nspawn(b)\nawait yield_now()\nlog.append(\"root-after-yield\")\nawait a\nawait b\n",
+            "from std.task import spawn, yield_now\nlog: list<string> = []\nasync function worker(name: string) -> none { log.append(name + \"1\"); await yield_now(); log.append(name + \"2\") }\na: task<none> = worker(\"a\")\nb: task<none> = worker(\"b\")\nspawn(a)\nspawn(b)\nawait yield_now()\nlog.append(\"root-after-yield\")\nawait a\nawait b\n",
         )
         .expect("run with top-level await and std.task");
     let log = interp.get_global("log").expect("log global");
@@ -804,7 +908,9 @@ fn call_function_builtins_and_host_methods() {
     );
     // Script-side: host method and builtin invoked from script code.
     interp
-        .run_source("import myapp.hosts\nc = hosts.counter(3)\nprint(c.inc())\nprint(length([1, 2, 3]))\n")
+        .run_source(
+            "import myapp.hosts\nfunction main() -> none {\n    c = hosts.counter(3)\n    if c is hosts.counter_value {\n        r = c.inc()\n        if r is int { print(r) }\n    }\n    print(length([1, 2, 3]))\n}\nmain()\n",
+        )
         .expect("run");
 }
 
@@ -814,7 +920,7 @@ fn call_function_builtins_and_host_methods() {
 fn cross_interpreter_function_call_is_host_error() {
     let (builder_a, _out_a) = captured();
     let mut a = builder_a.build().expect("build a");
-    a.run_source("function f(x = 7) { return x }\n").expect("run a");
+    a.run_source("function f(x: int = 7) -> int { return x }\n").expect("run a");
     let f = a.get_global("f").expect("f");
 
     let (builder_b, _out_b) = captured();
@@ -831,7 +937,7 @@ fn cross_interpreter_function_call_is_host_error() {
 fn retained_function_after_interpreter_dropped_is_host_error_not_uaf() {
     let f = {
         let mut a = Interpreter::builder().build().expect("build a");
-        a.run_source("function kept() { return 7 }\n").expect("run a");
+        a.run_source("function kept() -> int { return 7 }\n").expect("run a");
         a.get_global("kept").expect("kept")
     };
     // 'a' is dropped here; the retained value must be inert but safe.
@@ -848,14 +954,14 @@ fn retained_function_after_interpreter_dropped_is_host_error_not_uaf() {
 #[test]
 fn script_calling_foreign_function_is_catchable_host_error() {
     let mut a = Interpreter::builder().build().expect("build a");
-    a.run_source("function foreign() { return 1 }\n").expect("run a");
+    a.run_source("function foreign() -> int { return 1 }\n").expect("run a");
     let foreign = a.get_global("foreign").expect("foreign");
 
     let (builder_b, out_b) = captured();
     let holder = NativeModule::new("myapp.holder").constant("foreign", foreign);
     let mut b = builder_b.native_module(holder).build().expect("build b");
     b.run_source(
-        "import myapp.holder\ntry { holder.foreign() } catch e { print(e.kind); print(e.message) }\n",
+        "import myapp.holder\nfunction main() -> none {\n    f = holder.foreign\n    if f is () -> int {\n        try { f() } catch e { print(e.kind); print(e.message) }\n    }\n}\nmain()\n",
     )
     .expect("run b");
     assert_eq!(out_b.text(), "host\ncannot call function from a different interpreter\n");
@@ -910,7 +1016,7 @@ fn cross_interpreter_same_module_namespaces_are_host_errors() {
 fn load_module_after_run_file_uses_discovered_root() {
     let project = TempProject::new("load-after-run");
     project.write("levitas.toml", "");
-    project.write("util.lv", "v = 5\n");
+    project.write("util.lv", "v: int = 5\n");
     project.write("sub/main.lv", "import util\nprint(util.v)\n");
     let (builder, out) = captured();
     let mut interp = builder.build().expect("build");
@@ -930,7 +1036,7 @@ fn import_free_run_file_sets_entry_dir_root_for_load_module() {
     let project = TempProject::new("importfree-root");
     project.write("levitas.toml", "");
     project.write("sub/main.lv", "print(\"main\")\n");
-    project.write("sub/util.lv", "v = 33\n");
+    project.write("sub/util.lv", "v: int = 33\n");
     let (builder, out) = captured();
     let mut interp = builder.build().expect("build");
     interp.run_file(project.path("sub/main.lv")).expect("run file");
@@ -945,7 +1051,7 @@ fn repeated_run_source_is_fresh_entry_module_import_free() {
     let (builder, out) = captured();
     let mut interp = builder.build().expect("build");
     interp
-        .run_source("x = 41\nfunction f() { return x }\nprint(x)\n")
+        .run_source("x: int = 41\nfunction f() -> int { return x }\nprint(x)\n")
         .expect("first run");
     assert_eq!(out.text(), "41\n");
     assert!(interp.get_global("f").is_some());
@@ -953,27 +1059,31 @@ fn repeated_run_source_is_fresh_entry_module_import_free() {
     // Second import-free run starts from a fresh entry module: the
     // previous run's globals must not leak into it.
     let err = interp.run_source("print(x)\n").expect_err("x must not leak across runs");
-    assert_eq!(err.kind(), "undefined");
-    assert_eq!(err.message(), "undefined variable 'x'");
+    assert_eq!(err.kind(), "compile");
+    assert!(err.message().contains("undefined name 'x'"), "{}", err.message());
+    assert_eq!(out.text(), "41\n", "rejected compile must not execute anything");
+
+    // The interpreter remains usable afterwards; the next fresh entry
+    // module clears the previous entry's globals.
+    interp.run_source("print(2)\n").expect("third run");
     assert!(interp.get_global("x").is_none(), "entry globals cleared per run");
     assert!(interp.get_global("f").is_none(), "entry functions cleared per run");
-
-    // The interpreter remains usable afterwards.
-    interp.run_source("print(2)\n").expect("third run");
     assert_eq!(out.text(), "41\n2\n");
 }
 
 #[test]
 fn repeated_run_source_is_fresh_entry_module_with_imports() {
     let project = TempProject::new("fresh-imports");
-    project.write("util.lv", "v = 55\n");
+    project.write("util.lv", "v: int = 55\n");
     let (builder, out) = captured();
     let mut interp = builder.project_root(&project.dir).build().expect("build");
     interp.run_source("from util import v\nprint(v)\n").expect("first run");
     assert_eq!(out.text(), "55\n");
     let err = interp.run_source("print(v)\n").expect_err("import binding must not leak across runs");
-    assert_eq!(err.kind(), "undefined");
-    assert_eq!(err.message(), "undefined variable 'v'");
+    assert_eq!(err.kind(), "compile");
+    assert!(err.message().contains("undefined name 'v'"), "{}", err.message());
+    assert_eq!(out.text(), "55\n", "rejected compile must not execute anything");
+    interp.run_source("print(2)\n").expect("fresh run after rejection");
     assert!(interp.get_global("v").is_none());
 }
 
@@ -990,7 +1100,7 @@ fn bundled_std_math_default_rejects_subset_and_all_enable() {
     let err = interp
         .run_source("import std.math\n")
         .expect_err("std.math must not resolve by default");
-    assert_eq!(err.kind(), "io");
+    assert_eq!(err.kind(), "compile");
     assert!(err.message().contains("module 'std.math' not found"), "{}", err.message());
 
     // Subset selection enables exactly std.math.
@@ -1020,7 +1130,7 @@ fn runtime_parse_kind_error_renders_as_runtime_not_position() {
     let (builder, _out) = captured();
     let mut interp = builder.enable_all_bundled_modules().build().expect("build");
     let err = interp
-        .run_source("from std.json import parse\nx = parse(\"{bad\")\n")
+        .run_source("from std.json import parse\n_x = parse(\"{bad\")\n")
         .expect_err("json parse failure");
     assert_eq!(err.kind(), "parse");
     assert_eq!(err.line(), 2);
@@ -1033,7 +1143,7 @@ fn runtime_parse_kind_error_renders_as_runtime_not_position() {
 fn number_values_round_trip_through_call_function() {
     let mut interp = Interpreter::builder().build().expect("build");
     interp
-        .run_source("function id(x) { return x }\nfunction half(x) { return x / 2 }\n")
+        .run_source("function id(x: float) -> float { return x }\nfunction half(x: int) -> float { return x / 2 }\n")
         .expect("run");
     let id = interp.get_global("id").expect("id");
     assert_eq!(
@@ -1056,7 +1166,7 @@ fn builder_bundled_selection_includes_std_cell() {
         .build()
         .expect("build all");
     all.run_source(
-        "from std.cell import cell\nfrom std.math import idiv\nfrom std.json import parse\nc = cell(idiv(-7, 2))\nd = parse(\"[1]\")\nfunction getc() { return c.get() }\n",
+        "from std.cell import cell\nfrom std.math import idiv\nfrom std.json import parse\nc: cell<int> = cell(idiv(-7, 2))\n_d = parse(\"[1]\")\nfunction getc() -> int { return c.get() }\n",
     )
     .expect("run all");
     let getc = all.get_global("getc").expect("getc");
@@ -1067,7 +1177,7 @@ fn builder_bundled_selection_includes_std_cell() {
         .enable_bundled_module("std.cell")
         .build()
         .expect("build subset");
-    sub.run_source("from std.cell import cell\nfunction make() { return cell(41).get() }\n")
+    sub.run_source("from std.cell import cell\nfunction make() -> int { return cell(41).get() }\n")
         .expect("run subset");
     let make = sub.get_global("make").expect("make");
     assert_eq!(sub.call_function(&make, &[]).expect("call make"), Value::int(41));
@@ -1076,6 +1186,156 @@ fn builder_bundled_selection_includes_std_cell() {
     // None (default): std.cell is not-found like any other std module.
     let mut none = Interpreter::builder().build().expect("build none");
     assert!(none.run_source("import std.cell\n").is_err());
+}
+
+
+#[test]
+fn compile_gate_prevents_side_effects_and_reports_locations() {
+    let project = TempProject::new("gate-side-effects");
+    let marker = project.path("marker.txt");
+    let marker_lit = marker.display().to_string().replace('\\', "\\\\");
+    project.write(
+        "main.lv",
+        &format!(
+            "import std.fs\nprint(\"before\")\nfs.write_text(\"{}\", \"written\")\nfunction first() -> int {{\n    return \"no\"\n}}\nfunction second() -> bool {{\n    return 1\n}}\n",
+            marker_lit
+        ),
+    );
+    let entry = project.path("main.lv");
+    let (builder, out) = captured();
+    let mut interp = builder
+        .enable_all_bundled_modules()
+        .build()
+        .expect("build");
+    let err = interp.run_file(&entry).expect_err("compile gate must reject");
+    assert_eq!(err.kind(), "compile");
+    assert_eq!(out.text(), "", "no print may run before the gate passes");
+    assert!(!marker.exists(), "no filesystem side effect may run");
+    assert_eq!(err.path(), Some(entry.display().to_string()).as_deref());
+    assert!(err.line() >= 1 && err.column() >= 1);
+    assert!(
+        err.diagnostics().len() >= 2,
+        "multiple independent errors in one pass: {:?}",
+        err.diagnostics()
+    );
+    let rendered = err.render();
+    assert!(
+        rendered.contains(&format!(
+            "{}: {}:{}: error:",
+            entry.display(),
+            err.line(),
+            err.column()
+        )),
+        "{rendered}"
+    );
+    assert!(rendered.contains("error:"), "{rendered}");
+}
+
+#[test]
+fn load_module_compile_gate_rejects_before_initialization() {
+    let project = TempProject::new("load-gate");
+    let marker = project.path("marker.txt");
+    let marker_lit = marker.display().to_string().replace('\\', "\\\\");
+    let source = format!(
+        "import std.fs\nprint(\"init\")\nfs.write_text(\"{}\", \"written\")\nfunction value() -> int {{\n    return \"bad\"\n}}\n",
+        marker_lit
+    );
+    project.write("broken.lv", &source);
+    let (builder, out) = captured();
+    let mut interp = builder
+        .project_root(&project.dir)
+        .enable_all_bundled_modules()
+        .build()
+        .expect("build");
+    let err = interp.load_module("broken").expect_err("compile gate must reject");
+    assert_eq!(err.kind(), "compile");
+    assert_eq!(out.text(), "", "module body must not initialize");
+    assert!(!marker.exists(), "module body side effect must not run");
+    let path = project.path("broken.lv");
+    assert_eq!(err.path(), Some(path.display().to_string()).as_deref());
+    assert!(err.line() >= 1 && err.column() >= 1);
+    assert!(
+        err.render().contains(&format!("{}: ", path.display()))
+            && err.render().contains(": error:"),
+        "{}",
+        err.render()
+    );
+}
+
+#[test]
+fn public_check_and_compile_apis_expose_diagnostics_without_executing() {
+    let project = TempProject::new("check-api");
+    project.write("util.lv", "value: int = 41\n");
+    let (builder, out) = captured();
+    let interp = builder.project_root(&project.dir).build().expect("build");
+
+    let clean = interp.check_source(
+        "from util import value\nfunction main() -> none { print(value) }\nmain()\n",
+    );
+    assert!(!clean.has_errors(), "{:?}", clean.diagnostics);
+
+    let bad = interp.check_source_named(
+        "unit.lv",
+        "function main() -> none {\n    x: int = \"no\"\n}\n",
+    );
+    assert!(bad.has_errors());
+    assert!(
+        bad.diagnostics.iter().any(|d| {
+            d.path.as_deref() == Some("unit.lv")
+                && d.line == 2
+                && d.col >= 1
+                && d.message.contains("type mismatch")
+        }),
+        "{:?}",
+        bad.diagnostics
+    );
+
+    project.write("bad.lv", "function f() -> int {\n    return \"x\"\n}\n");
+    let file = project.path("bad.lv");
+    let file_result = interp.check_file(&file);
+    assert!(file_result.has_errors());
+    assert!(
+        file_result.diagnostics.iter().any(|d| {
+            d.path.as_deref() == Some(file.display().to_string().as_str())
+                && d.line >= 1
+                && d.col >= 1
+        }),
+        "{:?}",
+        file_result.diagnostics
+    );
+
+    let err = interp
+        .compile_source("function f() -> int {\n    return \"no\"\n}\n")
+        .expect_err("compile fails");
+    assert_eq!(err.kind(), "compile");
+    assert_eq!(err.path(), Some("<source>"));
+    assert!(err.line() >= 1 && err.column() >= 1);
+    assert!(interp.compile_file(&file).is_err());
+
+    let missing = interp.check_source("import absent\n");
+    assert!(missing.has_errors());
+    assert!(
+        missing
+            .diagnostics
+            .iter()
+            .any(|d| d.path.as_deref() == Some("<source>") && d.line == 1 && d.col >= 1),
+        "{:?}",
+        missing.diagnostics
+    );
+
+    // No bundled modules are enabled on this interpreter: std.* is disabled.
+    let disabled_std = interp.check_source("import std.math\n");
+    assert!(disabled_std.has_errors());
+    assert!(
+        disabled_std
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("module 'std.math' not found")),
+        "{:?}",
+        disabled_std.diagnostics
+    );
+
+    assert_eq!(out.text(), "", "check/compile APIs never execute code");
 }
 
 // ---- async host-operation driver configuration (SPEC 10.6) ---------------
@@ -1225,14 +1485,29 @@ fn async_native_materializes_lazy_task_and_producer_runs_at_start() {
     // calling returns a lazy task, awaiting runs the producer once.
     interp
         .run_source(
-            "import myapp.asyncmod\nprint(type(asyncmod.later))\nprint(asyncmod.later)\n             t = asyncmod.later(41)\nprint(type(t))\nprint(await t)\n             try { asyncmod.later() } catch e { print(e.kind); print(e.message) }\n             print(asyncmod.ping())\n",
+            "import myapp.asyncmod\nasync function main() -> none {\n    print(type(asyncmod.later))\n    print(asyncmod.later)\n    t = asyncmod.later(41)\n    print(type(t))\n    r = await t\n    if r is int { print(r) }\n    p = asyncmod.ping()\n    if p is int { print(p) }\n}\nawait main()\n",
         )
         .expect("run asyncmod script");
     let text = out.text();
     assert!(text.starts_with("function\n<native myapp.asyncmod.later>\ntask\n41\n"), "{}", text);
-    assert!(text.contains("arity\nlater() expects 1 argument(s), got 0\n"), "{}", text);
     assert!(text.ends_with("7\n"), "{}", text);
     assert_eq!(ASYNC_PRODUCER_CALLS.load(Ordering::SeqCst), 1, "producer runs once, at task start");
+
+    // Arity errors against the native descriptor are compile-gate rejections.
+    let before = out.text();
+    let err = interp
+        .run_source(
+            "import myapp.asyncmod\nasync function main() -> none {\n    asyncmod.later()\n}\nawait main()\n",
+        )
+        .expect_err("arity mismatch must be rejected by the compile gate");
+    assert_eq!(err.kind(), "compile");
+    assert!(
+        err.render().contains("missing required argument") || err.render().contains("expects"),
+        "{}",
+        err.render()
+    );
+    assert_eq!(out.text(), before, "rejected compile must not run");
+    assert_eq!(ASYNC_PRODUCER_CALLS.load(Ordering::SeqCst), 1);
 }
 
 struct AsyncThing {
@@ -1244,15 +1519,21 @@ fn thing_fetch(_ctx: &mut dyn HostContext, t: &AsyncThing, args: &[Value]) -> Re
     Ok(AsyncNativeStart::Pending(Box::new(LaterOp { owned })))
 }
 
-fn make_async_thing(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
+fn async_thing_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
     HostType::<AsyncThing>::new("async_thing")
+        .module_name("myapp.hostthings")
         .async_method("fetch", Arity::exact(1), thing_fetch)
-        .build()?
-        .wrap(AsyncThing { value: 10 })
+        .build()
+}
+
+fn make_async_thing(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
+    async_thing_descriptor()?.wrap(AsyncThing { value: 10 })
 }
 
 fn hostthings_module() -> NativeModule {
-    NativeModule::new("myapp.hostthings").function("make", Arity::exact(0), make_async_thing)
+    NativeModule::new("myapp.hostthings")
+        .function("make", Arity::exact(0), make_async_thing)
+        .host_type(async_thing_descriptor().expect("async thing descriptor"))
 }
 
 #[test]
@@ -1269,11 +1550,19 @@ fn async_host_method_descriptor_and_lazy_task_call() {
     let mut interp = builder.native_module(hostthings_module()).build().expect("build");
     interp
         .run_source(
-            "import myapp.hostthings\nthing = hostthings.make()\nt = thing.fetch(1)\nprint(type(t))\nprint(await t)\n             try { thing.fetch() } catch e { print(e.kind); print(e.message) }\n",
+            "import myapp.hostthings\nasync function main() -> none {\n    thing = hostthings.make()\n    if thing is hostthings.async_thing {\n        t = thing.fetch(1)\n        print(type(t))\n        r = await t\n        if r is int { print(r) }\n    }\n}\nawait main()\n",
         )
         .expect("run hostthings");
     let text = out.text();
-    assert_eq!(text, "task\n11\narity\nfetch() expects 1 argument(s), got 0\n", "{}", text);
+    assert_eq!(text, "task\n11\n", "{}", text);
+
+    let err = interp
+        .run_source(
+            "import myapp.hostthings\nasync function main() -> none {\n    thing = hostthings.make()\n    if thing is hostthings.async_thing {\n        thing.fetch()\n    }\n}\nawait main()\n",
+        )
+        .expect_err("method arity mismatch must be rejected");
+    assert_eq!(err.kind(), "compile");
+    assert!(err.render().contains("fetch"), "{}", err.render());
 }
 
 #[test]
@@ -1362,7 +1651,7 @@ fn builder_spawner_driver_and_thread_safe_stdio_compose_in_child_isolate() {
     // stdio (its print lands in the same buffer), and returns by value.
     interp
         .run_source(
-            "from std.isolate import spawn\nfrom std.time import sleep\nasync function work(x) { print(\"child\"); await sleep(10); return x + 1 }\nt = spawn(work, 41)\nprint(await t)\n",
+            "from std.isolate import spawn\nfrom std.time import sleep\nasync function work(x: int) -> int { print(\"child\"); await sleep(10); return x + 1 }\nt: task<int> = spawn(work, 41)\nprint(await t)\n",
         )
         .expect("isolate sleep script");
     assert_eq!(String::from_utf8(out.lock().unwrap().clone()).expect("utf8"), "1\nchild\n42\n");
@@ -1396,8 +1685,423 @@ fn foreign_async_native_call_function_is_host_error_and_producer_never_runs() {
     let task = a.call_function(&later, &[Value::int(3)]).expect("async call in a");
     assert_eq!(task.type_name(), "task");
     assert_eq!(FOREIGN_PROD.load(Ordering::SeqCst), 0, "still lazy until driven");
-    a.run_source("import myapp.foreignasync\nprint(await foreignasync.later(3))\n").expect("run in a");
+    a.run_source(
+        "import myapp.foreignasync\nasync function main() -> none {\n    r = await foreignasync.later(3)\n    if r is int { print(r) }\n}\nawait main()\n",
+    )
+    .expect("run in a");
     assert_eq!(out.text(), "3\n");
     assert_eq!(FOREIGN_PROD.load(Ordering::SeqCst), 1);
 }
 
+
+#[test]
+fn native_module_imports_are_gated_before_side_effects() {
+    let (builder, out) = captured();
+    let mut interp = builder
+        .native_module(calc_module())
+        .build()
+        .expect("build");
+    let err = interp
+        .run_source(
+            "import myapp.calc\nprint(\"before\")\nfunction bad() -> int {\n    return calc.add(1)\n}\n",
+        )
+        .expect_err("native call arity error must be rejected by the gate");
+    assert_eq!(err.kind(), "compile");
+    assert_eq!(out.text(), "", "no body may run before the compile gate passes");
+    assert!(
+        err.render().contains("missing required argument") || err.render().contains("add"),
+        "{}",
+        err.render()
+    );
+}
+
+#[test]
+fn public_check_module_validates_names_and_checks_native_modules() {
+    let (builder, _out) = captured();
+    let interp = builder
+        .native_module(calc_module())
+        .build()
+        .expect("build");
+    let invalid = interp.check_module("bad\nname");
+    assert!(invalid.has_errors());
+    assert!(
+        invalid
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("invalid module name")),
+        "{:?}",
+        invalid.diagnostics
+    );
+    let native = interp.check_module("myapp.calc");
+    assert!(!native.has_errors(), "{:?}", native.diagnostics);
+    let missing = interp.check_module("nope");
+    assert!(missing.has_errors());
+    assert!(
+        missing.diagnostics.iter().any(|d| {
+            d.path.as_deref() == Some("nope")
+                && d.message.contains("module 'nope' not found")
+        }),
+        "{:?}",
+        missing.diagnostics
+    );
+    // load_module reports the requested module instead of a synthetic entry.
+    let mut interp2 = Interpreter::builder()
+        .native_module(calc_module())
+        .build()
+        .expect("build");
+    let err = interp2.load_module("nope").expect_err("missing module");
+    assert_eq!(err.path(), Some("nope"));
+    assert!(!err.render().contains("<source>"), "{}", err.render());
+}
+
+#[test]
+fn compile_apis_return_verified_program_handle() {
+    let (builder, out) = captured();
+    let interp = builder.project_root(".").build().expect("build");
+    let program = interp
+        .compile_source("function main() -> none { print(1 + 1) }\nmain()\n")
+        .expect("compile valid source");
+    assert_eq!(program.modules().len(), 1);
+    assert!(!program.check_result().has_errors());
+    assert_eq!(program.compiled_modules().len(), 1);
+    assert!(!program.compiled_modules()[0].protos.is_empty());
+    assert!(program.total_proto_count() >= 1);
+    assert_eq!(out.text(), "", "compile is verification only");
+    let bad = interp
+        .compile_source("function f() -> int { return \"no\" }\n")
+        .expect_err("compile gate failure");
+    assert_eq!(bad.kind(), "compile");
+    assert!(bad.line() >= 1 && bad.column() >= 1);
+}
+
+#[test]
+fn compile_gate_checks_current_sources_stricter_than_runtime_cache() {
+    let project = TempProject::new("cache-parity");
+    project.write("util.lv", "v: int = 1\n");
+    let (builder, out) = captured();
+    let mut interp = builder
+        .project_root(&project.dir)
+        .build()
+        .expect("build");
+    let ns = interp.load_module("util").expect("initial load");
+    assert_eq!(interp.get_module_export(&ns, "v").expect("v"), Value::int(1));
+
+    // Runtime caches the initialized module, but the compile gate always
+    // revalidates the current on-disk source (documented stricter behavior).
+    project.write("util.lv", "v: int = \"broken\"\n");
+    let err = interp
+        .run_source("from util import v\nfunction main() -> none { print(v) }\nmain()\n")
+        .expect_err("current on-disk source is rechecked");
+    assert_eq!(err.kind(), "compile");
+    assert_eq!(out.text(), "", "rejected gate executes nothing");
+    let ns2 = interp.load_module("util").expect_err("load_module revalidates source");
+    assert_eq!(ns2.kind(), "compile");
+    assert!(
+        ns2.path()
+            .is_some_and(|p| p.ends_with("util.lv")),
+        "{:?}",
+        ns2.path()
+    );
+}
+
+#[test]
+fn native_host_protocol_metadata_and_normalized_module_identity() {
+    let module = hosts_module();
+    assert!(
+        module
+            .host_types()
+            .iter()
+            .all(|d| d.module() == Some("myapp.hosts")),
+        "host types carry the containing NativeModule identity"
+    );
+    let auto = NativeModule::new("myapp.normalize")
+        .host_type(HostType::<Counter>::new("auto_value").build().expect("descriptor"));
+    assert_eq!(
+        auto.host_types()[0].module(),
+        Some("myapp.normalize"),
+        "host_type without module_name adopts the containing module"
+    );
+    auto.validate().expect("normalized host type validates");
+    let (builder, out) = captured();
+    let mut interp = builder.native_module(module).build().expect("build");
+    interp
+        .run_source(
+            r#"import myapp.hosts
+function main() -> none {
+    c = hosts.counter(2)
+    if c is hosts.counter_value {
+        g = c.get()
+        if g is int { print(g) }
+    }
+    s = hosts.seq(1)
+    if s is hosts.seq_value {
+        n = s.next()
+        print(n)
+    }
+    cl = hosts.closable()
+    if cl is hosts.closable_value {
+        print(type(cl))
+        cl.close()
+    }
+}
+main()
+"#,
+        )
+        .expect("normalized host identities and protocol hooks work");
+    assert_eq!(out.text(), "2\nIteratorStep { done: false, value: 0 }\nhost\n");
+
+    interp
+        .run_source(
+            "import myapp.hosts\n_c = hosts.counter(1)\n_s = hosts.seq(1)\n_cl = hosts.closable()\n",
+        )
+        .expect("bind returned fixture values");
+    for name in ["_c", "_s", "_cl"] {
+        let module = match interp.get_global(name).expect("global") {
+            Value::Host(host) => host.descriptor().module().map(str::to_string),
+            other => panic!("expected host for {name}, got {}", other.type_name()),
+        };
+        assert_eq!(
+            module.as_deref(),
+            Some("myapp.hosts"),
+            "returned host value {name} must carry the containing module identity"
+        );
+    }
+
+    let close_rejected = interp.check_source(
+        r#"import myapp.hosts
+function main() -> none {
+    s = hosts.seq(1)
+    if s is hosts.seq_value { s.close() }
+}
+main()
+"#,
+    );
+    assert!(close_rejected.has_errors());
+    assert!(
+        close_rejected
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("close") && d.message.contains("no method")),
+        "{:?}",
+        close_rejected.diagnostics
+    );
+
+    let next_rejected = interp.check_source(
+        r#"import myapp.hosts
+function main() -> none {
+    c = hosts.closable()
+    if c is hosts.closable_value { c.next() }
+}
+main()
+"#,
+    );
+    assert!(next_rejected.has_errors());
+    assert!(
+        next_rejected
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("next") && d.message.contains("no method")),
+        "{:?}",
+        next_rejected.diagnostics
+    );
+}
+
+#[test]
+fn native_module_validation_rejects_host_type_collisions_and_protocol_method_collisions() {
+    let colliding = NativeModule::new("myapp.collision")
+        .function("dup_value", Arity::exact(0), make_closable)
+        .host_type(
+            HostType::<Closable>::new("dup_value")
+                .close(closable_close)
+                .build()
+                .expect("descriptor"),
+        );
+    let err = colliding.build().expect_err("value/type collision must fail");
+    assert!(err.contains("same name as a value export"), "{err}");
+
+    let mismatched = HostType::<Closable>::new("mismatched_value")
+        .module_name("other.module")
+        .close(closable_close)
+        .build()
+        .expect("descriptor");
+    let module = NativeModule::new("myapp.mismatch").host_type(mismatched);
+    let err = module.build().expect_err("mismatched defining module must fail");
+    assert!(
+        err.contains("defining module") && err.contains("other.module"),
+        "{err}"
+    );
+
+    let next_collision = HostType::<Counter>::new("iter_next")
+        .iterator(|_c: &Counter| Ok(None))
+        .read_only_method("next", Arity::exact(0), counter_get)
+        .build()
+        .expect("descriptor");
+    let module = NativeModule::new("myapp.next_collision").host_type(next_collision);
+    let err = module.build().expect_err("next protocol collision must fail");
+    assert!(err.contains("method 'next'") && err.contains("iterator hook"), "{err}");
+
+    let close_collision = HostType::<Counter>::new("closable_close")
+        .close(|_c: &Counter| Ok(()))
+        .read_only_method("close", Arity::exact(0), counter_get)
+        .build()
+        .expect("descriptor");
+    let module = NativeModule::new("myapp.close_collision").host_type(close_collision);
+    let err = module.build().expect_err("close protocol collision must fail");
+    assert!(err.contains("method 'close'") && err.contains("close hook"), "{err}");
+}
+
+#[test]
+fn compile_file_retains_compiled_artifacts_for_multi_module_native_graph() {
+    let project = TempProject::new("compile-artifacts");
+    project.write("util.lv", "value: int = 41\n");
+    project.write(
+        "main.lv",
+        "import util\nimport myapp.calc\nfunction main() -> none {\n    r = calc.add(util.value, 1)\n    if r is int { print(r) }\n}\nmain()\n",
+    );
+    let (builder, out) = captured();
+    let interp = builder
+        .project_root(&project.dir)
+        .native_module(calc_module())
+        .build()
+        .expect("build");
+    let program = interp
+        .compile_file(project.path("main.lv"))
+        .expect("compile_file multi-module project");
+    assert_eq!(out.text(), "", "compile is verification only");
+    let main = program.compiled_module("main").expect("main artifact");
+    let util = program.compiled_module("util").expect("util artifact");
+    for artifact in [main, util] {
+        assert!(!artifact.protos.is_empty());
+        assert!(artifact.root_proto().is_some());
+        assert_eq!(artifact.root_id, artifact.proto_base + artifact.protos.len() - 1);
+    }
+    assert!(program.total_proto_count() >= 2);
+    assert!(
+        program
+            .check_result()
+            .modules
+            .iter()
+            .any(|m| m.dotted == "myapp.calc" && m.kind == levitas::ModuleKind::Native),
+        "{:?}",
+        program.check_result().modules.iter().map(|m| (&m.dotted, m.kind)).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn cross_module_native_host_types_use_strict_nominal_identity() {
+    let module_a = NativeModule::new("myapp.a")
+        .function("make", Arity::exact(0), make_cross_a)
+        .host_type(cross_module_descriptor(Some("myapp.a")).expect("a descriptor"));
+    let module_b = NativeModule::new("myapp.b")
+        .function("make", Arity::exact(0), make_cross_b)
+        .host_type(cross_module_descriptor(Some("myapp.b")).expect("b descriptor"));
+    let module_c = NativeModule::new("myapp.c")
+        .function("make", Arity::exact(0), make_cross_c)
+        .host_type(cross_module_descriptor(None).expect("c descriptor"));
+    let (builder, out) = captured();
+    let mut interp = builder
+        .native_module(module_a)
+        .native_module(module_b)
+        .native_module(module_c)
+        .build()
+        .expect("build");
+    interp
+        .run_source(
+            r#"import myapp.a as ma
+import myapp.b as mb
+import myapp.c as mc
+function main() -> none {
+    a = ma.make()
+    if a is mb.shared_handle { print("wrong") } else { print("a-not-b") }
+    if a is ma.shared_handle { print("a") }
+    b = mb.make()
+    if b is mb.shared_handle { print("b") }
+    if b is ma.shared_handle { print("wrong") } else { print("b-not-a") }
+    c = mc.make()
+    if c is mc.shared_handle {
+        print("wrong")
+    } else if c is ma.shared_handle {
+        print("wrong-cross")
+    } else {
+        print("c-moduleless")
+    }
+}
+main()
+"#,
+        )
+        .expect("strict nominal host type tests");
+    assert_eq!(out.text(), "a-not-b\na\nb\nb-not-a\nc-moduleless\n");
+
+    interp
+        .run_source(
+            "import myapp.a as ma\nimport myapp.b as mb\nimport myapp.c as mc\n_a = ma.make()\n_b = mb.make()\n_c = mc.make()\n",
+        )
+        .expect("bind returned host values");
+    let host_module = |name: &str| match interp.get_global(name).expect("global") {
+        Value::Host(h) => h.descriptor().module().map(str::to_string),
+        other => panic!("expected host, got {}", other.type_name()),
+    };
+    assert_eq!(host_module("_a").as_deref(), Some("myapp.a"));
+    assert_eq!(host_module("_b").as_deref(), Some("myapp.b"));
+    assert_eq!(host_module("_c"), None, "module-less value does not match nominal types");
+}
+
+#[test]
+fn native_builtin_type_only_host_descriptors_are_not_exposed_to_checker() {
+    let module = NativeModule::new("myapp.builtin")
+        .host_type_builtin(cross_module_descriptor(None).expect("builtin descriptor"));
+    assert_eq!(module.host_types()[0].module(), None);
+    module.validate().expect("type-only builtin descriptor validates");
+    let (builder, _out) = captured();
+    let mut interp = builder.native_module(module).build().expect("build");
+
+    let namespace = interp.check_source(
+        "import myapp.builtin\nfunction main() -> none {\n    x = builtin.shared_handle\n}\nmain()\n",
+    );
+    assert!(namespace.has_errors());
+    assert!(
+        namespace
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("no exported name 'shared_handle'")),
+        "{:?}",
+        namespace.diagnostics
+    );
+
+    let from_import = interp.check_source("from myapp.builtin import shared_handle\n");
+    assert!(from_import.has_errors());
+    assert!(
+        from_import
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("no exported name 'shared_handle'")),
+        "{:?}",
+        from_import.diagnostics
+    );
+
+    let runtime = interp.run_source(
+        "import myapp.builtin\nfunction main() -> none {\n    x = builtin.shared_handle\n}\nmain()\n",
+    );
+    assert!(runtime.is_err(), "runtime namespace lookup must not expose builtin host types");
+
+    // Standard-library catalog interfaces remain available when enabled.
+    let catalog_interp = Interpreter::builder()
+        .enable_all_bundled_modules()
+        .build()
+        .expect("build catalog interpreter");
+    let catalog = catalog_interp.check_source(
+        "from std.json import stringify\nfunction f() -> string { return stringify(1) }\n",
+    );
+    assert!(!catalog.has_errors(), "{:?}", catalog.diagnostics);
+    let fs_catalog = catalog_interp.check_source("from std.fs import open\n");
+    assert!(!fs_catalog.has_errors(), "{:?}", fs_catalog.diagnostics);
+}
+
+#[test]
+fn native_module_validation_rejects_duplicate_host_types() {
+    let module = NativeModule::new("myapp.dup_hosts")
+        .host_type(cross_module_descriptor(None).expect("first"))
+        .host_type(cross_module_descriptor(None).expect("second"));
+    let err = module.build().expect_err("duplicate host types must fail");
+    assert!(err.contains("duplicate host type"), "{err}");
+}

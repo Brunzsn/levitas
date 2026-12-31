@@ -342,6 +342,8 @@ pub struct HostTypeDecl {
     /// property listed in `properties` but absent here remains `any`.
     pub property_types: BTreeMap<String, Ty>,
     pub is_iterator: bool,
+    /// Protocol close hook is available (runtime `.close()` on this host type).
+    pub has_close: bool,
 }
 
 /// Static type of an expression/value (SPEC §4.13). Types are erased before

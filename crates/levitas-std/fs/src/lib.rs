@@ -596,14 +596,16 @@ fn build_file_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
 }
 
 fn build_lines_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
-    HostType::<LinesIter>::new("lines")
+    HostType::<LinesIter>::new("lines_iter")
+        .display(|_| "<host lines>".to_string())
         .iterator(lines_step)
         .close(lines_close)
         .build()
 }
 
 fn build_chunks_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
-    HostType::<ChunksIter>::new("chunks")
+    HostType::<ChunksIter>::new("chunks_iter")
+        .display(|_| "<host chunks>".to_string())
         .iterator(chunks_step)
         .close(chunks_close)
         .build()
@@ -685,9 +687,9 @@ pub fn std_fs_module() -> NativeModule {
         .function_with_params("lines", Arity::Exact(1), ["path"], lines_fn)
         .function_with_params("chunks", Arity::Exact(2), ["path", "size"], chunks_fn)
         .function("stderr", Arity::Any, stderr_fn)
-        .host_type(file_desc)
-        .host_type(lines_desc)
-        .host_type(chunks_desc)
+        .host_type_builtin(file_desc)
+        .host_type_builtin(lines_desc)
+        .host_type_builtin(chunks_desc)
 }
 
 #[cfg(test)]

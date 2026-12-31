@@ -30,7 +30,7 @@ pub mod world;
 pub use diag::{DiagnosticStyle, TypeDiagnostic};
 pub use graph::{check_file, check_files, check_source};
 pub use result::{
-    CheckOptions, CheckResult, CheckedModule, ImportBindingInfo, ModuleKind,
+    CheckNativeModule, CheckOptions, CheckResult, CheckedModule, ImportBindingInfo, ModuleKind,
     NativeModuleSignature,
 };
 pub use ty::{

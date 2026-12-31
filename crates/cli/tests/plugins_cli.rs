@@ -5,8 +5,11 @@
 mod common;
 
 use common::{run_cli_in, stderr, stdout, TempProject};
-use levitas_plugin_loader::library_filename;
-use levitas_plugin_test_support::{collision_fixture_library, fixture_library};
+use levitas_plugin_loader::{library_filename, PluginModule};
+use levitas_plugin_test_support::{
+    collision_fixture_library, fixture_library, protocol_close_fixture_library,
+    protocol_next_fixture_library,
+};
 
 fn install_fixture(project: &TempProject, module_name: &str) {
     let dest = project.dir.join("src").join(library_filename(module_name));
@@ -35,7 +38,10 @@ fn write_fixture_bytes(project: &TempProject, rel: &str) {
 #[test]
 fn cli_loads_plugins_from_project_src_by_default_and_honors_no_plugins() {
     let project = TempProject::new("default");
-    project.write("main.lv", "import lvtestplugin\nprint(lvtestplugin.add(20, 22))\n");
+    project.write(
+        "main.lv",
+        "import lvtestplugin\nfunction main() -> none {\n    x = lvtestplugin.add(20, 22)\n    if x is int { print(x) }\n}\nmain()\n",
+    );
     install_fixture(&project, "lvtestplugin");
 
     // Explicit run command: enabled by default.
@@ -71,10 +77,14 @@ fn cli_plugin_errors_are_catchable_and_panics_become_host_errors() {
     project.write(
         "main.lv",
         "import lvtestplugin\n\
-         try { lvtestplugin.fail() } catch e { print(e.kind + \"|\" + e.message) }\n\
-         try { lvtestplugin.panic_export() } catch e { print(e.kind + \"|\" + e.message) }\n\
-         f = function(x) { return x + 1 }\n\
-         print(lvtestplugin.call_with_script(f, 41))\n",
+         function main() -> none {\n\
+             try { lvtestplugin.fail() } catch e { print(e.kind + \"|\" + e.message) }\n\
+             try { lvtestplugin.panic_export() } catch e { print(e.kind + \"|\" + e.message) }\n\
+             f = function(x: int) -> int { return x + 1 }\n\
+             r = lvtestplugin.call_with_script(f, 41)\n\
+             if r is int { print(r) }\n\
+         }\n\
+         main()\n",
     );
     let out = run_cli_in(&["run", "main.lv"], &project.dir, None);
     assert!(out.status.success(), "stderr={}", stderr(&out));
@@ -162,12 +172,34 @@ fn cli_plugin_async_exports_and_host_types_work_end_to_end() {
     project.write(
         "main.lv",
         "import lvtestplugin\n\
-         print(await lvtestplugin.async_double(21))\n\
-         print(await lvtestplugin.async_later(41))\n\
-         c = lvtestplugin.new_counter(5)\n\
-         print(c, c.add(3), c.value, await c.later())\n\
-         print(lvtestplugin.make_tag(\"x\").text())\n\
-         print(await lvtestplugin.make_scope(function() { return 7 }))\n",
+         async function main() -> none {\n\
+             a = await lvtestplugin.async_double(21)\n\
+             if a is int { print(a) }\n\
+             b = await lvtestplugin.async_later(41)\n\
+             if b is int { print(b) }\n\
+             c = lvtestplugin.new_counter(5)\n\
+             if c is lvtestplugin.counter {\n\
+                 x = c.add(3)\n\
+                 v = c.value\n\
+                 l = await c.later()\n\
+                 if x is int {\n\
+                     if v is int {\n\
+                         if l is int { print(c, x, v, l) }\n\
+                     }\n\
+                 }\n\
+             }\n\
+             t = lvtestplugin.make_tag(\"x\")\n\
+             if t is lvtestplugin.tag {\n\
+                 s = t.text()\n\
+                 if s is string { print(s) }\n\
+             }\n\
+             qt = lvtestplugin.make_scope(function() -> int { return 7 })\n\
+             if qt is task<int> {\n\
+                 q = await qt\n\
+                 if q is int { print(q) }\n\
+             }\n\
+         }\n\
+         await main()\n",
     );
     let mut out = run_cli_in(&["run", "main.lv"], &project.dir, None);
     assert!(out.status.success(), "stderr={}", stderr(&out));
@@ -372,12 +404,22 @@ fn cli_run_plugin_host_type_narrowing_and_methods() {
         "main.lv",
         r#"
 import lvtestplugin
-c = lvtestplugin.new_counter(5)
-if c is lvtestplugin.counter {
-    print(c.add(3), c.value, await c.later())
-} else {
-    print("no")
+async function main() -> none {
+    c = lvtestplugin.new_counter(5)
+    if c is lvtestplugin.counter {
+        a = c.add(3)
+        v = c.value
+        l = await c.later()
+        if a is int {
+            if v is int {
+                if l is int { print(a, v, l) }
+            }
+        }
+    } else {
+        print("no")
+    }
 }
+await main()
 "#,
     );
     let out = run_cli_in(&["run", "main.lv"], &project.dir, None);
@@ -466,4 +508,51 @@ fn cli_rejects_plugin_host_type_and_value_export_name_collision() {
             && err.contains("same name as a value export"),
         "run must reject colliding plugin metadata: {err}"
     );
+}
+
+#[test]
+fn plugin_loader_rejects_host_type_protocol_method_collisions() {
+    let next_path =
+        protocol_next_fixture_library().expect("build lvprotocolnext fixture");
+    let err = match PluginModule::load(&next_path, "lvprotocolnext") {
+        Ok(_) => panic!("iterator+next collision must be rejected by PluginModule::load"),
+        Err(err) => err,
+    };
+    assert_eq!(err.kind(), "host");
+    assert!(
+        err.message().contains("method 'next'")
+            && err.message().contains("iterator hook")
+            && err.message().contains("bad_next"),
+        "{}",
+        err.message()
+    );
+
+    let close_path =
+        protocol_close_fixture_library().expect("build lvprotocolclose fixture");
+    let err = match PluginModule::load(&close_path, "lvprotocolclose") {
+        Ok(_) => panic!("close+close collision must be rejected by PluginModule::load"),
+        Err(err) => err,
+    };
+    assert_eq!(err.kind(), "host");
+    assert!(
+        err.message().contains("method 'close'")
+            && err.message().contains("close hook")
+            && err.message().contains("bad_close"),
+        "{}",
+        err.message()
+    );
+}
+
+#[test]
+fn cli_disasm_typechecks_plugin_import_from_project_src() {
+    let project = TempProject::new("disasm_plugin");
+    install_fixture(&project, "lvtestplugin");
+    project.write(
+        "main.lv",
+        "import lvtestplugin\nfunction main() -> none {\n    x = lvtestplugin.add(1, 2)\n    if x is int { print(x) }\n}\nmain()\n",
+    );
+    let out = run_cli_in(&["disasm", "main.lv"], &project.dir, None);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("=== core proto"), "{text}");
 }

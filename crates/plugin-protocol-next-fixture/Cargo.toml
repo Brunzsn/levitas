@@ -1,0 +1,14 @@
+[package]
+name = "levitas-plugin-protocol-next-fixture"
+version.workspace = true
+edition.workspace = true
+description = "Test fixture plugin whose host type declares an iterator next hook and a next method"
+publish = false
+
+[lib]
+name = "lvprotocolnext"
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+levitas-plugin.workspace = true

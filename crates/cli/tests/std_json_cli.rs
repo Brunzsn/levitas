@@ -17,7 +17,7 @@ fn cli_both_import_forms_spec_example_and_native_precedence() {
     );
     project.write(
         "main.lv",
-        "import std.json\nfrom std.json import parse, stringify\nrecord Point { x, y }\ndata = parse('{\"name\": \"ada\", \"scores\": [1, 2.5, null]}')\nprint(data.name)\nprint(data.scores)\nprint(json.parse(\"true\"))\nprint(stringify(Point { x: 1, y: 2 }))\nprint(string(json))\n",
+        "import std.json\nfrom std.json import parse, stringify\nrecord Point { x: int, y: int }\nfunction main() -> none {\n    data = parse('{\"name\": \"ada\", \"scores\": [1, 2.5, null]}')\n    if data is map<string, any> {\n        name = data[\"name\"]\n        if name is string { print(name) }\n        scores = data[\"scores\"]\n        if scores is list<any> { print(scores) }\n    }\n    parsed = json.parse(\"true\")\n    if parsed is bool { print(parsed) }\n    print(stringify(Point { x: 1, y: 2 }))\n    print(string(json))\n}\nmain()\n",
     );
     let out = run_cli(&["run", project.entry().to_str().expect("path")], None);
     assert!(out.status.success(), "stderr={}", stderr(&out));
@@ -34,31 +34,37 @@ fn cli_both_import_forms_spec_example_and_native_precedence() {
 }
 
 #[test]
-fn cli_try_catch_exposes_error_kinds() {
+fn cli_runtime_json_errors_are_catchable_and_bad_calls_compile_fail() {
     let project = TempProject::new("trycatch");
     project.write(
         "main.lv",
-        "from std.json import parse, stringify\ntry { parse(\"[1,\") } catch e { print(e.kind); print(e.message) }\ntry { parse(42) } catch e { print(e.kind) }\ntry { stringify(b\"x\") } catch e { print(e.kind) }\ntry { parse() } catch e { print(e.kind + \": \" + e.message) }\ntry { stringify(v = 1) } catch e { print(e.kind + \": \" + e.message) }\nprint(\"done\")\n",
+        "from std.json import parse, stringify\nfunction main() -> none {\n    try { parse(\"[1,\") } catch e { print(e.kind); print(e.message) }\n    try { stringify(b\"x\") } catch e { print(e.kind) }\n    print(\"done\")\n}\nmain()\n",
     );
     let out = run_cli(&["run", project.entry().to_str().expect("path")], None);
     assert!(out.status.success(), "stderr={}", stderr(&out));
     let text = stdout(&out);
     let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 4, "{}", text);
     assert_eq!(lines[0], "parse", "{}", text);
     assert!(lines[1].contains("line 1, column"), "{}", text);
-    assert_eq!(lines[2], "type", "{}", text);
-    assert_eq!(lines[3], "value", "{}", text);
-    assert_eq!(
-        lines[4], "arity: parse() expects 1 argument(s), got 0",
-        "{}",
-        text
-    );
-    assert_eq!(
-        lines[5], "arity: native function std.json.stringify() got an unexpected keyword argument 'v'",
-        "{}",
-        text
-    );
-    assert_eq!(lines[6], "done", "{}", text);
+    assert_eq!(lines[2], "value", "{}", text);
+    assert_eq!(lines[3], "done", "{}", text);
+
+    // Statically known call errors are compile-gate rejections; no body runs.
+    let cases = [
+        ("arg_type.lv", "from std.json import parse\nfunction f() -> none { x = parse(42) }\n", "string"),
+        ("arity.lv", "from std.json import parse\nfunction f() -> none { x = parse() }\n", "parse"),
+        ("keyword.lv", "from std.json import stringify\nfunction f() -> none { x = stringify(v = 1) }\n", "v"),
+    ];
+    for (name, source, needle) in cases {
+        let file = project.write(name, source);
+        let out = run_cli(&["run", file.to_str().expect("path")], None);
+        assert_eq!(out.status.code(), Some(1), "{name}: {}", stderr(&out));
+        assert_eq!(stdout(&out), "", "{name}: no body may run");
+        let err = stderr(&out);
+        assert!(err.contains("error:"), "{name}: {}", err);
+        assert!(err.contains(needle), "{name}: {}", err);
+    }
 }
 
 #[test]
@@ -66,7 +72,7 @@ fn cli_uncaught_parse_error_exits_1_with_position() {
     let project = TempProject::new("uncaught");
     project.write(
         "main.lv",
-        "from std.json import parse\nx = parse(\"{bad\")\nprint(x)\n",
+        "from std.json import parse\n_x = parse(\"{bad\")\n",
     );
     let out = run_cli(&["run", project.entry().to_str().expect("path")], None);
     assert_eq!(out.status.code(), Some(1));
@@ -81,7 +87,7 @@ fn cli_deep_nesting_is_catchable_never_a_crash() {
     let project = TempProject::new("deep");
     project.write(
         "main.lv",
-        "from std.json import parse, stringify\ns = \"\"\nfor i in range(300) { s = s + \"[\" }\ntry { parse(s) } catch e { print(e.kind + \": \" + e.message) }\nv = 0\nfor i in range(257) { v = [v] }\ntry { stringify(v) } catch e { print(e.kind + \": \" + e.message) }\nprint(\"done\")\n",
+        "from std.json import parse, stringify\nfunction main() -> none {\n    s: string = \"\"\n    for i in range(300) { s = s + \"[\" }\n    try { parse(s) } catch e { print(e.kind + \": \" + e.message) }\n    d: string = \"\"\n    for i in range(256) { d = d + \"[\" }\n    d = d + \"0\"\n    for i in range(256) { d = d + \"]\" }\n    raw = parse(d)\n    if raw is list<any> {\n        try { print(stringify([raw])) } catch e { print(e.kind + \": \" + e.message) }\n    }\n    print(\"done\")\n}\nmain()\n",
     );
     let out = run_cli(&["run", project.entry().to_str().expect("path")], None);
     assert!(out.status.success(), "stderr={}", stderr(&out));

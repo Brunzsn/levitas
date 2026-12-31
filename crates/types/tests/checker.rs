@@ -2318,3 +2318,71 @@ function f() -> int {
         "used before assignment",
     );
 }
+
+#[test]
+fn native_module_options_gate_resolution_precedence_and_std_subset() {
+    use levitas_core::host::{Arity, HostContext, NativeModule, NativeResult};
+    use levitas_core::Value;
+
+    fn add_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
+        Ok(Value::int(args[0].as_i64()? + args[1].as_i64()?))
+    }
+
+    let project = TempProject::new("native_iface");
+    // A broken filesystem module with the same name must lose to the native registry.
+    project.write("myapp/calc.lv", "answer: int = \"bad\"\n");
+    let main = project.write(
+        "main.lv",
+        "import myapp.calc\nfunction f() -> int {\n    r = calc.add(1, 2)\n    if r is int { return r }\n    return 0\n}\n",
+    );
+    let calc = NativeModule::new("myapp.calc")
+        .function("add", Arity::exact(2), add_fn)
+        .constant("answer", Value::int(42));
+    let opts = CheckOptions::new()
+        .root(project.root())
+        .native_modules([calc]);
+    let ok = check_file(&main, &opts);
+    assert!(!ok.has_errors(), "{:?}", ok.diagnostics);
+
+    let bad = project.write(
+        "bad.lv",
+        "import myapp.calc\nfunction f() -> none { calc.add(1) }\n",
+    );
+    let rejected = check_file(&bad, &opts);
+    assert!(rejected.has_errors());
+    assert!(
+        rejected
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("missing required argument") || d.message.contains("expects")),
+        "{:?}",
+        rejected.diagnostics
+    );
+
+    // An explicit empty native-module set disables std.* resolution.
+    let empty = CheckOptions::new()
+        .root(project.root())
+        .native_modules(Vec::<NativeModule>::new());
+    let std_use = project.write("std_use.lv", "import std.json\n");
+    let rejected_std = check_file(&std_use, &empty);
+    assert!(rejected_std.has_errors());
+    assert!(
+        rejected_std
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("module 'std.json' not found")),
+        "{:?}",
+        rejected_std.diagnostics
+    );
+
+    // Enabling std.json resolves through the rich signature catalog.
+    let enabled_std = CheckOptions::new()
+        .root(project.root())
+        .native_modules([NativeModule::new("std.json")]);
+    let std_ok = project.write(
+        "std_ok.lv",
+        "from std.json import stringify\nfunction f() -> string { return stringify(1) }\n",
+    );
+    let ok_std = check_file(&std_ok, &enabled_std);
+    assert!(!ok_std.has_errors(), "{:?}", ok_std.diagnostics);
+}
