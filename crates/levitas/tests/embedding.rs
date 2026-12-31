@@ -159,7 +159,7 @@ fn run_source_prints_to_configured_output() {
 fn default_interpreter_new_runs_quiet_source() {
     let mut interp = Interpreter::new();
     assert_eq!(interp.project_root(), std::env::current_dir().expect("cwd").as_path());
-    interp.run_source("x = 1\n").expect("run");
+    interp.run_source("x: int = 1\n").expect("run");
 }
 
 #[test]
@@ -174,7 +174,7 @@ fn args_are_seen_by_script() {
 fn run_file_discovers_project_root_and_passes_args() {
     let project = TempProject::new("runfile-root");
     project.write("levitas.toml", "");
-    project.write("util.lv", "v = 77\n");
+    project.write("util.lv", "v: int = 77\n");
     project.write("sub/main.lv", "import util\nprint(util.v)\nprint(args())\n");
     let (builder, out) = captured();
     let mut interp = builder.args(["x"]).build().expect("build");
@@ -198,7 +198,7 @@ fn run_file_read_error_report() {
 #[test]
 fn project_root_setting_resolves_file_imports_from_source() {
     let project = TempProject::new("root-source");
-    project.write("util.lv", "v = 55\n");
+    project.write("util.lv", "v: int = 55\n");
     let (builder, out) = captured();
     let mut interp = builder.project_root(&project.dir).build().expect("build");
     interp
@@ -218,7 +218,7 @@ fn input_uses_configured_reader_with_prompt_flush() {
         .build()
         .expect("build");
     interp
-        .run_source("a = input(\"Name? \")\nb = input()\nprint(a)\nprint(b)\nprint(length(a))\n")
+        .run_source("a: string = input(\"Name? \")\nb: string = input()\nprint(a)\nprint(b)\nprint(length(a))\n")
         .expect("run");
     assert_eq!(out.text(), "Name? alice\nbob\n5\n");
     assert!(out.flushes.get() >= 1, "prompt must be flushed before reading");
@@ -241,7 +241,7 @@ fn input_read_error_is_catchable_io_error() {
     let (builder, out) = captured();
     let mut interp = builder.input(FailReader).build().expect("build");
     interp
-        .run_source("try { x = input() } catch e { print(e.kind); print(e.message) }\n")
+        .run_source("function main() -> none {\n  try { x = input() } catch e { print(e.kind); print(e.message) }\n}\nmain()\n")
         .expect("run");
     assert_eq!(out.text(), "io\ninput() failed: boom\n");
 }
@@ -397,7 +397,7 @@ fn bundled_registry_is_lazy_until_imported() {
         .build()
         .expect("build");
     assert_eq!(INIT_CALLS.load(Ordering::SeqCst), 0, "no init at build");
-    interp.run_source("x = 1\n").expect("run without import");
+    interp.run_source("x: int = 1\n").expect("run without import");
     assert_eq!(INIT_CALLS.load(Ordering::SeqCst), 0, "no init without import");
     interp.run_source("import std.lazyfake\nprint(lazyfake.v)\n").expect("import");
     assert_eq!(out.text(), "9\n");
@@ -523,10 +523,10 @@ fn callback_invokes_while_alive_and_is_host_error_after_interpreter_dropped() {
 #[test]
 fn load_module_by_name_returns_namespace_and_exports() {
     let project = TempProject::new("loadmod");
-    project.write("base.lv", "v = 100\n");
+    project.write("base.lv", "v: int = 100\n");
     project.write(
         "mod.lv",
-        "import base\nfunction double(x) { return x * 2 + base.v }\nanswer = 21\n_priv = 1\n",
+        "import base\nfunction double(x: int) -> int { return x * 2 + base.v }\nanswer: int = 21\n_priv: int = 1\n",
     );
     let (builder, _out) = captured();
     let mut interp = builder.project_root(&project.dir).build().expect("build");
@@ -557,9 +557,9 @@ fn load_module_native_and_missing_and_invalid() {
     );
 
     let err = interp.load_module("nope").expect_err("missing module must fail");
-    assert_eq!(err.kind(), "io");
+    assert_eq!(err.kind(), "compile");
     assert!(err.message().contains("module 'nope' not found"), "{}", err.message());
-    assert!(err.render().starts_with("Error: module 'nope' not found"), "{}", err.render());
+    assert!(err.render().contains("error: module 'nope' not found"), "{}", err.render());
 
     for bad in ["", "a..b", ".a", "a.", "1abc"] {
         let err = interp.load_module(bad).expect_err("invalid name must fail");
@@ -571,7 +571,7 @@ fn load_module_native_and_missing_and_invalid() {
 #[test]
 fn load_module_initializes_once() {
     let project = TempProject::new("loadonce");
-    project.write("counted.lv", "print(\"init-counted\")\nv = 3\n");
+    project.write("counted.lv", "print(\"init-counted\")\nv: int = 3\n");
     let (builder, out) = captured();
     let mut interp = builder.project_root(&project.dir).build().expect("build");
     interp.load_module("counted").expect("first load");
@@ -616,7 +616,7 @@ fn runtime_error_reports_line_kind_message() {
     let (builder, out) = captured();
     let mut interp = builder.build().expect("build");
     let err = interp
-        .run_source("x = 1\ny = 1 / 0\n")
+        .run_source("_x: int = 1\n_y: float = 1 / 0\n")
         .expect_err("runtime must fail");
     assert_eq!(err.kind(), "zero_division");
     assert_eq!(err.line(), 2);
@@ -630,9 +630,9 @@ fn line_zero_runtime_error_report() {
     let (builder, _out) = captured();
     let mut interp = builder.build().expect("build");
     let err = interp.run_source("return 1\n").expect_err("return outside function");
-    assert_eq!(err.kind(), "value");
-    assert_eq!(err.line(), 0);
-    assert_eq!(err.render(), "Error: 'return' outside a function");
+    assert_eq!(err.kind(), "compile");
+    assert_eq!(err.line(), 1);
+    assert!(err.render().contains(": error: 'return' outside a function"), "{}", err.render());
 }
 
 #[test]
@@ -643,7 +643,7 @@ fn module_not_found_and_dependency_parse_reports() {
     let mut interp = builder.project_root(&project.dir).build().expect("build");
 
     let err = interp.run_source("import nope.mod\n").expect_err("missing module");
-    assert_eq!(err.kind(), "io");
+    assert_eq!(err.kind(), "compile");
     let expected = project.dir.join("nope").join("mod.lv");
     assert_eq!(
         err.message(),
@@ -655,7 +655,7 @@ fn module_not_found_and_dependency_parse_reports() {
         .expect_err("dependency parse error");
     assert_eq!(err.kind(), "parse");
     assert_eq!(err.path(), Some(project.path("bad.lv").display().to_string()).as_deref());
-    assert!(err.render().starts_with(&format!("{}:2:1: ", project.path("bad.lv").display())), "{}", err.render());
+    assert!(err.render().starts_with(&format!("{}: 2:1: ", project.path("bad.lv").display())), "{}", err.render());
     assert_eq!(out.text(), "", "load errors abort before any user code runs");
 }
 
@@ -663,10 +663,10 @@ fn module_not_found_and_dependency_parse_reports() {
 fn uncaught_error_kinds_are_preserved() {
     let (builder, _out) = captured();
     let mut interp = builder.build().expect("build");
-    let err = interp.run_source("print(nope)\n").expect_err("undefined variable");
-    assert_eq!(err.kind(), "undefined");
-    assert_eq!(err.message(), "undefined variable 'nope'");
-    assert_eq!(err.render(), "Error: line 1: undefined variable 'nope'");
+    let err = interp.run_source("print(nope)\n").expect_err("undefined name");
+    assert_eq!(err.kind(), "compile");
+    assert!(err.message().contains("undefined name 'nope'"), "{}", err.message());
+    assert!(err.render().contains(": error: undefined name 'nope'"), "{}", err.render());
 
     let err = interp.run_source("throw \"boom\"\n").expect_err("throw");
     assert_eq!(err.kind(), "user");
@@ -681,7 +681,7 @@ fn call_function_positional_and_defaults() {
     let mut interp = builder.build().expect("build");
     interp
         .run_source(
-            "function add(a, b = 10) { return a + b }\nfunction greet(name, punct = \"!\") { return \"hi \" + name + punct }\n",
+            "function add(a: int, b: int = 10) -> int { return a + b }\nfunction greet(name: string, punct: string = \"!\") -> string { return \"hi \" + name + punct }\n",
         )
         .expect("run");
     let add = interp.get_global("add").expect("add global");
@@ -702,7 +702,7 @@ fn call_function_arity_and_type_errors_preserve_kind_and_message() {
     let (builder, _out) = captured();
     let mut interp = builder.build().expect("build");
     interp
-        .run_source("function add(a, b = 10) { return a + b }\n")
+        .run_source("function add(a: int, b: int = 10) -> int { return a + b }\n")
         .expect("run");
     let add = interp.get_global("add").expect("add");
 
@@ -726,17 +726,13 @@ fn call_function_script_errors_cross_as_host_error_with_original_kind() {
     let (builder, _out) = captured();
     let mut interp = builder.build().expect("build");
     interp
-        .run_source("function boom() { return 1 / 0 }\nfunction bad() { return nope }\n")
+        .run_source("function boom() -> float { return 1 / 0 }\n")
         .expect("run");
     let boom = interp.get_global("boom").expect("boom");
     let err = interp.call_function(&boom, &[]).expect_err("division by zero");
     assert_eq!(err.kind(), "zero_division");
     assert_eq!(err.message(), "division by zero");
-
-    let bad = interp.get_global("bad").expect("bad");
-    let err = interp.call_function(&bad, &[]).expect_err("undefined");
-    assert_eq!(err.kind(), "undefined");
-    assert_eq!(err.message(), "undefined variable 'nope'");
+    assert!(interp.get_global("bad").is_none());
 }
 
 #[test]
@@ -745,7 +741,7 @@ fn call_function_on_async_returns_unstarted_task_without_running_body() {
     let mut interp = builder.enable_all_bundled_modules().build().expect("build");
     interp
         .run_source(
-            "from std.task import spawn\nasync function af(a, b = 10) { print(\"af-body\", a + b); return a + b }\nfunction spawn_it(t) { spawn(t); return none }\n",
+            "from std.task import spawn\nasync function af(a: int, b: int = 10) -> int { print(\"af-body\", a + b); return a + b }\nfunction spawn_it(t: task<int>) -> none { spawn(t); return none }\n",
         )
         .expect("run");
     let af = interp.get_global("af").expect("af global");
@@ -784,7 +780,7 @@ fn run_source_top_level_await_and_std_task() {
     let mut interp = builder.enable_all_bundled_modules().build().expect("build");
     interp
         .run_source(
-            "from std.task import spawn, yield_now\nlog = []\nasync function worker(name) { log.append(name + \"1\"); await yield_now(); log.append(name + \"2\") }\na = worker(\"a\")\nb = worker(\"b\")\nspawn(a)\nspawn(b)\nawait yield_now()\nlog.append(\"root-after-yield\")\nawait a\nawait b\n",
+            "from std.task import spawn, yield_now\nlog: list<string> = []\nasync function worker(name: string) -> none { log.append(name + \"1\"); await yield_now(); log.append(name + \"2\") }\na: task<none> = worker(\"a\")\nb: task<none> = worker(\"b\")\nspawn(a)\nspawn(b)\nawait yield_now()\nlog.append(\"root-after-yield\")\nawait a\nawait b\n",
         )
         .expect("run with top-level await and std.task");
     let log = interp.get_global("log").expect("log global");
@@ -814,7 +810,7 @@ fn call_function_builtins_and_host_methods() {
 fn cross_interpreter_function_call_is_host_error() {
     let (builder_a, _out_a) = captured();
     let mut a = builder_a.build().expect("build a");
-    a.run_source("function f(x = 7) { return x }\n").expect("run a");
+    a.run_source("function f(x: int = 7) -> int { return x }\n").expect("run a");
     let f = a.get_global("f").expect("f");
 
     let (builder_b, _out_b) = captured();
@@ -831,7 +827,7 @@ fn cross_interpreter_function_call_is_host_error() {
 fn retained_function_after_interpreter_dropped_is_host_error_not_uaf() {
     let f = {
         let mut a = Interpreter::builder().build().expect("build a");
-        a.run_source("function kept() { return 7 }\n").expect("run a");
+        a.run_source("function kept() -> int { return 7 }\n").expect("run a");
         a.get_global("kept").expect("kept")
     };
     // 'a' is dropped here; the retained value must be inert but safe.
@@ -848,7 +844,7 @@ fn retained_function_after_interpreter_dropped_is_host_error_not_uaf() {
 #[test]
 fn script_calling_foreign_function_is_catchable_host_error() {
     let mut a = Interpreter::builder().build().expect("build a");
-    a.run_source("function foreign() { return 1 }\n").expect("run a");
+    a.run_source("function foreign() -> int { return 1 }\n").expect("run a");
     let foreign = a.get_global("foreign").expect("foreign");
 
     let (builder_b, out_b) = captured();
@@ -910,7 +906,7 @@ fn cross_interpreter_same_module_namespaces_are_host_errors() {
 fn load_module_after_run_file_uses_discovered_root() {
     let project = TempProject::new("load-after-run");
     project.write("levitas.toml", "");
-    project.write("util.lv", "v = 5\n");
+    project.write("util.lv", "v: int = 5\n");
     project.write("sub/main.lv", "import util\nprint(util.v)\n");
     let (builder, out) = captured();
     let mut interp = builder.build().expect("build");
@@ -930,7 +926,7 @@ fn import_free_run_file_sets_entry_dir_root_for_load_module() {
     let project = TempProject::new("importfree-root");
     project.write("levitas.toml", "");
     project.write("sub/main.lv", "print(\"main\")\n");
-    project.write("sub/util.lv", "v = 33\n");
+    project.write("sub/util.lv", "v: int = 33\n");
     let (builder, out) = captured();
     let mut interp = builder.build().expect("build");
     interp.run_file(project.path("sub/main.lv")).expect("run file");
@@ -945,7 +941,7 @@ fn repeated_run_source_is_fresh_entry_module_import_free() {
     let (builder, out) = captured();
     let mut interp = builder.build().expect("build");
     interp
-        .run_source("x = 41\nfunction f() { return x }\nprint(x)\n")
+        .run_source("x: int = 41\nfunction f() -> int { return x }\nprint(x)\n")
         .expect("first run");
     assert_eq!(out.text(), "41\n");
     assert!(interp.get_global("f").is_some());
@@ -953,27 +949,31 @@ fn repeated_run_source_is_fresh_entry_module_import_free() {
     // Second import-free run starts from a fresh entry module: the
     // previous run's globals must not leak into it.
     let err = interp.run_source("print(x)\n").expect_err("x must not leak across runs");
-    assert_eq!(err.kind(), "undefined");
-    assert_eq!(err.message(), "undefined variable 'x'");
+    assert_eq!(err.kind(), "compile");
+    assert!(err.message().contains("undefined name 'x'"), "{}", err.message());
+    assert_eq!(out.text(), "41\n", "rejected compile must not execute anything");
+
+    // The interpreter remains usable afterwards; the next fresh entry
+    // module clears the previous entry's globals.
+    interp.run_source("print(2)\n").expect("third run");
     assert!(interp.get_global("x").is_none(), "entry globals cleared per run");
     assert!(interp.get_global("f").is_none(), "entry functions cleared per run");
-
-    // The interpreter remains usable afterwards.
-    interp.run_source("print(2)\n").expect("third run");
     assert_eq!(out.text(), "41\n2\n");
 }
 
 #[test]
 fn repeated_run_source_is_fresh_entry_module_with_imports() {
     let project = TempProject::new("fresh-imports");
-    project.write("util.lv", "v = 55\n");
+    project.write("util.lv", "v: int = 55\n");
     let (builder, out) = captured();
     let mut interp = builder.project_root(&project.dir).build().expect("build");
     interp.run_source("from util import v\nprint(v)\n").expect("first run");
     assert_eq!(out.text(), "55\n");
     let err = interp.run_source("print(v)\n").expect_err("import binding must not leak across runs");
-    assert_eq!(err.kind(), "undefined");
-    assert_eq!(err.message(), "undefined variable 'v'");
+    assert_eq!(err.kind(), "compile");
+    assert!(err.message().contains("undefined name 'v'"), "{}", err.message());
+    assert_eq!(out.text(), "55\n", "rejected compile must not execute anything");
+    interp.run_source("print(2)\n").expect("fresh run after rejection");
     assert!(interp.get_global("v").is_none());
 }
 
@@ -1020,7 +1020,7 @@ fn runtime_parse_kind_error_renders_as_runtime_not_position() {
     let (builder, _out) = captured();
     let mut interp = builder.enable_all_bundled_modules().build().expect("build");
     let err = interp
-        .run_source("from std.json import parse\nx = parse(\"{bad\")\n")
+        .run_source("from std.json import parse\n_x = parse(\"{bad\")\n")
         .expect_err("json parse failure");
     assert_eq!(err.kind(), "parse");
     assert_eq!(err.line(), 2);
@@ -1033,7 +1033,7 @@ fn runtime_parse_kind_error_renders_as_runtime_not_position() {
 fn number_values_round_trip_through_call_function() {
     let mut interp = Interpreter::builder().build().expect("build");
     interp
-        .run_source("function id(x) { return x }\nfunction half(x) { return x / 2 }\n")
+        .run_source("function id(x: float) -> float { return x }\nfunction half(x: int) -> float { return x / 2 }\n")
         .expect("run");
     let id = interp.get_global("id").expect("id");
     assert_eq!(
@@ -1056,7 +1056,7 @@ fn builder_bundled_selection_includes_std_cell() {
         .build()
         .expect("build all");
     all.run_source(
-        "from std.cell import cell\nfrom std.math import idiv\nfrom std.json import parse\nc = cell(idiv(-7, 2))\nd = parse(\"[1]\")\nfunction getc() { return c.get() }\n",
+        "from std.cell import cell\nfrom std.math import idiv\nfrom std.json import parse\nc: cell<int> = cell(idiv(-7, 2))\n_d = parse(\"[1]\")\nfunction getc() -> int { return c.get() }\n",
     )
     .expect("run all");
     let getc = all.get_global("getc").expect("getc");
@@ -1067,7 +1067,7 @@ fn builder_bundled_selection_includes_std_cell() {
         .enable_bundled_module("std.cell")
         .build()
         .expect("build subset");
-    sub.run_source("from std.cell import cell\nfunction make() { return cell(41).get() }\n")
+    sub.run_source("from std.cell import cell\nfunction make() -> int { return cell(41).get() }\n")
         .expect("run subset");
     let make = sub.get_global("make").expect("make");
     assert_eq!(sub.call_function(&make, &[]).expect("call make"), Value::int(41));
@@ -1076,6 +1076,144 @@ fn builder_bundled_selection_includes_std_cell() {
     // None (default): std.cell is not-found like any other std module.
     let mut none = Interpreter::builder().build().expect("build none");
     assert!(none.run_source("import std.cell\n").is_err());
+}
+
+
+#[test]
+fn compile_gate_prevents_side_effects_and_reports_locations() {
+    let project = TempProject::new("gate-side-effects");
+    let marker = project.path("marker.txt");
+    let marker_lit = marker.display().to_string().replace('\\', "\\\\");
+    project.write(
+        "main.lv",
+        &format!(
+            "import std.fs\nprint(\"before\")\nfs.write_text(\"{}\", \"written\")\nfunction first() -> int {{\n    return \"no\"\n}}\nfunction second() -> bool {{\n    return 1\n}}\n",
+            marker_lit
+        ),
+    );
+    let entry = project.path("main.lv");
+    let (builder, out) = captured();
+    let mut interp = builder
+        .enable_all_bundled_modules()
+        .build()
+        .expect("build");
+    let err = interp.run_file(&entry).expect_err("compile gate must reject");
+    assert_eq!(err.kind(), "compile");
+    assert_eq!(out.text(), "", "no print may run before the gate passes");
+    assert!(!marker.exists(), "no filesystem side effect may run");
+    assert_eq!(err.path(), Some(entry.display().to_string()).as_deref());
+    assert!(err.line() >= 1 && err.column() >= 1);
+    assert!(
+        err.diagnostics().len() >= 2,
+        "multiple independent errors in one pass: {:?}",
+        err.diagnostics()
+    );
+    let rendered = err.render();
+    assert!(
+        rendered.contains(&format!(
+            "{}: {}:{}: error:",
+            entry.display(),
+            err.line(),
+            err.column()
+        )),
+        "{rendered}"
+    );
+    assert!(rendered.contains("error:"), "{rendered}");
+}
+
+#[test]
+fn load_module_compile_gate_rejects_before_initialization() {
+    let project = TempProject::new("load-gate");
+    let marker = project.path("marker.txt");
+    let marker_lit = marker.display().to_string().replace('\\', "\\\\");
+    let source = format!(
+        "import std.fs\nprint(\"init\")\nfs.write_text(\"{}\", \"written\")\nfunction value() -> int {{\n    return \"bad\"\n}}\n",
+        marker_lit
+    );
+    project.write("broken.lv", &source);
+    let (builder, out) = captured();
+    let mut interp = builder
+        .project_root(&project.dir)
+        .enable_all_bundled_modules()
+        .build()
+        .expect("build");
+    let err = interp.load_module("broken").expect_err("compile gate must reject");
+    assert_eq!(err.kind(), "compile");
+    assert_eq!(out.text(), "", "module body must not initialize");
+    assert!(!marker.exists(), "module body side effect must not run");
+    let path = project.path("broken.lv");
+    assert_eq!(err.path(), Some(path.display().to_string()).as_deref());
+    assert!(err.line() >= 1 && err.column() >= 1);
+    assert!(
+        err.render().contains(&format!("{}: ", path.display()))
+            && err.render().contains(": error:"),
+        "{}",
+        err.render()
+    );
+}
+
+#[test]
+fn public_check_and_compile_apis_expose_diagnostics_without_executing() {
+    let project = TempProject::new("check-api");
+    project.write("util.lv", "value: int = 41\n");
+    let (builder, out) = captured();
+    let interp = builder.project_root(&project.dir).build().expect("build");
+
+    let clean = interp.check_source(
+        "from util import value\nfunction main() -> none { print(value) }\nmain()\n",
+    );
+    assert!(!clean.has_errors(), "{:?}", clean.diagnostics);
+
+    let bad = interp.check_source_named(
+        "unit.lv",
+        "function main() -> none {\n    x: int = \"no\"\n}\n",
+    );
+    assert!(bad.has_errors());
+    assert!(
+        bad.diagnostics.iter().any(|d| {
+            d.path.as_deref() == Some("unit.lv")
+                && d.line == 2
+                && d.col >= 1
+                && d.message.contains("type mismatch")
+        }),
+        "{:?}",
+        bad.diagnostics
+    );
+
+    project.write("bad.lv", "function f() -> int {\n    return \"x\"\n}\n");
+    let file = project.path("bad.lv");
+    let file_result = interp.check_file(&file);
+    assert!(file_result.has_errors());
+    assert!(
+        file_result.diagnostics.iter().any(|d| {
+            d.path.as_deref() == Some(file.display().to_string().as_str())
+                && d.line >= 1
+                && d.col >= 1
+        }),
+        "{:?}",
+        file_result.diagnostics
+    );
+
+    let err = interp
+        .compile_source("function f() -> int {\n    return \"no\"\n}\n")
+        .expect_err("compile fails");
+    assert_eq!(err.kind(), "compile");
+    assert_eq!(err.path(), Some("<source>"));
+    assert!(err.line() >= 1 && err.column() >= 1);
+    assert!(interp.compile_file(&file).is_err());
+
+    let missing = interp.check_source("import absent\n");
+    assert!(missing.has_errors());
+    assert!(
+        missing
+            .diagnostics
+            .iter()
+            .any(|d| d.path.as_deref() == Some("<source>") && d.line == 1 && d.col >= 1),
+        "{:?}",
+        missing.diagnostics
+    );
+
+    assert_eq!(out.text(), "", "check/compile APIs never execute code");
 }
 
 // ---- async host-operation driver configuration (SPEC 10.6) ---------------
@@ -1362,7 +1500,7 @@ fn builder_spawner_driver_and_thread_safe_stdio_compose_in_child_isolate() {
     // stdio (its print lands in the same buffer), and returns by value.
     interp
         .run_source(
-            "from std.isolate import spawn\nfrom std.time import sleep\nasync function work(x) { print(\"child\"); await sleep(10); return x + 1 }\nt = spawn(work, 41)\nprint(await t)\n",
+            "from std.isolate import spawn\nfrom std.time import sleep\nasync function work(x: int) -> int { print(\"child\"); await sleep(10); return x + 1 }\nt: task<int> = spawn(work, 41)\nprint(await t)\n",
         )
         .expect("isolate sleep script");
     assert_eq!(String::from_utf8(out.lock().unwrap().clone()).expect("utf8"), "1\nchild\n42\n");

@@ -223,35 +223,38 @@ fn run_executes_type_tests_typed_patterns_and_prelude_records() {
         r#"
 from std.json import parse
 record Point { x: int }
-p = Point { x: 1 }
-pair = Pair { first: "a", second: 2 }
-print(p is Point, pair is Pair<string, int>, p is Pair<string, int>)
-raw = parse("42")
-print(raw is int, raw is float, raw is string)
-if raw is int {
-    print(raw + 1)
+function main() -> none {
+    p = Point { x: 1 }
+    pair = Pair { first: "a", second: 2 }
+    print(p is Point, pair is Pair<string, int>)
+    raw = parse("42")
+    print(raw is int, raw is float, raw is string)
+    if raw is int {
+        print(raw + 1)
+    }
+    n = match raw {
+        v: int => v
+        _ => 0
+    }
+    print(n)
+    raw2 = parse("[1, 2]")
+    if raw2 is list<int> {
+        print(raw2.length())
+    }
+    if raw2 is list<string> {
+        print("bad")
+    } else {
+        print("ok")
+    }
 }
-n = match raw {
-    v: int => v
-    _ => 0
-}
-print(n)
-raw2 = parse("[1, 2]")
-if raw2 is list<int> {
-    print(raw2.length())
-}
-if raw2 is list<string> {
-    print("bad")
-} else {
-    print("ok")
-}
+main()
 "#,
     );
     let out = run_cli(&["run", file.to_str().unwrap()], None);
     assert!(out.status.success(), "stderr={}", stderr(&out));
     assert_eq!(
         stdout(&out),
-        "true true false\ntrue false false\n43\n42\n2\nok\n"
+        "true true\ntrue false false\n43\n42\n2\nok\n"
     );
 }
 
@@ -265,7 +268,7 @@ fn run_type_tests_resolve_imported_nominal_types() {
     );
     project.write(
         "main.lv",
-        "import lib\nfrom lib import Point\np = lib.Point { x: 2 }\nq = lib.make()\nprint(p is lib.Point, q is Point, q is lib.Point)\n",
+        "import lib\nfrom lib import Point\nfunction main() -> none {\n    p: lib.Point = lib.Point { x: 2 }\n    q: Point = lib.make()\n    print(p is lib.Point, q is Point, q is lib.Point)\n}\nmain()\n",
     );
     let out = run_cli_in(&["run", "main.lv"], &project.dir, None);
     assert!(out.status.success(), "stderr={}", stderr(&out));
@@ -300,12 +303,17 @@ fn run_type_test_nominal_identity_across_channels() {
         "channel.lv",
         r#"
 from std.channel import channel
-p = Pair { first: 1, second: 2 }
-ch = channel(1)
-await ch.send(p)
-r = await ch.receive()
-q = r.value
-print(q is Pair, p is Pair, p == q)
+async function main() -> none {
+    p = Pair { first: 1, second: 2 }
+    ch: channel<Pair<int, int>> = channel(1)
+    await ch.send(p)
+    r = await ch.receive()
+    q = r.value
+    if q is Pair<int, int> {
+        print(q is Pair<int, int>, p is Pair<int, int>, p == q)
+    }
+}
+await main()
 "#,
     );
     let out = run_cli_in(&["run", channel_script.to_str().unwrap()], &project.dir, None);
@@ -450,12 +458,24 @@ fn user_record_named_process_result_stays_distinct_from_catalog_type() {
         r#"
 import std.process as proc
 record ProcessResult { exit_code: int?, signal: int?, success: bool, timed_out: bool, stdout: bytes, stderr: bytes }
-u = ProcessResult { exit_code: 1, signal: none, success: false, timed_out: false, stdout: b"", stderr: b"" }
-s: proc.ProcessResult = proc.ProcessResult { exit_code: 1, signal: none, success: false, timed_out: false, stdout: b"", stderr: b"" }
-print(u is ProcessResult, u is proc.ProcessResult, s is proc.ProcessResult, s is ProcessResult, u == s)
+function main() -> none {
+    u: ProcessResult = ProcessResult { exit_code: 1, signal: none, success: false, timed_out: false, stdout: b"", stderr: b"" }
+    s: proc.ProcessResult = proc.ProcessResult { exit_code: 1, signal: none, success: false, timed_out: false, stdout: b"", stderr: b"" }
+    print(u is ProcessResult, s is proc.ProcessResult, u.exit_code == s.exit_code)
+}
+main()
 "#,
     );
     let out = run_cli(&["run", file.to_str().unwrap()], None);
     assert!(out.status.success(), "stderr={}", stderr(&out));
-    assert_eq!(stdout(&out), "true false true false false\n");
+    assert_eq!(stdout(&out), "true true true\n");
+
+    // Unrelated concrete nominal types are rejected by the compile gate.
+    let bad = project.write(
+        "bad.lv",
+        "import std.process as proc\nrecord ProcessResult { exit_code: int? }\nfunction f(u: ProcessResult) -> bool { return u is proc.ProcessResult }\n",
+    );
+    let out = run_cli(&["run", bad.to_str().unwrap()], None);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("impossible type test"), "{}", stderr(&out));
 }

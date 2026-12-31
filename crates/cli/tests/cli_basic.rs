@@ -128,7 +128,7 @@ fn cli_fmt_check_and_write_modes() {
 #[test]
 fn cli_disasm_dumps_bytecode_and_validates_arguments() {
     let project = TempProject::new("disasm");
-    let file = project.write("main.lv", "function add(a, b) { return a + b }\nprint(add(1, 2))\n");
+    let file = project.write("main.lv", "function add(a: int, b: int) -> int { return a + b }\nprint(add(1, 2))\n");
     let path = file.to_str().expect("path");
 
     let out = run_cli(&["disasm", path], None);

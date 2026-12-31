@@ -40,6 +40,7 @@ levitas-core.workspace = true
 levitas-syntax.workspace = true
 levitas-executor = { workspace = true, default-features = false }
 levitas-stdlib = { workspace = true, default-features = false }
+levitas-types.workspace = true
 
 [dev-dependencies]
 levitas-plugin-loader.workspace = true

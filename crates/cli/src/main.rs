@@ -524,6 +524,15 @@ fn cmd_disasm(rest: &[String]) -> i32 {
             return 2;
         }
     };
+    // Diagnostic disassembly still runs the compile gate first (SPEC §12.1).
+    let check_options = levitas_types::CheckOptions::new()
+        .root(root.clone())
+        .dynamic_plugins(true);
+    let checked = levitas_types::check_files(&files, &check_options);
+    print_type_diagnostics(&checked);
+    if checked.has_errors() {
+        return 1;
+    }
     let mut failed = false;
     for (file_idx, file) in files.iter().enumerate() {
         let display = file.display().to_string();

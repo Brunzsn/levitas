@@ -39,27 +39,28 @@ fn dependency_parse_error_identifies_file_before_entry_code() {
     assert_eq!(stdout(&out), "");
     let err = stderr(&out);
     assert!(err.contains("bad.lv"), "{}", err);
-    assert!(err.contains(":2:1:"), "{}", err);
+    assert!(err.contains(": 2:1:"), "{}", err);
 }
 
 #[test]
-fn missing_from_import_aborts_after_dependency_initializes() {
+fn missing_from_import_is_compile_error_before_dependency_initializes() {
     let project = TempProject::new("from-missing-timing");
-    project.write("a.lv", "print(\"a-init\")\nx = 1\n");
+    project.write("a.lv", "print(\"a-init\")\nx: int = 1\n");
     project.write("main.lv", "from a import nope\nprint(\"main\")\n");
     let entry = project.dir.join("main.lv");
     let out = run_cli(&["run", entry.to_str().expect("path")], None);
     assert_eq!(out.status.code(), Some(1));
-    assert!(stdout(&out).contains("a-init"), "dependency should have initialized: {}", stdout(&out));
-    assert!(!stdout(&out).contains("main"), "importer body must not run: {}", stdout(&out));
-    assert!(stderr(&out).contains("module 'a' has no exported name 'nope'"), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "", "compile gate rejects before any module initializes");
+    let err = stderr(&out);
+    assert!(err.contains("module 'a' has no exported name 'nope'"), "{}", err);
+    assert!(err.contains("error:"), "{}", err);
 }
 
 #[test]
 fn run_subcommand_root_override_and_script_args() {
     let project = TempProject::new("root-override");
-    project.write("elsewhere/util.lv", "v = 77\n");
-    project.write("entry/util.lv", "v = 1\n");
+    project.write("elsewhere/util.lv", "v: int = 77\n");
+    project.write("entry/util.lv", "v: int = 1\n");
     project.write("entry/main.lv", "from util import v\nprint(v)\nprint(args())\n");
     let entry = project.dir.join("entry").join("main.lv");
     let root = project.dir.join("elsewhere");
@@ -111,7 +112,7 @@ fn cli_enables_std_cell_bundled_module() {
     let project = TempProject::new("stdcell");
     project.write(
         "main.lv",
-        "from std.cell import cell\nimport std.cell as sc\nc = cell(1)\nc.set([c, 42])\nprint(type(c))\nprint(c)\nprint(c.get()[1])\nprint(sc.cell(7).get())\nprint(c == c.copy())\n",
+        "from std.cell import cell\nimport std.cell as sc\nfunction main() -> none {\n    c: cell<int> = cell(1)\n    c.set(42)\n    print(type(c))\n    print(c)\n    print(c.get())\n    print(sc.cell(7).get())\n    print(c == c.copy())\n}\nmain()\n",
     );
     let entry = project.dir.join("main.lv");
     let out = run_cli(&["run", entry.to_str().expect("path")], None);
@@ -133,7 +134,7 @@ fn cli_top_level_await_fifo_order_via_file() {
     let project = TempProject::new("asyncfifo");
     project.write(
         "main.lv",
-        "from std.task import spawn, yield_now\nasync function worker(name) { print(name + \"1\"); await yield_now(); print(name + \"2\") }\na = worker(\"a\")\nb = worker(\"b\")\nspawn(a)\nspawn(b)\nprint(\"root-yield\")\nawait yield_now()\nprint(\"root-after\")\nawait a\nawait b\n",
+        "from std.task import spawn, yield_now\nasync function worker(name: string) -> none { print(name + \"1\"); await yield_now(); print(name + \"2\") }\na: task<none> = worker(\"a\")\nb: task<none> = worker(\"b\")\nspawn(a)\nspawn(b)\nprint(\"root-yield\")\nawait yield_now()\nprint(\"root-after\")\nawait a\nawait b\n",
     );
     let entry = project.dir.join("main.lv");
     let out = run_cli(&["run", entry.to_str().expect("path")], None);
@@ -149,7 +150,7 @@ fn cli_async_uncaught_error_exits_one_with_line() {
     let project = TempProject::new("asyncerr");
     project.write(
         "main.lv",
-        "async function bad() {\n    throw \"boom\"\n}\nawait bad()\n",
+        "async function bad() -> none {\n    throw \"boom\"\n}\nawait bad()\n",
     );
     let entry = project.dir.join("main.lv");
     let out = run_cli(&["run", entry.to_str().expect("path")], None);
