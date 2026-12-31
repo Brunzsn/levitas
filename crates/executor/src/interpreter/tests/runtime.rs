@@ -752,6 +752,38 @@ fn scoped_sweep_armed_preserves_per_kind_thresholds() {
 
 
 #[test]
+fn internal_roots_are_evicted_when_their_drive_returns() {
+    let mut interp = Interpreter::new();
+    run_on(
+        &mut interp,
+        "function add(a, b) { return a + b }\nasync function later() { return 7 }\nfunction boom() { return 1 / 0 }",
+    )
+    .expect("run");
+    let add = interp.get_global("add").expect("add");
+    // Module initialization drives an internal root task too; it must not linger.
+    assert!(interp.tasks.is_empty(), "module-init root leaked: {} task(s)", interp.tasks.len());
+
+    for i in 0..256i64 {
+        let out = interp.call_function(&add, &[Value::int(i), Value::int(1)]).expect("call add");
+        assert_eq!(out, Value::int(i + 1));
+    }
+    assert!(interp.tasks.is_empty(), "sync call_function leaked {} internal root task(s)", interp.tasks.len());
+
+    let boom = interp.get_global("boom").expect("boom");
+    assert!(interp.call_function(&boom, &[]).is_err(), "boom must fail");
+    assert!(interp.tasks.is_empty(), "failed call_function leaked its internal root task");
+
+    let later = interp.get_global("later").expect("later");
+    let task = interp.call_function(&later, &[]).expect("async call returns task");
+    assert_eq!(interp.tasks.len(), 1, "async call registers only the returned user task");
+    let waited = interp.await_task(&task).expect("await task");
+    assert_eq!(waited, Value::int(7));
+    assert_eq!(interp.tasks.len(), 1, "await_task leaked its internal root task");
+    drop(task);
+}
+
+
+#[test]
 fn internal_module_init_task_does_not_open_deep_scan_gate() {
     // The internal ModuleInit root task lives in `tasks` for
     // the whole script, so gating on `tasks.is_empty()` forced a

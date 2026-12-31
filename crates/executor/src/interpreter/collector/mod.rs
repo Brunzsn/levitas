@@ -9,7 +9,6 @@ mod channels;
 mod sweep;
 
 pub(crate) use sweep::SweepWorld;
-#[cfg(test)]
 pub(super) use sweep::clear_task_runtime as sweep_clear_task_runtime;
 use channels::TrackedChannel;
 

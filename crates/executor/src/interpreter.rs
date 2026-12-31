@@ -34,7 +34,6 @@ pub mod transfer;
 pub(crate) use transfer::ChannelTransferResolver;
 pub mod isolates;
 
-#[cfg(test)]
 use collector::sweep_clear_task_runtime as clear_task_runtime;
 static NEXT_INTERPRETER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -655,6 +654,17 @@ impl Interpreter {
     /// Channel-graph safepoint (SPEC 10.7): prune plainly-dead wrappers and sweep.
     pub fn collect_channel_graph(&mut self) -> ChannelGraphSweepReport {
         self.collector.collect_channel_graph()
+    }
+
+    /// Evict an internal root task whose handle never escaped to script
+    /// (external sync-call wrapper, await wrapper, module-init root). Its
+    /// runtime is reclaimed immediately after the drive instead of leaking
+    /// until a collector sweep that internal registrations never arm.
+    pub(in crate::interpreter) fn vm_evict_internal_root(&mut self, key: usize) {
+        if let Some(runtime) = self.tasks.remove(&key) {
+            clear_task_runtime(&runtime, &self.host_async_driver);
+        }
+        self.collector.incomplete_owned_children.remove(&key);
     }
 
     /// Run `f` with the collector and the borrowed task/scheduler world.

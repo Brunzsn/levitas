@@ -1609,6 +1609,14 @@ impl Interpreter {
             }
         }
         self.driving = false;
+        // Internal roots (module-init, external-call wrappers, await
+        // wrappers, child isolate roots) never escape to script, so their
+        // handle cannot outlive this drive. Evict their runtime now: waiting
+        // for a collector sweep leaks one TaskRuntime per external call,
+        // because internal registrations never arm the sweep gate.
+        if root_runtime.as_ref().is_some_and(|r| r.borrow().internal) {
+            self.vm_evict_internal_root(root_key);
+        }
         match final_outcome {
             Some(Ok(value)) => Ok(value),
             Some(Err(err)) => Err(err),
