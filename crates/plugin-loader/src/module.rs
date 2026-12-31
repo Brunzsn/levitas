@@ -118,7 +118,10 @@ pub struct PluginHostTypeInfo {
     pub name: String,
     pub methods: Vec<PluginHostMethodInfo>,
     pub properties: Vec<String>,
+    /// Protocol iterator step hook is available (`.next()`).
     pub is_iterator: bool,
+    /// Protocol close hook is available (`.close()`).
+    pub has_close: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -862,6 +865,7 @@ impl PluginModule {
                             methods,
                             properties: template.property_names(),
                             is_iterator: template.is_iterator(),
+                            has_close: template.has_close(),
                         }
                     })
                     .collect()

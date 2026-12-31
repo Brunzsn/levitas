@@ -336,6 +336,8 @@ pub struct HostTypeDecl {
     pub methods: Vec<HostMethodDecl>,
     pub properties: Vec<String>,
     pub is_iterator: bool,
+    /// Protocol close hook is available (runtime `.close()` on this host type).
+    pub has_close: bool,
 }
 
 /// Static type of an expression/value (SPEC §4.13). Types are erased before

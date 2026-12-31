@@ -312,7 +312,13 @@ fn cmd_check(rest: &[String]) -> i32 {
     };
     let options = levitas_types::CheckOptions::new()
         .root(root)
-        .dynamic_plugins(parsed.plugins_enabled);
+        .dynamic_plugins(parsed.plugins_enabled)
+        .plugin_search_dirs(if parsed.plugins_enabled {
+            vec![PathBuf::from("src")]
+        } else {
+            Vec::new()
+        })
+        .native_modules(levitas::bundled_modules());
     let result = levitas_types::check_files(&files, &options);
     print_type_diagnostics(&result);
     if result.has_errors() { 1 } else { 0 }
@@ -333,7 +339,13 @@ fn cmd_build(rest: &[String]) -> i32 {
     };
     let options = levitas_types::CheckOptions::new()
         .root(root)
-        .dynamic_plugins(parsed.plugins_enabled);
+        .dynamic_plugins(parsed.plugins_enabled)
+        .plugin_search_dirs(if parsed.plugins_enabled {
+            vec![PathBuf::from("src")]
+        } else {
+            Vec::new()
+        })
+        .native_modules(levitas::bundled_modules());
     let result = levitas_types::check_files(&files, &options);
     print_type_diagnostics(&result);
     if result.has_errors() {
@@ -516,7 +528,7 @@ fn cmd_disasm(rest: &[String]) -> i32 {
         return 2;
     }
     let stage = parsed.disasm_stage.unwrap_or(DisasmStage::Bytecode);
-    let root = resolve_root(parsed.root);
+    let root = resolve_tool_root(parsed.root, &parsed.paths);
     let files = match gather_files(&parsed.paths, &root, false) {
         Ok(files) => files,
         Err(e) => {
@@ -527,7 +539,9 @@ fn cmd_disasm(rest: &[String]) -> i32 {
     // Diagnostic disassembly still runs the compile gate first (SPEC §12.1).
     let check_options = levitas_types::CheckOptions::new()
         .root(root.clone())
-        .dynamic_plugins(true);
+        .dynamic_plugins(true)
+        .plugin_search_dirs(vec![PathBuf::from("src")])
+        .native_modules(levitas::bundled_modules());
     let checked = levitas_types::check_files(&files, &check_options);
     print_type_diagnostics(&checked);
     if checked.has_errors() {

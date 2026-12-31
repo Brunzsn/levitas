@@ -6,7 +6,8 @@
 mod common;
 
 use common::{CaptureWriter, TempProject};
-use levitas::Interpreter;
+use std::path::PathBuf;
+use levitas::{Interpreter, Value};
 use levitas_plugin_loader::library_filename;
 use levitas_plugin_test_support::fixture_library;
 
@@ -254,27 +255,35 @@ fn embedder_plugin_functions_and_imports_transfer_to_child_isolates() {
                  if r is int { return r }\n\
                  return 0\n\
              }\n\
-             async function _by_value(x: int) -> int {\n\
-                 r = add(x, 2)\n\
-                 if r is int { return r }\n\
-                 return 0\n\
-             }\n\
              async function _by_kwargs(x: int) -> int {\n\
                  r = add(b = x, a = 1)\n\
                  if r is int { return r }\n\
                  return 0\n\
              }\n\
+             async function _version_worker() -> string {\n\
+                 v = lvtestplugin.VERSION\n\
+                 if v is string { return v }\n\
+                 return \"\"\n\
+             }\n\
+             async function _by_value_transfer() -> int {\n\
+                 r = await spawn(add, 40, 2)\n\
+                 if r is int { return r }\n\
+                 return 0\n\
+             }\n\
              r1: int = await spawn(_by_import, 41)\n\
-             r2: int = await spawn(_by_value, 40)\n\
-             r3: int = await spawn(_by_kwargs, 40)\n",
+             r2: int = await _by_value_transfer()\n\
+             r3: int = await spawn(_by_kwargs, 40)\n\
+             r4: string = await spawn(_version_worker)\n",
         )
         .expect("run isolates with plugin");
     let r1 = interp.get_global("r1").expect("r1 bound");
     let r2 = interp.get_global("r2").expect("r2 bound");
     let r3 = interp.get_global("r3").expect("r3 bound");
+    let r4 = interp.get_global("r4").expect("r4 bound");
     assert_eq!(r1.repr(), "42");
-    assert_eq!(r2.repr(), "42");
+    assert_eq!(r2.repr(), "42", "plugin function value transfers to child isolate");
     assert_eq!(r3.repr(), "41");
+    assert_eq!(r4.repr(), "\"1.2.3\"", "plugin VERSION constant available in child isolate");
 }
 
 #[test]
@@ -337,6 +346,8 @@ async function main() -> none {
                 if item is int { vals.append(item) }
             }
             print(vals)
+            seq.close()
+            try { seq.next() } catch e { print(e.kind + "|" + e.message) }
         }
     }
     s = lvtestplugin.make_shared_counter(10)
@@ -420,6 +431,7 @@ await main()
          8\n\
          type|expected host value of type 'counter', got host\n\
          [1, 2, 3]\n\
+         host|host value of type 'seq' is closed\n\
          shared_counter(15) 15 15\n\
          tag(abc) abc\n\
          true false point\n\
@@ -576,4 +588,165 @@ fn public_check_apis_use_plugin_policy_and_search_dirs() {
         "import lvtestplugin\nfunction main() -> none {\n    x = lvtestplugin.add(1, 2)\n}\n",
     );
     assert!(!ok.has_errors(), "{:?}", ok.diagnostics);
+}
+
+#[test]
+fn embedder_custom_plugin_dirs_work_for_run_source_file_load_module_and_check() {
+    let project = TempProject::new("custom-dir");
+    let dest = project.dir.join("plugins").join(library_filename("lvtestplugin"));
+    std::fs::create_dir_all(dest.parent().expect("plugins dir")).expect("create plugins");
+    std::fs::copy(fixture_library().expect("build fixture"), &dest).expect("copy plugin");
+    project.write(
+        "main.lv",
+        "import lvtestplugin\nfunction main() -> none {\n    x = lvtestplugin.add(20, 22)\n    if x is int { print(x) }\n}\nmain()\n",
+    );
+    let main = project.path("main.lv");
+    let out = CaptureWriter::default();
+    let mut interp = Interpreter::builder()
+        .project_root(&project.dir)
+        .plugin_search_dir("plugins")
+        .output(out.clone())
+        .build()
+        .expect("build custom dir interpreter");
+
+    let checked = interp.check_file(&main);
+    assert!(!checked.has_errors(), "{:?}", checked.diagnostics);
+    interp.run_file(&main).expect("run_file custom plugin dir");
+    assert_eq!(out.text(), "42\n");
+
+    interp
+        .run_source(
+            "import lvtestplugin\nfunction main() -> none {\n    x = lvtestplugin.add(1, 2)\n    if x is int { print(x) }\n}\nmain()\n",
+        )
+        .expect("run_source custom plugin dir");
+    assert_eq!(out.text(), "42\n3\n");
+
+    let ns = interp.load_module("lvtestplugin").expect("load_module custom plugin dir");
+    let add = interp.get_module_export(&ns, "add").expect("add export");
+    assert_eq!(
+        interp.call_function(&add, &[Value::int(2), Value::int(3)]).expect("call plugin add"),
+        Value::int(5)
+    );
+}
+
+#[test]
+fn embedder_plugin_search_precedence_missing_paths_and_no_probe() {
+    let temp_root = std::env::temp_dir();
+    let mirror_entries = || -> std::collections::HashSet<PathBuf> {
+        std::fs::read_dir(&temp_root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("levitas-check-mirror-"))
+            })
+            .collect()
+    };
+    let before_mirrors = mirror_entries();
+
+    // First existing directory wins even when its library is invalid.
+    let project = TempProject::new("precedence-first-wins");
+    let a = project.dir.join("plugins_a");
+    let b = project.dir.join("plugins_b");
+    std::fs::create_dir_all(&a).expect("dir a");
+    std::fs::create_dir_all(&b).expect("dir b");
+    let bad = a.join(library_filename("lvtestplugin"));
+    std::fs::write(&bad, "definitely not a library").expect("write bad lib");
+    std::fs::copy(
+        fixture_library().expect("build fixture"),
+        b.join(library_filename("lvtestplugin")),
+    )
+    .expect("copy valid lib");
+    let interp = Interpreter::builder()
+        .project_root(&project.dir)
+        .plugin_search_dir("plugins_a")
+        .plugin_search_dir("plugins_b")
+        .build()
+        .expect("build precedence interpreter");
+    // No import: corrupt candidate is never probed.
+    let clean = interp.check_source("function main() -> none { print(7) }\nmain()\n");
+    assert!(!clean.has_errors(), "{:?}", clean.diagnostics);
+    let rejected = interp.check_source("import lvtestplugin\n");
+    assert!(rejected.has_errors());
+    let rendered = rejected
+        .diagnostics
+        .iter()
+        .map(|d| d.render_with_notes())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("cannot load native module 'lvtestplugin'"), "{rendered}");
+    assert!(
+        rendered.contains(&bad.display().to_string()),
+        "first directory real path must appear: {rendered}"
+    );
+
+    // Reversing the order succeeds (valid first directory wins).
+    let project2 = TempProject::new("precedence-second-order");
+    let a2 = project2.dir.join("plugins_a");
+    let b2 = project2.dir.join("plugins_b");
+    std::fs::create_dir_all(&a2).expect("dir a2");
+    std::fs::create_dir_all(&b2).expect("dir b2");
+    std::fs::copy(
+        fixture_library().expect("build fixture"),
+        a2.join(library_filename("lvtestplugin")),
+    )
+    .expect("copy valid lib first");
+    std::fs::write(b2.join(library_filename("lvtestplugin")), "not a library").expect("write bad");
+    let interp2 = Interpreter::builder()
+        .project_root(&project2.dir)
+        .plugin_search_dir("plugins_a")
+        .plugin_search_dir("plugins_b")
+        .build()
+        .expect("build precedence interpreter 2");
+    let ok = interp2.check_source("import lvtestplugin\n");
+    assert!(!ok.has_errors(), "{:?}", ok.diagnostics);
+
+    // Missing plugin diagnostics list real configured candidate paths.
+    let project3 = TempProject::new("missing-plugin-paths");
+    let interp3 = Interpreter::builder()
+        .project_root(&project3.dir)
+        .plugin_search_dir("missing_a")
+        .plugin_search_dir("missing_b")
+        .build()
+        .expect("build missing interpreter");
+    let missing = interp3.check_source("import lvtestplugin\n");
+    assert!(missing.has_errors());
+    let missing_text = missing
+        .diagnostics
+        .iter()
+        .map(|d| d.render_with_notes())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        missing_text.contains(
+            &project3
+                .dir
+                .join("missing_a")
+                .join(library_filename("lvtestplugin"))
+                .display()
+                .to_string()
+        ),
+        "{missing_text}"
+    );
+    assert!(
+        missing_text.contains(
+            &project3
+                .dir
+                .join("missing_b")
+                .join(library_filename("lvtestplugin"))
+                .display()
+                .to_string()
+        ),
+        "{missing_text}"
+    );
+    assert!(!missing_text.contains("levitas-check-mirror"), "{missing_text}");
+
+    assert_eq!(
+        mirror_entries(),
+        before_mirrors,
+        "plugin checking must not create temporary mirror directories"
+    );
 }

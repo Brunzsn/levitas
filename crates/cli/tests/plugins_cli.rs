@@ -506,3 +506,17 @@ fn cli_rejects_plugin_host_type_and_value_export_name_collision() {
         "run must reject colliding plugin metadata: {err}"
     );
 }
+
+#[test]
+fn cli_disasm_typechecks_plugin_import_from_project_src() {
+    let project = TempProject::new("disasm_plugin");
+    install_fixture(&project, "lvtestplugin");
+    project.write(
+        "main.lv",
+        "import lvtestplugin\nfunction main() -> none {\n    x = lvtestplugin.add(1, 2)\n    if x is int { print(x) }\n}\nmain()\n",
+    );
+    let out = run_cli_in(&["disasm", "main.lv"], &project.dir, None);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("=== core proto"), "{text}");
+}

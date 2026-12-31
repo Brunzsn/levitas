@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{run_cli, stderr, stdout, TempProject};
+use common::{run_cli, run_cli_in, stderr, stdout, TempProject};
 
 #[test]
 fn cli_help_and_version_flags_and_words() {
@@ -171,4 +171,68 @@ fn cli_disasm_dumps_bytecode_and_validates_arguments() {
     let out = run_cli(&["disasm"], None);
     assert_eq!(out.status.code(), Some(2));
     assert!(stderr(&out).starts_with("error: disasm needs at least one file\n"), "{}", stderr(&out));
+}
+
+#[test]
+fn cli_disasm_typechecks_first_rejects_errors_without_dump() {
+    let project = TempProject::new("disasm_err");
+    let bad = project.write(
+        "bad.lv",
+        "function bad() -> int {\n    return \"no\"\n}\n",
+    );
+    let out = run_cli(&["disasm", bad.to_str().expect("path")], None);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout(&out), "", "no disassembly dump on compile errors");
+    let err = stderr(&out);
+    assert!(err.contains(&format!("{}: ", bad.display())), "{err}");
+    assert!(err.contains(": error:"), "{err}");
+    assert!(err.contains("type mismatch"), "{err}");
+}
+
+#[test]
+fn cli_disasm_resolves_manifest_root_for_absolute_entry_from_other_cwd() {
+    let project = TempProject::new("disasm_manifest");
+    project.write("levitas.toml", "");
+    project.write("lib.lv", "value: int = 3\n");
+    let main = project.write(
+        "main.lv",
+        "import lib\nfunction main() -> none { print(lib.value) }\nmain()\n",
+    );
+    let elsewhere = TempProject::new("disasm_elsewhere");
+    let out = run_cli_in(
+        &["disasm", main.to_str().expect("path")],
+        &elsewhere.dir,
+        None,
+    );
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("=== core proto"), "{text}");
+    assert!(text.contains("[module]"), "{text}");
+}
+
+#[test]
+fn cli_disasm_honors_root_override_for_imports() {
+    let project = TempProject::new("disasm_root");
+    project.write("other/util.lv", "v: int = 1\n");
+    let main = project.write(
+        "main.lv",
+        "from util import v\nfunction main() -> none { print(v) }\nmain()\n",
+    );
+    // Without the override, main.lv has no util.lv sibling and fails.
+    let out = run_cli(&["disasm", main.to_str().expect("path")], None);
+    assert_eq!(out.status.code(), Some(1), "stderr={}", stderr(&out));
+    assert_eq!(stdout(&out), "");
+
+    let root = project.dir.join("other");
+    let out = run_cli(
+        &[
+            "disasm",
+            "--root",
+            root.to_str().expect("root"),
+            main.to_str().expect("path"),
+        ],
+        None,
+    );
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert!(stdout(&out).contains("=== core proto"), "{}", stdout(&out));
 }

@@ -5,12 +5,16 @@ use crate::diag::TypeDiagnostic;
 use crate::result::{
     CheckOptions, CheckResult, CheckedModule, ImportBindingInfo, ModuleKind,
 };
-use crate::ty::{FuncType, ModuleInterface, ParamSig, Ty, TypeExport, VariadicParam};
-use levitas_plugin_loader::{library_filename, PluginExportKind, PluginModule};
+use crate::ty::{
+    FuncType, HostMethodArity, HostMethodDecl, HostTypeDecl, ModuleInterface, ParamSig, Ty,
+    TypeExport, VariadicParam,
+};
 use crate::world::World;
+use levitas_core::host::{Arity, MethodKind, NativeExport, NativeModule};
+use levitas_plugin_loader::{library_filename, PluginExportKind, PluginModule};
 use levitas_diagnostics::Span;
 use levitas_syntax::ast::{Expr, ExprKind, FormattedPart, MatchBody, Stmt, StmtKind};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -67,6 +71,7 @@ struct Loader {
     modules: Vec<ModuleData>,
     by_canonical: HashMap<String, usize>,
     native_cache: HashMap<String, usize>,
+    native_interfaces: Option<HashMap<String, ModuleInterface>>,
     plugin_cache: HashMap<String, usize>,
     stack: Vec<StackFrame>,
     order: Vec<usize>,
@@ -78,13 +83,24 @@ struct Loader {
 
 impl Loader {
     fn new(root: PathBuf, options: CheckOptions) -> Self {
+        let mut world = World::new();
+        let native_interfaces = options.native_modules.as_ref().map(|modules| {
+            let mut map = HashMap::new();
+            for module in modules {
+                let name = module.name().to_string();
+                let interface = native_module_interface(&mut world, module);
+                map.insert(name, interface);
+            }
+            map
+        });
         Loader {
-            world: World::new(),
+            world,
             options,
             root,
             modules: Vec::new(),
             by_canonical: HashMap::new(),
             native_cache: HashMap::new(),
+            native_interfaces,
             plugin_cache: HashMap::new(),
             stack: Vec::new(),
             order: Vec::new(),
@@ -351,17 +367,44 @@ impl Loader {
         importer_line: usize,
     ) -> Option<(usize, u32, String)> {
         let segments: Vec<&str> = dotted.split('.').collect();
-        if segments.first() == Some(&"std") {
-            let Some(interface) = self.world.catalog.modules.get(dotted).cloned() else {
-                self.error(
-                    importer_path,
-                    importer_line,
-                    1,
-                    format!("module '{}' not found", dotted),
-                );
-                self.load_failed = true;
-                return None;
-            };
+        let mapped_display = mapped_module_path(&self.root, &segments).display().to_string();
+        let native_interface = match &self.native_interfaces {
+            Some(map) => {
+                if let Some(interface) = map.get(dotted) {
+                    Some(interface.clone())
+                } else if segments.first() == Some(&"std") {
+                    self.error(
+                        importer_path,
+                        importer_line,
+                        1,
+                        format!("module '{}' not found (expected {})", dotted, mapped_display),
+                    );
+                    self.load_failed = true;
+                    return None;
+                } else {
+                    None
+                }
+            }
+            None => {
+                if segments.first() == Some(&"std") {
+                    let found = self.world.catalog.modules.get(dotted).cloned();
+                    if found.is_none() {
+                        self.error(
+                            importer_path,
+                            importer_line,
+                            1,
+                            format!("module '{}' not found (expected {})", dotted, mapped_display),
+                        );
+                        self.load_failed = true;
+                        return None;
+                    }
+                    found
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(interface) = native_interface {
             let key = format!("native:{}", dotted);
             if let Some(&id) = self.native_cache.get(&key) {
                 let m = &self.modules[id];
@@ -413,9 +456,7 @@ impl Loader {
                             return Some((id, m.namespace_id, m.display.clone()));
                         }
                         if self.options.dynamic_plugins {
-                            let plugin_path =
-                                self.root.join("src").join(library_filename(dotted));
-                            if plugin_path.is_file() {
+                            if let Some(plugin_path) = self.find_plugin_library(dotted) {
                                 match PluginModule::load(&plugin_path, dotted) {
                                     Ok(plugin) => {
                                         let interface =
@@ -436,8 +477,8 @@ impl Loader {
                                             namespace_id,
                                             dotted: dotted.to_string(),
                                             display: dotted.to_string(),
-                                            path: Some(plugin_path),
-                                            path_display: Some(mapped_display.clone()),
+                                            path: Some(plugin_path.clone()),
+                                            path_display: Some(plugin_path.display().to_string()),
                                             source: String::new(),
                                             stmts: Vec::new(),
                                             kind: ModuleKind::DynamicPlugin,
@@ -464,17 +505,21 @@ impl Loader {
                                     }
                                 }
                             }
-                            self.error(
-                                importer_path,
-                                importer_line,
-                                1,
+                            let candidates = self.plugin_candidate_paths(dotted);
+                            let message = if candidates.is_empty() {
+                                format!(
+                                    "module '{}' not found (expected {})",
+                                    dotted, mapped_display
+                                )
+                            } else {
                                 format!(
                                     "module '{}' not found (expected {} or {})",
                                     dotted,
                                     mapped_display,
-                                    plugin_path.display()
-                                ),
-                            );
+                                    candidates.join(" or ")
+                                )
+                            };
+                            self.error(importer_path, importer_line, 1, message);
                             self.load_failed = true;
                             return None;
                         }
@@ -509,6 +554,47 @@ impl Loader {
                 None
             }
         }
+    }
+
+    fn find_plugin_library(&self, dotted: &str) -> Option<PathBuf> {
+        if !self.options.dynamic_plugins {
+            return None;
+        }
+        if dotted.is_empty() || dotted.contains('.') || dotted == "std" {
+            return None;
+        }
+        let filename = library_filename(dotted);
+        for dir in &self.options.plugin_search_dirs {
+            let base = if dir.is_absolute() {
+                dir.clone()
+            } else {
+                self.root.join(dir)
+            };
+            let candidate = base.join(&filename);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    fn plugin_candidate_paths(&self, dotted: &str) -> Vec<String> {
+        if dotted.is_empty() || dotted.contains('.') || dotted == "std" {
+            return Vec::new();
+        }
+        let filename = library_filename(dotted);
+        self.options
+            .plugin_search_dirs
+            .iter()
+            .map(|dir| {
+                let base = if dir.is_absolute() {
+                    dir.clone()
+                } else {
+                    self.root.join(dir)
+                };
+                base.join(&filename).display().to_string()
+            })
+            .collect()
     }
 
     fn validate_imports(&mut self) {
@@ -957,6 +1043,149 @@ fn collect_nested_imports_expr(expr: &Expr, out: &mut Vec<usize>) {
     }
 }
 
+fn native_module_interface(world: &mut World, module: &NativeModule) -> ModuleInterface {
+    let dotted = module.name();
+    if dotted.starts_with("std.") {
+        if let Some(interface) = world.catalog.modules.get(dotted) {
+            return interface.clone();
+        }
+    }
+    let mut exports = BTreeMap::new();
+    for export in module.exports() {
+        let name = export.name();
+        if name.starts_with('_') {
+            continue;
+        }
+        let ty = match export {
+            NativeExport::Function { arity, params, .. } => Ty::function(
+                native_callable_signature(name, *arity, params, false),
+            ),
+            NativeExport::AsyncFunction { arity, params, .. } => Ty::function(
+                native_callable_signature(name, *arity, params, true),
+            ),
+            NativeExport::Constant { .. } => Ty::Any,
+        };
+        exports.insert(name.to_string(), ty);
+    }
+    let mut types = BTreeMap::new();
+    for descriptor in module.host_types() {
+        let host_name = descriptor.name().to_string();
+        if host_name.starts_with('_') {
+            continue;
+        }
+        let methods = descriptor
+            .method_names()
+            .into_iter()
+            .filter_map(|method_name| {
+                let method = descriptor.method(&method_name)?;
+                let arity = match method.arity {
+                    Arity::Exact(n) => HostMethodArity::Exact(n),
+                    Arity::Range(min, max) => HostMethodArity::Range(min, max),
+                    Arity::Any => HostMethodArity::Any,
+                };
+                Some(HostMethodDecl {
+                    name: method.name,
+                    arity,
+                    is_async: method.kind == MethodKind::Async,
+                })
+            })
+            .collect();
+        world.register_host_type(HostTypeDecl {
+            module: dotted.to_string(),
+            name: host_name.clone(),
+            methods,
+            properties: descriptor.property_names(),
+            is_iterator: descriptor.is_iterator(),
+            has_close: descriptor.has_close(),
+        });
+        types.insert(
+            host_name.clone(),
+            TypeExport::Host {
+                module: dotted.to_string(),
+                name: host_name,
+            },
+        );
+    }
+    let boundary_any = exports.is_empty()
+        && types.is_empty()
+        && module.exports().is_empty()
+        && module.host_types().is_empty()
+        && module.init_hook().is_some();
+    ModuleInterface {
+        name: dotted.to_string(),
+        exports,
+        types,
+        boundary_any,
+    }
+}
+
+fn native_callable_signature(
+    name: &str,
+    arity: Arity,
+    params: &[String],
+    is_async: bool,
+) -> FuncType {
+    let min = match arity {
+        Arity::Exact(n) => n,
+        Arity::Range(min, _) => min,
+        Arity::Any => 0,
+    };
+    let mut sig_params = Vec::new();
+    let mut variadic = None;
+    if !params.is_empty() {
+        for (index, param) in params.iter().enumerate() {
+            sig_params.push(ParamSig {
+                name: Some(param.clone()),
+                ty: Ty::Any,
+                optional: index >= min,
+            });
+        }
+    } else {
+        match arity {
+            Arity::Exact(n) => {
+                for _ in 0..n {
+                    sig_params.push(ParamSig {
+                        name: None,
+                        ty: Ty::Any,
+                        optional: false,
+                    });
+                }
+            }
+            Arity::Range(min, Some(max)) => {
+                for index in 0..max {
+                    sig_params.push(ParamSig {
+                        name: None,
+                        ty: Ty::Any,
+                        optional: index >= min,
+                    });
+                }
+            }
+            Arity::Range(min, None) => {
+                variadic = Some(VariadicParam {
+                    name: None,
+                    ty: Ty::Any,
+                    min,
+                });
+            }
+            Arity::Any => {
+                variadic = Some(VariadicParam {
+                    name: None,
+                    ty: Ty::Any,
+                    min: 0,
+                });
+            }
+        }
+    }
+    FuncType {
+        params: sig_params,
+        ret: Ty::Any,
+        is_async,
+        variadic,
+        allow_keywords: !params.is_empty(),
+        name: Some(name.to_string()),
+    }
+}
+
 fn plugin_export_signature(
     info: &levitas_plugin_loader::PluginExportInfo,
 ) -> FuncType {
@@ -1072,6 +1301,7 @@ fn plugin_module_interface(
             methods,
             properties: host.properties.clone(),
             is_iterator: host.is_iterator,
+            has_close: host.has_close,
         });
         types.insert(
             host.name.clone(),

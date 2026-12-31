@@ -1,20 +1,34 @@
 use crate::diag::TypeDiagnostic;
 use crate::ty::{ModuleInterface, Ty};
+use levitas_core::host::NativeModule;
 use levitas_syntax::ast::Stmt;
 use std::path::PathBuf;
 
 /// Options for a compile-gate check. `root` overrides project-root discovery;
 /// otherwise tool/embedding callers fall back to the manifest search rules of
-/// SPEC §9.2. `dynamic_plugins` mirrors the CLI `--no-plugins` policy.
+/// SPEC §9.2. `dynamic_plugins` mirrors the CLI `--no-plugins` policy;
+/// `plugin_search_dirs` is the ordered list of directories probed for
+/// single-identifier dynamic plugin imports (relative paths resolve against
+/// the checker root). When `native_modules` is set, only those native/bundled
+/// modules resolve from the native registry (matching the executor's
+/// enabled-module set); when `None`, the built-in standard signature catalog
+/// remains available for standalone checker use.
 #[derive(Debug, Clone)]
 pub struct CheckOptions {
     pub root: Option<PathBuf>,
     pub dynamic_plugins: bool,
+    pub plugin_search_dirs: Vec<PathBuf>,
+    pub native_modules: Option<Vec<NativeModule>>,
 }
 
 impl Default for CheckOptions {
     fn default() -> Self {
-        CheckOptions { root: None, dynamic_plugins: true }
+        CheckOptions {
+            root: None,
+            dynamic_plugins: true,
+            plugin_search_dirs: Vec::new(),
+            native_modules: None,
+        }
     }
 }
 
@@ -30,6 +44,38 @@ impl CheckOptions {
 
     pub fn dynamic_plugins(mut self, enabled: bool) -> Self {
         self.dynamic_plugins = enabled;
+        self
+    }
+
+    pub fn plugin_search_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.plugin_search_dirs.push(dir.into());
+        self
+    }
+
+    pub fn plugin_search_dirs<I, P>(mut self, dirs: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: Into<PathBuf>,
+    {
+        self.plugin_search_dirs = dirs.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn clear_plugin_search_dirs(mut self) -> Self {
+        self.plugin_search_dirs.clear();
+        self
+    }
+
+    pub fn native_module(mut self, module: NativeModule) -> Self {
+        self.native_modules.get_or_insert_with(Vec::new).push(module);
+        self
+    }
+
+    pub fn native_modules<I>(mut self, modules: I) -> Self
+    where
+        I: IntoIterator<Item = NativeModule>,
+    {
+        self.native_modules = Some(modules.into_iter().collect());
         self
     }
 }

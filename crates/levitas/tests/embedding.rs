@@ -78,7 +78,8 @@ fn counter_add(_ctx: &mut dyn HostContext, c: &Counter, args: &[Value]) -> Nativ
     Ok(Value::int(*v))
 }
 fn counter_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
-    HostType::<Counter>::new("counter")
+    HostType::<Counter>::new("counter_value")
+        .module_name("myapp.hosts")
         .read_only_method("get", Arity::exact(0), counter_get)
         .mutating_method("inc", Arity::exact(0), counter_inc)
         .mutating_method("add", Arity::exact(1), counter_add)
@@ -104,7 +105,10 @@ fn seq_step(s: &Seq) -> Result<Option<Value>, HostError> {
     }
 }
 fn seq_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
-    HostType::<Seq>::new("seq").iterator(seq_step).build()
+    HostType::<Seq>::new("seq_value")
+        .module_name("myapp.hosts")
+        .iterator(seq_step)
+        .build()
 }
 fn make_seq(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
     seq_descriptor()?.wrap(Seq {
@@ -118,6 +122,8 @@ fn hosts_module() -> NativeModule {
         .function("counter", Arity::exact(1), make_counter)
         .function("seq", Arity::exact(1), make_seq)
         .function("apply", Arity::exact(2), apply_fn)
+        .host_type(counter_descriptor().expect("counter handle descriptor"))
+        .host_type(seq_descriptor().expect("seq handle descriptor"))
 }
 
 // ---- callback capture ----------------------------------------------------
@@ -316,7 +322,7 @@ fn bundled_default_is_none_sandboxed() {
     let err = interp
         .run_source("import std.fakea\n")
         .expect_err("unenabled bundled module must not resolve");
-    assert_eq!(err.kind(), "io");
+    assert_eq!(err.kind(), "compile");
     assert!(err.message().contains("module 'std.fakea' not found"), "{}", err.message());
 }
 
@@ -331,7 +337,9 @@ fn bundled_subset_enables_only_named_modules() {
         .build()
         .expect("build");
     interp
-        .run_source("import std.fakea\nprint(fakea.v)\nprint(fakea.inc(41))\n")
+        .run_source(
+            "import std.fakea\nfunction main() -> none {\n    v = fakea.v\n    if v is int { print(v) }\n    r = fakea.inc(41)\n    if r is int { print(r) }\n}\nmain()\n",
+        )
         .expect("subset member resolves");
     assert_eq!(out.text(), "1\n42\n");
     let err = interp
@@ -351,7 +359,9 @@ fn bundled_all_enables_every_registered_module() {
         .build()
         .expect("build");
     interp
-        .run_source("import std.fakea\nimport std.fakeb\nprint(fakea.v)\nprint(fakeb.v)\n")
+        .run_source(
+            "import std.fakea\nimport std.fakeb\nfunction main() -> none {\n    a = fakea.v\n    if a is int { print(a) }\n    b = fakeb.v\n    if b is int { print(b) }\n}\nmain()\n",
+        )
         .expect("all bundled resolve");
     assert_eq!(out.text(), "1\n2\n");
 }
@@ -365,7 +375,11 @@ fn bundled_enable_bundled_module_chains() {
         .enable_bundled_module("std.fakea")
         .build()
         .expect("build");
-    interp.run_source("from std.fakea import v\nprint(v)\n").expect("run");
+    interp
+        .run_source(
+            "from std.fakea import v\nfunction main() -> none {\n    if v is int { print(v) }\n}\nmain()\n",
+        )
+        .expect("run");
     assert_eq!(out.text(), "1\n");
 }
 
@@ -389,7 +403,9 @@ fn bundled_registry_is_lazy_until_imported() {
         INIT_CALLS.fetch_add(1, Ordering::SeqCst);
         Ok(vec![levitas::NativeExport::constant("v", Value::int(9))])
     }
-    let module = NativeModule::new("std.lazyfake").init(lazy_init);
+    let module = NativeModule::new("std.lazyfake")
+        .constant("v", Value::int(9))
+        .init(lazy_init);
     let (builder, out) = captured();
     let mut interp = builder
         .register_bundled_module(module)
@@ -399,7 +415,11 @@ fn bundled_registry_is_lazy_until_imported() {
     assert_eq!(INIT_CALLS.load(Ordering::SeqCst), 0, "no init at build");
     interp.run_source("x: int = 1\n").expect("run without import");
     assert_eq!(INIT_CALLS.load(Ordering::SeqCst), 0, "no init without import");
-    interp.run_source("import std.lazyfake\nprint(lazyfake.v)\n").expect("import");
+    interp
+        .run_source(
+            "import std.lazyfake\nfunction main() -> none {\n    v = lazyfake.v\n    if v is int { print(v) }\n}\nmain()\n",
+        )
+        .expect("import");
     assert_eq!(out.text(), "9\n");
     assert_eq!(INIT_CALLS.load(Ordering::SeqCst), 1, "init once on first import");
 }
@@ -412,7 +432,7 @@ fn registered_native_module_imports_and_calls() {
     let mut interp = builder.native_module(calc_module()).build().expect("build");
     interp
         .run_source(
-            "import myapp.calc\nprint(calc.add(20, 22))\nprint(calc.answer)\nprint(type(calc.add))\nprint(calc.add)\nfrom myapp.calc import add\nprint(add(1, 2))\n",
+            "import myapp.calc\nfrom myapp.calc import add\nfunction main() -> none {\n    r = calc.add(20, 22)\n    if r is int { print(r) }\n    v = calc.answer\n    if v is int { print(v) }\n    print(type(calc.add))\n    print(calc.add)\n    r2 = add(1, 2)\n    if r2 is int { print(r2) }\n}\nmain()\n",
         )
         .expect("run");
     assert_eq!(out.text(), "42\n42\nfunction\n<native myapp.calc.add>\n3\n");
@@ -437,7 +457,7 @@ fn native_registration_rejects_std_and_duplicates_at_build() {
 #[test]
 fn native_registry_takes_precedence_over_filesystem() {
     let project = TempProject::new("native-first");
-    project.write("myapp/calc.lv", "answer = 999\n");
+    project.write("myapp/calc.lv", "answer: int = \"bad\"\n");
     let (builder, out) = captured();
     let mut interp = builder
         .project_root(&project.dir)
@@ -445,7 +465,9 @@ fn native_registry_takes_precedence_over_filesystem() {
         .build()
         .expect("build");
     interp
-        .run_source("import myapp.calc\nprint(calc.answer)\n")
+        .run_source(
+            "import myapp.calc\nfunction main() -> none {\n    v = calc.answer\n    if v is int { print(v) }\n}\nmain()\n",
+        )
         .expect("run");
     assert_eq!(out.text(), "42\n", "registered native module wins over the file");
 }
@@ -456,7 +478,7 @@ fn script_calls_function_through_native_apply() {
     let mut interp = builder.native_module(hosts_module()).build().expect("build");
     interp
         .run_source(
-            "import myapp.hosts\nfunction double(x) { return x * 2 }\nprint(hosts.apply(double, 21))\n",
+            "import myapp.hosts\nfunction double(x: int) -> int { return x * 2 }\nfunction main() -> none {\n    r = hosts.apply(double, 21)\n    if r is int { print(r) }\n}\nmain()\n",
         )
         .expect("run");
     assert_eq!(out.text(), "42\n");
@@ -470,7 +492,7 @@ fn host_value_methods_work_through_embedding() {
     let mut interp = builder.native_module(hosts_module()).build().expect("build");
     interp
         .run_source(
-            "import myapp.hosts\nc = hosts.counter(10)\nprint(c.get())\nc.inc()\nprint(c.add(5))\nprint(type(c))\nprint(c.get())\n",
+            "import myapp.hosts\nfunction main() -> none {\n    c = hosts.counter(10)\n    if c is hosts.counter_value {\n        g = c.get()\n        if g is int { print(g) }\n        c.inc()\n        a = c.add(5)\n        if a is int { print(a) }\n        print(type(c))\n        g2 = c.get()\n        if g2 is int { print(g2) }\n    }\n}\nmain()\n",
         )
         .expect("run");
     assert_eq!(out.text(), "10\n16\nhost\n16\n");
@@ -482,7 +504,7 @@ fn host_iterator_drives_for_loop() {
     let mut interp = builder.native_module(hosts_module()).build().expect("build");
     interp
         .run_source(
-            "import myapp.hosts\nfor x in hosts.seq(3) { print(x) }\nprint(hosts.seq(2).next())\n",
+            "import myapp.hosts\nfunction main() -> none {\n    s = hosts.seq(3)\n    if s is hosts.seq_value {\n        for x in s {\n            if x is int { print(x) }\n        }\n    }\n    s2 = hosts.seq(2)\n    if s2 is hosts.seq_value {\n        n = s2.next()\n        print(n)\n    }\n}\nmain()\n",
         )
         .expect("run");
     assert_eq!(out.text(), "0\n1\n2\nIteratorStep { done: false, value: 0 }\n");
@@ -496,7 +518,7 @@ fn callback_invokes_while_alive_and_is_host_error_after_interpreter_dropped() {
         let mut interp = builder.native_module(cb_module()).build().expect("build");
         interp
             .run_source(
-                "import myapp.cb\ncb.store_cb(function() { return 42 })\nprint(cb.invoke_stored())\n",
+                "import myapp.cb\nfunction main() -> none {\n    cb.store_cb(function() -> int { return 42 })\n    r = cb.invoke_stored()\n    if r is int { print(r) }\n}\nmain()\n",
             )
             .expect("run");
         assert_eq!(out.text(), "42\n");
@@ -512,7 +534,7 @@ fn callback_invokes_while_alive_and_is_host_error_after_interpreter_dropped() {
     let mut interp2 = builder.native_module(cb_module()).build().expect("build");
     interp2
         .run_source(
-            "import myapp.cb\ntry { print(cb.invoke_stored()) } catch e { print(e.kind); print(e.message) }\n",
+            "import myapp.cb\nfunction main() -> none {\n    try {\n        r = cb.invoke_stored()\n        if r is int { print(r) }\n    } catch e {\n        print(e.kind)\n        print(e.message)\n    }\n}\nmain()\n",
         )
         .expect("run");
     assert_eq!(out.text(), "host\ncallback belongs to a different interpreter\n");
@@ -591,7 +613,7 @@ fn lex_error_report_has_path_line_column() {
     assert_eq!(err.line(), 1);
     assert!(err.column() >= 1);
     assert_eq!(err.path(), Some("<source>"));
-    assert!(err.render().starts_with("<source>:1:"), "{}", err.render());
+    assert!(err.render().starts_with("<source>: 1:"), "{}", err.render());
     assert!(err.message().contains("unterminated string"), "{}", err.message());
 }
 
@@ -607,7 +629,7 @@ fn parse_error_report_file_wrapper_form() {
     assert_eq!(err.line(), 2);
     assert_eq!(err.column(), 1);
     assert_eq!(err.path(), Some(entry.display().to_string()).as_deref());
-    assert!(err.render().starts_with(&format!("{}:2:1: ", entry.display())), "{}", err.render());
+    assert!(err.render().starts_with(&format!("{}: 2:1: ", entry.display())), "{}", err.render());
     assert!(err.message().contains("expected expression"), "{}", err.message());
 }
 
@@ -726,13 +748,19 @@ fn call_function_script_errors_cross_as_host_error_with_original_kind() {
     let (builder, _out) = captured();
     let mut interp = builder.build().expect("build");
     interp
-        .run_source("function boom() -> float { return 1 / 0 }\n")
+        .run_source(
+            "function boom() -> float { return 1 / 0 }\nfunction bad() -> none { throw \"boom\" }\n",
+        )
         .expect("run");
     let boom = interp.get_global("boom").expect("boom");
     let err = interp.call_function(&boom, &[]).expect_err("division by zero");
     assert_eq!(err.kind(), "zero_division");
     assert_eq!(err.message(), "division by zero");
-    assert!(interp.get_global("bad").is_none());
+
+    let bad = interp.get_global("bad").expect("bad");
+    let err = interp.call_function(&bad, &[]).expect_err("user throw crosses boundary");
+    assert_eq!(err.kind(), "user");
+    assert_eq!(err.message(), "boom");
 }
 
 #[test]
@@ -800,7 +828,9 @@ fn call_function_builtins_and_host_methods() {
     );
     // Script-side: host method and builtin invoked from script code.
     interp
-        .run_source("import myapp.hosts\nc = hosts.counter(3)\nprint(c.inc())\nprint(length([1, 2, 3]))\n")
+        .run_source(
+            "import myapp.hosts\nfunction main() -> none {\n    c = hosts.counter(3)\n    if c is hosts.counter_value {\n        r = c.inc()\n        if r is int { print(r) }\n    }\n    print(length([1, 2, 3]))\n}\nmain()\n",
+        )
         .expect("run");
 }
 
@@ -851,7 +881,7 @@ fn script_calling_foreign_function_is_catchable_host_error() {
     let holder = NativeModule::new("myapp.holder").constant("foreign", foreign);
     let mut b = builder_b.native_module(holder).build().expect("build b");
     b.run_source(
-        "import myapp.holder\ntry { holder.foreign() } catch e { print(e.kind); print(e.message) }\n",
+        "import myapp.holder\nfunction main() -> none {\n    f = holder.foreign\n    if f is () -> int {\n        try { f() } catch e { print(e.kind); print(e.message) }\n    }\n}\nmain()\n",
     )
     .expect("run b");
     assert_eq!(out_b.text(), "host\ncannot call function from a different interpreter\n");
@@ -990,7 +1020,7 @@ fn bundled_std_math_default_rejects_subset_and_all_enable() {
     let err = interp
         .run_source("import std.math\n")
         .expect_err("std.math must not resolve by default");
-    assert_eq!(err.kind(), "io");
+    assert_eq!(err.kind(), "compile");
     assert!(err.message().contains("module 'std.math' not found"), "{}", err.message());
 
     // Subset selection enables exactly std.math.
@@ -1213,6 +1243,18 @@ fn public_check_and_compile_apis_expose_diagnostics_without_executing() {
         missing.diagnostics
     );
 
+    // No bundled modules are enabled on this interpreter: std.* is disabled.
+    let disabled_std = interp.check_source("import std.math\n");
+    assert!(disabled_std.has_errors());
+    assert!(
+        disabled_std
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("module 'std.math' not found")),
+        "{:?}",
+        disabled_std.diagnostics
+    );
+
     assert_eq!(out.text(), "", "check/compile APIs never execute code");
 }
 
@@ -1363,14 +1405,29 @@ fn async_native_materializes_lazy_task_and_producer_runs_at_start() {
     // calling returns a lazy task, awaiting runs the producer once.
     interp
         .run_source(
-            "import myapp.asyncmod\nprint(type(asyncmod.later))\nprint(asyncmod.later)\n             t = asyncmod.later(41)\nprint(type(t))\nprint(await t)\n             try { asyncmod.later() } catch e { print(e.kind); print(e.message) }\n             print(asyncmod.ping())\n",
+            "import myapp.asyncmod\nasync function main() -> none {\n    print(type(asyncmod.later))\n    print(asyncmod.later)\n    t = asyncmod.later(41)\n    print(type(t))\n    r = await t\n    if r is int { print(r) }\n    p = asyncmod.ping()\n    if p is int { print(p) }\n}\nawait main()\n",
         )
         .expect("run asyncmod script");
     let text = out.text();
     assert!(text.starts_with("function\n<native myapp.asyncmod.later>\ntask\n41\n"), "{}", text);
-    assert!(text.contains("arity\nlater() expects 1 argument(s), got 0\n"), "{}", text);
     assert!(text.ends_with("7\n"), "{}", text);
     assert_eq!(ASYNC_PRODUCER_CALLS.load(Ordering::SeqCst), 1, "producer runs once, at task start");
+
+    // Arity errors against the native descriptor are compile-gate rejections.
+    let before = out.text();
+    let err = interp
+        .run_source(
+            "import myapp.asyncmod\nasync function main() -> none {\n    asyncmod.later()\n}\nawait main()\n",
+        )
+        .expect_err("arity mismatch must be rejected by the compile gate");
+    assert_eq!(err.kind(), "compile");
+    assert!(
+        err.render().contains("missing required argument") || err.render().contains("expects"),
+        "{}",
+        err.render()
+    );
+    assert_eq!(out.text(), before, "rejected compile must not run");
+    assert_eq!(ASYNC_PRODUCER_CALLS.load(Ordering::SeqCst), 1);
 }
 
 struct AsyncThing {
@@ -1382,15 +1439,21 @@ fn thing_fetch(_ctx: &mut dyn HostContext, t: &AsyncThing, args: &[Value]) -> Re
     Ok(AsyncNativeStart::Pending(Box::new(LaterOp { owned })))
 }
 
-fn make_async_thing(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
+fn async_thing_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
     HostType::<AsyncThing>::new("async_thing")
+        .module_name("myapp.hostthings")
         .async_method("fetch", Arity::exact(1), thing_fetch)
-        .build()?
-        .wrap(AsyncThing { value: 10 })
+        .build()
+}
+
+fn make_async_thing(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
+    async_thing_descriptor()?.wrap(AsyncThing { value: 10 })
 }
 
 fn hostthings_module() -> NativeModule {
-    NativeModule::new("myapp.hostthings").function("make", Arity::exact(0), make_async_thing)
+    NativeModule::new("myapp.hostthings")
+        .function("make", Arity::exact(0), make_async_thing)
+        .host_type(async_thing_descriptor().expect("async thing descriptor"))
 }
 
 #[test]
@@ -1407,11 +1470,19 @@ fn async_host_method_descriptor_and_lazy_task_call() {
     let mut interp = builder.native_module(hostthings_module()).build().expect("build");
     interp
         .run_source(
-            "import myapp.hostthings\nthing = hostthings.make()\nt = thing.fetch(1)\nprint(type(t))\nprint(await t)\n             try { thing.fetch() } catch e { print(e.kind); print(e.message) }\n",
+            "import myapp.hostthings\nasync function main() -> none {\n    thing = hostthings.make()\n    if thing is hostthings.async_thing {\n        t = thing.fetch(1)\n        print(type(t))\n        r = await t\n        if r is int { print(r) }\n    }\n}\nawait main()\n",
         )
         .expect("run hostthings");
     let text = out.text();
-    assert_eq!(text, "task\n11\narity\nfetch() expects 1 argument(s), got 0\n", "{}", text);
+    assert_eq!(text, "task\n11\n", "{}", text);
+
+    let err = interp
+        .run_source(
+            "import myapp.hostthings\nasync function main() -> none {\n    thing = hostthings.make()\n    if thing is hostthings.async_thing {\n        thing.fetch()\n    }\n}\nawait main()\n",
+        )
+        .expect_err("method arity mismatch must be rejected");
+    assert_eq!(err.kind(), "compile");
+    assert!(err.render().contains("fetch"), "{}", err.render());
 }
 
 #[test]
@@ -1534,8 +1605,118 @@ fn foreign_async_native_call_function_is_host_error_and_producer_never_runs() {
     let task = a.call_function(&later, &[Value::int(3)]).expect("async call in a");
     assert_eq!(task.type_name(), "task");
     assert_eq!(FOREIGN_PROD.load(Ordering::SeqCst), 0, "still lazy until driven");
-    a.run_source("import myapp.foreignasync\nprint(await foreignasync.later(3))\n").expect("run in a");
+    a.run_source(
+        "import myapp.foreignasync\nasync function main() -> none {\n    r = await foreignasync.later(3)\n    if r is int { print(r) }\n}\nawait main()\n",
+    )
+    .expect("run in a");
     assert_eq!(out.text(), "3\n");
     assert_eq!(FOREIGN_PROD.load(Ordering::SeqCst), 1);
 }
 
+
+#[test]
+fn native_module_imports_are_gated_before_side_effects() {
+    let (builder, out) = captured();
+    let mut interp = builder
+        .native_module(calc_module())
+        .build()
+        .expect("build");
+    let err = interp
+        .run_source(
+            "import myapp.calc\nprint(\"before\")\nfunction bad() -> int {\n    return calc.add(1)\n}\n",
+        )
+        .expect_err("native call arity error must be rejected by the gate");
+    assert_eq!(err.kind(), "compile");
+    assert_eq!(out.text(), "", "no body may run before the compile gate passes");
+    assert!(
+        err.render().contains("missing required argument") || err.render().contains("add"),
+        "{}",
+        err.render()
+    );
+}
+
+#[test]
+fn public_check_module_validates_names_and_checks_native_modules() {
+    let (builder, _out) = captured();
+    let interp = builder
+        .native_module(calc_module())
+        .build()
+        .expect("build");
+    let invalid = interp.check_module("bad\nname");
+    assert!(invalid.has_errors());
+    assert!(
+        invalid
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("invalid module name")),
+        "{:?}",
+        invalid.diagnostics
+    );
+    let native = interp.check_module("myapp.calc");
+    assert!(!native.has_errors(), "{:?}", native.diagnostics);
+    let missing = interp.check_module("nope");
+    assert!(missing.has_errors());
+    assert!(
+        missing.diagnostics.iter().any(|d| {
+            d.path.as_deref() == Some("nope")
+                && d.message.contains("module 'nope' not found")
+        }),
+        "{:?}",
+        missing.diagnostics
+    );
+    // load_module reports the requested module instead of a synthetic entry.
+    let mut interp2 = Interpreter::builder()
+        .native_module(calc_module())
+        .build()
+        .expect("build");
+    let err = interp2.load_module("nope").expect_err("missing module");
+    assert_eq!(err.path(), Some("nope"));
+    assert!(!err.render().contains("<source>"), "{}", err.render());
+}
+
+#[test]
+fn compile_apis_return_verified_program_handle() {
+    let (builder, out) = captured();
+    let interp = builder.project_root(".").build().expect("build");
+    let program = interp
+        .compile_source("function main() -> none { print(1 + 1) }\nmain()\n")
+        .expect("compile valid source");
+    assert_eq!(program.modules().len(), 1);
+    assert!(!program.check_result().has_errors());
+    assert_eq!(out.text(), "", "compile is verification only");
+    let bad = interp
+        .compile_source("function f() -> int { return \"no\" }\n")
+        .expect_err("compile gate failure");
+    assert_eq!(bad.kind(), "compile");
+    assert!(bad.line() >= 1 && bad.column() >= 1);
+}
+
+#[test]
+fn compile_gate_checks_current_sources_stricter_than_runtime_cache() {
+    let project = TempProject::new("cache-parity");
+    project.write("util.lv", "v: int = 1\n");
+    let (builder, out) = captured();
+    let mut interp = builder
+        .project_root(&project.dir)
+        .build()
+        .expect("build");
+    let ns = interp.load_module("util").expect("initial load");
+    assert_eq!(interp.get_module_export(&ns, "v").expect("v"), Value::int(1));
+
+    // Runtime caches the initialized module, but the compile gate always
+    // revalidates the current on-disk source (documented stricter behavior).
+    project.write("util.lv", "v: int = \"broken\"\n");
+    let err = interp
+        .run_source("from util import v\nfunction main() -> none { print(v) }\nmain()\n")
+        .expect_err("current on-disk source is rechecked");
+    assert_eq!(err.kind(), "compile");
+    assert_eq!(out.text(), "", "rejected gate executes nothing");
+    let ns2 = interp.load_module("util").expect_err("load_module revalidates source");
+    assert_eq!(ns2.kind(), "compile");
+    assert!(
+        ns2.path()
+            .is_some_and(|p| p.ends_with("util.lv")),
+        "{:?}",
+        ns2.path()
+    );
+}
