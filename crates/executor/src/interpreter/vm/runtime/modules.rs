@@ -49,29 +49,57 @@ impl Interpreter {
                             return SliceResult::Failed(err_kind(0, "value", "internal error: module not loaded"));
                         };
                         let loaded = &progress.loaded[loaded_pos];
-                        let proto_id = match self.vm_compile_unit(&loaded.stmts, module_id, repl_result, dynamic, flow_line_zero) {
-                            Ok(id) => id,
-                            Err(err) => return SliceResult::Failed(err),
+                        let checkpoint = self.module_init_checkpoint(module_id);
+                        let (proto_id, proto_base, proto_len) = match self.vm_compile_unit(&loaded.stmts, module_id, repl_result, dynamic, flow_line_zero) {
+                            Ok(range) => range,
+                            Err(err) => {
+                                self.rollback_module_compile(module_id, &checkpoint);
+                                return SliceResult::Failed(err);
+                            }
                         };
+                        let checkpoint = self.finish_module_init_checkpoint(checkpoint, proto_base, proto_len);
                         let frame = match self.vm_root_core_frame(proto_id, module_id) {
                             Ok(frame) => frame,
-                            Err(err) => return SliceResult::Failed(err),
+                            Err(err) => {
+                                self.rollback_module_compile(module_id, &checkpoint);
+                                return SliceResult::Failed(err);
+                            }
                         };
+                        if let Some(env) = self.loader.modules.get_mut(module_id) {
+                            env.init_checkpoint = Some(checkpoint);
+                            env.body_started = true;
+                        }
                         self.vm_frames.push(frame);
                         progress.frame_started = true;
                     }
                     match self.vm_run_segment(base) {
                         SliceResult::Finished(value) => {
                             progress.frame_started = false;
+                            if let Some(env) = self.loader.modules.get_mut(module_id) {
+                                env.body_started = false;
+                                env.init_checkpoint = None;
+                            }
                             progress.result = value;
                             progress.pos += 1;
                         }
                         SliceResult::Suspended => return SliceResult::Suspended,
-                        SliceResult::Failed(err) => return SliceResult::Failed(err),
+                        SliceResult::Failed(err) => {
+                            if module_id == 0 {
+                                if let Some(env) = self.loader.modules.get_mut(0) {
+                                    env.body_started = false;
+                                    env.init_checkpoint = None;
+                                }
+                            }
+                            return SliceResult::Failed(err);
+                        }
                     }
                 }
                 InitStep::Freeze { module_id } => {
                     self.freeze_exports(module_id);
+                    if let Some(env) = self.loader.modules.get_mut(module_id) {
+                        env.body_started = false;
+                        env.init_checkpoint = None;
+                    }
                     progress.pos += 1;
                 }
             }

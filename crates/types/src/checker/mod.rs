@@ -246,6 +246,7 @@ pub(crate) enum VarLookup {
     NotFound,
 }
 
+#[derive(Clone)]
 pub(crate) struct ModuleCtx {
     pub id: usize,
     pub namespace_id: u32,
@@ -266,6 +267,30 @@ pub(crate) struct ModuleCtx {
     pub module_kind: ModuleKind,
 }
 
+impl ModuleCtx {
+    pub(crate) fn empty(id: usize, namespace_id: u32, display: String) -> Self {
+        ModuleCtx {
+            id,
+            namespace_id,
+            display,
+            path: None,
+            source: String::new(),
+            line_map: LineMap::empty(),
+            globals: HashMap::new(),
+            namespaces: HashMap::new(),
+            own_types: HashMap::new(),
+            imported_types: HashMap::new(),
+            import_bindings: Vec::new(),
+            own_names: HashSet::new(),
+            predeclared_functions: HashSet::new(),
+            type_scopes: Vec::new(),
+            type_param_scopes: Vec::new(),
+            interface: ModuleInterface::default(),
+            module_kind: ModuleKind::Source,
+        }
+    }
+}
+
 pub(crate) struct Checker<'w> {
     pub world: &'w mut World,
     pub solver: Solver,
@@ -283,6 +308,13 @@ pub(crate) struct Checker<'w> {
     /// flow recording is suppressed so unreachable code never contributes
     /// catch-entry or finally-entry flows.
     pub(crate) suppress_completions: usize,
+    /// Incremental REPL root module mode: top-level functions may be
+    /// redeclared with a compatible signature across inputs.
+    pub(crate) repl_mode: bool,
+    /// Names already declared by top-level function definitions in the
+    /// current REPL input (so same-input duplicates are rejected even
+    /// though cross-input redeclarations are allowed).
+    pub(crate) repl_declared: HashSet<String>,
 }
 
 impl<'w> Checker<'w> {
@@ -319,6 +351,8 @@ impl<'w> Checker<'w> {
             checking_module_id: 0,
             never_results: 0,
             suppress_completions: 0,
+            repl_mode: false,
+            repl_declared: HashSet::new(),
         }
     }
 
@@ -350,6 +384,8 @@ impl<'w> Checker<'w> {
         self.var_start = self.solver.vars.len();
         self.checking_module_id = input.id;
         self.suppress_completions = 0;
+        self.repl_mode = false;
+        self.repl_declared.clear();
     }
 
     pub fn path_string(&self) -> Option<String> {

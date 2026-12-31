@@ -121,7 +121,7 @@ fn cli_run_subcommand_enables_bundled_modules() {
 fn repl_noarg_and_subcommand_import_std_json_both_forms() {
     // Both REPL entry points (`lv` with no args and `lv repl`)
     // must expose bundled std.json (SPEC 10.6: the CLI enables all).
-    let input = "from std.json import parse, stringify\nprint(parse(\"[1, 2.5]\"))\nimport std.json\nprint(json.stringify({\"a\": 1}))\nprint(parse == json.parse)\nprint(stringify(parse(\"{\\\"x\\\": 1}\")))\nexit\n";
+    let input = "from std.json import parse, stringify\n_raw = parse(\"[1, 2.5]\")\nif _raw is list<any> { print(_raw) }\nimport std.json\nprint(json.stringify({\"a\": 1}))\nprint(parse == json.parse)\nprint(stringify(parse(\"{\\\"x\\\": 1}\")))\nexit\n";
     let project = TempProject::new("repl-json");
     for args in [
         vec![],

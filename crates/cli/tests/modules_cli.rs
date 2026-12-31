@@ -95,7 +95,7 @@ fn single_file_shorthand_runs_file() {
 #[test]
 fn repl_imports_with_stdin_and_root() {
     let project = TempProject::new("repl");
-    project.write("a.lv", "print(\"a-loaded\")\nx = 33\nfunction hi() { return \"hi\" }\n");
+    project.write("a.lv", "print(\"a-loaded\")\nx: int = 33\nfunction hi() -> string { return \"hi\" }\n");
     let root = project.dir.to_str().expect("root").to_string();
     let input = "import a\nprint(a.hi())\nprint(a.x)\nprint(type(a))\nexit\n";
     let out = run_cli(&["repl", "--root", &root], Some(input));
@@ -124,7 +124,7 @@ fn cli_enables_std_cell_bundled_module() {
 fn repl_enables_std_cell_bundled_module() {
     let project = TempProject::new("stdcellrepl");
     let root = project.dir.to_str().expect("root").to_string();
-    let input = "from std.cell import cell\nc = cell(3)\nc.set(4)\nprint(c.get())\nexit\n";
+    let input = "from std.cell import cell\nc: cell<int> = cell(3)\nc.set(4)\nprint(c.get())\nexit\n";
     let out = run_cli(&["repl", "--root", &root], Some(input));
     assert!(out.status.success(), "stderr={}", stderr(&out));
     assert!(stdout(&out).contains("4"), "{}", stdout(&out));
@@ -164,7 +164,7 @@ fn cli_async_uncaught_error_exits_one_with_line() {
 fn repl_top_level_await_and_spawn_drain_via_stdin() {
     let project = TempProject::new("asyncfarerepl");
     let root = project.dir.to_str().expect("root").to_string();
-    let input = "from std.task import spawn, yield_now\nasync function w() { print(\"w1\"); await yield_now(); print(\"w2\") }\nt = w()\nspawn(t)\nprint(\"repl-main\")\nawait t\nprint(\"repl-done\")\nexit\n";
+    let input = "from std.task import spawn, yield_now\nasync function w() -> none { print(\"w1\"); await yield_now(); print(\"w2\") }\nt: task<none> = w()\nspawn(t)\nprint(\"repl-main\")\nawait t\nprint(\"repl-done\")\nexit\n";
     let out = run_cli(&["repl", "--root", &root], Some(input));
     assert!(out.status.success(), "stderr={}", stderr(&out));
     let text = stdout(&out);

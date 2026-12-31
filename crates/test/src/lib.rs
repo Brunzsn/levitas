@@ -77,6 +77,27 @@ pub fn run_file_with_root(path: &Path, name: String, root: Option<&Path>) -> Tes
     run_file_with_root_plugins(path, name, root, true)
 }
 
+fn gate_test_file(path: &Path, root: Option<&Path>, plugins_enabled: bool) -> Result<(), String> {
+    let effective_root = root
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let mut options = levitas_types::CheckOptions::new()
+        .root(effective_root)
+        .dynamic_plugins(plugins_enabled);
+    if plugins_enabled {
+        options = options.plugin_search_dir("src");
+    }
+    let result = levitas_types::check_file(path, &options);
+    if !result.has_errors() {
+        return Ok(());
+    }
+    let diagnostics: Vec<String> = result
+        .errors()
+        .map(|diagnostic| diagnostic.render_with_notes())
+        .collect();
+    Err(diagnostics.join("\n"))
+}
+
 pub fn run_file_with_root_plugins(
     path: &Path,
     name: String,
@@ -84,6 +105,9 @@ pub fn run_file_with_root_plugins(
     plugins_enabled: bool,
 ) -> TestOutcome {
     let result = (|| -> Result<(), String> {
+        // Mandatory whole-graph compile gate (SPEC §4.13.7/§9.5/§12.5):
+        // reject compile/type errors before any test file statement runs.
+        gate_test_file(path, root, plugins_enabled)?;
         let source = std::fs::read_to_string(path)
             .map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
         let stmts = levitas_syntax::parse_source(&source).map_err(|e| e.to_string())?;

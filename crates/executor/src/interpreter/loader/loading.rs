@@ -4,7 +4,6 @@
 //! state itself is owned by `ModuleLoader`.
 
 use super::paths::{canonical_identity, mapped_module_path};
-use super::registry::ModuleEnv;
 use crate::interpreter::{host_err, Interpreter};
 use levitas_analysis::bindings::collect_block_bindings;
 use levitas_core::error::{err_kind, IResult};
@@ -207,8 +206,9 @@ impl Interpreter {
         };
         let stmts = levitas_syntax::parse_source(&source)
             .map_err(|e| err_kind(0, "parse", format!("{}:{}:{}: {}", mapped.display(), e.line, e.col, e.message)))?;
-        let id = self.loader.modules.len();
-        self.loader.modules.push(ModuleEnv::new(dotted.to_string(), Rc::from(identity.as_str())));
+        let id = self
+            .loader
+            .alloc_module_env(dotted.to_string(), Rc::from(identity.as_str()));
         let pos = loaded.len();
         loaded.push(LoadedModule { id, stmts, decls: Vec::new() });
         let decls = extract_import_decls(&loaded[pos].stmts);

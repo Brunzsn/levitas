@@ -1,7 +1,8 @@
 use levitas_core::Value;
-use levitas_syntax::ast::Stmt;
 use levitas_executor::Interpreter;
-use std::io::Write;
+use levitas_syntax::ast::Stmt;
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
 
 /// Run the interactive REPL until EOF or `exit`/`quit`.
 pub fn run(version: &str) -> i32 {
@@ -13,47 +14,83 @@ pub fn run(version: &str) -> i32 {
 /// dynamic native plugin policy (SPEC 10.8: the official CLI enables plugins
 /// by default; `--no-plugins` disables resolution against
 /// `<project-root>/src/`).
-pub fn run_with_root_plugins(version: &str, root: Option<std::path::PathBuf>, plugins_enabled: bool) -> i32 {
-    println!("lv {} - type 'exit' to quit, multi-line blocks are joined automatically", version);
+pub fn run_with_root_plugins(version: &str, root: Option<PathBuf>, plugins_enabled: bool) -> i32 {
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let stderr = std::io::stderr();
+    let mut out = stdout.lock();
+    let mut err = stderr.lock();
+    run_io(
+        version,
+        root,
+        plugins_enabled,
+        stdin.lock(),
+        &mut out,
+        &mut err,
+    )
+}
+
+/// Drive a REPL session over explicit input/output streams. The public
+/// terminal entry points delegate here; tests also use it to feed scripted
+/// inputs without touching process-global stdio.
+pub fn run_io<R: BufRead, W: Write, E: Write>(
+    version: &str,
+    root: Option<PathBuf>,
+    plugins_enabled: bool,
+    mut input: R,
+    out: &mut W,
+    err: &mut E,
+) -> i32 {
+    if writeln!(
+        out,
+        "lv {} - type 'exit' to quit, multi-line blocks are joined automatically",
+        version
+    )
+    .is_err()
+    {
+        return 1;
+    }
     let mut interp = Interpreter::new();
     // The CLI enables all bundled modules (SPEC 10.6), including in the REPL.
     // Lazy std timer driver (SPEC 10.5/13.3): thread starts only when
     // a std.time.sleep wakeup is scheduled; joining happens on drop.
     interp.set_host_async_driver(Some(std::sync::Arc::new(levitas_core::LazyTimerDriver::new())));
     if let Err(e) = interp.register_bundled_modules() {
-        eprintln!("Error: {}", e);
+        let _ = writeln!(err, "Error: {}", e);
         return 1;
     }
-    match root {
-        Some(root) => interp.set_project_root(root),
-        None => {
-            if let Ok(cwd) = std::env::current_dir() {
-                interp.set_project_root(cwd);
-            }
-        }
-    }
+    let effective_root = match root {
+        Some(root) => root,
+        None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+    };
+    interp.set_project_root(effective_root.clone());
     if plugins_enabled {
         interp.set_dynamic_plugin_loading(true);
-        interp.add_plugin_search_dir(std::path::PathBuf::from("src"));
+        interp.add_plugin_search_dir(PathBuf::from("src"));
     }
-    let stdin = std::io::stdin();
+    let mut checker_options = levitas_types::CheckOptions::new()
+        .root(effective_root)
+        .dynamic_plugins(plugins_enabled);
+    if plugins_enabled {
+        checker_options = checker_options.plugin_search_dir("src");
+    }
+    let mut checker = levitas_types::CheckerSession::new(checker_options);
     let mut buffer = String::new();
     let mut prompt = "lv> ";
     loop {
-        print!("{}", prompt);
-        if let Err(e) = std::io::stdout().flush() {
-            eprintln!("Error: failed to write prompt: {}", e);
+        if write!(out, "{}", prompt).and_then(|_| out.flush()).is_err() {
+            let _ = writeln!(err, "Error: failed to write prompt");
             return 1;
         }
         let mut line = String::new();
-        match stdin.read_line(&mut line) {
+        match input.read_line(&mut line) {
             Ok(0) => {
-                println!();
+                let _ = writeln!(out);
                 return 0;
             }
             Ok(_) => {}
             Err(e) => {
-                eprintln!("Error: failed to read input: {}", e);
+                let _ = writeln!(err, "Error: failed to read input: {}", e);
                 return 1;
             }
         }
@@ -68,12 +105,60 @@ pub fn run_with_root_plugins(version: &str, root: Option<std::path::PathBuf>, pl
         }
         match parse_source_full(&buffer) {
             Ok(stmts) => {
-                buffer.clear();
+                let source = std::mem::take(&mut buffer);
                 prompt = "lv> ";
-                match interp.run_repl(&stmts) {
-                    Ok(Some(value)) if !matches!(value, Value::None) => println!("{}", value.repr()),
-                    Ok(_) => {}
-                    Err(e) => eprintln!("Error: {}", e.msg()),
+                let before = checker.clone();
+                let checked = checker.check_source(&source);
+                if checked.has_errors() {
+                    for diagnostic in checked.errors() {
+                        let _ = writeln!(err, "Error: {}", diagnostic.render_with_notes());
+                    }
+                    continue;
+                }
+                let runtime_before: std::collections::HashMap<String, Option<Value>> = before
+                    .value_binding_names()
+                    .into_iter()
+                    .map(|name| {
+                        let value = interp.get_global(&name);
+                        (name, value)
+                    })
+                    .collect();
+                let result = interp.run_repl(&stmts);
+                match result {
+                    Ok(value) => {
+                        checker.reconcile_after_execution(
+                            &before,
+                            false,
+                            |name| interp.get_global(name).is_some(),
+                            |identity| interp.is_module_identity_initialized(identity),
+                            |name| {
+                                runtime_before
+                                    .get(name)
+                                    .is_some_and(|old| interp.get_global(name) == *old)
+                            },
+                        );
+                        if let Some(value) = value {
+                            if !matches!(value, Value::None) {
+                                let _ = writeln!(out, "{}", value.repr());
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        // Runtime execution can fail before every declaration
+                        // or import in this input is installed in the root
+                        // module. Reconcile the persistent typed environment
+                        // with the pre-input snapshot and bindings actually
+                        // installed at runtime so compile checks never accept
+                        // a binding that does not exist at runtime.
+                        checker.reconcile_after_execution(
+                            &before,
+                            true,
+                            |name| interp.get_global(name).is_some(),
+                            |identity| interp.is_module_identity_initialized(identity),
+                            |_| false,
+                        );
+                        let _ = writeln!(err, "Error: {}", e.msg());
+                    }
                 }
             }
             Err((msg, is_eof)) => {
@@ -82,7 +167,7 @@ pub fn run_with_root_plugins(version: &str, root: Option<std::path::PathBuf>, pl
                 } else {
                     buffer.clear();
                     prompt = "lv> ";
-                    eprintln!("Error: {}", msg);
+                    let _ = writeln!(err, "Error: {}", msg);
                 }
             }
         }
@@ -126,4 +211,5 @@ mod tests {
         assert!(is_eof, "trailing operator must request continuation");
         let (_, is_eof) = parse_source_full("a = 1\n+ a\n").unwrap_err();
         assert!(!is_eof, "leading operator is a definite error");
-    }}
+    }
+}

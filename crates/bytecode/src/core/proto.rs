@@ -498,7 +498,7 @@ pub struct CoreFinallyDesc {
 /// line table and descriptor side tables; see the module docs for the exact
 /// encoding and descriptor-mode contract. All label-like fields use encoded
 /// word offsets, never LIR symbolic label ids.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CoreProto {
     pub name: String,
     pub is_function: bool,

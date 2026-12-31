@@ -447,12 +447,11 @@ impl Interpreter {
         })
     }
 
-    /// Install this interpreter's compiled program table from `source`
-    /// for an in-process destination. Idempotent when the same program is
-    /// already installed.
-    pub fn share_compiled_program_from(&mut self, source: &Interpreter) -> Result<(), HostError> {
+    fn install_compiled_program_from(&mut self, source: &Interpreter) -> Result<(), HostError> {
         if self.vm_core_protos.is_empty() {
             self.vm_core_protos = source.vm_core_protos.clone();
+            self.active_proto_count = source.active_proto_count;
+            self.shared_program_cache = None;
             return Ok(());
         }
         let same_core = self.vm_core_protos.len() == source.vm_core_protos.len()
@@ -470,6 +469,17 @@ impl Interpreter {
         }
     }
 
+    /// Install this interpreter's compiled program table from `source`
+    /// for an in-process destination. Idempotent when the same program is
+    /// already installed.
+    pub fn share_compiled_program_from(&mut self, source: &Interpreter) -> Result<(), HostError> {
+        self.install_compiled_program_from(source)?;
+        let floor = self.vm_core_protos.len().max(source.vm_core_protos.len());
+        source.mark_proto_program_shared(floor);
+        self.mark_proto_program_shared(floor);
+        Ok(())
+    }
+
     /// Full in-process spawn preparation: snapshot `callable(args...)`
     /// and its reachable module environments, create a fresh
     /// destination interpreter sharing the compiled program, run
@@ -485,10 +495,13 @@ impl Interpreter {
     ) -> Result<FreshInterpreterTransfer, HostError> {
         let prepared = self.prepare_module_transfer(callable, args)?;
         let mut dest = Interpreter::new();
-        dest.share_compiled_program_from(self)?;
+        dest.install_compiled_program_from(self)?;
         let mut configure = configure;
         configure(&mut dest);
         let transfer = prepared.materialize_into(&mut dest)?;
+        let shared_len = self.vm_core_protos.len();
+        self.mark_proto_program_shared(shared_len);
+        dest.mark_proto_program_shared(shared_len);
         Ok(FreshInterpreterTransfer {
             interpreter: dest,
             transfer,

@@ -38,6 +38,18 @@ pub(crate) struct WaitInner {
 pub(crate) static NEXT_WAIT_ID: AtomicU64 = AtomicU64::new(1);
 
 impl WaitInner {
+    /// Snapshot carried by a completed receive outcome that has not yet
+    /// been consumed by the waiting operation. Used by the executor's
+    /// failed-module escape scan so pending receiver deliveries are not
+    /// overlooked when only the channel handle is reachable.
+    pub(crate) fn pending_received_snapshot(&self) -> Option<TransferSnapshot> {
+        let state = lock(&self.state);
+        match state.outcome.as_ref() {
+            Some(WaitOutcome::Received { snapshot, .. }) => Some(snapshot.clone()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn new(channels: Vec<Arc<ChannelInner>>) -> Self {
         WaitInner {
             id: NEXT_WAIT_ID.fetch_add(1, SeqCst),
@@ -137,6 +149,11 @@ impl WaitToken {
     }
     pub fn is_completed(&self) -> bool {
         self.inner.is_completed()
+    }
+    /// Snapshot carried by a completed receive outcome that has not yet
+    /// been taken. Used by the executor's failed-module escape scan.
+    pub fn pending_received_snapshot(&self) -> Option<TransferSnapshot> {
+        self.inner.pending_received_snapshot()
     }
     /// Take the completion outcome if present. Single-consumer: a
     /// second take returns `None`.

@@ -361,6 +361,7 @@ impl Interpreter {
         }
         let steps = self.module_init_steps(&mut loaded, 0);
         let result = self.vm_drive_module_init(loaded, steps).map(|_| ());
+        self.reclaim_unreachable_quarantined_modules();
         self.collect_scoped_cycles();
         result
     }
@@ -399,7 +400,10 @@ impl Interpreter {
         // and abandoned cycles whether it succeeded or failed.
         self.collect_scoped_cycles();
         match result {
-            Ok(id) => Ok(self.namespace_value(id)),
+            Ok(id) => {
+                self.reclaim_unreachable_quarantined_modules();
+                Ok(self.namespace_value(id))
+            }
             Err(e) => {
                 if loaded_ids.is_empty() {
                     loaded_ids = loaded.iter().map(|m| m.id).collect();
@@ -416,6 +420,23 @@ impl Interpreter {
     pub fn get_global(&self, name: &str) -> Option<Value> {
         let env = self.loader.modules.get(0)?;
         env.global_get(name).or_else(|| env.import_get(name)).cloned()
+    }
+
+    /// Whether this interpreter currently holds an initialized module with
+    /// the exact loader identity (canonical source path identity or
+    /// `native:<dotted>`). Display names alone are ambiguous when a source
+    /// module and plugin share a base name.
+    pub fn is_module_identity_initialized(&self, identity: &str) -> bool {
+        self.loader
+            .modules
+            .iter()
+            .any(|env| &*env.identity == identity && env.initialized)
+    }
+
+    /// Number of retained module environments (including the root module).
+    /// Failed imports reclaim their slots, so repeated retries stay bounded.
+    pub fn module_env_count(&self) -> usize {
+        self.loader.modules.len()
     }
 
     /// Read exported binding 'name' from a module namespace value owned

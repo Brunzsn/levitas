@@ -68,6 +68,18 @@ pub fn deref(solver: &Solver, ty: &Ty) -> Ty {
     cur
 }
 
+fn deref_func_type(sig: &FuncType, solver: &Solver) -> FuncType {
+    let mut next = sig.clone();
+    for p in &mut next.params {
+        p.ty = deref_deep(solver, &p.ty);
+    }
+    if let Some(rest) = &mut next.variadic {
+        rest.ty = deref_deep(solver, &rest.ty);
+    }
+    next.ret = deref_deep(solver, &next.ret);
+    next
+}
+
 pub fn deref_deep(solver: &Solver, ty: &Ty) -> Ty {
     let ty = deref(solver, ty);
     match ty {
@@ -84,16 +96,18 @@ pub fn deref_deep(solver: &Solver, ty: &Ty) -> Ty {
         Ty::Enum(id, name, args) => {
             Ty::Enum(id, name, args.iter().map(|a| deref_deep(solver, a)).collect())
         }
-        Ty::Function(sig) => {
-            let mut next = (*sig).clone();
-            for p in &mut next.params {
-                p.ty = deref_deep(solver, &p.ty);
+        Ty::Function(sig) => Ty::Function(std::rc::Rc::new(deref_func_type(&sig, solver))),
+        Ty::GenericFn(info) => {
+            let mut next = (*info).clone();
+            next.sig = deref_func_type(&next.sig, solver);
+            Ty::GenericFn(std::rc::Rc::new(next))
+        }
+        Ty::Overload(info) => {
+            let mut next = (*info).clone();
+            for cand in &mut next.candidates {
+                cand.sig = deref_func_type(&cand.sig, solver);
             }
-            if let Some(rest) = &mut next.variadic {
-                rest.ty = deref_deep(solver, &rest.ty);
-            }
-            next.ret = deref_deep(solver, &next.ret);
-            Ty::Function(std::rc::Rc::new(next))
+            Ty::Overload(std::rc::Rc::new(next))
         }
         other => other,
     }
@@ -142,8 +156,10 @@ fn check_one_constraint(
     let ty = deref(solver, ty);
     match &ty {
         Ty::Var(id) => {
-            solver.vars[*id as usize].constraints =
-                solver.vars[*id as usize].constraints.union(constraint);
+            let Some(info) = solver.vars.get_mut(*id as usize) else {
+                return Err((ty.clone(), constraint));
+            };
+            info.constraints = info.constraints.union(constraint);
             Ok(())
         }
         Ty::Never => Ok(()),
@@ -255,8 +271,11 @@ pub fn check_constraints(
             // once to avoid partially constraining it before binding.
             let resolved = deref(solver, ty);
             if let Ty::Var(id) = resolved {
-                let merged = solver.vars[id as usize].constraints.union(constraints);
-                solver.vars[id as usize].constraints = merged;
+                let Some(info) = solver.vars.get_mut(id as usize) else {
+                    return Err((resolved, constraints));
+                };
+                let merged = info.constraints.union(constraints);
+                info.constraints = merged;
                 return Ok(());
             }
             visited.clear();
@@ -273,33 +292,45 @@ fn bind_var(
     world: &World,
 ) -> Result<Ty, UnifyError> {
     let ty = deref(solver, &ty);
+    let Some((var_constraints, bottom_only)) = solver
+        .vars
+        .get(id as usize)
+        .map(|v| (v.constraints, v.bottom_only))
+    else {
+        return Err(UnifyError::Mismatch(ty, Ty::Var(id)));
+    };
     if let Ty::Var(other) = ty {
         if other == id {
             return Ok(Ty::Var(id));
         }
+        let Some(other_info) = solver.vars.get_mut(other as usize) else {
+            return Err(UnifyError::Mismatch(Ty::Var(other), Ty::Var(id)));
+        };
         // Merge constraints onto the surviving variable.
-        let constraints = solver.vars[id as usize].constraints;
-        let bottom_only = solver.vars[id as usize].bottom_only;
-        solver.vars[other as usize].constraints =
-            solver.vars[other as usize].constraints.union(constraints);
-        solver.vars[other as usize].bottom_only |= bottom_only;
-        solver.vars[id as usize].binding = Some(Ty::Var(other));
+        other_info.constraints = other_info.constraints.union(var_constraints);
+        other_info.bottom_only |= bottom_only;
+        if let Some(info) = solver.vars.get_mut(id as usize) {
+            info.binding = Some(Ty::Var(other));
+        }
         return Ok(Ty::Var(other));
     }
     if occurs(id, &ty, solver) {
         return Err(UnifyError::Occurs);
     }
-    if ty == Ty::Any && !solver.vars[id as usize].constraints.is_empty() {
-        return Err(UnifyError::Constraint(Ty::Any, solver.vars[id as usize].constraints));
+    if ty == Ty::Any && !var_constraints.is_empty() {
+        return Err(UnifyError::Constraint(Ty::Any, var_constraints));
     }
-    let constraints = solver.vars[id as usize].constraints;
-    if let Err((bad, c)) = check_constraints(&ty, constraints, solver, world) {
+    if let Err((bad, c)) = check_constraints(&ty, var_constraints, solver, world) {
         // Bind anyway to prevent cascading diagnostics from repeating the
         // same constraint failure on later uses of this type variable.
-        solver.vars[id as usize].binding = Some(ty.clone());
+        if let Some(info) = solver.vars.get_mut(id as usize) {
+            info.binding = Some(ty.clone());
+        }
         return Err(UnifyError::Constraint(bad, c));
     }
-    solver.vars[id as usize].binding = Some(ty.clone());
+    if let Some(info) = solver.vars.get_mut(id as usize) {
+        info.binding = Some(ty.clone());
+    }
     Ok(deref(solver, &ty))
 }
 
@@ -388,11 +419,17 @@ fn unify_inner(
     let b = deref(solver, b);
     match (&a, &b) {
         (Ty::Never, Ty::Var(y)) => {
-            solver.vars[*y as usize].bottom_only = true;
+            let Some(info) = solver.vars.get_mut(*y as usize) else {
+                return Err(UnifyError::Mismatch(a, b));
+            };
+            info.bottom_only = true;
             Ok(Ty::Var(*y))
         }
         (Ty::Var(x), Ty::Never) => {
-            solver.vars[*x as usize].bottom_only = true;
+            let Some(info) = solver.vars.get_mut(*x as usize) else {
+                return Err(UnifyError::Mismatch(a, b));
+            };
+            info.bottom_only = true;
             Ok(Ty::Var(*x))
         }
         (Ty::Var(x), Ty::Var(y)) if x == y => Ok(Ty::Var(*x)),
@@ -474,7 +511,10 @@ fn assign_inner(
         // Bottom is assignable to every type without constraining an
         // unbound target variable; later non-bottom uses determine its type.
         if let Ty::Var(ve) = e {
-            solver.vars[ve as usize].bottom_only = true;
+            let Some(info) = solver.vars.get_mut(ve as usize) else {
+                return Err(UnifyError::Mismatch(e, a));
+            };
+            info.bottom_only = true;
         }
         return Ok(());
     }

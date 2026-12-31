@@ -124,7 +124,10 @@ fn cli_plugin_load_and_descriptor_errors_abort_before_user_code() {
 fn cli_test_runner_enables_plugins_by_default_and_accepts_no_plugins() {
     let project = TempProject::new("runner");
     install_fixture(&project, "lvtestplugin");
-    project.write("sample_test.lv", "import lvtestplugin\nprint(lvtestplugin.add(1, 2))\n");
+    project.write(
+        "sample_test.lv",
+        "import lvtestplugin\n_value = lvtestplugin.add(1, 2)\nif _value is int {\n    print(_value)\n}\n",
+    );
     let out = run_cli_in(&["test", "--root", project.dir.to_str().expect("root")], &project.dir, None);
     assert!(out.status.success(), "stdout={} stderr={}", stdout(&out), stderr(&out));
     assert_eq!(stdout(&out), "3\nok   sample_test\n\n1 passed, 0 failed\n");
@@ -145,7 +148,9 @@ fn repl_imports_plugins_by_default_and_honors_no_plugins() {
     let out = run_cli_in(
         &["repl"],
         &project.dir,
-        Some("import lvtestplugin\nprint(lvtestplugin.add(4, 5))\nexit\n"),
+        Some(
+            "import lvtestplugin\n_value = lvtestplugin.add(4, 5); if _value is int { print(_value) }\nexit\n",
+        ),
     );
     assert!(out.status.success(), "stderr={}", stderr(&out));
     assert_eq!(
@@ -508,6 +513,24 @@ fn cli_rejects_plugin_host_type_and_value_export_name_collision() {
             && err.contains("same name as a value export"),
         "run must reject colliding plugin metadata: {err}"
     );
+}
+
+#[test]
+fn repl_plugin_and_source_identity_eviction_stays_distinct() {
+    let project = TempProject::new("repl_plugin_source_identity");
+    install_fixture(&project, "lvtestplugin");
+    let source_path = project.dir.join("lvtestplugin.lv");
+    let escaped = common::lv_string(&source_path.to_string_lossy());
+    let bad_source = common::lv_string("value: string = \"old\"\nthrow \"src-boom\"\n");
+    let good_source = common::lv_string("value: int = 7\n");
+    let input = format!(
+        "import lvtestplugin\nimport std.fs\nfs.write_text({escaped}, {bad_source})\nimport lvtestplugin as a2\nfs.write_text({escaped}, {good_source})\nimport lvtestplugin as a3\na3.value + 1\nexit\n"
+    );
+    let out = run_cli_in(&["repl"], &project.dir, Some(&input));
+    assert!(out.status.success(), "stdout={} stderr={}", stdout(&out), stderr(&out));
+    assert!(stdout(&out).contains("8\n"), "stdout={}", stdout(&out));
+    assert!(stderr(&out).contains("src-boom"), "stderr={}", stderr(&out));
+    assert!(!stderr(&out).contains("type mismatch"), "stderr={}", stderr(&out));
 }
 
 #[test]

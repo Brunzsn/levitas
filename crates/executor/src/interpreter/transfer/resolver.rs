@@ -14,15 +14,72 @@ use levitas_core::value::{EnumTypeVal, RecordTypeVal};
 pub(crate) struct NominalTypeRegistry {
     records: HashMap<RecordTypeKey, Rc<RecordTypeVal>>,
     enums: HashMap<EnumTypeKey, Rc<EnumTypeVal>>,
+    /// Insertion-version -> key for live record declarations. Versions are
+    /// monotone and let a failed throwaway compile unit release exactly the
+    /// entries it added, even after later units have allocated their own.
+    record_versions: std::collections::BTreeMap<u64, RecordTypeKey>,
+    enum_versions: std::collections::BTreeMap<u64, EnumTypeKey>,
+    next_version: u64,
 }
 
 impl NominalTypeRegistry {
+    pub(crate) fn len(&self) -> usize {
+        self.records.len() + self.enums.len()
+    }
+
+    /// Current insertion watermark. Anything added after this watermark
+    /// belongs to the compile unit whose checkpoint was taken here.
+    pub(crate) fn version(&self) -> u64 {
+        self.next_version
+    }
+
+    /// Remove every registry entry inserted with a version in
+    /// [`start`, `end`). Used when a failed or quarantined compile unit's
+    /// protos and environment are discarded.
+    pub(crate) fn release_range(&mut self, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        let records: Vec<(u64, RecordTypeKey)> = self
+            .record_versions
+            .range(start..end)
+            .map(|(version, key)| (*version, key.clone()))
+            .collect();
+        for (version, key) in records {
+            self.records.remove(&key);
+            self.record_versions.remove(&version);
+        }
+        let enums: Vec<(u64, EnumTypeKey)> = self
+            .enum_versions
+            .range(start..end)
+            .map(|(version, key)| (*version, key.clone()))
+            .collect();
+        for (version, key) in enums {
+            self.enums.remove(&key);
+            self.enum_versions.remove(&version);
+        }
+    }
+
+    fn insert_record(&mut self, key: RecordTypeKey, typ: Rc<RecordTypeVal>) {
+        let version = self.next_version;
+        self.next_version += 1;
+        self.records.insert(key.clone(), typ);
+        self.record_versions.insert(version, key);
+    }
+
+    fn insert_enum(&mut self, key: EnumTypeKey, typ: Rc<EnumTypeVal>) {
+        let version = self.next_version;
+        self.next_version += 1;
+        self.enums.insert(key.clone(), typ);
+        self.enum_versions.insert(version, key);
+    }
+
     pub(crate) fn resolve_record(&mut self, key: &RecordTypeKey) -> Rc<RecordTypeVal> {
         if let Some(existing) = self.records.get(key) {
             return existing.clone();
         }
         let typ = key.to_type();
-        self.records.insert(key.clone(), typ.clone());
+        self.insert_record(key.clone(), typ.clone());
         typ
     }
 
@@ -31,7 +88,7 @@ impl NominalTypeRegistry {
             return existing.clone();
         }
         let typ = key.to_type();
-        self.enums.insert(key.clone(), typ.clone());
+        self.insert_enum(key.clone(), typ.clone());
         typ
     }
 
@@ -43,7 +100,7 @@ impl NominalTypeRegistry {
         if let Some(existing) = self.records.get(&key) {
             return existing.clone();
         }
-        self.records.insert(key, typ.clone());
+        self.insert_record(key, typ.clone());
         typ
     }
 
@@ -55,16 +112,20 @@ impl NominalTypeRegistry {
         if let Some(existing) = self.enums.get(&key) {
             return existing.clone();
         }
-        self.enums.insert(key, typ.clone());
+        self.insert_enum(key, typ.clone());
         typ
     }
 
     pub(crate) fn seed_record(&mut self, key: RecordTypeKey, typ: Rc<RecordTypeVal>) {
-        self.records.entry(key).or_insert(typ);
+        if !self.records.contains_key(&key) {
+            self.insert_record(key, typ);
+        }
     }
 
     pub(crate) fn seed_enum(&mut self, key: EnumTypeKey, typ: Rc<EnumTypeVal>) {
-        self.enums.entry(key).or_insert(typ);
+        if !self.enums.contains_key(&key) {
+            self.insert_enum(key, typ);
+        }
     }
 }
 

@@ -14,7 +14,7 @@ pub(in crate::interpreter) use loading::{
 pub(in crate::interpreter) use paths::{
     absolutize_path, canonical_identity, find_project_root_from, strip_verbatim_prefix,
 };
-pub(in crate::interpreter) use registry::ModuleEnv;
+pub(in crate::interpreter) use registry::{ModuleEnv, ModuleInitCheckpoint};
 
 use crate::interpreter::Interpreter;
 use levitas_core::error::{err_kind, IResult};
@@ -39,6 +39,8 @@ pub(in crate::interpreter) struct ModuleLoader {
     /// Ordered plugin search directories. Relative entries resolve against
     /// the active project root; absolute entries are used as supplied.
     pub(in crate::interpreter) plugin_search_dirs: Vec<PathBuf>,
+    /// Module environment slots reclaimed from evicted uninitialized modules.
+    free_module_slots: Vec<usize>,
 }
 
 impl ModuleLoader {
@@ -54,7 +56,24 @@ impl ModuleLoader {
             project_root_override: None,
             dynamic_plugins: false,
             plugin_search_dirs: Vec::new(),
+            free_module_slots: Vec::new(),
         }
+    }
+
+    pub(in crate::interpreter) fn alloc_module_env(
+        &mut self,
+        display: String,
+        identity: Rc<str>,
+    ) -> usize {
+        while let Some(id) = self.free_module_slots.pop() {
+            if id != 0 && id < self.modules.len() {
+                self.modules[id] = ModuleEnv::new(display, identity);
+                return id;
+            }
+        }
+        let id = self.modules.len();
+        self.modules.push(ModuleEnv::new(display, identity));
+        id
     }
 
     pub(in crate::interpreter) fn set_dynamic_plugin_loading(&mut self, enabled: bool) {
@@ -122,13 +141,17 @@ impl ModuleLoader {
     /// shares the identity.
     pub(in crate::interpreter) fn resolve_module_identity(&self, identity: &str) -> Option<usize> {
         if let Some(&id) = self.module_cache.get(identity) {
-            return Some(id);
+            if id == 0 || self.modules.get(id).is_some_and(|env| env.initialized) {
+                return Some(id);
+            }
         }
         let mut matches = self
             .modules
             .iter()
             .enumerate()
-            .filter(|(_, env)| &*env.identity == identity)
+            .filter(|(id, env)| {
+                &*env.identity == identity && (*id == 0 || env.initialized)
+            })
             .map(|(id, _)| id);
         let first = matches.next()?;
         if first == 0 {
@@ -305,6 +328,47 @@ impl ModuleLoader {
         for key in stale {
             self.module_cache.remove(&key);
         }
+        let mut freed: Vec<usize> = targets.into_iter().collect();
+        freed.sort_unstable();
+        for id in freed {
+            if id == 0 {
+                continue;
+            }
+            let Some(env) = self.modules.get(id) else {
+                continue;
+            };
+            // Executed, checkpointed, or quarantined modules may have escaped
+            // values bound to this module id; keep their environment alive
+            // instead of overwriting the slot.
+            if env.quarantined || env.body_started || env.init_checkpoint.is_some() {
+                continue;
+            }
+            self.release_module_env_slot(id);
+        }
+    }
+
+    /// Keep one tombstoned slot ready for the next retry while any
+    /// quarantined incarnation is alive, so repeated escaping retries do not
+    /// grow the module table from the first failure onward.
+    pub(in crate::interpreter) fn ensure_free_module_env_slot(&mut self) {
+        if !self.free_module_slots.is_empty() {
+            return;
+        }
+        let id = self.modules.len();
+        self.modules.push(ModuleEnv::new(String::new(), Rc::from("")));
+        self.free_module_slots.push(id);
+    }
+
+    /// Tombstone one non-root environment slot and return it to the free
+    /// list. Used after all values referencing it have been verified
+    /// unreachable (failed non-escaping init or an unreferenced quarantine).
+    pub(in crate::interpreter) fn release_module_env_slot(&mut self, id: usize) {
+        if id == 0 || id >= self.modules.len() || self.free_module_slots.contains(&id) {
+            return;
+        }
+        self.modules[id] = ModuleEnv::new(String::new(), Rc::from(""));
+        self.module_cache.retain(|_, target| *target != id);
+        self.free_module_slots.push(id);
     }
 }
 
@@ -383,8 +447,10 @@ impl Interpreter {
         for value in exports.values() {
             self.register_cells_deep(value);
         }
-        let id = self.loader.modules.len();
-        let mut env = ModuleEnv::new(dotted.to_string(), Rc::from(identity.as_str()));
+        let id = self
+            .loader
+            .alloc_module_env(dotted.to_string(), Rc::from(identity.as_str()));
+        let env = &mut self.loader.modules[id];
         env.set_exports(
             exports
                 .into_iter()
@@ -392,7 +458,6 @@ impl Interpreter {
                 .collect(),
         );
         env.initialized = true;
-        self.loader.modules.push(env);
         self.loader.module_cache.insert(identity, id);
         id
     }
