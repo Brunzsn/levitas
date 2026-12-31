@@ -3,6 +3,8 @@
 mod common;
 
 use common::{run_cli, stderr, stdout, TempProject};
+use levitas_plugin_loader::library_filename;
+use levitas_plugin_test_support::fixture_library;
 
 #[test]
 fn cli_help_and_version_flags_and_words() {
@@ -169,9 +171,17 @@ fn cli_lint_does_not_execute_code_or_load_dynamic_plugins() {
     project.write("levitas.toml", "");
     let module = project.write("side.lv", "print(\"module-body-ran\")\n");
     assert!(module.exists());
-    project.write("src/evil.dll", "not a plugin library");
-    project.write("src/evil.so", "not a plugin library");
-    let main = project.write("main.lv", "import side\nimport evil\nprint(1)\n");
+    // Install a valid dynamic plugin in src/. If lint ever enabled dynamic
+    // plugin loading, the type checker would resolve this import cleanly and
+    // the unresolved-plugin note below would disappear.
+    let plugin_dest = project.dir.join("src").join(library_filename("lvtestplugin"));
+    std::fs::create_dir_all(plugin_dest.parent().expect("src parent")).expect("create src");
+    std::fs::copy(
+        fixture_library().expect("build lvtestplugin fixture"),
+        &plugin_dest,
+    )
+    .expect("copy fixture plugin");
+    let main = project.write("main.lv", "import side\nimport lvtestplugin\nprint(1)\n");
     let out = run_cli(
         &[
             "lint",
@@ -186,6 +196,10 @@ fn cli_lint_does_not_execute_code_or_load_dynamic_plugins() {
     let err = stderr(&out);
     assert!(!err.contains("module-body-ran"), "{err}");
     assert!(!err.contains("error["), "{err}");
+    assert!(
+        err.contains("run 'lv check' for full type verification"),
+        "lint must keep dynamic plugins disabled: {err}"
+    );
 }
 
 #[test]
