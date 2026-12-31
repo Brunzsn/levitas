@@ -143,6 +143,30 @@ impl BuiltinId {
             BuiltinId::Print | BuiltinId::Input | BuiltinId::Args | BuiltinId::Exit
         )
     }
+
+    /// Builtins whose result is a deterministic function of their constant
+    /// arguments and can safely be evaluated at compile time.
+    ///
+    /// `now()` is dispatch-pure but reads the clock, so folding it would
+    /// freeze time-dependent calls to their compile-time value. `range()`
+    /// and `enumerate()` are excluded too: folding them would materialize
+    /// potentially huge container constants (including in uncalled code)
+    /// instead of producing them at runtime.
+    pub const fn is_foldable(self) -> bool {
+        matches!(
+            self,
+            BuiltinId::Length
+                | BuiltinId::Type
+                | BuiltinId::String
+                | BuiltinId::Bytes
+                | BuiltinId::Integer
+                | BuiltinId::Float
+                | BuiltinId::Boolean
+                | BuiltinId::Abs
+                | BuiltinId::Min
+                | BuiltinId::Max
+        )
+    }
 }
 
 /// Argument view shared by the owned and borrowed builtin dispatchers:
@@ -1290,6 +1314,22 @@ mod tests {
         }
         for id in [BuiltinId::Print, BuiltinId::Input, BuiltinId::Args, BuiltinId::Exit] {
             assert!(!id.is_pure(), "{id:?} must not be pure");
+        }
+        assert!(!BuiltinId::Now.is_foldable(), "now() must not be constant-folded");
+        assert!(!BuiltinId::Range.is_foldable(), "range() must not be constant-folded");
+        assert!(!BuiltinId::Enumerate.is_foldable(), "enumerate() must not be constant-folded");
+        for id in [
+            BuiltinId::Length,
+            BuiltinId::Type,
+            BuiltinId::String,
+            BuiltinId::Integer,
+            BuiltinId::Float,
+            BuiltinId::Boolean,
+            BuiltinId::Abs,
+            BuiltinId::Min,
+            BuiltinId::Max,
+        ] {
+            assert!(id.is_foldable(), "{id:?} must be foldable");
         }
         let e = builtin_keyword_error("abs", 9);
         assert_eq!(e.kind(), "arity");

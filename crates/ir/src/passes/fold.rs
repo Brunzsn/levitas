@@ -304,7 +304,7 @@ fn fold_builtin_call(
         _ => return None,
     };
     let id = BuiltinId::from_name(name)?;
-    if !id.is_pure() {
+    if !id.is_foldable() {
         return None;
     }
     let mut values = Vec::with_capacity(args.len());
@@ -904,5 +904,63 @@ mod tests {
         assert_eq!(value_insts[0].line, Line::new(11));
         assert!(folded_bool(&function, 1));
         assert!(folded_bool(&function, 2));
+    }
+
+    #[test]
+    fn does_not_fold_time_dependent_now_builtin() {
+        let mut function = function_with(
+            vec![
+                Value::BuiltinRef("now"),
+                Value::BuiltinRef("abs"),
+                Value::int(-3),
+                Value::BuiltinRef("range"),
+                Value::int(3),
+            ],
+            vec![
+                inst(
+                    HirInstKind::Call {
+                        callee: Operand::Const(ConstId(0)),
+                        args: vec![],
+                        kwargs: vec![],
+                    },
+                    0,
+                    31,
+                ),
+                inst(
+                    HirInstKind::Call {
+                        callee: Operand::Const(ConstId(1)),
+                        args: vec![Operand::Const(ConstId(2))],
+                        kwargs: vec![],
+                    },
+                    1,
+                    32,
+                ),
+                inst(
+                    HirInstKind::Call {
+                        callee: Operand::Const(ConstId(3)),
+                        args: vec![Operand::Const(ConstId(4))],
+                        kwargs: vec![],
+                    },
+                    2,
+                    33,
+                ),
+            ],
+        );
+        function.annotate_value(ValueId(0), ValueClass::Scalar);
+        function.annotate_value(ValueId(1), ValueClass::Scalar);
+        function.annotate_value(ValueId(2), ValueClass::Owned);
+        let stats = fold_function(&mut function);
+        assert_eq!(stats.folded_insts, 1);
+        let Inst(now_call) = &function.body.stmts[0] else {
+            panic!("expected Inst");
+        };
+        assert!(matches!(now_call.kind, HirInstKind::Call { .. }));
+        assert_eq!(now_call.line, Line::new(31));
+        assert_eq!(folded_value(&function, 1), Value::int(3));
+        let Inst(range_call) = &function.body.stmts[2] else {
+            panic!("expected Inst");
+        };
+        assert!(matches!(range_call.kind, HirInstKind::Call { .. }));
+        assert_eq!(range_call.line, Line::new(33));
     }
 }

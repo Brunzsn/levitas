@@ -481,3 +481,50 @@ fn branch_simplification_preserves_linear_arguments() {
     assert!(matches!(f.blocks[0].term, Terminator::Branch { .. }));
     assert_eq!(f.blocks.len(), 3);
 }
+
+#[test]
+fn does_not_fold_time_dependent_now_builtin() {
+    let mut f = test_function(vec![
+        Value::BuiltinRef("now"),
+        Value::BuiltinRef("abs"),
+        Value::int(-3),
+    ]);
+    f.entry = BlockId(0);
+    for value in 0..2 {
+        f.annotate_value(ValueId(value), ValueClass::Scalar);
+    }
+    f.blocks = vec![test_block(
+        vec![],
+        vec![
+            test_inst(
+                InstKind::Call {
+                    callee: Operand::Const(ConstId(0)),
+                    args: vec![],
+                    kwargs: vec![],
+                },
+                vec![ValueId(0)],
+                31,
+            ),
+            test_inst(
+                InstKind::Call {
+                    callee: Operand::Const(ConstId(1)),
+                    args: vec![Operand::Const(ConstId(2))],
+                    kwargs: vec![],
+                },
+                vec![ValueId(1)],
+                32,
+            ),
+        ],
+        Terminator::Return(Some(Operand::Value(ValueId(1)))),
+    )];
+    verify_ok(&f);
+    let (folded, _) = fold_and_propagate_scalars(&mut f);
+    verify_ok(&f);
+    assert_eq!(folded, 1);
+    assert!(matches!(f.blocks[0].insts[0].kind, InstKind::Call { .. }));
+    assert_eq!(f.blocks[0].insts[0].line, Line::new(31));
+    let InstKind::Const(const_id) = f.blocks[0].insts[1].kind else {
+        panic!("expected folded abs constant");
+    };
+    assert_eq!(f.constants[const_id.index()], Value::int(3));
+}

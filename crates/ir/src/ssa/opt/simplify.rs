@@ -201,7 +201,7 @@ fn try_fold_inst(
                 _ => return None,
             };
             let id = BuiltinId::from_name(callee_name)?;
-            if !id.is_pure() {
+            if !id.is_foldable() {
                 return None;
             }
             let mut values = Vec::with_capacity(args.len());
