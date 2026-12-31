@@ -4,11 +4,14 @@ use super::*;
 
 impl Interpreter {
     pub(crate) fn make_callback(&mut self, callee: &Value) -> Callback {
+        levitas_core::host::drain_pending_callback_removals();
         self.register_cells_deep(callee);
         let id = self.next_callback_id;
         self.next_callback_id += 1;
         self.callback_scope.borrow_mut().insert(id, callee.clone());
-        Callback::scope_owned(Rc::downgrade(&self.callback_scope), self.id, id)
+        let callback = Callback::scope_owned(Rc::downgrade(&self.callback_scope), self.id, id);
+        levitas_core::host::drain_pending_callback_removals();
+        callback
     }
 
     pub(crate) fn invoke_callback(&mut self, callback: &Callback, args: &[Value], line: usize) -> IResult<Value> {

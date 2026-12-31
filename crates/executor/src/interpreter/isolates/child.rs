@@ -250,7 +250,7 @@ fn run_child_isolate_inner(
         .map(|proto| Rc::new(proto.clone().into_proto()))
         .collect();
     child.active_proto_count = shared_program.active_proto_count;
-    child.proto_slot_reuse_disabled.set(true);
+    child.shared_proto_floor.set(shared_program.core_len);
     child.external_queue = child_queue;
     child.external_cancel = Some(signal);
     // Installing the parent signal arms the single safepoint gate:

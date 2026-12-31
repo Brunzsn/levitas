@@ -739,6 +739,51 @@ fn shared_reentrancy_via_callback_does_not_deadlock() {
 }
 
 #[test]
+fn callback_drop_queues_scope_removal_across_threads_and_borrows() {
+    let scope: Rc<CallbackScope> = Rc::new(RefCell::new(HashMap::new()));
+    scope.borrow_mut().insert(7, Value::int(7));
+    let cb = Callback::scope_owned(Rc::downgrade(&scope), 42, 7);
+    std::thread::spawn(move || {
+        drop(cb);
+    })
+    .join()
+    .expect("drop callback on another thread");
+    levitas_core::host::drain_pending_callback_removals();
+    assert!(
+        !scope.borrow().contains_key(&7),
+        "off-thread last drop must drain from the owning scope"
+    );
+
+    scope.borrow_mut().insert(8, Value::int(8));
+    let cb = Callback::scope_owned(Rc::downgrade(&scope), 42, 8);
+    let guard = scope.borrow_mut();
+    drop(cb);
+    levitas_core::host::drain_pending_callback_removals();
+    assert!(guard.contains_key(&8), "entry must wait for the borrow to end");
+    drop(guard);
+    levitas_core::host::drain_pending_callback_removals();
+    assert!(
+        !scope.borrow().contains_key(&8),
+        "borrowed-scope drop must retry and drain after the borrow ends"
+    );
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let foreign = std::thread::spawn(move || {
+        let _ = tx.send(std::thread::current().id());
+    });
+    let foreign_id = rx.recv().expect("foreign thread id");
+    foreign.join().expect("foreign thread");
+    scope.borrow_mut().insert(9, Value::int(9));
+    let cb = Callback::scope_owned_with_thread(Rc::downgrade(&scope), 42, 9, foreign_id);
+    drop(cb);
+    levitas_core::host::drain_pending_callback_removals();
+    assert!(
+        !scope.borrow().contains_key(&9),
+        "foreign-origin callback must clean up on its scope-owning thread"
+    );
+}
+
+#[test]
 fn callback_origin_is_recorded_and_checked() {
     assert_send_sync::<Callback>();
     let scope: Rc<CallbackScope> = Rc::new(RefCell::new(HashMap::new()));

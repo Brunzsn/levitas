@@ -7,6 +7,16 @@ use super::*;
 use levitas_syntax::ast::Stmt;
 
 impl Interpreter {
+    /// Record that proto indices in [0, end) have been handed to another
+    /// interpreter/isolate via a shared-program snapshot. Slots below the
+    /// floor are never overwritten/reused; later tail slots remain reclaimable.
+    pub(in crate::interpreter) fn mark_proto_program_shared(&self, end: usize) {
+        let end = end.min(self.vm_core_protos.len());
+        if end > self.shared_proto_floor.get() {
+            self.shared_proto_floor.set(end);
+        }
+    }
+
     pub(in crate::interpreter) fn module_init_checkpoint(
         &self,
         module_id: usize,
@@ -61,16 +71,16 @@ impl Interpreter {
     }
 
     fn merge_free_proto_ranges(&mut self) {
-        if self.free_proto_ranges.len() <= 1 {
-            return;
-        }
+        let floor = self.shared_proto_floor.get();
         self.free_proto_ranges.sort_unstable_by_key(|range| range.start);
         let mut merged: Vec<std::ops::Range<usize>> =
             Vec::with_capacity(self.free_proto_ranges.len());
         for range in self.free_proto_ranges.drain(..) {
-            if range.is_empty() {
+            let start = range.start.max(floor);
+            if start >= range.end {
                 continue;
             }
+            let range = start..range.end;
             if let Some(last) = merged.last_mut() {
                 if range.start <= last.end {
                     if range.end > last.end {
@@ -82,6 +92,10 @@ impl Interpreter {
             merged.push(range);
         }
         self.free_proto_ranges = merged;
+    }
+
+    fn normalize_free_proto_ranges(&mut self) {
+        self.merge_free_proto_ranges();
     }
 
     fn consume_free_proto_range(&mut self, base: usize, len: usize) {
@@ -129,17 +143,22 @@ impl Interpreter {
         let end = base.saturating_add(len);
         debug_assert!(end <= self.vm_core_protos.len());
         let end = end.min(self.vm_core_protos.len());
-        let placeholder = Rc::new(crate::interpreter::vm::CoreProto::default());
-        for slot in &mut self.vm_core_protos[base..end] {
-            *slot = placeholder.clone();
+        self.normalize_free_proto_ranges();
+        let floor = self.shared_proto_floor.get();
+        let mutable_start = base.max(floor);
+        if mutable_start < end {
+            let placeholder = Rc::new(crate::interpreter::vm::CoreProto::default());
+            for slot in &mut self.vm_core_protos[mutable_start..end] {
+                *slot = placeholder.clone();
+            }
+            self.clear_proto_cache_range(mutable_start, end - mutable_start);
+            self.free_proto_ranges.push(mutable_start..end);
+            self.merge_free_proto_ranges();
         }
-        self.clear_proto_cache_range(base, end - base);
         self.active_proto_count = self.active_proto_count.saturating_sub(end - base);
-        self.free_proto_ranges.push(base..end);
-        self.merge_free_proto_ranges();
         if !keep_tail_free {
             while let Some(last) = self.free_proto_ranges.last() {
-                if last.end == self.vm_core_protos.len() {
+                if last.end == self.vm_core_protos.len() && last.start >= floor {
                     let start = last.start;
                     self.free_proto_ranges.pop();
                     self.vm_core_protos.truncate(start);
@@ -157,17 +176,14 @@ impl Interpreter {
         self.shared_program_cache = None;
     }
 
-    /// Release the compiled protos and nominal declarations owned by a
-    /// discarded compile unit. Tail free space is trimmed only when allowed;
-    /// while another quarantine remains alive the high-water table length is
-    /// kept stable so repeated escaping retries plateau instead of oscillating.
     /// Reserve one reusable proto range matching the largest live
     /// quarantine when no existing free range fits, keeping the table's
     /// high-water length stable from the first escaping failure onward.
     pub(in crate::interpreter) fn ensure_quarantine_proto_headroom(&mut self) {
-        if self.proto_slot_reuse_disabled.get() || self.quarantined_modules.is_empty() {
+        if self.quarantined_modules.is_empty() {
             return;
         }
+        self.normalize_free_proto_ranges();
         let needed = self
             .quarantined_modules
             .values()
@@ -191,6 +207,10 @@ impl Interpreter {
         self.shared_program_cache = None;
     }
 
+    /// Release the compiled protos and nominal declarations owned by a
+    /// discarded compile unit. Tail free space is trimmed only when allowed;
+    /// while another quarantine remains alive the high-water table length is
+    /// kept stable so repeated escaping retries plateau instead of oscillating.
     pub(in crate::interpreter) fn release_quarantined_compile_state(
         &mut self,
         checkpoint: &crate::interpreter::loader::ModuleInitCheckpoint,
@@ -321,17 +341,15 @@ impl Interpreter {
             flow_line_zero,
             repl_result,
         };
-        let mut candidate_bases: Vec<usize> = Vec::new();
-        if !self.proto_slot_reuse_disabled.get() {
-            let mut free: Vec<(usize, usize)> = self
-                .free_proto_ranges
-                .iter()
-                .filter(|range| !range.is_empty())
-                .map(|range| (range.end - range.start, range.start))
-                .collect();
-            free.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-            candidate_bases.extend(free.into_iter().map(|(_, start)| start));
-        }
+        self.normalize_free_proto_ranges();
+        let mut free: Vec<(usize, usize)> = self
+            .free_proto_ranges
+            .iter()
+            .filter(|range| !range.is_empty())
+            .map(|range| (range.end - range.start, range.start))
+            .collect();
+        free.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let mut candidate_bases: Vec<usize> = free.into_iter().map(|(_, start)| start).collect();
         let tail_base = self.vm_core_protos.len();
         candidate_bases.push(tail_base);
         let mut chosen: Option<(usize, Vec<Rc<crate::interpreter::vm::CoreProto>>, usize)> = None;

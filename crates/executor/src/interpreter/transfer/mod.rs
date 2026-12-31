@@ -279,10 +279,6 @@ impl Interpreter {
         callable: &Value,
         args: &[Value],
     ) -> Result<PreparedModuleTransfer, HostError> {
-        // A transfer can hand this compiled program to another interpreter
-        // whose values may later return. Keep proto slots immutable once
-        // sharing starts; free-range reuse is a local optimization only.
-        self.proto_slot_reuse_disabled.set(true);
         match callable {
             Value::VmFunction(_) | Value::NativeFunction(_) | Value::Builtin(_) | Value::BuiltinRef(_) => {}
             other => {
@@ -451,12 +447,7 @@ impl Interpreter {
         })
     }
 
-    /// Install this interpreter's compiled program table from `source`
-    /// for an in-process destination. Idempotent when the same program is
-    /// already installed.
-    pub fn share_compiled_program_from(&mut self, source: &Interpreter) -> Result<(), HostError> {
-        source.proto_slot_reuse_disabled.set(true);
-        self.proto_slot_reuse_disabled.set(true);
+    fn install_compiled_program_from(&mut self, source: &Interpreter) -> Result<(), HostError> {
         if self.vm_core_protos.is_empty() {
             self.vm_core_protos = source.vm_core_protos.clone();
             self.active_proto_count = source.active_proto_count;
@@ -478,6 +469,17 @@ impl Interpreter {
         }
     }
 
+    /// Install this interpreter's compiled program table from `source`
+    /// for an in-process destination. Idempotent when the same program is
+    /// already installed.
+    pub fn share_compiled_program_from(&mut self, source: &Interpreter) -> Result<(), HostError> {
+        self.install_compiled_program_from(source)?;
+        let floor = self.vm_core_protos.len().max(source.vm_core_protos.len());
+        source.mark_proto_program_shared(floor);
+        self.mark_proto_program_shared(floor);
+        Ok(())
+    }
+
     /// Full in-process spawn preparation: snapshot `callable(args...)`
     /// and its reachable module environments, create a fresh
     /// destination interpreter sharing the compiled program, run
@@ -493,10 +495,13 @@ impl Interpreter {
     ) -> Result<FreshInterpreterTransfer, HostError> {
         let prepared = self.prepare_module_transfer(callable, args)?;
         let mut dest = Interpreter::new();
-        dest.share_compiled_program_from(self)?;
+        dest.install_compiled_program_from(self)?;
         let mut configure = configure;
         configure(&mut dest);
         let transfer = prepared.materialize_into(&mut dest)?;
+        let shared_len = self.vm_core_protos.len();
+        self.mark_proto_program_shared(shared_len);
+        dest.mark_proto_program_shared(shared_len);
         Ok(FreshInterpreterTransfer {
             interpreter: dest,
             transfer,

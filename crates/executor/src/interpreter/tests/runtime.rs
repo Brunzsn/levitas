@@ -371,6 +371,136 @@ fn repeated_escaping_retries_reclaim_old_quarantine_and_avoid_false_positive() {
 }
 
 #[test]
+fn failed_transfer_preparation_does_not_disable_quarantine_reclamation() {
+    let dir = std::env::temp_dir().join(format!(
+        "levitas-executor-module-failed-prep-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp project");
+    std::fs::write(
+        dir.join("b.lv"),
+        "from std.cell import cell\nstore: cell<(x: int) -> int> = cell((x: int) => x)\n",
+    )
+    .expect("write b");
+    std::fs::write(
+        dir.join("a.lv"),
+        "import b\n_offset: int = 10\nrecord PrepRec { value }\nfunction _f(x: int) -> int { return x + _offset }\nb.store.set(_f)\nthrow \"a-boom\"\n",
+    )
+    .expect("write a");
+    let mut interp = Interpreter::new();
+    interp.register_bundled_modules().expect("bundled modules");
+    interp.set_project_root(dir.clone());
+    let run = |interp: &mut Interpreter, src: &str| {
+        let tokens = lexer::lex(src).expect("lex");
+        let stmts = parser::parse(tokens).expect("parse");
+        interp.run_repl(&stmts)
+    };
+    run(&mut interp, "import b\n").expect("import b");
+    assert!(interp.prepare_module_transfer(&Value::int(1), &[]).is_err());
+    assert_eq!(
+        interp.shared_proto_floor.get(),
+        0,
+        "failed preparation must not freeze proto slots"
+    );
+    run(&mut interp, "function keep(x: int) -> int { return x }\n").expect("declare keep");
+    let keep = interp.get_global("keep").expect("keep binding");
+    assert!(
+        interp
+            .prepare_module_transfer(&keep, &[Value::task(1)])
+            .is_err(),
+        "task arguments are non-transferable"
+    );
+    assert_eq!(
+        interp.shared_proto_floor.get(),
+        0,
+        "failed snapshot walk must not freeze proto slots"
+    );
+
+    let mut samples = Vec::new();
+    for _ in 0..5 {
+        assert!(run(&mut interp, "import a\n").is_err());
+        samples.push((
+            interp.core_proto_count(),
+            interp.nominal_type_count(),
+            interp.module_env_count(),
+            interp.quarantined_modules.len(),
+            interp.vm_core_protos.len(),
+        ));
+    }
+    assert!(
+        samples.iter().all(|sample| *sample == samples[0]),
+        "failed preparations must leave escaping retries bounded: {:?}",
+        samples
+    );
+    run(&mut interp, "b.store.set((x: int) => x)\n").expect("overwrite escaped closure");
+    assert!(interp.quarantined_modules.is_empty());
+    assert_eq!(interp.nominal_type_count(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn shared_program_floor_keeps_post_floor_escapes_reclaimable() {
+    let dir = std::env::temp_dir().join(format!(
+        "levitas-executor-module-shared-floor-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp project");
+    std::fs::write(
+        dir.join("b.lv"),
+        "from std.cell import cell\nstore: cell<(x: int) -> int> = cell((x: int) => x)\n",
+    )
+    .expect("write b");
+    std::fs::write(
+        dir.join("a.lv"),
+        "import b\n_offset: int = 10\nrecord FloorRec { value }\nfunction _f(x: int) -> int { return x + _offset }\nb.store.set(_f)\nthrow \"a-boom\"\n",
+    )
+    .expect("write a");
+    let mut interp = Interpreter::new();
+    interp.register_bundled_modules().expect("bundled modules");
+    interp.set_project_root(dir.clone());
+    let run = |interp: &mut Interpreter, src: &str| {
+        let tokens = lexer::lex(src).expect("lex");
+        let stmts = parser::parse(tokens).expect("parse");
+        interp.run_repl(&stmts)
+    };
+    run(&mut interp, "import b\n").expect("import b");
+    let mut dest = Interpreter::new();
+    dest.share_compiled_program_from(&interp).expect("share compiled program");
+    let floor = interp.shared_proto_floor.get();
+    assert!(floor > 0, "sharing must freeze the handed-out proto prefix");
+    assert_eq!(dest.shared_proto_floor.get(), floor);
+
+    let mut samples = Vec::new();
+    for _ in 0..5 {
+        assert!(run(&mut interp, "import a\n").is_err());
+        assert_eq!(interp.shared_proto_floor.get(), floor);
+        assert_eq!(interp.quarantined_modules.len(), 1);
+        samples.push((
+            interp.core_proto_count(),
+            interp.nominal_type_count(),
+            interp.module_env_count(),
+            interp.vm_core_protos.len(),
+        ));
+    }
+    assert!(
+        samples.iter().all(|sample| *sample == samples[0]),
+        "post-floor escaping retries must stay bounded: {:?}",
+        samples
+    );
+    assert!(
+        samples[0].3 >= floor,
+        "proto table must retain the immutable shared prefix"
+    );
+    run(&mut interp, "b.store.set((x: int) => x)\n").expect("overwrite escaped closure");
+    assert!(interp.quarantined_modules.is_empty());
+    assert_eq!(interp.nominal_type_count(), 0);
+    assert!(interp.vm_core_protos.len() <= samples[0].3);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn nursery_sweep_reclaims_new_cycle_under_large_retained_heap() {
     let mut interp = Interpreter::new();
     interp.register_bundled_modules().expect("bundled modules");

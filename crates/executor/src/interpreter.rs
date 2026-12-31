@@ -264,10 +264,11 @@ pub struct Interpreter {
     /// environment and proto/nominal state stay alive while escaped values
     /// reference that module slot, and are released once unreferenced.
     quarantined_modules: HashMap<usize, ModuleInitCheckpoint>,
-    /// Once a program snapshot is handed to another interpreter/isolate,
-    /// proto slot reuse is disabled so already-shared proto indices stay
-    /// immutable for reverse transfers.
-    proto_slot_reuse_disabled: std::cell::Cell<bool>,
+    /// Exclusive upper bound of proto slots already handed to another
+    /// interpreter/isolate through a shared-program snapshot. Slots below
+    /// this floor stay immutable; ranges at/above it remain reclaimable and
+    /// reusable (repeated failed imports stay bounded even after spawning).
+    shared_proto_floor: std::cell::Cell<usize>,
     /// Per-proto cached eligibility for leaf-inline call execution
     /// (parallel to vm_core_protos; lazily filled: 0 unknown, 1 trivial
     /// return, 2 leaf inline, 3 not eligible).
@@ -388,7 +389,7 @@ impl Interpreter {
             active_proto_count: 0,
             free_proto_ranges: Vec::new(),
             quarantined_modules: HashMap::new(),
-            proto_slot_reuse_disabled: std::cell::Cell::new(false),
+            shared_proto_floor: std::cell::Cell::new(0),
             core_leaf_inline: Vec::new(),
             leaf_regs: [const { None }; 16],
             core_closure_names: Vec::new(),
@@ -1333,7 +1334,12 @@ impl Interpreter {
                 }
             }
         }
-        let callbacks: Vec<Value> = self.callback_scope.borrow().values().cloned().collect();
+        levitas_core::host::drain_pending_callback_removals();
+        let callbacks: Vec<Value> = self
+            .callback_scope
+            .try_borrow()
+            .map(|scope| scope.values().cloned().collect())
+            .unwrap_or_default();
         for value in &callbacks {
             if self.value_references_failed_module(
                 value,
@@ -1421,7 +1427,7 @@ impl Interpreter {
     }
 
     fn reclaim_unreachable_quarantined_modules(&mut self) {
-        if self.quarantined_modules.is_empty() || self.proto_slot_reuse_disabled.get() {
+        if self.quarantined_modules.is_empty() {
             return;
         }
         loop {

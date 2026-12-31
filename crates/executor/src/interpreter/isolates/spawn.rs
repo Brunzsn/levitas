@@ -251,6 +251,7 @@ impl Interpreter {
         // the owner's pending/shielded state, so a child spawned by an
         // already-cancelled owner inherits it at attachment.
         self.apply_external_cancel();
+        let shared_program_len = self.vm_core_protos.len();
         let shared_program: SharedProgramCache = match &self.shared_program_cache {
             Some(cached)
                 if cached.core_len == self.vm_core_protos.len()
@@ -321,6 +322,9 @@ impl Interpreter {
             .clone()
             .unwrap_or_else(|| Arc::new(DedicatedThreadIsolateSpawner));
         let join_handle = spawner.spawn_isolate_thread(job)?;
+        // The child now owns a snapshot of [0, shared_program_len); freeze
+        // that prefix while keeping later tail slots reclaimable.
+        self.mark_proto_program_shared(shared_program_len);
         shared.store_join(join_handle);
         self.external_queue.register_pending();
         let key = self.vm_register_task(handle.clone(), TaskKind::External, false);
