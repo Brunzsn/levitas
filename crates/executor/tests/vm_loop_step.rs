@@ -218,7 +218,7 @@ fn iteration_snapshots_and_mutation_all_kinds() {
     check(
         "non_iterable_type_error",
         "function f(){ try { for x in 5 { } } catch e { return [e.kind, e.message] } }\nf()",
-        "ok:[\"type\", \"cannot iterate over number\"]",
+        "ok:[\"type\", \"cannot iterate over int\"]",
     );
 }
 
@@ -415,7 +415,7 @@ it = make_seq([1, 2, 3, 4])
 seen = []
 for x in it { seen = seen + [x]
 pair = it.next()
-if pair[0] { seen = seen + pair } }
+if not pair.done { seen = seen + [true, pair.value] } }
 [seen, it.steps()]
 "#,
     );

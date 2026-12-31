@@ -258,7 +258,7 @@ fn iteration_snapshots_and_range_loops() {
     check(
         "for_range_arg_error",
         "function f(){ try { for i in range(\"x\") { } } catch e { return [e.kind, e.message] } }\nf()",
-        "ok:[\"type\", \"range() argument must be a number, got string\"]",
+        "ok:[\"type\", \"range() argument must be an integer, got string\"]",
     );
 }
 
@@ -278,24 +278,24 @@ fn dispatch_fast_path_regressions_141() {
         "ok:[[17, 7, 60, 2.4, 2, 248832, 4, 13, 9, 384, 0, false, false, true, true, false, true], [9, 5, 14, 3.5, 1, 49, 2, 7, 5, 28, 1, false, false, true, true, false, true]]",
     );
     check(
-        "float_mixed_runtime_ops",
-        "function g(x, y) { return [x + y, x - y, x * y, x / y, x % y, x < y, x == y, x != y] } [g(7.5, 2.0), g(1, 0.5)]",
+        "float_runtime_ops",
+        "function g(x, y) { return [x + y, x - y, x * y, x / y, x % y, x < y, x == y, x != y] } [g(7.5, 2.0), g(1.0, 0.5)]",
         "ok:[[9.5, 5.5, 15, 3.75, 1.5, false, false, true], [1.5, 0.5, 0.5, 2, 0, false, false, true]]",
     );
     check(
         "mixed_and_string_eq_via_vars",
         "function h(a, b) { return [a == b, a != b] } [h(1, 1.0), h(1, 2.0), h(\"x\", \"x\"), h(\"x\", \"y\")]",
-        "ok:[[true, false], [false, true], [true, false], [false, true]]",
+        "ok:[[false, true], [false, true], [true, false], [false, true]]",
     );
     check(
         "unary_runtime_ops",
-        "function u(a, b, c) { return [-a, not b, ~c] } [u(5, true, 5), u(2.5, none, 5.0)]",
+        "function u(a, b, c) { return [-a, not b, ~c] } [u(5, true, 5), u(2.5, none, 5)]",
         "ok:[[-5, false, -6], [-2.5, true, -6]]",
     );
     check(
         "bitnot_nonintegral_delegates",
         "function u(c) { return ~c }\ntry { r = u(2.5) } catch e { r = [e.kind, e.message] }\nr",
-        "ok:[\"value\", \"bitwise operand must be an integer\"]",
+        "ok:[\"type\", \"bitwise operand must be an integer, got float\"]",
     );
     // The captured variable is first bound standalone (t = v), so
     // materialisation goes through compile_expr(Var) ->

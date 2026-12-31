@@ -134,7 +134,7 @@ print(seen)
         .expect("run keyword plugin script");
     assert_eq!(
         out.text(),
-        "5\n9\nhello, Ada\nhello, world\n[\"number\", \"none\", \"number\"]\n[\"number\"]\n42\n11\n[\"arity|native function lvtestplugin.add() got multiple values for argument 'a'\", \"arity|native function lvtestplugin.add() got an unexpected keyword argument 'z'\", \"arity|native function lvtestplugin.add() missing required argument(s): 'b'\", \"arity|native function lvtestplugin.probe() missing required argument(s): 'a'\"]\n"
+        "5\n9\nhello, Ada\nhello, world\n[\"int\", \"none\", \"int\"]\n[\"int\"]\n42\n11\n[\"arity|native function lvtestplugin.add() got multiple values for argument 'a'\", \"arity|native function lvtestplugin.add() got an unexpected keyword argument 'z'\", \"arity|native function lvtestplugin.add() missing required argument(s): 'b'\", \"arity|native function lvtestplugin.probe() missing required argument(s): 'a'\"]\n"
     );
 }
 
@@ -282,7 +282,7 @@ fn embedder_plugin_async_host_types_and_context_bridge() {
          42\n\
          42\n\
          42\n\
-         [true, 9]\n\
+         RecvResult { done: false, value: 9 }\n\
          none\n"
     );
 }

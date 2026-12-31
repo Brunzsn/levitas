@@ -123,7 +123,7 @@ fn existing_calls_and_recursion_still_work() {
     err_contains("function f(a, b) { return a }\nf(1)", "function 'f' missing required argument(s): 'b'");
     err_contains("function f(a, b) { return a }\nf(1, 2, 3)", "function 'f' expects at most 2 argument(s), got 3");
     // Non-callable values keep their existing error shape.
-    err_contains("x=1\nx()", "cannot call value of type number");
+    err_contains("x=1\nx()", "cannot call value of type int");
 }
 
 

@@ -131,7 +131,7 @@ f()
     let out = run_repr(
         r#"
 function key_kind(k) {
-  try { k + 9223372036854775807; return "float" } catch e { return "int" }
+  return type(k)
 }
 k1 = 1
 k2 = 1.0
@@ -139,7 +139,7 @@ m = {k1: "a", k2: "b", 2: "c"}
 [m.get(1), length(m), m.keys(), key_kind(m.keys()[0])]
 "#,
     );
-    assert_eq!(out, "[\"b\", 2, [1, 2], \"int\"]");
+    assert_eq!(out, "[\"a\", 3, [1, 1, 2], \"int\"]");
 }
 
 #[test]
@@ -157,7 +157,7 @@ f()
     );
     assert_eq!(
         out,
-        "[\"type\", \"cannot construct record from 5 (type number)\"]"
+        "[\"type\", \"cannot construct record from 5 (type int)\"]"
     );
 
     // Enum type as non-dotted head requires a variant before fields.
@@ -336,7 +336,7 @@ fn imported_and_captured_sources_resolve_at_runtime() {
 from std.math import pi
 xs = [pi, 1, pi]
 m = {pi: 2, "k": pi}
-[length(xs), xs[0] > 3, m[pi], m["k"] > 3]
+[length(xs), xs[0] > 3.0, m[pi], m["k"] > 3.0]
 "#,
     );
     assert_eq!(out, "[3, true, 2, true]");

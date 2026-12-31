@@ -1,6 +1,6 @@
 use crate::channel::ChannelInner;
 use crate::host::{HostError, HostValue, NativeFnVal};
-use crate::number::{float_to_i64, numbers_eq, write_number, Number};
+use crate::number::{numbers_eq, write_number, Number};
 #[cfg(test)]
 use crate::number::numbers_cmp;
 use std::cell::{Cell as StdCell, RefCell};
@@ -81,7 +81,7 @@ pub enum Value {
 /// one match is the single source of the exact label strings, so the
 /// borrowed view and the materialized type() result cannot diverge.
 enum TypeName<'a> {
-    /// One of the fifteen fixed labels (none, bool, number, string,
+    /// One of the sixteen fixed labels (none, bool, int, float, string,
     /// bytes, list, map, function, host, cell, task, channel, module,
     /// error, type); eligible for the intern cache below.
     Static(&'static str),
@@ -93,9 +93,9 @@ enum TypeName<'a> {
 thread_local! {
     // Interned Value::Str payloads for the fixed static type labels.
     // Bounded by construction: interned_static_type_name is called
-    // only with TypeName::Static payloads (the fifteen literals in
+    // only with TypeName::Static payloads (the sixteen literals in
     // type_name_parts), so dynamic record/enum names are never
-    // inserted and the map holds at most fifteen entries per thread.
+    // inserted and the map holds at most sixteen entries per thread.
     // Thread-local because the cached Rc<StrVal> payloads are not
     // Send and Value itself is Rc-based (not Send/Sync): a cached
     // clone is only ever produced and consumed on the thread that
@@ -419,7 +419,8 @@ impl Value {
         match self {
             Value::None => TypeName::Static("none"),
             Value::Bool(_) => TypeName::Static("bool"),
-            Value::Number(_) => TypeName::Static("number"),
+            Value::Number(Number::Int(_)) => TypeName::Static("int"),
+            Value::Number(Number::Float(_)) => TypeName::Static("float"),
             Value::Str(_) => TypeName::Static("string"),
             Value::Bytes(_) => TypeName::Static("bytes"),
             Value::List(_) => TypeName::Static("list"),
@@ -795,12 +796,12 @@ fn str_bytes_equality_hash(bytes: &[u8]) -> u64 {
 }
 
 fn number_equality_hash(number: Number) -> Option<u64> {
-    // Canonical numeric hash compatible with `numbers_eq`: an integral
-    // float in i64 range (including -0.0, which converts to 0) hashes
-    // exactly like the equal `Int`; every other non-NaN float hashes by
-    // its bits, and equal floats (`a == b` on f64, -0.0/0.0 already
-    // handled above) have identical bits. NaN is unequal to everything,
-    // including itself, so it is not indexable.
+    // Split numeric hash compatible with `numbers_eq`: int and float are
+    // distinct runtime types and hash under distinct tags, so `1` and `1.0`
+    // are distinct map keys. Equal floats have identical bits except for
+    // 0.0/-0.0, which both normalize to +0.0's bits because `-0.0 == 0.0`.
+    // NaN is unequal to everything, including itself, so it is not
+    // indexable.
     const TAG_INT: u64 = 0x51_7c_c1_b7_27_22_0a_95;
     const TAG_FLOAT: u64 = 0x27_22_0a_95_51_7c_c1_b7;
     match number {
@@ -812,13 +813,10 @@ fn number_equality_hash(number: Number) -> Option<u64> {
         Number::Float(f) => {
             if f.is_nan() {
                 None
-            } else if let Some(i) = float_to_i64(f) {
-                let mut seed = TAG_INT;
-                eq_hash_add(&mut seed, i as u64);
-                Some(eq_hash_finish(seed))
             } else {
+                let bits = if f == 0.0 { 0.0f64.to_bits() } else { f.to_bits() };
                 let mut seed = TAG_FLOAT;
-                eq_hash_add(&mut seed, f.to_bits());
+                eq_hash_add(&mut seed, bits);
                 Some(eq_hash_finish(seed))
             }
         }
@@ -829,8 +827,7 @@ fn number_equality_hash(number: Number) -> Option<u64> {
 /// provable for this value. Contract for `Some`: whenever two values
 /// compare equal under `PartialEq` *in either direction*, their hashes
 /// are equal. Callers still verify candidates with the real `==`, so
-/// hash collisions (including deliberate int/float canonicalization)
-/// can only cost time, never change the result. `None` propagates out
+/// hash collisions can only cost time, never change the result. `None` propagates out
 /// of containers, so any key containing a non-indexable part is
 /// non-indexable as a whole — except inside identity leaves (cell,
 /// task, channel, functions), whose equality never descends into the

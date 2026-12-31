@@ -22,7 +22,7 @@ again = cancel(t)
 "#);
     assert_eq!(
         v,
-        "[true, true, \"cancelled|task cancelled\", \"cancelled|task cancelled\", [\"type|std.task.cancel() argument must be a task, got number\", \"type|std.task.cancel() argument must be a task, got string\", \"task|task has already completed\"], []]"
+        "[true, true, \"cancelled|task cancelled\", \"cancelled|task cancelled\", [\"type|std.task.cancel() argument must be a task, got int\", \"type|std.task.cancel() argument must be a task, got string\", \"task|task has already completed\"], []]"
     );
 }
 

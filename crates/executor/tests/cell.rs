@@ -348,7 +348,7 @@ c = cell(1)
 c = 99
 [type(c), c]
 "#);
-    assert_eq!(v.repr(), "[\"number\", 99]");
+    assert_eq!(v.repr(), "[\"int\", 99]");
 
     let e = err_of("cellindex", "from std.cell import cell\nc = cell(1)\nc[0] = 2");
     assert!(e.msg().contains("cannot assign index on <cell> (type cell)"), "{}", e.msg());
@@ -803,7 +803,7 @@ fn collector_reclaims_cells_arriving_via_iterator_step_and_next() {
     DROPS.store(0, Ordering::SeqCst);
     let (_p2, mut interp2) = collector_run(
         "nextcell",
-        "from myapp.celltest import make_manual_seq\nit = make_manual_seq()\npair = it.next()\ngot = pair[1]\npair = none\ngot = none\nit = none\n",
+        "from myapp.celltest import make_manual_seq\nit = make_manual_seq()\npair = it.next()\ngot = pair.value\npair = none\ngot = none\nit = none\n",
     );
     assert_eq!(interp2.collect_scoped_cycles(), 1);
     assert_eq!(DROPS.load(Ordering::SeqCst), 1);

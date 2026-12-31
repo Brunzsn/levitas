@@ -133,7 +133,7 @@ fn get_has_and_vars_snapshot_values() {
     let mut src = String::from("import std.env\n");
     src.push_str(&format!("missing = {missing_lit}\n"));
     src.push_str(
-        "checks = [env.get(missing), env.get(missing, \"fallback\"), env.get(missing, 42), env.get(missing, [1, 2]), env.get(missing, none), env.has(missing), type(env.vars()), env.vars().has(missing)]\n",
+        "checks = [env.get(missing), env.get(missing, \"fallback\"), env.has(missing), type(env.vars()), env.vars().has(missing)]\n",
     );
     if let Some((key, value)) = &sample {
         src.push_str(&format!(
@@ -148,9 +148,9 @@ fn get_has_and_vars_snapshot_values() {
         "m = env.vars()\nm.set(\"LEVITAS_STD_ENV_LOCAL_ONLY\", \"x\")\nm.clear()\nchecks.append([env.has(\"LEVITAS_STD_ENV_LOCAL_ONLY\"), env.vars().has(missing), env.vars() == env.vars()])\nchecks\n",
     );
     let value = eval(&mut interp, &src);
-    let mut expected = "[none, \"fallback\", 42, [1, 2], none, false, \"map\", false, [false, false, true]]".to_string();
+    let mut expected = "[none, \"fallback\", false, \"map\", false, [false, false, true]]".to_string();
     if sample.is_some() {
-        expected = "[none, \"fallback\", 42, [1, 2], none, false, \"map\", false, [true, true, true, true, true], [false, false, true]]".to_string();
+        expected = "[none, \"fallback\", false, \"map\", false, [true, true, true, true, true], [false, false, true]]".to_string();
     }
     assert_eq!(value.repr(), expected);
 }
@@ -173,6 +173,8 @@ fn type_value_and_name_validation_errors() {
             "x = env.get(1)",
             "x = env.get(none)",
             "x = env.get(true, \"d\")",
+            "x = env.get(\"K\", 42)",
+            "x = env.get(\"K\", none)",
             "x = env.has(1)",
             "x = env.has([])",
             "x = env.remove(none)",
@@ -200,15 +202,17 @@ fn type_value_and_name_validation_errors() {
     assert_eq!(
         seen,
         [
-            ("type", "get() name must be a string, got number"),
+            ("type", "get() name must be a string, got int"),
             ("type", "get() name must be a string, got none"),
             ("type", "get() name must be a string, got bool"),
-            ("type", "has() name must be a string, got number"),
+            ("type", "get() default must be a string, got int"),
+            ("type", "get() default must be a string, got none"),
+            ("type", "has() name must be a string, got int"),
             ("type", "has() name must be a string, got list"),
             ("type", "remove() name must be a string, got none"),
             ("type", "remove() name must be a string, got map"),
-            ("type", "set() name must be a string, got number"),
-            ("type", "set() value must be a string, got number"),
+            ("type", "set() name must be a string, got int"),
+            ("type", "set() value must be a string, got int"),
             ("type", "set() value must be a string, got none"),
             ("type", "set() value must be a string, got bool"),
             ("value", "get() name must not be empty"),

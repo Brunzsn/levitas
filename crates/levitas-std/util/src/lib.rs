@@ -46,27 +46,14 @@ pub fn validate_no_nul(text: &str, func: &str, what: &str) -> Result<(), HostErr
     Ok(())
 }
 
-/// Coerce a value under the SPEC 5.7 integer rule: exact integers over the
-/// full i64 range and finite integral floats are accepted. Other numbers
-/// fail `must be an integer`; non-numbers fail `must be a number, got TYPE`.
+/// Require an actual runtime `int` at an int-only stdlib site (SPEC 5.7):
+/// floats are never coerced, even when integral; convert explicitly with
+/// `integer(f)`. All non-int values fail with kind `"type"`.
 fn integer_value(value: &Value, func: &str, what: &str) -> Result<i64, HostError> {
     match value {
         Value::Number(Number::Int(i)) => Ok(*i),
-        Value::Number(Number::Float(f)) => {
-            if !f.is_finite()
-                || f.fract() != 0.0
-                || *f < -9223372036854775808.0
-                || *f >= 9223372036854775808.0
-            {
-                return Err(HostError::type_error(format!(
-                    "{}() {} must be an integer",
-                    func, what
-                )));
-            }
-            Ok(*f as i64)
-        }
         other => Err(HostError::type_error(format!(
-            "{}() {} must be a number, got {}",
+            "{}() {} must be an integer, got {}",
             func,
             what,
             other.type_name()
@@ -448,7 +435,7 @@ mod tests {
         assert_error(
             string_arg(&Value::int(1), "run", "name"),
             "type",
-            "run() name must be a string, got number",
+            "run() name must be a string, got int",
         );
         let bytes = Value::bytes(vec![1, 2, 3]);
         assert_eq!(bytes_arg(&bytes, "write", "data").unwrap(), &[1, 2, 3]);
@@ -460,32 +447,41 @@ mod tests {
 
         assert_eq!(integer_arg(&Value::int(0), "f", "count", 0).unwrap(), 0);
         assert_eq!(integer_arg(&Value::int(7), "f", "count", 0).unwrap(), 7);
-        assert_eq!(integer_arg(&Value::float(7.0), "f", "count", 0).unwrap(), 7);
-        assert_eq!(integer_arg(&Value::float(-0.0), "f", "count", 0).unwrap(), 0);
+        // Floats are never coerced, even when integral (SPEC 5.7).
+        assert_error(
+            integer_arg(&Value::float(7.0), "f", "count", 0),
+            "type",
+            "f() count must be an integer, got float",
+        );
+        assert_error(
+            integer_arg(&Value::float(-0.0), "f", "count", 0),
+            "type",
+            "f() count must be an integer, got float",
+        );
         assert_error(
             integer_arg(&Value::float(1.5), "f", "count", 0),
             "type",
-            "f() count must be an integer",
+            "f() count must be an integer, got float",
         );
         assert_error(
             integer_arg(&Value::float(f64::NAN), "f", "count", 0),
             "type",
-            "f() count must be an integer",
+            "f() count must be an integer, got float",
         );
         assert_error(
             integer_arg(&Value::float(f64::INFINITY), "f", "count", 0),
             "type",
-            "f() count must be an integer",
+            "f() count must be an integer, got float",
         );
         assert_error(
             integer_arg(&Value::float(9223372036854775808.0), "f", "count", 0),
             "type",
-            "f() count must be an integer",
+            "f() count must be an integer, got float",
         );
         assert_error(
             integer_arg(&Value::Bool(true), "f", "count", 0),
             "type",
-            "f() count must be a number, got bool",
+            "f() count must be an integer, got bool",
         );
         assert_error(
             integer_arg(&Value::int(-1), "f", "count", 0),
@@ -500,10 +496,14 @@ mod tests {
         assert_eq!(integer_arg(&Value::int(1), "f", "size", 1).unwrap(), 1);
 
         assert_eq!(timeout_arg(&Value::int(0), "wait").unwrap(), 0);
-        assert_eq!(timeout_arg(&Value::float(5.0), "wait").unwrap(), 5);
         assert_eq!(
             timeout_arg(&Value::int(i64::MAX), "wait").unwrap(),
             i64::MAX as u64
+        );
+        assert_error(
+            timeout_arg(&Value::float(5.0), "wait"),
+            "type",
+            "wait() timeout_ms must be an integer, got float",
         );
         assert_error(
             timeout_arg(&Value::int(-1), "wait"),
@@ -513,12 +513,12 @@ mod tests {
         assert_error(
             timeout_arg(&Value::float(1.5), "wait"),
             "type",
-            "wait() timeout_ms must be an integer",
+            "wait() timeout_ms must be an integer, got float",
         );
         assert_error(
             timeout_arg(&Value::Bool(false), "wait"),
             "type",
-            "wait() timeout_ms must be a number, got bool",
+            "wait() timeout_ms must be an integer, got bool",
         );
     }
 

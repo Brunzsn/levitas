@@ -388,8 +388,8 @@ mod tests {
                 inst(
                     HirInstKind::Map(vec![
                         (Operand::Const(ConstId(0)), Operand::Const(ConstId(2))),
-                        // Equal int/float keys fold to one entry: first key
-                        // object retained, last value wins.
+                        // Split numeric keys: int 1 and float 1.0 are distinct
+                        // keys and both entries are retained.
                         (Operand::Const(ConstId(4)), Operand::Const(ConstId(3))),
                     ]),
                     4,
@@ -438,9 +438,11 @@ mod tests {
             panic!("expected map constant");
         };
         let pairs = map.pairs();
-        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs.len(), 2);
         assert_eq!(pairs[0].0, Value::Number(Number::Int(1)));
-        assert_eq!(pairs[0].1, Value::int(20));
+        assert_eq!(pairs[0].1, Value::int(10));
+        assert_eq!(pairs[1].0, Value::Number(Number::Float(1.0)));
+        assert_eq!(pairs[1].1, Value::int(20));
 
         // Ownership annotations and cleanup table are preserved verbatim.
         assert_eq!(function.value_class(ValueId(2)), Some(ValueClass::Scalar));
@@ -650,7 +652,7 @@ mod tests {
         let stats = fold_function(&mut function);
         assert_eq!(stats.folded_insts, 8);
 
-        assert!(folded_bool(&function, 0)); // 1 == 1.0
+        assert!(!folded_bool(&function, 0)); // 1 == 1.0 is false (split types)
         assert!(!folded_bool(&function, 1)); // huge int != rounded float
         assert!(!folded_bool(&function, 2)); // NaN == NaN is false
         assert!(folded_bool(&function, 3)); // NaN != NaN is true

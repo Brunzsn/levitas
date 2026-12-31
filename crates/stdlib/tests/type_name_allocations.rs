@@ -35,8 +35,8 @@ fn type_builtin_allocations_static_interned_dynamic_result_only() {
     let static_values: Vec<(Value, &str)> = vec![
         (Value::None, "none"),
         (Value::Bool(true), "bool"),
-        (Value::int(1), "number"),
-        (Value::float(1.5), "number"),
+        (Value::int(1), "int"),
+        (Value::float(1.5), "float"),
         (Value::str("x"), "string"),
         (Value::bytes(vec![1, 2]), "bytes"),
         (Value::list(vec![]), "list"),

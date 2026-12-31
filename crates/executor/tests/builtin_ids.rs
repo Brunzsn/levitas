@@ -57,7 +57,7 @@ fn builtin_values_cover_every_interface() {
     check(
         "type_shapes",
         "[type(none), type(true), type(1), type(1.5), type(\"s\"), type(b\"s\"), type([1]), type({}), type(x => x), type(length)]",
-        "ok:[\"none\", \"bool\", \"number\", \"number\", \"string\", \"bytes\", \"list\", \"map\", \"function\", \"function\"]",
+        "ok:[\"none\", \"bool\", \"int\", \"float\", \"string\", \"bytes\", \"list\", \"map\", \"function\", \"function\"]",
     );
     check(
         "string_shapes",
@@ -76,18 +76,19 @@ fn builtin_values_cover_every_interface() {
     );
     check(
         "abs_min_max_shapes",
-        "[abs(-5), abs(-2.5), min(3, 1, 2), max(1.5, 2, 2.5), min(\"b\", \"a\"), max(b\"a\", b\"b\")]",
+        "[abs(-5), abs(-2.5), min(3, 1, 2), max(1.5, 2.0, 2.5), min(\"b\", \"a\"), max(b\"a\", b\"b\")]",
         "ok:[5, 2.5, 1, 2.5, \"a\", b\"b\"]",
     );
+    check_err("min_max_mixed_numeric", "[min(1, 2.5), max(1, 2.5)]", "type", "cannot compare float and int", 1);
     check(
-        "min_max_mixed_numeric_order",
-        "[min(1, 2.5), max(1, 2.5), min(2.0, 1), max(2.0, 1), min(3, 3.0), max(3, 3.0)]",
-        "ok:[1, 2.5, 1, 2, 3, 3]",
+        "min_max_same_type",
+        "[min(1, 2), max(1, 2), min(2.0, 1.0), max(2.0, 1.0), min(3, 3), max(3.0, 3.0)]",
+        "ok:[1, 2, 1, 2, 3, 3]",
     );
     check(
         "enumerate_range_now_args",
         r#"[enumerate([7, 8]), enumerate("aé"), enumerate(b"hi"), enumerate({"k": 1}), range(1, 5, 2), type(range(3)), type(now()), args(), length(args())]"#,
-        "ok:[[[0, 7], [1, 8]], [[0, \"a\"], [1, \"é\"]], [[0, 104], [1, 105]], [[0, \"k\"]], [1, 3], \"list\", \"number\", [], 0]",
+        "ok:[[Pair { first: 0, second: 7 }, Pair { first: 1, second: 8 }], [Pair { first: 0, second: \"a\" }, Pair { first: 1, second: \"é\" }], [Pair { first: 0, second: 104 }, Pair { first: 1, second: 105 }], [Pair { first: 0, second: \"k\" }], [1, 3], \"list\", \"float\", [], 0]",
     );
 }
 
@@ -96,7 +97,7 @@ fn every_builtin_arity_type_value_and_keyword_error_is_exact() {
     // length
     check_err("length_arity0", "length()", "arity", "length() expects 1 argument(s), got 0", 1);
     check_err("length_arity2", "length(1, 2)", "arity", "length() expects 1 argument(s), got 2", 1);
-    check_err("length_type", "length(1)", "type", "length() of 1 (type number)", 1);
+    check_err("length_type", "length(1)", "type", "length() of 1 (type int)", 1);
     check_err("length_kw", "length([1], x=1)", "arity", "length() does not accept keyword arguments", 1);
     check_err("length_kw_only", "length(x=[1])", "arity", "length() does not accept keyword arguments", 1);
 
@@ -118,11 +119,11 @@ fn every_builtin_arity_type_value_and_keyword_error_is_exact() {
     // bytes
     check_err("bytes_arity0", "bytes()", "arity", "bytes() expects 1 argument(s), got 0", 1);
     check_err("bytes_arity2", "bytes(1, 2)", "arity", "bytes() expects 1 argument(s), got 2", 1);
-    check_err("bytes_type", "bytes(5)", "type", "cannot convert number to bytes", 1);
+    check_err("bytes_type", "bytes(5)", "type", "cannot convert int to bytes", 1);
     check_err("bytes_none", "bytes(none)", "type", "cannot convert none to bytes", 1);
     check_err("bytes_range", "bytes([256])", "value", "byte value must be in 0..255", 1);
-    check_err("bytes_float", "bytes([1.5])", "value", "byte must be an integer", 1);
-    check_err("bytes_elem_type", "bytes([\"x\"])", "type", "byte must be a number, got string", 1);
+    check_err("bytes_float", "bytes([1.5])", "type", "byte must be an integer, got float", 1);
+    check_err("bytes_elem_type", "bytes([\"x\"])", "type", "byte must be an integer, got string", 1);
     check_err("bytes_kw", "bytes(x=1)", "arity", "bytes() does not accept keyword arguments", 1);
 
     // integer
@@ -150,16 +151,17 @@ fn every_builtin_arity_type_value_and_keyword_error_is_exact() {
     // min / max
     check_err("min_arity0", "min()", "arity", "min() expects at least 1 argument, got 0", 1);
     check_err("max_arity0", "max()", "arity", "max() expects at least 1 argument, got 0", 1);
-    check_err("min_type", "min(1, \"a\")", "type", "cannot compare string and number", 1);
-    check_err("max_type", "max(\"a\", 1)", "type", "cannot compare number and string", 1);
-    check_err("min_nan", "min(float(\"NaN\"), 1)", "value", "cannot compare NaN", 1);
+    check_err("min_type", "min(1, \"a\")", "type", "cannot compare string and int", 1);
+    check_err("max_type", "max(\"a\", 1)", "type", "cannot compare int and string", 1);
+    check_err("min_nan", "min(float(\"NaN\"), 1.0)", "value", "cannot compare NaN", 1);
+    check_err("min_mixed_numeric", "min(1, 1.0)", "type", "cannot compare float and int", 1);
     check_err("min_kw", "min(x=1)", "arity", "min() does not accept keyword arguments", 1);
     check_err("max_kw", "max(x=1)", "arity", "max() does not accept keyword arguments", 1);
 
     // enumerate
     check_err("enumerate_arity0", "enumerate()", "arity", "enumerate() expects 1 argument(s), got 0", 1);
     check_err("enumerate_arity2", "enumerate([1], 2)", "arity", "enumerate() expects 1 argument(s), got 2", 1);
-    check_err("enumerate_type", "enumerate(1)", "type", "enumerate() expects a list, string, map or bytes, got number", 1);
+    check_err("enumerate_type", "enumerate(1)", "type", "enumerate() expects a list, string, map or bytes, got int", 1);
     check_err("enumerate_kw", "enumerate(x=[1])", "arity", "enumerate() does not accept keyword arguments", 1);
 
     // range
@@ -167,8 +169,8 @@ fn every_builtin_arity_type_value_and_keyword_error_is_exact() {
     check_err("range_arity4", "range(1, 2, 3, 4)", "arity", "range() expects 1 or 2 or 3 argument(s), got 4", 1);
     check_err("range_step0", "range(0, 5, 0)", "value", "range() step must not be zero", 1);
     check_err("range_large", "range(0, 10000001)", "value", "range() is too large", 1);
-    check_err("range_type", "range(none)", "type", "range() argument must be a number, got none", 1);
-    check_err("range_float", "range(1.5)", "value", "range() argument must be an integer", 1);
+    check_err("range_type", "range(none)", "type", "range() argument must be an integer, got none", 1);
+    check_err("range_float", "range(1.5)", "type", "range() argument must be an integer, got float", 1);
     check_err("range_kw", "range(x=1)", "arity", "range() does not accept keyword arguments", 1);
 
     // input (error arms only: no read is attempted before validation)
@@ -180,9 +182,9 @@ fn every_builtin_arity_type_value_and_keyword_error_is_exact() {
 
     // exit (all error arms before process::exit)
     check_err("exit_arity2", "exit(1, 2)", "arity", "exit() expects 0 or 1 argument(s), got 2", 1);
-    check_err("exit_type", "exit(\"x\")", "type", "exit() argument must be a number, got string", 1);
-    check_err("exit_bool", "exit(true)", "type", "exit() argument must be a number, got bool", 1);
-    check_err("exit_float", "exit(1.5)", "value", "exit() argument must be an integer", 1);
+    check_err("exit_type", "exit(\"x\")", "type", "exit() argument must be an integer, got string", 1);
+    check_err("exit_bool", "exit(true)", "type", "exit() argument must be an integer, got bool", 1);
+    check_err("exit_float", "exit(1.5)", "type", "exit() argument must be an integer, got float", 1);
     check_err("exit_kw", "exit(code=0)", "arity", "exit() does not accept keyword arguments", 1);
 }
 
@@ -282,7 +284,7 @@ fn first_class_builtin_values_equality_display_and_dynamic_calls() {
     check(
         "first_class_values",
         "f = length\ng = length\np = print\n[type(f), string(f), f == g, f == p, f == length, min == max, [length, abs][1](-5), {\"f\": type}[\"f\"](1)]",
-        "ok:[\"function\", \"<builtin length>\", true, false, true, false, 5, \"number\"]",
+        "ok:[\"function\", \"<builtin length>\", true, false, true, false, 5, \"int\"]",
     );
     check(
         "dynamic_call_errors_and_success",
@@ -306,7 +308,7 @@ fn borrowed_builtins_preserve_cow_and_ownership() {
     check(
         "cow_and_ownership",
         "xs = [1, 2]\nn = length(xs)\nys = range(3)\nzs = range(3)\nys.append(9)\nen = enumerate(xs)\nxs.append(3)\nb = b\"hi\"\nc = bytes(b)\nc.append(33)\ns = \"abc\"\nt = string(s)\n[n, ys, zs, en, xs, b, c, s, t]",
-        "ok:[2, [0, 1, 2, 9], [0, 1, 2], [[0, 1], [1, 2]], [1, 2, 3], b\"hi\", b\"hi!\", \"abc\", \"abc\"]",
+        "ok:[2, [0, 1, 2, 9], [0, 1, 2], [Pair { first: 0, second: 1 }, Pair { first: 1, second: 2 }], [1, 2, 3], b\"hi\", b\"hi!\", \"abc\", \"abc\"]",
     );
 }
 

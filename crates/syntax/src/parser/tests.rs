@@ -129,7 +129,7 @@ fn elif_expression_desugars_to_nested_if_expr() {
     let ExprKind::IfExpr { else_expr, .. } = &value.kind else { panic!("expected if expression") };
     let ExprKind::IfExpr { cond, else_expr, .. } = &else_expr.kind else { panic!("expected nested if expression for elif") };
     assert!(matches!(&cond.kind, ExprKind::Var(name) if name == "b"));
-    assert!(matches!(&else_expr.kind, ExprKind::NumberLit(n) if *n == levitas_core::Number::Float(3.0)));
+    assert!(matches!(&else_expr.kind, ExprKind::NumberLit(n) if *n == levitas_core::Number::Int(3)));
 }
 
 #[test]

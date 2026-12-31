@@ -96,7 +96,7 @@ impl Value {
         if (host_api().value_as_float)(self.ptr, &mut out) == LV_OK {
             Ok(out)
         } else {
-            Err(type_error("number", self.type_name()))
+            Err(type_error("float", self.type_name()))
         }
     }
     pub fn as_str(&self) -> Result<&str> {

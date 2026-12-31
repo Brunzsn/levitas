@@ -57,17 +57,17 @@ try { channel([]) } catch e { msgs.append(e.kind + "|" + e.message) }
 rendezvous = channel(capacity = 0)
 zero = channel(0)
 bounded = channel(2)
-floatint = channel(2.0)
+try { channel(2.0) } catch e { msgs.append(e.kind + "|" + e.message) }
 m = {}
 m[rendezvous] = "hit"
 truthy = "falsy"
 if rendezvous { truthy = "truthy" }
-[type(rendezvous), string(rendezvous), truthy, rendezvous == rendezvous.copy(), rendezvous.copy() == rendezvous, rendezvous == bounded, rendezvous == zero, type(bounded), type(floatint), m[rendezvous.copy()], msgs]
+[type(rendezvous), string(rendezvous), truthy, rendezvous == rendezvous.copy(), rendezvous.copy() == rendezvous, rendezvous == bounded, rendezvous == zero, type(bounded), type(bounded.copy()), m[rendezvous.copy()], msgs]
 "##,
     );
     assert_eq!(
         v,
-        r#"["channel", "<channel>", "truthy", true, true, false, false, "channel", "channel", "hit", ["type|channel() capacity must be a number, got string", "type|channel() capacity must be an integer", "value|channel() capacity must not be negative", "arity|channel() expects 0 or 1 argument(s), got 2", "arity|native function std.channel.channel() got an unexpected keyword argument 'cap'", "type|channel() capacity must be a number, got none", "type|channel() capacity must be a number, got bool", "type|channel() capacity must be a number, got list"]]"#
+        r#"["channel", "<channel>", "truthy", true, true, false, false, "channel", "channel", "hit", ["type|channel() capacity must be an integer, got string", "type|channel() capacity must be an integer, got float", "value|channel() capacity must not be negative", "arity|channel() expects 0 or 1 argument(s), got 2", "arity|native function std.channel.channel() got an unexpected keyword argument 'cap'", "type|channel() capacity must be an integer, got none", "type|channel() capacity must be an integer, got bool", "type|channel() capacity must be an integer, got list", "type|channel() capacity must be an integer, got float"]]"#
     );
 }
 
@@ -131,7 +131,7 @@ odone = await order_task
     );
     assert_eq!(
         v,
-        r#"[[true, 1], [true, 2], "task", ["arg", "recv"], [true, "arg"], true]"#
+        r#"[RecvResult { done: false, value: 1 }, RecvResult { done: false, value: 2 }, "task", ["arg", "recv"], RecvResult { done: false, value: "arg" }, true]"#
     );
 }
 
@@ -150,14 +150,14 @@ t = ch.send(c)
 c.set(2)
 spawn(t)
 pair = await ch.receive()
-[pair[0], pair[1].get(), pair[1] == c, c.get()]
+[pair.done, pair.value.get(), pair.value == c, c.get()]
 "##,
     );
     // The call evaluated the argument (the cell handle); the
     // transfer snapshot is built when the send task executes, so
     // the copy sees the value as of task start -- and is still an
     // independent cell in the receiver.
-    assert_eq!(v, r#"[true, 2, false, 2]"#);
+    assert_eq!(v, r#"[false, 2, false, 2]"#);
 }
 
 #[test]
@@ -171,7 +171,7 @@ from std.task import spawn, yield_now
 ch = channel(1)
 log = []
 async function sender(v) { await ch.send(v); log.append("s:" + string(v)) }
-async function receiver(tag) { pair = await ch.receive(); log.append(tag + ":" + string(pair[1])); return pair[1] }
+async function receiver(tag) { pair = await ch.receive(); log.append(tag + ":" + string(pair.value)); return pair.value }
 async function share(t) { return await t }
 async function main() {
     spawn(sender(1))
@@ -204,7 +204,7 @@ await main()
     );
     assert_eq!(
         v,
-        r#"[1, 2, 3, ["s:1", "r1:1", "r2:2", "r3:3", "s:2", "s:3"], [true, 9], [true, 9], true]"#
+        r#"[1, 2, 3, ["s:1", "r1:1", "r2:2", "r3:3", "s:2", "s:3"], RecvResult { done: false, value: 9 }, RecvResult { done: false, value: 9 }, true]"#
     );
 }
 
@@ -263,7 +263,7 @@ out
     );
     assert_eq!(
         v,
-        r#"[true, true, [true, 1], [true, 2], [false, none], "channel|send on closed channel", [false, none], "channel|send on closed channel", [true, "a"], [false, none], true, [true, [false, none]]]"#
+        r#"[true, true, RecvResult { done: false, value: 1 }, RecvResult { done: false, value: 2 }, RecvResult { done: true, value: none }, "channel|send on closed channel", RecvResult { done: true, value: none }, "channel|send on closed channel", RecvResult { done: false, value: "a" }, RecvResult { done: true, value: none }, true, [true, RecvResult { done: true, value: none }]]"#
     );
 }
 
@@ -283,7 +283,7 @@ async function main() {
     s = ch.send([c, c])
     spawn(s)
     pair = await ch.receive()
-    got = pair[1]
+    got = pair.value
     got[0].set(99)
     cell_results = [got[0].get(), got[1].get(), got[0] == got[1], got[0] == c, c.get()]
     cyc = cell(none)
@@ -292,25 +292,25 @@ async function main() {
     s2 = ch.send(cyc)
     spawn(s2)
     pair2 = await ch.receive()
-    gotc = pair2[1]
+    gotc = pair2.value
     cycle_results = [gotc == cyc, gotc.get()[0] == gotc]
     base = cell(100)
     inc = () => base.get() + 1
     s3 = ch.send(inc)
     spawn(s3)
     pair3 = await ch.receive()
-    gotf = pair3[1]
+    gotf = pair3.value
     base.set(900)
     closure_results = [gotf(), base.get(), gotf == inc]
     s4 = ch.send(string)
     spawn(s4)
     pair4 = await ch.receive()
-    builtin_results = [pair4[1](42)]
+    builtin_results = [(pair4.value)(42)]
     inner = channel(1)
     s5 = ch.send(inner)
     spawn(s5)
     pair5 = await ch.receive()
-    gotch = pair5[1]
+    gotch = pair5.value
     await gotch.send("x")
     innerpair = await gotch.receive()
     channel_results = [gotch == inner, innerpair]
@@ -318,7 +318,7 @@ async function main() {
     s6 = ch.send(p)
     spawn(s6)
     pair6 = await ch.receive()
-    record_results = [pair6[1].x, pair6[1].y, pair6[1] == p, type(pair6[1])]
+    record_results = [pair6.value.x, pair6.value.y, pair6.value == p, type(pair6.value)]
     return [cell_results, cycle_results, closure_results, builtin_results, channel_results, record_results]
 }
 await main()
@@ -326,7 +326,7 @@ await main()
     );
     assert_eq!(
         v,
-        r#"[[99, 99, true, false, 10], [false, true], [101, 900, false], ["42"], [true, [true, "x"]], [1, 2, true, "Point"]]"#
+        r#"[[99, 99, true, false, 10], [false, true], [101, 900, false], ["42"], [true, RecvResult { done: false, value: "x" }], [1, 2, true, "Point"]]"#
     );
 }
 #[test]
@@ -358,7 +358,7 @@ fn channel_transfer_many_record_and_enum_types_rebind_to_destination() {
         }
     }
     let src = format!(
-        "from std.channel import channel\nfrom std.task import spawn\n{decls}function make_all() {{ return [{values}] }}\nasync function main() {{\n    ch = channel(1)\n    s = ch.send(make_all())\n    spawn(s)\n    pair = await ch.receive()\n    got = pair[1]\n    exp = make_all()\n    return [got == exp, got[0].x, got[2].x]\n}}\nawait main()\n"
+        "from std.channel import channel\nfrom std.task import spawn\n{decls}function make_all() {{ return [{values}] }}\nasync function main() {{\n    ch = channel(1)\n    s = ch.send(make_all())\n    spawn(s)\n    pair = await ch.receive()\n    got = pair.value\n    exp = make_all()\n    return [got == exp, got[0].x, got[2].x]\n}}\nawait main()\n"
     );
     let v = eval_repr(&mut interp, &src);
     assert_eq!(v, "[true, 0, 1]");
@@ -380,7 +380,7 @@ async function main() {
     payload = [A { x: 1 }, B { x: 1 }, E1.V { x: 2 }, E2.V { x: 2 }, A, B, E1, E2]
     s = ch.send(payload)
     spawn(s)
-    got = (await ch.receive())[1]
+    got = (await ch.receive()).value
     return [got[0] == A { x: 1 }, got[0] is A, got[0] is B, got[1] == B { x: 1 }, got[1] is B, got[2] == E1.V { x: 2 }, got[2] is E1, got[2] is E2, got[3] == E2.V { x: 2 }, got[4] == A, got[5] == B, got[6] == E1, got[7] == E2, got[0] == got[1], got[2] == got[3]]
 }
 await main()
@@ -415,7 +415,7 @@ async function main() {
     s = ch.send(payload)
     spawn(s)
     pair = await ch.receive()
-    got = pair[1]
+    got = pair.value
     exp = [Point, PointAlias, Point { x: 1, y: 2 }, E1.B { x: 1 }, E2.B { x: 1 }]
     return [got == exp, got[0] == got[1], got[3] == got[4]]
 }
@@ -440,7 +440,7 @@ fn channel_transfer_enum_same_name_different_variants_stay_distinct() {
     );
     project.write(
         "main.lv",
-        "import c\nimport d\nfrom std.channel import channel\nfrom std.task import spawn\nasync function main() {\n    ch = channel(1)\n    s = ch.send([c.make(), d.make()])\n    spawn(s)\n    pair = await ch.receive()\n    got = pair[1]\n    return [got == [c.Kind.A, d.Kind.B], got[0] == d.Kind.A]\n}\nresult = await main()\n",
+        "import c\nimport d\nfrom std.channel import channel\nfrom std.task import spawn\nasync function main() {\n    ch = channel(1)\n    s = ch.send([c.make(), d.make()])\n    spawn(s)\n    pair = await ch.receive()\n    got = pair.value\n    return [got == [c.Kind.A, d.Kind.B], got[0] == d.Kind.A]\n}\nresult = await main()\n",
     );
     let mut interp = interp();
     interp
@@ -473,7 +473,7 @@ await ch.send(5)
     );
     assert_eq!(
         v,
-        r#"[[true, 5], ["task", "value|cannot transfer task across isolate boundary", "value|cannot transfer task across isolate boundary", "value|cannot transfer module namespace across isolate boundary"]]"#
+        r#"[RecvResult { done: false, value: 5 }, ["task", "value|cannot transfer task across isolate boundary", "value|cannot transfer task across isolate boundary", "value|cannot transfer module namespace across isolate boundary"]]"#
     );
 }
 
@@ -515,7 +515,7 @@ log
     );
     assert_eq!(
         v,
-        r#"["send:cancelled:task cancelled", "recv:cancelled:task cancelled", [true, 2], "parent-start", "inherited:cancelled", "parent-done", [true, 3]]"#
+        r#"["send:cancelled:task cancelled", "recv:cancelled:task cancelled", RecvResult { done: false, value: 2 }, "parent-start", "inherited:cancelled", "parent-done", RecvResult { done: false, value: 3 }]"#
     );
 }
 
@@ -545,7 +545,7 @@ await ch.send(3)
 log.append(await ch.receive())
 rch = channel()
 async function receiver3() {
-    try { pair = await rch.receive(); return "got:" + string(pair[1]) } catch e { return "err:" + e.kind + ":" + e.message }
+    try { pair = await rch.receive(); return "got:" + string(pair.value) } catch e { return "err:" + e.kind + ":" + e.message }
 }
 r3 = receiver3()
 spawn(r3)
@@ -564,7 +564,7 @@ log
     );
     assert_eq!(
         v,
-        r#"["err:cancelled:task cancelled", [true, 1], [true, 3], "err:cancelled:task cancelled", [true, 7], none]"#
+        r#"["err:cancelled:task cancelled", RecvResult { done: false, value: 1 }, RecvResult { done: false, value: 3 }, "err:cancelled:task cancelled", RecvResult { done: false, value: 7 }, none]"#
     );
 }
 
@@ -578,7 +578,7 @@ from std.channel import channel
 from std.task import cancel, shield, spawn, yield_now
 log = []
 ch = channel()
-async function recvbody() { pair = await ch.receive(); log.append("body-got:" + string(pair[1])); return pair }
+async function recvbody() { pair = await ch.receive(); log.append("body-got:" + string(pair.value)); return pair }
 async function sender() { await ch.send(7) }
 async function main() {
     sh = shield(recvbody)
@@ -597,7 +597,7 @@ async function main() {
 [await main(), log]
 "##,
     );
-    assert_eq!(v, r#"[[true, 7], ["body-got:7"]]"#);
+    assert_eq!(v, r#"[RecvResult { done: false, value: 7 }, ["body-got:7"]]"#);
     let mut interp_b = { let mut fresh = Interpreter::new(); fresh.register_bundled_modules().expect("bundled modules"); fresh };
     let v2 = eval_repr(
         &mut interp_b,
@@ -629,7 +629,7 @@ await main2()
     );
     assert_eq!(
         v2,
-        r#"[["yield:cancelled", "recv:cancelled:task cancelled"], [true, 5]]"#
+        r#"[["yield:cancelled", "recv:cancelled:task cancelled"], RecvResult { done: false, value: 5 }]"#
     );
 }
 
@@ -673,9 +673,9 @@ fn channel_graph_hooks_release_and_sweep() {
     assert_eq!(chval.as_channel_shared().map(|s| s.external_ref_count()), Some(1));
     let pair = eval_repr(
         &mut interp,
-        "await ch.send(ch)\np = await ch.receive()\n[p[0], p[1] == ch]",
+        "await ch.send(ch)\np = await ch.receive()\n[p.done, p.value == ch]",
     );
-    assert_eq!(pair, "[true, true]");
+    assert_eq!(pair, "[false, true]");
     assert_eq!(chval.as_channel_shared().map(|s| s.external_ref_count()), Some(2));
     eval_repr(&mut interp, "ch.close()");
     assert_eq!(interp.collect_channel_graph().channels_swept, 0);
@@ -735,10 +735,10 @@ async function stress() {
         c = channel(1)
         await c.send(i)
         p = await c.receive()
-        if p[1] != i { throw "mismatch" }
+        if p.value != i { throw "mismatch" }
         await c.send(c)
         q = await c.receive()
-        if q[1] != c { throw "self mismatch" }
+        if q.value != c { throw "self mismatch" }
         i = i + 1
     }
     return none
@@ -795,7 +795,7 @@ fn entry_file_imported_channel_binding() {
     interp.run_entry_file(&project.entry()).expect("entry should run");
     assert_eq!(
         eval_repr(&mut interp, "result"),
-        "[[true, 3], true, [false, none], [false, none]]"
+        "[RecvResult { done: false, value: 3 }, true, RecvResult { done: true, value: none }, RecvResult { done: true, value: none }]"
     );
 }
 
@@ -888,10 +888,10 @@ await ch.send(make(41))
 msgs = []
 try { await ch.receive() } catch e { msgs.append(e.kind + "|" + e.message) }
 pair = await ch.receive()
-[pair[0], pair[1].get(), msgs]
+[pair.done, pair.value.get(), msgs]
 "##,
     );
-    assert_eq!(v, r#"[true, 41, ["host|restore boom"]]"#);
+    assert_eq!(v, r#"[false, 41, ["host|restore boom"]]"#);
     // Exactly one wrapper tracked for ch (no leaked/duplicated
     // accounting from the failed attempt), still registered.
     assert_eq!(interp.live_channel_count(), 1);
@@ -923,10 +923,10 @@ await yield_now()
 await ch.send(make(7))
 first = await res
 pair = await ch.receive()
-[first, pair[0], pair[1].get()]
+[first, pair.done, pair.value.get()]
 "##,
     );
-    assert_eq!(v, r#"["host|restore boom", true, 7]"#);
+    assert_eq!(v, r#"["host|restore boom", false, 7]"#);
 }
 
 
@@ -959,7 +959,7 @@ async function main() {
 await main()
 "##,
     );
-    assert_eq!(v, r#"[[true, 41], "sender-done"]"#);
+    assert_eq!(v, r#"[RecvResult { done: false, value: 41 }, "sender-done"]"#);
 }
 
 #[test]
@@ -982,7 +982,7 @@ p3 = await h.ch.receive()
 [p1, p2, p3]
 "##,
     );
-    assert_eq!(v, r#"[[true, "list"], [true, "map"], [true, "record"]]"#);
+    assert_eq!(v, r#"[RecvResult { done: false, value: "list" }, RecvResult { done: false, value: "map" }, RecvResult { done: false, value: "record" }]"#);
 }
 
 #[test]
@@ -1039,7 +1039,7 @@ from std.isolate import spawn
 from std.task import cancel, yield_now
 async function child_recv(c) { return await c.receive() }
 async function child_send(c, v) { await c.send(v); return "sent" }
-async function child_call(c) { pair = await c.receive(); return pair[1](21) }
+async function child_call(c) { pair = await c.receive(); return (pair.value)(21) }
 async function child_make_fn(c) { g = (x) => x + 100; await c.send(g); return "made" }
 function seven(x) { return x * 7 }
 async function main() {
@@ -1067,7 +1067,7 @@ async function main() {
     ch5 = channel(1)
     t6 = spawn(child_make_fn, ch5)
     pair5 = await ch5.receive()
-    out.append(pair5[1](1))
+    out.append((pair5.value)(1))
     out.append(await t6)
     out.append(same_handle)
     return out
@@ -1077,7 +1077,7 @@ await main()
     );
     assert_eq!(
         v,
-        r#"["sent", [true, 41], [false, none], "cancelled|task cancelled", 147, 101, "made", true]"#
+        r#"["sent", RecvResult { done: false, value: 41 }, RecvResult { done: true, value: none }, "cancelled|task cancelled", 147, 101, "made", true]"#
     );
 }
 
@@ -1100,7 +1100,7 @@ async function main() {
 await main()
 "##,
     );
-    assert_eq!(v, r#"[[true, 99], "sent"]"#);
+    assert_eq!(v, r#"[RecvResult { done: false, value: 99 }, "sent"]"#);
 }
 
 
@@ -1120,17 +1120,18 @@ from std.task import spawn, yield_now
 msgs = []
 try { channel(1e30) } catch e { msgs.append(e.kind + "|" + e.message) }
 try { channel(-2.0) } catch e { msgs.append(e.kind + "|" + e.message) }
-try { channel(-0.5) } catch e { msgs.append(e.kind + "|" + e.message) }
+try { channel(2.0) } catch e { msgs.append(e.kind + "|" + e.message) }
+try { channel(-1) } catch e { msgs.append(e.kind + "|" + e.message) }
 huge = channel(9223372036854775807)
 log = []
-nz = channel(-0.0)
+nz = channel(0)
 async function nzsend() { await nz.send(1); log.append("nz-sent") }
 nzt = nzsend(); spawn(nzt)
 await yield_now(); await yield_now(); await yield_now()
 mid = log.copy()
 nzpair = await nz.receive()
 nzdone = await nzt
-fch = channel(2.0)
+fch = channel(2)
 await fch.send(1)
 await fch.send(2)
 flog = []
@@ -1147,7 +1148,7 @@ p3 = await fch.receive()
     );
     assert_eq!(
         v,
-        r#"[["type|channel() capacity must be an integer", "value|channel() capacity must not be negative", "type|channel() capacity must be an integer"], "channel", [], [true, 1], true, ["nz-sent"], [], [true, 1], "third-done", [true, 2], [true, 3]]"#
+        r#"[["type|channel() capacity must be an integer, got float", "type|channel() capacity must be an integer, got float", "type|channel() capacity must be an integer, got float", "value|channel() capacity must not be negative"], "channel", [], RecvResult { done: false, value: 1 }, true, ["nz-sent"], [], RecvResult { done: false, value: 1 }, "third-done", RecvResult { done: false, value: 2 }, RecvResult { done: false, value: 3 }]"#
     );
 }
 
@@ -1187,7 +1188,7 @@ out.append(type(sc.channel(1).receive()))
     );
     assert_eq!(
         v,
-        r#"[[[true, "ns"], [true, "cap"], true, [false, none], true, "task", "task"], ["type|channel has no method 'foo'", "arity|send() does not accept keyword arguments", "arity|receive() expects 0 argument(s), got 1"]]"#
+        r#"[[RecvResult { done: false, value: "ns" }, RecvResult { done: false, value: "cap" }, true, RecvResult { done: true, value: none }, true, "task", "task"], ["type|channel has no method 'foo'", "arity|send() does not accept keyword arguments", "arity|receive() expects 0 argument(s), got 1"]]"#
     );
 }
 
@@ -1205,11 +1206,11 @@ box = cell(0)
 function addg(x) { return x + G }
 function bump() { box.set(box.get() + 1); return box.get() }
 async function child_read(c) {
-    pair = await c.receive(); f = pair[1]
+    pair = await c.receive(); f = pair.value
     return [f(1), f == addg]
 }
 async function child_bump(c) {
-    pair = await c.receive(); bf = pair[1]
+    pair = await c.receive(); bf = pair.value
     r1 = bf(); r2 = bf()
     await c.send(bf)
     return [r1, r2, box.get()]
@@ -1223,7 +1224,7 @@ async function main() {
     t2 = spawn(child_bump, ch2)
     await ch2.send(bump)
     cres = await t2
-    pf = (await ch2.receive())[1]
+    pf = (await ch2.receive()).value
     pr = pf()
     return [ra, cres, pr, box.get(), pf == bump, addg(1)]
 }
@@ -1253,8 +1254,8 @@ from std.isolate import spawn
 import helper
 HG = 7
 async function child(c) {
-    hf = (await c.receive())[1]
-    bf = (await c.receive())[1]
+    hf = (await c.receive()).value
+    bf = (await c.receive()).value
     b1 = bf(); b2 = bf()
     await c.send([hf, helper.addh, helper.HG, bf])
     return [hf(1), hf == helper.addh, bf == helper.bump_h, b1, b2, helper.get_h(), helper.HG]
@@ -1265,7 +1266,7 @@ async function main() {
     await ch.send(helper.addh)
     await ch.send(helper.bump_h)
     cres = await t
-    back = (await ch.receive())[1]
+    back = (await ch.receive()).value
     pr = back[3]()
     helper_cell = helper.get_h()
     result = [cres, back[0] == back[1], back[0](2), back[2], pr, helper_cell, helper.HG, helper.addh(1)]
@@ -1303,7 +1304,7 @@ async function grandchild(c) { await c.send(addg); return "gc-done" }
 async function child_self(c) {
     gt = spawn(grandchild, c)
     pair = await c.receive()
-    return [pair[1](5), await gt, pair[1] == addg]
+    return [(pair.value)(5), await gt, pair.value == addg]
 }
 async function child_to_parent(c) {
     gt = spawn(grandchild, c)
@@ -1316,7 +1317,7 @@ async function main() {
     ch2 = channel(1)
     t2 = spawn(child_to_parent, ch2)
     pair = await ch2.receive()
-    r2 = [pair[1](5), pair[1] == addg, await t2]
+    r2 = [(pair.value)(5), pair.value == addg, await t2]
     return [r1, r2]
 }
 await main()
@@ -1373,7 +1374,7 @@ await main()
     );
     assert_eq!(
         v,
-        r#"[["channel|send on closed channel", "channel|send on closed channel", [false, none]], ["cancelled|task cancelled", [true, 2], "sent"], [[true, 9], "sent"]]"#
+        r#"[["channel|send on closed channel", "channel|send on closed channel", RecvResult { done: true, value: none }], ["cancelled|task cancelled", RecvResult { done: false, value: 2 }, "sent"], [RecvResult { done: false, value: 9 }, "sent"]]"#
     );
 }
 
@@ -1391,7 +1392,7 @@ async function receiver(c) {
     msgs = []
     try { await c.receive() } catch e { msgs.append(e.kind + "|" + e.message) }
     pair = await c.receive()
-    return [msgs, pair[0], pair[1].get()]
+    return [msgs, pair.done, pair.value.get()]
 }
 async function bad_sender(c) {
     dummy = yield_now()
@@ -1427,7 +1428,7 @@ await main()
     // the first thing received.
     assert_eq!(
         v,
-        r#"[[["host|restore boom"], true, 7], [["host|restore boom"], true, 11], [[true, 44], ["value|cannot transfer task across isolate boundary"]]]"#
+        r#"[[["host|restore boom"], false, 7], [["host|restore boom"], false, 11], [RecvResult { done: false, value: 44 }, ["value|cannot transfer task across isolate boundary"]]]"#
     );
 }
 
@@ -1562,7 +1563,7 @@ await main()
         ),
         other => panic!("expected waiter result list, got {:?}", other),
     };
-    assert_eq!(pair, "[false, none]");
+    assert_eq!(pair, "RecvResult { done: true, value: none }");
     assert_eq!(closed_ok, "true");
     assert_eq!(waited_shared.waiting_receiver_count(), 0);
     assert_eq!(interp.live_channel_count(), 1, "holder cell still roots it");
@@ -1644,7 +1645,7 @@ async function main() {
 await main()
 "##,
     );
-    assert_eq!(v, "[[true, 10], [true, 20], [true, 30]]");
+    assert_eq!(v, "[RecvResult { done: false, value: 10 }, RecvResult { done: false, value: 20 }, RecvResult { done: false, value: 30 }]");
 }
 
 /// Cancelling a task suspended on a channel
@@ -1678,5 +1679,5 @@ async function main() {
 await main()
 "##,
     );
-    assert_eq!(v, "[\"cancelled\", [true, 77]]");
+    assert_eq!(v, "[\"cancelled\", RecvResult { done: false, value: 77 }]");
 }

@@ -94,12 +94,12 @@ impl Interpreter {
             Ok(TryReceive::Received(snapshot)) => {
                 if let Some((_peek_id, value)) = peek_materialized.filter(|(id, _)| *id == snapshot.id()) {
                     self.note_values_deep(&value);
-                    ChannelStart::Immediate(Ok(Value::list(vec![Value::Bool(true), value])))
+                    ChannelStart::Immediate(Ok(levitas_core::value::recv_result_record(false, value)))
                 } else {
                     match self.vm_materialize_snapshot_value(&snapshot, line) {
                         Ok(value) => {
                             self.note_values_deep(&value);
-                            ChannelStart::Immediate(Ok(Value::list(vec![Value::Bool(true), value])))
+                            ChannelStart::Immediate(Ok(levitas_core::value::recv_result_record(false, value)))
                         }
                         Err(e) => {
                             channel.requeue_received_snapshot(snapshot);
@@ -116,7 +116,7 @@ impl Interpreter {
     }
 
     pub(in crate::interpreter) fn channel_closed_empty() -> Value {
-        Value::list(vec![Value::Bool(false), Value::None])
+        levitas_core::value::recv_result_record(true, Value::None)
     }
 
     /// Materialize one received snapshot into a detached
@@ -135,10 +135,10 @@ impl Interpreter {
 
     /// Translate a completed channel wait outcome into the task's
     /// result (SPEC 10.7): committed sends complete none, received
-    /// snapshots materialize (failures front-requeue the snapshot
-    /// with exact edge rollback, then error), closed-empty yields
-    /// [false, none], closed sends and cancellations raise their
-    /// exact catchable errors.
+    /// snapshots materialize into `RecvResult { done: false, value }`
+    /// (failures front-requeue the snapshot with exact edge rollback,
+    /// then error), closed-empty yields `RecvResult { done: true, value: none }`,
+    /// closed sends and cancellations raise their exact catchable errors.
     pub(in crate::interpreter) fn vm_channel_outcome_result(&mut self, send: bool, channel: Option<&Arc<ChannelShared>>, outcome: Option<WaitOutcome>, line: usize) -> Result<Value, RuntimeError> {
         match outcome {
             Some(WaitOutcome::Sent { .. }) if send => Ok(Value::None),
@@ -147,7 +147,7 @@ impl Interpreter {
                 match self.vm_materialize_snapshot_value(&snapshot, line) {
                     Ok(value) => {
                         self.note_values_deep(&value);
-                        Ok(Value::list(vec![Value::Bool(true), value]))
+                        Ok(levitas_core::value::recv_result_record(false, value))
                     }
                     Err(e) => {
                         if let Some(channel) = channel {

@@ -698,7 +698,7 @@ later
 
     let err = interp.await_task(&Value::int(1)).expect_err("non-task");
     assert_eq!(err.kind(), "type");
-    assert_eq!(err.message(), "await expects a task, got number");
+    assert_eq!(err.message(), "await expects a task, got int");
 }
 
 #[derive(Clone, Default)]
@@ -945,7 +945,7 @@ async function use_later(f, x) {
 ch = channel(1)
 await ch.send([later, later, sleep])
 pair = await ch.receive()
-vals = pair[1]
+vals = pair.value
 via_channel = await vals[0](9)
 await vals[2](1)
 via_isolate = await spawn(use_later, later, 13)

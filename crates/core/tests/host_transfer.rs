@@ -669,7 +669,7 @@ fn shared_iterator_exhaustion_is_shared() {
     let mut ctx = NoopCtx::new(1);
     assert_eq!(
         dest_host.call_method(&mut ctx, "next", &[]).expect("next pair"),
-        Value::list(vec![Value::Bool(false), Value::None])
+        levitas_core::value::iterator_step_record(true, Value::None)
     );
 }
 

@@ -6,6 +6,7 @@ use levitas_core::host::{
     NativeResult, NativeModule, ProcessStdio, ScriptStdio,
 };
 use levitas_core::value::{validate_map_key, write_repr, Captures, ModuleVal, Value};
+use levitas_core::Number;
 use levitas_core::transfer::TransferSnapshot;
 use levitas_core::{ChannelGraph, ChannelGraphSweepReport};
 use levitas_stdlib::call_builtin_with_stdio;

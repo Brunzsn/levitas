@@ -160,5 +160,5 @@ fn repl_also_exposes_std_math() {
     assert!(out.status.success(), "stderr={}", stderr(&out));
     let text = stdout(&out);
     assert!(text.contains("-4"), "stdout={}", text);
-    assert!(text.contains("[-4, -1]"), "stdout={}", text);
+    assert!(text.contains("Pair { first: -4, second: -1 }"), "stdout={}", text);
 }

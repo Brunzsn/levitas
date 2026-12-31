@@ -718,7 +718,7 @@ async function sender() {\n\
 async function main() {\n\
     t = spawn(sender)\n\
     r = await ch.receive()\n\
-    got = r[1](5)\n\
+    got = (r.value)(5)\n\
     gate.set(1)\n\
     await t\n\
     return [got, base, leaf.base]\n\
@@ -748,7 +748,7 @@ from std.isolate import spawn\n\
 base = 7\n\
 async function child(ch) {\n\
     r = await ch.receive()\n\
-    return r[1](5)\n\
+    return (r.value)(5)\n\
 }\n\
 async function main() {\n\
     ch = channel(1)\n\
@@ -1133,7 +1133,7 @@ async function main() {
     ch = channel(1)
     await ch.send(p)
     r = await ch.receive()
-    q = r[1]
+    q = r.value
     a = q is Pair
     b = p == q
     c = await spawn(check_pair, p)
@@ -1155,7 +1155,7 @@ fn channel_transfer_repeated_receives_of_unseen_declaration_share_identity() {
         &[
             (
                 "child.lv",
-                "async function recv_eq(ch) {\n p1 = await ch.receive(); a = p1[1]\n p2 = await ch.receive(); b = p2[1]\n p3 = await ch.receive(); c = p3[1]\n return [a == b, b == c, a.x, b.x, c.x]\n}\n",
+                "async function recv_eq(ch) {\n p1 = await ch.receive(); a = p1.value\n p2 = await ch.receive(); b = p2.value\n p3 = await ch.receive(); c = p3.value\n return [a == b, b == c, a.x, b.x, c.x]\n}\n",
             ),
             (
                 "main.lv",

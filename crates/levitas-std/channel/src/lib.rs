@@ -19,16 +19,11 @@ fn channel_ctor(ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
             if *n < 0 {
                 return Err(HostError::value("channel() capacity must not be negative"));
             }
-            *n as usize
+            usize::try_from(*n).map_err(|_| HostError::value("channel() capacity is too large"))?
         }
-        Some(Value::Number(n)) => match n.to_i64() {
-            Some(v) if v >= 0 => v as usize,
-            Some(_) => return Err(HostError::value("channel() capacity must not be negative")),
-            None => return Err(HostError::type_error("channel() capacity must be an integer")),
-        },
         Some(other) => {
             return Err(HostError::type_error(format!(
-                "channel() capacity must be a number, got {}",
+                "channel() capacity must be an integer, got {}",
                 other.type_name()
             )));
         }

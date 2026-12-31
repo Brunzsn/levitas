@@ -19,7 +19,9 @@ function parse_config(text) {
 
 function checksum(values) {
   total = 0
-  for [index, value] in enumerate(values) {
+  for entry in enumerate(values) {
+    index = entry.first
+    value = entry.second
     total += value * (index + 1)
   }
   return total

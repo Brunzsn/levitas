@@ -410,8 +410,8 @@ fn enumerate_loop_bottom_clear_drops_temps_and_source_snapshot() {
     // Fused direct enumerate loop: the bottom FOR_ENUMERATE_NEXT fuses
     // the body-end temp clear, dropping each iteration's make_dropbox
     // before the next iteration's drop_count runs.
-    let direct = "from myapp.tempdrop import make_dropbox, drop_count\nfunction f() {\n counts = []\n for [i, x] in enumerate([10, 20, 30]) {\n  n = drop_count()\n  counts.append(n)\n  make_dropbox()\n }\n return counts\n}\nresult = f()\n";
-    let direct_expr = "from myapp.tempdrop import make_dropbox, drop_count\nfunction f() {\n counts = []\n for [i, x] in enumerate([10, 20, 30]) {\n  n = drop_count()\n  counts.append(n)\n  make_dropbox()\n }\n return counts\n}\nf()";
+    let direct = "from myapp.tempdrop import make_dropbox, drop_count\nfunction f() {\n counts = []\n for pr in enumerate([10, 20, 30]) {\n  n = drop_count()\n  counts.append(n)\n  make_dropbox()\n }\n return counts\n}\nresult = f()\n";
+    let direct_expr = "from myapp.tempdrop import make_dropbox, drop_count\nfunction f() {\n counts = []\n for pr in enumerate([10, 20, 30]) {\n  n = drop_count()\n  counts.append(n)\n  make_dropbox()\n }\n return counts\n}\nf()";
     DROPS.store(0, Ordering::SeqCst);
     let (_vm, out) = run_entry(direct);
     assert_eq!(out, "ok:[0, 1, 2]");
@@ -428,8 +428,8 @@ fn enumerate_loop_bottom_clear_drops_temps_and_source_snapshot() {
     // The source snapshot stays rooted during the loop even when the
     // source variable is overwritten, and is dropped at the loop-end
     // statement boundary.
-    let snapshot = "from myapp.tempdrop import make_dropbox, drop_count\nfunction f() {\n counts = []\n xs = [make_dropbox(1), make_dropbox(2)]\n for [i, x] in enumerate(xs) {\n  xs = []\n  counts.append(drop_count())\n  x = none\n }\n c = drop_count()\n return [counts, c]\n}\nresult = f()\n";
-    let snapshot_expr = "from myapp.tempdrop import make_dropbox, drop_count\nfunction f() {\n counts = []\n xs = [make_dropbox(1), make_dropbox(2)]\n for [i, x] in enumerate(xs) {\n  xs = []\n  counts.append(drop_count())\n  x = none\n }\n c = drop_count()\n return [counts, c]\n}\nf()";
+    let snapshot = "from myapp.tempdrop import make_dropbox, drop_count\nfunction f() {\n counts = []\n xs = [make_dropbox(1), make_dropbox(2)]\n for pr in enumerate(xs) {\n  xs = []\n  counts.append(drop_count())\n  pr = none\n }\n c = drop_count()\n return [counts, c]\n}\nresult = f()\n";
+    let snapshot_expr = "from myapp.tempdrop import make_dropbox, drop_count\nfunction f() {\n counts = []\n xs = [make_dropbox(1), make_dropbox(2)]\n for pr in enumerate(xs) {\n  xs = []\n  counts.append(drop_count())\n  pr = none\n }\n c = drop_count()\n return [counts, c]\n}\nf()";
     DROPS.store(0, Ordering::SeqCst);
     let (_vm, out) = run_entry(snapshot);
     assert_eq!(out, "ok:[[0, 0], 2]");
@@ -442,7 +442,7 @@ fn enumerate_loop_armed_safepoint_collects_cycles() {
     let _guard = serial_lock();
     DROPS.store(0, Ordering::SeqCst);
     let (mut vm, out) = run_entry(
-        "from std.cell import cell\nfrom myapp.tempdrop import make_dropbox\nfunction make_cycle() {\n c = cell(make_dropbox())\n c.set([c])\n return c\n}\nfunction f() {\n for [i, x] in enumerate(range(40)) {\n  make_cycle()\n }\n return none\n}\nresult = f()\n",
+        "from std.cell import cell\nfrom myapp.tempdrop import make_dropbox\nfunction make_cycle() {\n c = cell(make_dropbox())\n c.set([c])\n return c\n}\nfunction f() {\n for pr in enumerate(range(40)) {\n  make_cycle()\n }\n return none\n}\nresult = f()\n",
     );
     assert_eq!(out, "ok:none");
     let dropped = DROPS.load(Ordering::SeqCst);

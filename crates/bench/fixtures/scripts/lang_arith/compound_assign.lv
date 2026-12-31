@@ -2,18 +2,18 @@ function run() {
   a = 1
   b = 100000
   c = 2.0
-  d = 100000
-  e = 3
+  d = 100000.0
+  e = 3.0
   f = 100000
   for i in range(10000) {
     a += 3
     b -= 1
     c *= 1.0001
-    d /= 2
-    e **= 2
+    d /= 2.0
+    e **= 2.0
     f %= 997
-    if e > 1000 { e = 3 }
+    if e > 1000.0 { e = 3.0 }
   }
-  return a + b + d + f
+  return a + b + integer(d) + f
 }
 run()

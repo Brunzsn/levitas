@@ -83,16 +83,18 @@ mod tests {
         assert_eq!(Value::int(-5).as_i64().unwrap(), -5);
         let e = Value::float(1.0).as_i64().unwrap_err();
         assert_eq!(e.kind(), "type");
-        assert_eq!(e.message(), "expected integer, got number");
+        assert_eq!(e.message(), "expected integer, got float");
         assert_eq!(Value::str("x").as_i64().unwrap_err().message(), "expected integer, got string");
-        assert_eq!(Value::int(3).as_f64().unwrap(), 3.0);
+        let e = Value::int(3).as_f64().unwrap_err();
+        assert_eq!(e.kind(), "type");
+        assert_eq!(e.message(), "expected float, got int");
         assert_eq!(Value::float(2.5).as_f64().unwrap(), 2.5);
         assert!(Value::Bool(true).as_bool().unwrap());
         assert_eq!(Value::str("hi").as_str().unwrap(), "hi");
         assert_eq!(Value::bytes(vec![1, 2]).as_bytes_vec().unwrap(), vec![1, 2]);
         assert_eq!(Value::str("a").as_bytes().unwrap_err().kind(), "type");
         assert_eq!(Value::list(vec![Value::int(1)]).as_list().unwrap().len(), 1);
-        assert_eq!(Value::int(1).as_list().unwrap_err().message(), "expected list, got number");
+        assert_eq!(Value::int(1).as_list().unwrap_err().message(), "expected list, got int");
         let he = HostError::from_error_value(&Value::error("io", "disk")).unwrap();
         assert_eq!(he.kind(), "io");
         assert_eq!(he.message(), "disk");
@@ -110,7 +112,10 @@ mod tests {
             (Value::int(1), Value::str("a")),
             (Value::float(1.0), Value::str("b")),
         ]).unwrap();
-        assert_eq!(m.repr(), "{1: \"b\"}");
+        assert_eq!(m.map_pairs().unwrap().len(), 2);
+        assert_eq!(m.map_get(&Value::int(1)), Some(&Value::str("a")));
+        assert_eq!(m.map_get(&Value::float(1.0)), Some(&Value::str("b")));
+        assert_eq!(m.repr(), "{1: \"a\", 1: \"b\"}");
     }
 
     #[test]
@@ -226,7 +231,7 @@ mod tests {
         };
         assert_eq!(
             sync_host.call_method(&mut ctx, "next", &[]).expect("protocol next"),
-            Value::list(vec![Value::Bool(false), Value::None])
+            crate::value::iterator_step_record(true, Value::None)
         );
         assert_eq!(sync_host.call_method(&mut ctx, "close", &[]).expect("protocol close"), Value::None);
         assert!(sync_host.is_closed());

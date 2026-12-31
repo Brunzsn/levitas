@@ -1,6 +1,6 @@
 //! Numeric literal/value representation shared by the syntax tree and the
 //! runtime value model (SPEC 4.1, 4.4, 4.5): exact i64 integers and IEEE-754
-//! f64 floats under one `number` type.
+//! f64 floats as distinct runtime types (`int` and `float`).
 
 use std::fmt;
 
@@ -11,72 +11,37 @@ pub enum Number {
 }
 
 impl Number {
-    /// Convert to f64 (rounding an Int), for float arithmetic/conversion only.
-    /// Never used for equality or ordering comparisons (SPEC 4.4/4.5).
+    /// Convert to f64 for float arithmetic/conversion only, after the caller
+    /// has established that float semantics apply. Never used for equality,
+    /// ordering, or implicit int/float mixing (SPEC 4.4/4.5/5.2).
     pub fn as_f64(self) -> f64 {
         match self { Number::Int(i) => i as f64, Number::Float(f) => f }
     }
     pub fn is_nan(self) -> bool { matches!(self, Number::Float(f) if f.is_nan()) }
-    /// The 5.7 integer rule: exact integers, or finite integral floats in
-    /// [-2^63, 2^63), convert to the exact i64 they represent.
-    pub fn to_i64(self) -> Option<i64> {
-        match self {
-            Number::Int(i) => Some(i),
-            Number::Float(f) => float_to_i64(f),
-        }
-    }
 }
 
 impl PartialEq for Number {
     fn eq(&self, other: &Number) -> bool { numbers_eq(*self, *other) }
 }
 
-/// Exact float-to-integer conversion under the 5.7 integer rule.
-pub fn float_to_i64(f: f64) -> Option<i64> {
-    if f.is_finite() && f.fract() == 0.0 && f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
-        Some(f as i64)
-    } else {
-        None
-    }
-}
-
-/// Exact mixed integer/float equality (SPEC 4.4). Never casts i64 to f64.
+/// Exact numeric equality (SPEC 4.4): int and float are distinct runtime
+/// types and never compare equal, even when their mathematical values match.
 pub fn numbers_eq(a: Number, b: Number) -> bool {
     match (a, b) {
         (Number::Int(x), Number::Int(y)) => x == y,
         (Number::Float(x), Number::Float(y)) => x == y,
-        (Number::Int(i), Number::Float(f)) | (Number::Float(f), Number::Int(i)) => float_to_i64(f) == Some(i),
+        _ => false,
     }
 }
 
-/// Compare an exact integer against a float without rounding the integer (SPEC 4.5).
-fn int_float_cmp(i: i64, f: f64) -> Option<std::cmp::Ordering> {
-    use std::cmp::Ordering;
-    if f.is_nan() { return None; }
-    if f == f64::INFINITY { return Some(Ordering::Less); }
-    if f == f64::NEG_INFINITY { return Some(Ordering::Greater); }
-    if f >= 9223372036854775808.0 { return Some(Ordering::Less); }
-    if f < -9223372036854775808.0 { return Some(Ordering::Greater); }
-    let trunc = f.trunc();
-    let fj = trunc as i64;
-    match i.cmp(&fj) {
-        Ordering::Less => Some(Ordering::Less),
-        Ordering::Greater => Some(Ordering::Greater),
-        Ordering::Equal => {
-            if f == trunc { Some(Ordering::Equal) }
-            else if f > trunc { Some(Ordering::Less) }
-            else { Some(Ordering::Greater) }
-        }
-    }
-}
-
-/// Exact mixed integer/float ordering (SPEC 4.5); None iff a NaN is involved.
+/// Same-type numeric ordering (SPEC 4.5): int/int or float/float; mixed
+/// numeric types are not comparable and NaN has no ordering. Callers that
+/// need the mixed-type diagnostic check the operand types first.
 pub fn numbers_cmp(a: Number, b: Number) -> Option<std::cmp::Ordering> {
     match (a, b) {
         (Number::Int(x), Number::Int(y)) => Some(x.cmp(&y)),
         (Number::Float(x), Number::Float(y)) => x.partial_cmp(&y),
-        (Number::Int(i), Number::Float(f)) => int_float_cmp(i, f),
-        (Number::Float(f), Number::Int(i)) => int_float_cmp(i, f).map(|o| o.reverse()),
+        _ => None,
     }
 }
 

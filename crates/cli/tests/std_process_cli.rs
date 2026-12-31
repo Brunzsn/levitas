@@ -316,9 +316,9 @@ p4 = process.spawn(lv, ["run", lines])
 it = p4.stdout.chunks(4)
 parts = []
 while true {{
-  pair = it.next()
-  if not pair[0] {{ break }}
-  parts.append(pair[1].decode())
+  step = it.next()
+  if step.done {{ break }}
+  parts.append(step.value.decode())
 }}
 st4 = p4.wait()
 print([parts, st4.exit_code])

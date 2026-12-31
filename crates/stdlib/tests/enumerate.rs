@@ -3,6 +3,7 @@
 //! and independence of the returned pair lists from the source and from
 //! each other.
 
+use levitas_core::value::pair_record;
 use levitas_core::Value;
 use levitas_stdlib::call_builtin;
 
@@ -11,18 +12,19 @@ fn enumerate(arg: &Value) -> Value {
 }
 
 fn pair(i: i64, v: Value) -> Value {
-    Value::list(vec![Value::int(i), v])
+    pair_record(Value::int(i), v)
 }
 
-/// Mutate the pair list at `index` in place (its Rc must be unique: the
-/// pair lists are fresh allocations owned only by the result) and return
+/// Mutate the Pair record at `index` in place (its Rc must be unique: the
+/// Pair records are fresh allocations owned only by the result) and return
 /// nothing; callers assert the source and the other pairs are untouched.
 fn mutate_pair(result: &mut Value, index: usize, mutate: impl FnOnce(&mut Vec<Value>)) {
     let Value::List(outer) = result else { panic!("result is not a list: {result:?}") };
     let outer = std::rc::Rc::get_mut(outer).expect("outer list Rc must be unique");
-    let Value::List(pair_rc) = &mut outer[index] else { panic!("pair {index} is not a list") };
-    let pair_vec = std::rc::Rc::get_mut(pair_rc).expect("pair list Rc must be unique");
-    mutate(pair_vec);
+    let Value::Record(pair_rc) = &mut outer[index] else { panic!("pair {index} is not a Pair record") };
+    assert_eq!(pair_rc.typ.name(), "Pair");
+    let pair_vec = std::rc::Rc::get_mut(pair_rc).expect("pair record Rc must be unique");
+    mutate(&mut pair_vec.fields);
 }
 
 #[test]
@@ -59,11 +61,14 @@ fn enumerate_string_chars_including_multibyte() {
     // UTF-8 bytes that char occupies in the source.
     let Value::List(pairs) = &result else { panic!("not a list") };
     for p in pairs.iter() {
-        let Value::List(parts) = p else { panic!("pair is not a list: {p:?}") };
-        let Value::Str(s) = &parts[1] else { panic!("char is not a string: {p:?}") };
+        let Value::Record(pair) = p else { panic!("pair is not a Pair record: {p:?}") };
+        let Value::Str(s) = &pair.fields[1] else { panic!("char is not a string: {p:?}") };
         assert_eq!(s.chars().count(), 1, "pair element {s:?} is not one char");
     }
-    assert_eq!(enumerate(&Value::str("abcdefghij")).repr(), "[[0, \"a\"], [1, \"b\"], [2, \"c\"], [3, \"d\"], [4, \"e\"], [5, \"f\"], [6, \"g\"], [7, \"h\"], [8, \"i\"], [9, \"j\"]]");
+    assert_eq!(
+        enumerate(&Value::str("abcdefghij")).repr(),
+        "[Pair { first: 0, second: \"a\" }, Pair { first: 1, second: \"b\" }, Pair { first: 2, second: \"c\" }, Pair { first: 3, second: \"d\" }, Pair { first: 4, second: \"e\" }, Pair { first: 5, second: \"f\" }, Pair { first: 6, second: \"g\" }, Pair { first: 7, second: \"h\" }, Pair { first: 8, second: \"i\" }, Pair { first: 9, second: \"j\" }]"
+    );
 }
 
 #[test]
@@ -76,7 +81,7 @@ fn enumerate_bytes_as_ints() {
         pair(3, Value::int(255)),
     ]);
     assert_eq!(enumerate(&bytes), expected);
-    assert!(enumerate(&Value::bytes(b"abcdefghijklmnopqrstuvwxyz012345".to_vec())).repr().starts_with("[[0, 97], [1, 98], [2, 99],"));
+    assert!(enumerate(&Value::bytes(b"abcdefghijklmnopqrstuvwxyz012345".to_vec())).repr().starts_with("[Pair { first: 0, second: 97 }, Pair { first: 1, second: 98 }, Pair { first: 2, second: 99 },"));
 }
 
 #[test]
@@ -109,7 +114,7 @@ fn enumerate_empty_inputs_all_kinds() {
 fn enumerate_wrong_type_and_arity_errors_are_exact() {
     let e = call_builtin("enumerate", &[Value::int(5)], 7, &[]).unwrap_err();
     assert_eq!(e.kind(), "type");
-    assert_eq!(e.msg(), "enumerate() expects a list, string, map or bytes, got number");
+    assert_eq!(e.msg(), "enumerate() expects a list, string, map or bytes, got int");
     assert_eq!(e.line(), 7);
 
     let e = call_builtin("enumerate", &[Value::Bool(true)], 3, &[]).unwrap_err();
@@ -128,11 +133,10 @@ fn returned_pairs_are_independent_of_source_and_each_other() {
     mutate_pair(&mut result, 0, |p| {
         p[0] = Value::int(99);
         p[1] = Value::str("changed");
-        p.push(Value::int(7));
     });
     assert_eq!(list, Value::list(vec![Value::int(10), Value::int(20), Value::str("x")]));
     let expected = Value::list(vec![
-        Value::list(vec![Value::int(99), Value::str("changed"), Value::int(7)]),
+        pair(99, Value::str("changed")),
         pair(1, Value::int(20)),
         pair(2, Value::str("x")),
     ]);
@@ -153,13 +157,12 @@ fn returned_pairs_are_independent_of_source_and_each_other() {
     let mut result = enumerate(&bytes);
     mutate_pair(&mut result, 0, |p| {
         p[1] = Value::int(0);
-        p.push(Value::int(1));
     });
     assert_eq!(bytes, Value::bytes(vec![97, 98]));
     assert_eq!(
         result,
         Value::list(vec![
-            Value::list(vec![Value::int(0), Value::int(0), Value::int(1)]),
+            pair(0, Value::int(0)),
             pair(1, Value::int(98)),
         ])
     );
@@ -174,7 +177,6 @@ fn returned_pairs_are_independent_of_source_and_each_other() {
     let mut result = enumerate(&map);
     mutate_pair(&mut result, 0, |p| {
         p[1] = Value::str("nope");
-        p.push(Value::int(0));
     });
     assert_eq!(
         map,
@@ -187,7 +189,7 @@ fn returned_pairs_are_independent_of_source_and_each_other() {
     assert_eq!(
         result,
         Value::list(vec![
-            Value::list(vec![Value::int(0), Value::str("nope"), Value::int(0)]),
+            pair(0, Value::str("nope")),
             pair(1, Value::str("k2")),
         ])
     );

@@ -8,7 +8,7 @@
 
 use levitas_core::host::{Arity, HostContext, HostError, NativeModule, NativeResult};
 use levitas_core::Number;
-use levitas_core::value::Value;
+use levitas_core::value::{pair_record, Value};
 
 /// Build the `std.math` native module descriptor. Building the descriptor
 /// runs no module code and allocates no namespace; the engine materializes
@@ -24,19 +24,14 @@ pub fn math_module() -> NativeModule {
         .function_with_params("round", Arity::Exact(1), ["x"], round_fn)
 }
 
-/// The SPEC 5.7 integer rule with a `std.math` label: an exact integer, or a
-/// finite integral float in [-2^63, 2^63), converts to the exact i64 it
-/// represents. SPEC 10.5 fixes the failure wording and kind for `idiv` /
-/// `divmod`: fractional or non-finite floats raise
-/// `LABEL must be an integer` (kind `"type"`), and non-numbers raise
-/// `LABEL must be a number, got TYPE` (kind `"type"`).
+/// `std.math` integer helpers require an actual runtime `int` (SPEC 10.5):
+/// floats are never coerced, even when integral; convert explicitly with
+/// `integer(f)`. Non-int arguments raise kind `"type"`.
 fn integer_arg(value: &Value, label: &str) -> Result<i64, HostError> {
     match value {
-        Value::Number(n) => n
-            .to_i64()
-            .ok_or_else(|| HostError::type_error(format!("{label} must be an integer"))),
+        Value::Number(Number::Int(i)) => Ok(*i),
         other => Err(HostError::type_error(format!(
-            "{label} must be a number, got {}",
+            "{label} must be an integer, got {}",
             other.type_name()
         ))),
     }
@@ -78,7 +73,7 @@ fn divmod_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
     let a = integer_arg(&args[0], "divmod() argument")?;
     let b = integer_arg(&args[1], "divmod() argument")?;
     let (q, r) = floor_divmod_pair(a, b)?;
-    Ok(Value::list(vec![Value::int(q), Value::int(r)]))
+    Ok(pair_record(Value::int(q), Value::int(r)))
 }
 
 #[derive(Clone, Copy)]
@@ -172,29 +167,82 @@ mod tests {
     }
 
     #[test]
-    fn integer_arg_rule_and_messages() {
+    fn integer_arg_requires_actual_int_and_reports_split_types() {
         assert_eq!(integer_arg(&Value::int(-7), "idiv() argument").unwrap(), -7);
-        assert_eq!(
-            integer_arg(&Value::float(7.0), "idiv() argument").unwrap(),
-            7
-        );
-        assert_eq!(
-            integer_arg(&Value::float(-7.0), "idiv() argument").unwrap(),
-            -7
-        );
-        let e = integer_arg(&Value::float(1.5), "idiv() argument").unwrap_err();
-        assert_eq!(e.kind(), "type");
-        assert_eq!(e.message(), "idiv() argument must be an integer");
-        let e = integer_arg(&Value::float(f64::NAN), "divmod() argument").unwrap_err();
-        assert_eq!(e.kind(), "type");
-        assert_eq!(e.message(), "divmod() argument must be an integer");
-        let e = integer_arg(&Value::float(f64::INFINITY), "idiv() argument").unwrap_err();
-        assert_eq!(e.message(), "idiv() argument must be an integer");
+        for (value, label) in [
+            (Value::float(7.0), "idiv() argument"),
+            (Value::float(-7.0), "idiv() argument"),
+            (Value::float(1.5), "idiv() argument"),
+            (Value::float(f64::NAN), "divmod() argument"),
+            (Value::float(f64::INFINITY), "idiv() argument"),
+        ] {
+            let e = integer_arg(&value, label).unwrap_err();
+            assert_eq!(e.kind(), "type");
+            assert_eq!(e.message(), format!("{label} must be an integer, got float"));
+        }
         let e = integer_arg(&Value::str("x"), "idiv() argument").unwrap_err();
         assert_eq!(e.kind(), "type");
-        assert_eq!(e.message(), "idiv() argument must be a number, got string");
+        assert_eq!(e.message(), "idiv() argument must be an integer, got string");
         let e = integer_arg(&Value::Bool(true), "divmod() argument").unwrap_err();
-        assert_eq!(e.message(), "divmod() argument must be a number, got bool");
+        assert_eq!(e.kind(), "type");
+        assert_eq!(e.message(), "divmod() argument must be an integer, got bool");
+    }
+
+    #[test]
+    fn divmod_returns_pair_record() {
+        let mut ctx = DummyContext;
+        let out = divmod_fn(&mut ctx, &[Value::int(-7), Value::int(2)]).unwrap();
+        let Value::Record(rec) = out else { panic!("divmod must return Pair record") };
+        assert_eq!(rec.typ.name(), "Pair");
+        assert_eq!(rec.typ.fields(), &["first".to_string(), "second".to_string()]);
+        assert_eq!(rec.fields, vec![Value::int(-4), Value::int(1)]);
+        let e = divmod_fn(&mut ctx, &[Value::float(-7.0), Value::int(2)]).unwrap_err();
+        assert_eq!(e.kind(), "type");
+        assert_eq!(e.message(), "divmod() argument must be an integer, got float");
+    }
+
+    struct DummyContext;
+
+    impl HostContext for DummyContext {
+        fn call(&mut self, _callee: &Value, _args: &[Value]) -> NativeResult {
+            Err(HostError::host("unused"))
+        }
+        fn callback(&mut self, _callee: &Value) -> levitas_core::Callback {
+            panic!("unused callback")
+        }
+        fn invoke(
+            &mut self,
+            _callback: &levitas_core::Callback,
+            _args: &[Value],
+        ) -> NativeResult {
+            Err(HostError::host("unused"))
+        }
+        fn register_cell(&mut self, _cell: &Value) {}
+        fn task_spawn(&mut self, _task: &Value) -> NativeResult {
+            Err(HostError::host("unused"))
+        }
+        fn task_yield_now(&mut self) -> NativeResult {
+            Err(HostError::host("unused"))
+        }
+        fn check_cancelled(&mut self) -> Result<(), HostError> { Ok(()) }
+        fn task_cancel(&mut self, _task: &Value) -> NativeResult {
+            Err(HostError::host("unused"))
+        }
+        fn task_scope(&mut self, _callable: &Value, _args: &[Value], _shielded: bool) -> NativeResult {
+            Err(HostError::host("unused"))
+        }
+        fn channel_new(&mut self, _capacity: usize) -> NativeResult {
+            Err(HostError::host("unused"))
+        }
+        fn isolate_spawn(&mut self, _callable: &Value, _args: &[Value]) -> NativeResult {
+            Err(HostError::host("unused"))
+        }
+        fn interpreter_id(&self) -> u64 { 1 }
+        fn write_stdout(&mut self, _text: &str) -> Result<(), HostError> { Ok(()) }
+        fn flush_stdout(&mut self) -> Result<(), HostError> { Ok(()) }
+        fn write_stderr(&mut self, _text: &str) -> Result<(), HostError> { Ok(()) }
+        fn flush_stderr(&mut self) -> Result<(), HostError> { Ok(()) }
+        fn read_line(&mut self, _buf: &mut String) -> Result<usize, HostError> { Ok(0) }
     }
 
     #[test]

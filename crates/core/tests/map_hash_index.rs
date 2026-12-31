@@ -31,8 +31,8 @@ fn assert_matches_linear(m: &Value, key: &Value) {
 fn large_int_map_lookup_parity_at_scale() {
     for n in [64i64, 256, 1024] {
         let m = int_map(n);
-        // First, middle, last and absent keys, in int and float
-        // spellings (integral floats are the same key as ints).
+        // First, middle, last and absent keys, including distinct
+        // int and float runtime keys (integral floats never equal ints).
         for key in [
             Value::int(0),
             Value::int(n / 2),
@@ -66,29 +66,39 @@ fn large_int_map_lookup_parity_at_scale() {
 #[test]
 fn large_map_insert_replace_remove_clear() {
     let mut m = int_map(256);
-    // Replace existing: same position, same length.
+    // int and float keys are distinct: inserting float(255.0) appends
+    // a new key instead of replacing int(255).
     m.map_insert(Value::float(255.0), Value::str("last")).unwrap();
-    assert_eq!(m.map_pairs().expect("map").len(), 256);
+    assert_eq!(m.map_pairs().expect("map").len(), 257);
     assert_eq!(m.map_position(&Value::int(255)), Some(255));
-    assert_eq!(m.map_get(&Value::int(255)), Some(&Value::str("last")));
+    assert_eq!(m.map_get(&Value::int(255)), Some(&Value::int(2550)));
+    assert_eq!(m.map_position(&Value::float(255.0)), Some(256));
+    assert_eq!(m.map_get(&Value::float(255.0)), Some(&Value::str("last")));
+    // Replace an existing int key: same position, same length.
+    m.map_insert(Value::int(255), Value::str("replaced")).unwrap();
+    assert_eq!(m.map_pairs().expect("map").len(), 257);
+    assert_eq!(m.map_position(&Value::int(255)), Some(255));
+    assert_eq!(m.map_get(&Value::int(255)), Some(&Value::str("replaced")));
     // Append new at the end.
     m.map_insert(Value::int(10000), Value::int(7)).unwrap();
-    assert_eq!(m.map_position(&Value::int(10000)), Some(256));
+    assert_eq!(m.map_position(&Value::int(10000)), Some(257));
     // Remove first/middle/last/absent; order of survivors intact.
     assert_eq!(m.map_remove(&Value::int(0)).unwrap(), Some(Value::int(0)));
     assert_eq!(m.map_position(&Value::int(1)), Some(0));
     assert_eq!(m.map_remove(&Value::int(128)).unwrap(), Some(Value::int(1280)));
     assert_eq!(m.map_remove(&Value::int(10000)).unwrap(), Some(Value::int(7)));
     assert_eq!(m.map_remove(&Value::int(10000)).unwrap(), None);
+    assert_eq!(m.map_remove(&Value::float(255.0)).unwrap(), Some(Value::str("last")));
     assert_eq!(m.map_pairs().expect("map").len(), 254);
     for key in [0, 1, 127, 129, 255] {
         assert_matches_linear(&m, &Value::int(key));
     }
+    assert_matches_linear(&m, &Value::float(255.0));
     // Non-map receivers error with the make_map_mut* message shape.
     let mut not_map = Value::int(1);
-    assert_eq!(not_map.map_insert(Value::int(1), Value::int(2)), Err("expected map, got number".to_string()));
-    assert_eq!(not_map.map_remove(&Value::int(1)), Err("expected map, got number".to_string()));
-    assert_eq!(not_map.map_clear(), Err("expected map, got number".to_string()));
+    assert_eq!(not_map.map_insert(Value::int(1), Value::int(2)), Err("expected map, got int".to_string()));
+    assert_eq!(not_map.map_remove(&Value::int(1)), Err("expected map, got int".to_string()));
+    assert_eq!(not_map.map_clear(), Err("expected map, got int".to_string()));
     assert_eq!(not_map.map_get(&Value::int(1)), None);
     // Clear and recreate on the same value.
     m.map_clear().unwrap();

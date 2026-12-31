@@ -37,8 +37,11 @@ fn run_value(source: &str) -> Value {
 
 
 fn assert_number(source: &str, expected: f64) {
+    // Legacy numeric-value helper for value-only assertions: accepts either
+    // split numeric runtime type as long as its numeric value matches.
     match run_value(source) {
-        Value::Number(n) => assert_eq!(n, Number::Float(expected)),
+        Value::Number(Number::Int(i)) => assert_eq!(i as f64, expected),
+        Value::Number(Number::Float(f)) => assert_eq!(f, expected),
         other => panic!("expected number {}, got {}", expected, other.repr()),
     }
 }
@@ -133,7 +136,9 @@ fn err_msg(source: &str) -> String {
     run_source(source).unwrap_err().into_parts().1
 }
 
-fn num(n: f64) -> Value { Value::float(n) }
+// Legacy test helper: all call sites pass whole-number values that source
+// integer literals evaluate to; build exact int values under split semantics.
+fn num(n: f64) -> Value { Value::int(n as i64) }
 
 fn list(items: Vec<Value>) -> Value { Value::list(items) }
 

@@ -304,7 +304,7 @@ p = Pair { first: 1, second: 2 }
 ch = channel(1)
 await ch.send(p)
 r = await ch.receive()
-q = r[1]
+q = r.value
 print(q is Pair, p is Pair, p == q)
 "#,
     );

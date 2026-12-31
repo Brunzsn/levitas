@@ -865,17 +865,6 @@ impl<'a> FunctionLowerer<'a> {
         })
     }
 
-    fn direct_loop_target(&mut self, expr: &Expr, line: usize) -> LowerResult<Option<BindTarget>> {
-        let ExprKind::Var(name) = &strip_parens(expr).kind else {
-            return Ok(None);
-        };
-        Ok(match self.resolve_value_target(name, line)? {
-            ValueTarget::Local(local) => Some(BindTarget::Slot(ValueTarget::Local(local))),
-            ValueTarget::Global(global) => Some(BindTarget::Slot(ValueTarget::Global(global))),
-            ValueTarget::Import { .. } => None,
-        })
-    }
-
     fn lower_for_stmt(
         &mut self,
         region: &mut Region,
@@ -932,22 +921,11 @@ impl<'a> FunctionLowerer<'a> {
                 {
                     let iter_line = Line::new(stripped.line as u32);
                     let iter = self.lower_expr(region, &args[0].expr)?;
-                    let bind = if matches!(strip_parens(pattern).kind, ExprKind::Var(_)) {
-                        EnumerateBind::Pair(self.build_bind_target(pattern)?)
-                    } else if let ExprKind::List(items) = &strip_parens(pattern).kind {
-                        if items.len() == 2 {
-                            if let Some(index) = self.direct_loop_target(&items[0], line)? {
-                                let value = self.build_bind_target(&items[1])?;
-                                EnumerateBind::Direct { index, value }
-                            } else {
-                                EnumerateBind::Pair(self.build_bind_target(pattern)?)
-                            }
-                        } else {
-                            EnumerateBind::Pair(self.build_bind_target(pattern)?)
-                        }
-                    } else {
-                        EnumerateBind::Pair(self.build_bind_target(pattern)?)
-                    };
+                    // enumerate() yields canonical Pair records; the loop
+                    // pattern always binds that value (a list pattern on a
+                    // Pair record fails at runtime like any other pattern,
+                    // matching dynamic execution).
+                    let bind = EnumerateBind::Pair(self.build_bind_target(pattern)?);
                     let body = self.lower_loop_body(body)?;
                     region.stmts.push(HirStmt::ForEnumerate {
                         line: stmt_line,

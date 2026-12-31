@@ -321,9 +321,9 @@ fn divmod_loop_script_correct_and_scan_free() {
         let stmts = parser::parse(tokens).expect("parse");
         interp.run_repl(&stmts).expect("run")
     };
-    let _ = run(&mut interp, "from std.math import divmod\ns = 0\nfor i in range(3) { pair = divmod(i + 1, 3); s += pair[0] + pair[1] }\ns");
+    let _ = run(&mut interp, "from std.math import divmod\ns = 0\nfor i in range(3) { pair = divmod(i + 1, 3); s += pair.first + pair.second }\ns");
     let before = interp.collector.deep_registration_nodes_visited();
-    let value = run(&mut interp, "s = 0\nfor i in range(10000) { pair = divmod(i + 1, 3); s += pair[0] + pair[1] }\ns").expect("trailing value");
+    let value = run(&mut interp, "s = 0\nfor i in range(10000) { pair = divmod(i + 1, 3); s += pair.first + pair.second }\ns").expect("trailing value");
     let expected: i64 = (1..=10_000).map(|i: i64| i / 3 + i % 3).sum();
     assert_eq!(value, Value::int(expected));
     assert_eq!(interp.collector.user_task_registrations, 0);

@@ -1000,13 +1000,13 @@ fn exact_numbers_and_bitwise_across_modules() {
             ),
             (
                 "main.lv",
-                "import a\nfrom a import big, one_float\nseen = \"\"\ntry { a.boom() } catch e { seen = e.kind + \":\" + e.message }\nresult = [big, big == 9007199254740992, big + 1, a.mask(10), a.bits(10), {1: \"int\"}[one_float], seen]\n",
+                "import a\nfrom a import big, one_float\nseen = \"\"\ntry { a.boom() } catch e { seen = e.kind + \":\" + e.message }\nmiss = \"\"\ntry { x = {1: \"int\"}[one_float] } catch e { miss = e.kind }\nresult = [big, big == 9007199254740992, big + 1, a.mask(10), a.bits(10), {1: \"int\"}[1], miss, seen]\n",
             ),
         ],
     );
     assert_eq!(
         value.repr(),
-        "[9007199254740993, false, 9007199254740994, 11, 5, \"int\", \"value:integer overflow\"]"
+        "[9007199254740993, false, 9007199254740994, 11, 5, \"int\", \"key\", \"value:integer overflow\"]"
     );
 }
 #[test]
@@ -1200,7 +1200,7 @@ fn same_line_repl_record_and_enum_redefinitions_have_distinct_nominal_identity()
     // exactly matching the first batch's physical declaration lines.
     let v = interp
         .run_repl(&parse(
-            "\nrecord Foo { x }\nenum Bar { A, B }\ng = Foo { x: 1 }\nb2 = Bar.A\nch = channel(1)\nawait ch.send(f)\nrf = (await ch.receive())[1]\nawait ch.send(b)\nrb = (await ch.receive())[1]\n[rf is Foo, g is Foo, rf == g, rb is Bar, b2 is Bar, rb == b2]\n",
+            "\nrecord Foo { x }\nenum Bar { A, B }\ng = Foo { x: 1 }\nb2 = Bar.A\nch = channel(1)\nawait ch.send(f)\nrf = (await ch.receive()).value\nawait ch.send(b)\nrb = (await ch.receive()).value\n[rf is Foo, g is Foo, rf == g, rb is Bar, b2 is Bar, rb == b2]\n",
         ))
         .expect("second batch")
         .expect("trailing value");
@@ -1231,7 +1231,7 @@ g = Foo { x: 1 }
 async function main() {
     ch = channel(1)
     await ch.send(oldmod.old)
-    r = (await ch.receive())[1]
+    r = (await ch.receive()).value
     return [r is Foo, r == g, oldmod.old == g]
 }
 result = await main()

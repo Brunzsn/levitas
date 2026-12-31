@@ -8,7 +8,7 @@
 //!
 //! - outer result list: Vec buffer (1) + `Rc<Vec>` box (1) = 2 (a
 //!   zero-capacity outer Vec for empty inputs needs no buffer: 1 total);
-//! - each pair list: Vec buffer (1) + `Rc<Vec>` box (1) = 2 per pair;
+//! - each Pair record: fields Vec buffer (1) + `Rc<RecordVal>` box (1) = 2 per pair;
 //! - each string char value: ASCII chars clone the bounded thread-local
 //!   cached Rc<StrVal> payload (0 allocations after the warm-up below
 //!   builds the 128-entry cache on this test's thread), while non-ASCII
@@ -45,7 +45,7 @@ fn enumerate_allocations(label: &str, arg: &Value) -> Counts {
 }
 
 #[test]
-fn enumerate_allocates_only_the_returned_pair_lists() {
+fn enumerate_allocates_only_the_returned_pair_records() {
     // Sources are all built before any measurement.
     let list32 = Value::list((0..32).map(Value::int).collect());
     let bytes32 = Value::bytes(b"abcdefghijklmnopqrstuvwxyz012345".to_vec());
@@ -63,14 +63,14 @@ fn enumerate_allocates_only_the_returned_pair_lists() {
         black_box(call_builtin("enumerate", &[arg.clone()], 1, &[]).expect("enumerate"));
     }
 
-    // Sanity: the counter really counts -- one pair list on its own is
-    // a Vec buffer plus an Rc box (2 allocations). The exact deltas
-    // below are therefore not vacuous, and 2 is the inherent per-pair
-    // cost every expectation below is built from.
+    // Sanity: the counter really counts -- one Pair record on its own is
+    // a fields Vec buffer plus an Rc box (2 allocations). The exact
+    // deltas below are therefore not vacuous, and 2 is the inherent
+    // per-pair cost every expectation below is built from.
     let (pair_cost, ()) = GLOBAL.measure(|| {
-        black_box(Value::list(vec![Value::int(0), Value::int(1)]));
+        black_box(levitas_core::value::pair_record(Value::int(0), Value::int(1)));
     });
-    assert_eq!(pair_cost.events(), (2, 0), "one pair list must be buffer + Rc box");
+    assert_eq!(pair_cost.events(), (2, 0), "one Pair record must be fields Vec + Rc box");
 
     // List: 32 elements. Outer (buffer + Rc) 2 + 32 pairs x 2 = 66.
     // No element here is a reference type, so the per-element Value

@@ -564,7 +564,7 @@ fn callable_validation_task_rejection_program_check_and_builtin() {
 
     let err = prepare_err(&source, &Value::int(1), &[]);
     assert_eq!(err.kind(), "type");
-    assert_eq!(err.message(), "std.isolate.spawn() first argument must be callable, got number");
+    assert_eq!(err.message(), "std.isolate.spawn() first argument must be callable, got int");
 
     let ns = source.load_module_by_name("main").expect("main ns");
     let err = prepare_err(&source, &ns, &[]);

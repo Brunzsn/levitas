@@ -1,6 +1,6 @@
 use levitas_core::error::{err_kind, IResult};
 use levitas_core::ops::{arity, arity_method, bytes_find_arg, resolve_index, to_byte, to_i64, MethodId};
-use levitas_core::value::{validate_map_key, CellVal, Value};
+use levitas_core::value::{pair_record, validate_map_key, CellVal, Value};
 use std::fmt::Write as _;
 
 pub fn call_method_on_value(receiver: &mut Value, method: &str, args: &[Value], line: usize) -> IResult<Value> {
@@ -199,18 +199,12 @@ fn map_readonly_method(receiver: &Value, id: MethodId, method: &str, args: &[Val
         MethodId::Values => { arity("values()", args, &[0], line)?; Ok(Value::list(receiver.map_pairs().map_err(|e| err_kind(line, "type", e))?.iter().map(|(_, v)| v.clone()).collect())) }
         MethodId::Items => {
             arity("items()", args, &[0], line)?;
-            // Presize the outer list to the entry count and each pair list
-            // to capacity 2: 2 + 2*N allocations and no growth realloc.
-            // Each pair is an independently mutable fresh list (pairs are
-            // never shared across calls), represented as a Vec of 2 plus
-            // its Rc box.
+            // Each entry is the canonical prelude `Pair { first, second }`
+            // record (SPEC 4.1/7.4), in insertion order.
             let pairs = receiver.map_pairs().map_err(|e| err_kind(line, "type", e))?;
             let mut outer = Vec::with_capacity(pairs.len());
             for (key, value) in pairs.iter() {
-                let mut pair = Vec::with_capacity(2);
-                pair.push(key.clone());
-                pair.push(value.clone());
-                outer.push(Value::list(pair));
+                outer.push(pair_record(key.clone(), value.clone()));
             }
             Ok(Value::list(outer))
         }
@@ -555,11 +549,11 @@ mod tests {
         let joined = call_method_on_value(&mut comma, "join", &[Value::list(vec![Value::str("a"), Value::int(1), Value::Bool(true), Value::None, Value::str("b")])], 1).unwrap();
         assert_eq!(joined, Value::str("a,1,true,none,b"));
         for (method, args, msg) in [
-            ("contains", vec![Value::int(1)], "contains() argument must be a string, got number"),
-            ("starts_with", vec![Value::int(1)], "starts_with() argument must be a string, got number"),
-            ("ends_with", vec![Value::int(1)], "ends_with() argument must be a string, got number"),
-            ("find", vec![Value::int(1)], "find() argument must be a string, got number"),
-            ("split", vec![Value::int(1)], "split() separator must be a string, got number"),
+            ("contains", vec![Value::int(1)], "contains() argument must be a string, got int"),
+            ("starts_with", vec![Value::int(1)], "starts_with() argument must be a string, got int"),
+            ("ends_with", vec![Value::int(1)], "ends_with() argument must be a string, got int"),
+            ("find", vec![Value::int(1)], "find() argument must be a string, got int"),
+            ("split", vec![Value::int(1)], "split() separator must be a string, got int"),
         ] {
             let e = call_method_on_value(&mut receiver, method, &args, 7).unwrap_err();
             assert_eq!(e.kind(), "type", "{method}");
@@ -569,9 +563,9 @@ mod tests {
         let e = call_method_on_value(&mut receiver, "split", &[Value::str("")], 1).unwrap_err();
         assert_eq!((e.kind(), e.msg()), ("value", "split() separator must not be empty"));
         let e = call_method_on_value(&mut receiver, "replace", &[Value::int(1), Value::str("y")], 1).unwrap_err();
-        assert_eq!(e.msg(), "replace() first argument must be a string, got number");
+        assert_eq!(e.msg(), "replace() first argument must be a string, got int");
         let e = call_method_on_value(&mut receiver, "replace", &[Value::str("y"), Value::int(1)], 1).unwrap_err();
-        assert_eq!(e.msg(), "replace() second argument must be a string, got number");
+        assert_eq!(e.msg(), "replace() second argument must be a string, got int");
         let e = call_method_on_value(&mut receiver, "join", &[Value::str("ab")], 1).unwrap_err();
         assert_eq!(e.msg(), "join() expects a list, got string");
         let e = call_method_on_value(&mut receiver, "foo", &[], 1).unwrap_err();
@@ -623,7 +617,7 @@ mod tests {
         let e = call_method_on_value(&mut receiver, "contains", &[Value::int(256)], 1).unwrap_err();
         assert_eq!((e.kind(), e.msg()), ("value", "byte value must be in 0..255"));
         let e = call_method_on_value(&mut receiver, "find", &[Value::float(1.5)], 1).unwrap_err();
-        assert_eq!((e.kind(), e.msg()), ("value", "byte must be an integer"));
+        assert_eq!((e.kind(), e.msg()), ("type", "byte must be an integer, got float"));
         let mut invalid = Value::bytes(vec![b'a', 0xff]);
         let e = call_method_on_value(&mut invalid, "decode", &[], 1).unwrap_err();
         assert_eq!((e.kind(), e.msg()), ("value", "invalid UTF-8 at byte 1"));
@@ -656,7 +650,7 @@ mod tests {
         call_method_on_value(&mut own, "extend", &[arg], 1).unwrap();
         assert_eq!(own, Value::list(vec![Value::int(1), Value::int(2), Value::int(1), Value::int(2)]));
         let e = call_method_on_value(&mut own, "extend", &[Value::int(5)], 1).unwrap_err();
-        assert_eq!(e.msg(), "extend() expects a list, got number");
+        assert_eq!(e.msg(), "extend() expects a list, got int");
     }
 
     #[test]
@@ -773,11 +767,11 @@ mod tests {
     }
 
     #[test]
-    fn map_items_preserves_order_and_returns_independent_pairs() {
-        // items() returns a fresh outer list of fresh pair lists in
-        // insertion order, for mixed key types; mutating a returned
-        // pair (or the outer list) must not change the map, the other
-        // pairs, or a later items() call. Arity errors are exact.
+    fn map_items_preserves_order_and_returns_pair_records() {
+        // items() returns a fresh outer list of canonical Pair records in
+        // insertion order (SPEC 7.4); mutating a returned pair (or the
+        // outer list) must not change the map, the other pairs, or a later
+        // items() call. Arity errors are exact.
         let original = Value::map(vec![
             (Value::str("b"), Value::int(2)),
             (Value::int(1), Value::str("one")),
@@ -785,10 +779,10 @@ mod tests {
             (Value::str("a"), Value::list(vec![Value::int(9)])),
         ]).unwrap();
         let expected = Value::list(vec![
-            Value::list(vec![Value::str("b"), Value::int(2)]),
-            Value::list(vec![Value::int(1), Value::str("one")]),
-            Value::list(vec![Value::Bool(true), Value::float(1.5)]),
-            Value::list(vec![Value::str("a"), Value::list(vec![Value::int(9)])]),
+            pair_record(Value::str("b"), Value::int(2)),
+            pair_record(Value::int(1), Value::str("one")),
+            pair_record(Value::Bool(true), Value::float(1.5)),
+            pair_record(Value::str("a"), Value::list(vec![Value::int(9)])),
         ]);
 
         let mut receiver = original.clone();
@@ -796,28 +790,34 @@ mod tests {
         assert_eq!(items, expected);
         assert_eq!(receiver, original, "items() must not mutate the map");
 
-        // Fresh outer and pair identities on every call.
+        // Fresh outer list and fresh Pair record identities on every call.
         let second = call_method_on_value(&mut receiver, "items", &[], 5).unwrap();
         assert_eq!(second, expected);
         match (&items, &second) {
             (Value::List(a), Value::List(b)) => {
                 assert!(!Rc::ptr_eq(a, b), "outer lists must be fresh per call");
-                let (Value::List(pa), Value::List(pb)) = (&a[0], &b[0]) else { panic!("pair must be a list") };
-                assert!(!Rc::ptr_eq(pa, pb), "pair lists must be fresh per call");
+                let (Value::Record(pa), Value::Record(pb)) = (&a[0], &b[0]) else {
+                    panic!("pair must be a Pair record")
+                };
+                assert!(!Rc::ptr_eq(pa, pb), "pair records must be fresh per call");
+                assert_eq!(pa.typ.name(), "Pair");
+                assert_eq!(pa.typ.fields(), &["first".to_string(), "second".to_string()]);
+                assert_eq!(pa.fields, vec![Value::str("b"), Value::int(2)]);
             }
             _ => panic!("items() must return a list"),
         }
 
-        // Mutating a returned pair in place (append through the pair
-        // held by the outer list) changes only that returned list.
+        // Mutating a returned pair record in place changes only that record.
         {
             let outer = items.make_list_mut().unwrap();
             let pair = &mut outer[0];
-            call_method_on_value(pair, "append", &[Value::str("extra")], 5).unwrap();
+            pair.make_record_mut().unwrap().fields[0] = Value::str("changed");
         }
         let mut mutated_expected = expected.clone();
         mutated_expected.make_list_mut().unwrap()[0]
-            .make_list_mut().unwrap().push(Value::str("extra"));
+            .make_record_mut()
+            .unwrap()
+            .fields[0] = Value::str("changed");
         assert_eq!(items, mutated_expected, "returned pair stays independently mutable");
         assert_eq!(receiver, original, "mutating a returned pair must not mutate the map");
         assert_eq!(
@@ -829,8 +829,11 @@ mod tests {
         // Mutating an extracted pair clone (COW) also leaves the map,
         // the sibling pairs, and later calls untouched.
         let mut pair_clone = items.list_items().unwrap()[1].clone();
-        pair_clone.make_list_mut().unwrap()[0] = Value::str("changed");
-        assert_eq!(pair_clone, Value::list(vec![Value::str("changed"), Value::str("one")]));
+        pair_clone.make_record_mut().unwrap().fields[0] = Value::str("changed");
+        assert_eq!(
+            pair_clone,
+            pair_record(Value::str("changed"), Value::str("one"))
+        );
         assert_eq!(receiver, original);
         assert_eq!(call_method_on_value(&mut receiver, "items", &[], 5).unwrap(), expected);
 

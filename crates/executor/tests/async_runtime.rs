@@ -262,7 +262,7 @@ async function main() {
     );
     assert_eq!(
         v,
-        "[[42, 42, \"type|await expects a task, got number\", \"type|await expects a task, got string\", \"user|boom\", \"user|boom\"], [\"ok-ran\"]]"
+        "[[42, 42, \"type|await expects a task, got int\", \"type|await expects a task, got string\", \"user|boom\", \"user|boom\"], [\"ok-ran\"]]"
     );
 }
 
@@ -439,7 +439,7 @@ await main()
     );
     assert_eq!(
         v,
-        "[\"type|std.task.spawn() argument must be a task, got number\", \"type|std.task.spawn() argument must be a task, got string\", true, \"task|task has already started\", \"task|task has already completed\", 1]"
+        "[\"type|std.task.spawn() argument must be a task, got int\", \"type|std.task.spawn() argument must be a task, got string\", true, \"task|task has already started\", \"task|task has already completed\", 1]"
     );
 }
 

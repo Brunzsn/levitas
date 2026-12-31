@@ -152,7 +152,7 @@ fn run_source_prints_to_configured_output() {
     interp
         .run_source("print(\"hi\", 40 + 2)\nprint(\"type\", type(1.5))\n")
         .expect("run");
-    assert_eq!(out.text(), "hi 42\ntype number\n");
+    assert_eq!(out.text(), "hi 42\ntype float\n");
 }
 
 #[test]
@@ -485,7 +485,7 @@ fn host_iterator_drives_for_loop() {
             "import myapp.hosts\nfor x in hosts.seq(3) { print(x) }\nprint(hosts.seq(2).next())\n",
         )
         .expect("run");
-    assert_eq!(out.text(), "0\n1\n2\n[true, 0]\n");
+    assert_eq!(out.text(), "0\n1\n2\nIteratorStep { done: false, value: 0 }\n");
 }
 
 #[test]
@@ -1290,7 +1290,7 @@ fn builder_lazy_timer_driver_powers_std_time_sleep() {
     interp.run_source("print(1 + 1)\n").expect("sync script");
     assert!(!driver.thread_started(), "sync scripts start no timer thread");
     interp
-        .run_source("import std.time\nprint(type(time.sleep))\nprint(time.unix() > 0)\nawait time.sleep(15)\nprint(\"slept\")\n")
+        .run_source("import std.time\nprint(type(time.sleep))\nprint(time.unix() > 0.0)\nawait time.sleep(15)\nprint(\"slept\")\n")
         .expect("sleep script");
     assert_eq!(out.text(), "2\nfunction\ntrue\nslept\n");
     assert!(driver.thread_started(), "first sleep starts the timer thread");

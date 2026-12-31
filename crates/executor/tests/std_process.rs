@@ -222,32 +222,32 @@ fn validation_errors_are_catchable_and_typed() {
     assert_eq!(
         seen,
         [
-            ("type", "run() program must be a string, got number"),
+            ("type", "run() program must be a string, got int"),
             ("value", "run() program must not be empty"),
             ("value", "run() program must not contain a NUL character"),
             ("type", "run() args must be a list, got string"),
-            ("type", "run() args[0] must be a string, got number"),
+            ("type", "run() args[0] must be a string, got int"),
             ("value", "run() args[0] must not contain a NUL character"),
-            ("type", "run() options must be a map, got number"),
+            ("type", "run() options must be a map, got int"),
             ("value", "run() unknown option 'nope'"),
-            ("type", "run() option 'cwd' must be a string, got number"),
+            ("type", "run() option 'cwd' must be a string, got int"),
             ("value", "run() option 'cwd' must not be empty"),
-            ("type", "run() option 'clear_env' must be a bool, got number"),
+            ("type", "run() option 'clear_env' must be a bool, got int"),
             ("type", "run() option 'env' must be a map, got list"),
-            ("type", "run() option 'env' value for 'K' must be a string, got number"),
+            ("type", "run() option 'env' value for 'K' must be a string, got int"),
             ("value", "run() option 'env' name must not contain '='"),
             ("value", "run() option 'env' value must not contain a NUL character"),
-            ("type", "run() option 'stdin' must be a string, bytes, or none, got number"),
+            ("type", "run() option 'stdin' must be a string, bytes, or none, got int"),
             ("value", "run() timeout_ms must not be negative"),
-            ("type", "run() timeout_ms must be an integer"),
-            ("type", "run() option 'check' must be a bool, got number"),
+            ("type", "run() timeout_ms must be an integer, got float"),
+            ("type", "run() option 'check' must be a bool, got int"),
             ("value", "run() args cannot be given both positionally and in options"),
             ("value", "run() unknown option 'stdout'"),
             ("value", "shell() command must not be empty"),
             ("type", "shell() options must be a map, got list"),
             ("value", "spawn() option 'stdout' must be \"pipe\", \"inherit\", or \"null\""),
             ("value", "spawn() unknown option 'timeout_ms'"),
-            ("type", "which() program must be a string, got number"),
+            ("type", "which() program must be a string, got int"),
             ("value", "which() program must not be empty"),
             ("arity", "pid() expects 0 argument(s), got 1"),
             ("arity", "native function std.process.run() does not accept keyword arguments"),
@@ -381,7 +381,7 @@ fn shell_opt_in_and_timeout_kill() {
     let (program, args) = long_command();
     let mut interp2 = fresh_interp();
     let timeout_src = format!(
-        "import std.process\nt0 = now()\nr = process.run({}, {}, {{\"timeout_ms\": 80}})\nt1 = now()\n[r.timed_out, r.success, r.exit_code, r.signal, t1 - t0 < 4000]\n",
+        "import std.process\nt0 = now()\nr = process.run({}, {}, {{\"timeout_ms\": 80}})\nt1 = now()\n[r.timed_out, r.success, r.exit_code, r.signal, t1 - t0 < 4000.0]\n",
         lv_string(&program),
         lv_list(&args.iter().map(|s| s.as_str()).collect::<Vec<_>>())
     );
@@ -503,7 +503,7 @@ fn spawn_kill_wait_timeout_and_closed_handles() {
 
     // wait(timeout_ms) kills and reports timed_out.
     let src2 = format!(
-        "import std.process\nt0 = now()\np = process.spawn({}, {})\nst = p.wait(80)\nt1 = now()\n[st.timed_out, st.success, st.exit_code, t1 - t0 < 4000]\n",
+        "import std.process\nt0 = now()\np = process.spawn({}, {})\nst = p.wait(80)\nt1 = now()\n[st.timed_out, st.success, st.exit_code, t1 - t0 < 4000.0]\n",
         lv_string(&program),
         lv_list(&args.iter().map(|s| s.as_str()).collect::<Vec<_>>())
     );

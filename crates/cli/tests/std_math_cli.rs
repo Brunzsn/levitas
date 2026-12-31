@@ -16,7 +16,7 @@ fn cli_run_import_and_from_import_std_math_over_std_file() {
     project.write("std/math.lv", "v = 999\npi = 0\n");
     project.write(
         "main.lv",
-        "import std.math\nfrom std.math import idiv, divmod, floor, ceil, round, pi, e\nprint(math.pi)\nprint(pi)\nprint(e)\nprint(idiv(-7, 2))\nprint(divmod(-7, 2))\n[q, r] = divmod(7, -2)\nprint(q)\nprint(r)\nprint(floor(2.5))\nprint(ceil(2.5))\nprint(round(-2.5))\nprint(string(math.idiv))\nprint(type(math.idiv))\nprint(string(math))\n",
+        "import std.math\nfrom std.math import idiv, divmod, floor, ceil, round, pi, e\nprint(math.pi)\nprint(pi)\nprint(e)\nprint(idiv(-7, 2))\nprint(divmod(-7, 2))\nd = divmod(7, -2)\nq = d.first\nr = d.second\nprint(q)\nprint(r)\nprint(floor(2.5))\nprint(ceil(2.5))\nprint(round(-2.5))\nprint(string(math.idiv))\nprint(type(math.idiv))\nprint(string(math))\n",
     );
     let entry = project.entry();
     let out = run_cli(&["run", entry.to_str().expect("path")], None);
@@ -28,7 +28,7 @@ fn cli_run_import_and_from_import_std_math_over_std_file() {
             "3.141592653589793",
             "2.718281828459045",
             "-4",
-            "[-4, 1]",
+            "Pair { first: -4, second: 1 }",
             "-4",
             "-1",
             "2",
@@ -102,5 +102,5 @@ fn cli_repl_imports_std_math() {
     assert!(out.status.success(), "stderr={}", stderr(&out));
     let text = stdout(&out);
     assert!(text.contains("-4"), "stdout: {text}");
-    assert!(text.contains("[-4, -1]"), "stdout: {text}");
+    assert!(text.contains("Pair { first: -4, second: -1 }"), "stdout: {text}");
 }

@@ -1,7 +1,7 @@
 function run() {
   s = 0.0
   for i in range(20000) {
-    s = i + 0.5
+    s = float(i) + 0.5
   }
   return s
 }

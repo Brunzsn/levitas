@@ -764,7 +764,7 @@ async function waiter(name, t) {
     r1 = await w1
     r2 = await w2
     r3 = await w3
-    return [[s1[1], s2[1], s3[1]], [r1, r2, r3], log]"#,
+    return [[s1.value, s2.value, s3.value], [r1, r2, r3], log]"#,
     ));
     assert_eq!(
         v,

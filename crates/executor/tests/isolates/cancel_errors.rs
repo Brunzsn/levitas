@@ -22,7 +22,7 @@ await main()
     );
     assert_eq!(
         v,
-        "[[\"type\", \"std.isolate.spawn() first argument must be callable, got number\"], [\"type\", \"std.isolate.spawn() first argument must be callable, got string\"], [\"type\", \"std.isolate.spawn() first argument must be callable, got none\"], [\"type\", \"std.isolate.spawn() first argument must be callable, got list\"], [\"arity\", \"native function std.isolate.spawn() does not accept keyword arguments\"]]"
+        "[[\"type\", \"std.isolate.spawn() first argument must be callable, got int\"], [\"type\", \"std.isolate.spawn() first argument must be callable, got string\"], [\"type\", \"std.isolate.spawn() first argument must be callable, got none\"], [\"type\", \"std.isolate.spawn() first argument must be callable, got list\"], [\"arity\", \"native function std.isolate.spawn() does not accept keyword arguments\"]]"
     );
 }
 
@@ -331,7 +331,7 @@ async function main() {
 await main()
 "#,
     );
-    assert_eq!(v, "[[[\"cancelled\", \"task cancelled\"]], [false, none]]");
+    assert_eq!(v, "[[[\"cancelled\", \"task cancelled\"]], RecvResult { done: true, value: none }]");
 }
 
 

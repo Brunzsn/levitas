@@ -137,12 +137,13 @@ fn string_char_cache_sharing_and_allocation_counts() {
     let enumerated = call_builtin("enumerate", &[ascii.clone()], 1, &[]).expect("enumerate");
     let Value::List(pairs) = &enumerated else { panic!("enumerate result is not a list") };
     assert_eq!(pairs.len(), 10);
-    let Value::List(first_pair) = &pairs[0] else { panic!("pair is not a list") };
-    assert!(same_str_payload(&first_pair[1], &cached_a));
+    let Value::Record(first_pair) = &pairs[0] else { panic!("pair is not a Pair record") };
+    assert_eq!(first_pair.typ.name(), "Pair");
+    assert!(same_str_payload(&first_pair.fields[1], &cached_a));
     let enumerated_unicode = call_builtin("enumerate", &[unicode.clone()], 1, &[]).expect("enumerate");
     assert_eq!(
         enumerated_unicode.repr(),
-        "[[0, \"a\"], [1, \"\u{e9}\"], [2, \"\u{20ac}\"], [3, \"\u{1f600}\"], [4, \"b\"]]"
+        "[Pair { first: 0, second: \"a\" }, Pair { first: 1, second: \"\u{e9}\" }, Pair { first: 2, second: \"\u{20ac}\" }, Pair { first: 3, second: \"\u{1f600}\" }, Pair { first: 4, second: \"b\" }]"
     );
 
     // ---- Script string iteration (counting off): scalars in

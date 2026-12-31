@@ -115,15 +115,22 @@ impl Interpreter {
             Some(keys)
         };
         let comparable: &[Value] = keys.as_deref().unwrap_or(items);
-        // Keys must be mutually comparable in our ordering (all numbers, all
-        // strings, or all bytes); checking up front makes the comparator
-        // infallible.
-        if !comparable.is_empty()
-            && !comparable.iter().all(|k| matches!(k, Value::Number(_)))
-            && !comparable.iter().all(|k| matches!(k, Value::Str(_)))
-            && !comparable.iter().all(|k| matches!(k, Value::Bytes(_)))
-        {
-            return Err(err_kind(line, "type", "sort() keys must be all numbers, all strings, or all bytes"));
+        // Keys must be mutually comparable in our ordering: one homogeneous
+        // type (all int, all float, all string, or all bytes). Mixed
+        // int/float keys are not comparable (SPEC 4.5/7.2); checking up
+        // front makes the comparator infallible.
+        let key_kind = |k: &Value| match k {
+            Value::Number(Number::Int(_)) => Some(0u8),
+            Value::Number(Number::Float(_)) => Some(1u8),
+            Value::Str(_) => Some(2u8),
+            Value::Bytes(_) => Some(3u8),
+            _ => None,
+        };
+        if let Some(first) = comparable.first() {
+            let first_kind = key_kind(first);
+            if first_kind.is_none() || comparable.iter().any(|k| key_kind(k) != first_kind) {
+                return Err(err_kind(line, "type", "sort() keys must be all numbers, all strings, or all bytes"));
+            }
         }
         if comparable.iter().any(|k| matches!(k, Value::Number(n) if n.is_nan())) {
             return Err(err_kind(line, "value", "cannot compare NaN"));

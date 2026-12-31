@@ -196,13 +196,13 @@ fn computed_index_place_errors_keep_kind_message_and_line() {
         ),
         "err:type:left operand must be a number, got string:4"
     );
-    // A float index result is computed successfully; assigning it fails as
-    // a non-integer key at the assignment instruction line.
+    // A mixed int/float index expression fails as a catchable type error
+    // at the binary expression line before assignment.
     assert_eq!(
         err_of(
             "function f() {\n  xs = range(2)\n  i = 1\n  xs[i + 0.5] = 9\n}\nf()"
         ),
-        "err:value:index must be an integer:4"
+        "err:type:cannot add int and float:4"
     );
     // Multiline expression: overflow reports the inner binary line (3).
     assert_eq!(

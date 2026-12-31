@@ -15,8 +15,8 @@ impl Value {
     }
     pub fn as_f64(&self) -> Result<f64, HostError> {
         match self {
-            Value::Number(n) => Ok(n.as_f64()),
-            other => Err(expected_err("number", other)),
+            Value::Number(Number::Float(f)) => Ok(*f),
+            other => Err(expected_err("float", other)),
         }
     }
     pub fn as_bool(&self) -> Result<bool, HostError> {

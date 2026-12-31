@@ -526,8 +526,8 @@ impl HostValue {
     }
     fn invoke_next(&self) -> Result<Value, HostError> {
         Ok(match self.step()? {
-            Some(v) => Value::list(vec![Value::Bool(true), v]),
-            None => Value::list(vec![Value::Bool(false), Value::None]),
+            Some(v) => crate::value::iterator_step_record(false, v),
+            None => crate::value::iterator_step_record(true, Value::None),
         })
     }
     fn dispatch_sync_method(

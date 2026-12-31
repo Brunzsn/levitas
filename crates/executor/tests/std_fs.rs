@@ -134,7 +134,7 @@ fn path_helpers_and_namespace_are_frozen_and_stable() {
     assert_eq!(seen[0].0, "immutable");
     assert!(seen[0].1.contains("module 'std.fs' is read-only"), "{:?}", seen[0]);
     assert_eq!(seen[1], ("arity", "join() expects at least 1 argument(s), got 0"));
-    assert_eq!(seen[2], ("type", "basename() argument must be a string, got number"));
+    assert_eq!(seen[2], ("type", "basename() argument must be a string, got int"));
     assert_eq!(seen[3], ("type", "dirname() argument must be a string, got none"));
     assert_eq!(seen[4], ("type", "extension() argument must be a string, got list"));
     assert_eq!(seen[5], ("type", "join() argument must be a string, got bool"));
@@ -326,8 +326,8 @@ fs.read_bytes({}).hex()
     assert_eq!(seen[1].0, "io");
     assert_eq!(seen[2].0, "io");
     assert!(seen[2].1.contains("valid UTF-8"), "{:?}", seen[2]);
-    assert_eq!(seen[3], ("type", "write_text() path must be a string, got number"));
-    assert_eq!(seen[4], ("type", "write_text() text must be a string, got number"));
+    assert_eq!(seen[3], ("type", "write_text() path must be a string, got int"));
+    assert_eq!(seen[4], ("type", "write_text() text must be a string, got int"));
     assert_eq!(seen[5], ("type", "append_text() text must be a string, got none"));
     assert_eq!(seen[6], ("type", "read_bytes() argument must be a string, got list"));
     assert_eq!(seen[7], ("type", "write_bytes() data must be bytes, got string"));
@@ -399,8 +399,8 @@ exists_deep = fs.exists(fs.join(fs.join(root, "nested"), "deep"))
     assert_eq!(seen[3].0, "io");
     assert_eq!(seen[4].0, "io");
     assert!(seen[4].1.starts_with("list_dir() cannot list"), "{:?}", seen[4]);
-    assert_eq!(seen[5], ("type", "exists() argument must be a string, got number"));
-    assert_eq!(seen[6], ("type", "rename() from path must be a string, got number"));
+    assert_eq!(seen[5], ("type", "exists() argument must be a string, got int"));
+    assert_eq!(seen[6], ("type", "rename() from path must be a string, got int"));
     assert_eq!(seen[7], ("type", "rename() to path must be a string, got none"));
 }
 
@@ -503,15 +503,15 @@ b = fs.read_bytes(p).hex()
     let seen = kinds_and_messages(&pairs);
     assert_eq!(seen[0].0, "value");
     assert_eq!(seen[0].1, "open() invalid mode 'x'");
-    assert_eq!(seen[1], ("type", "open() mode must be a string, got number"));
-    assert_eq!(seen[2], ("type", "open() argument must be a string, got number"));
+    assert_eq!(seen[1], ("type", "open() mode must be a string, got int"));
+    assert_eq!(seen[2], ("type", "open() argument must be a string, got int"));
     assert_eq!(seen[3].0, "io");
     assert_eq!(seen[4].0, "io");
     assert!(seen[4].1.contains("not open for writing"), "{:?}", seen[4]);
     assert_eq!(seen[5].0, "io");
     assert!(seen[5].1.contains("not open for reading"), "{:?}", seen[5]);
     assert_eq!(seen[6].0, "io");
-    assert_eq!(seen[7], ("type", "read() count must be a number, got bool"));
+    assert_eq!(seen[7], ("type", "read() count must be an integer, got bool"));
     assert_eq!(seen[8].0, "value");
     assert!(seen[8].1.contains("must not be negative"), "{:?}", seen[8]);
     assert_eq!(seen[9].0, "type");
@@ -566,11 +566,11 @@ it = fs.lines({text})
     assert!(items[3].as_list().unwrap().is_empty());
     assert!(items[4].as_list().unwrap().is_empty());
     assert_eq!(items[5].repr(), "\"host\"");
-    assert_eq!(items[6].repr(), "[true, \"one\"]");
-    assert_eq!(items[7].repr(), "[true, \"two\"]");
-    assert_eq!(items[8].repr(), "[true, \"\"]");
-    assert_eq!(items[9].repr(), "[true, \"three\"]");
-    assert_eq!(items[10].repr(), "[false, none]");
+    assert_eq!(items[6].repr(), "IteratorStep { done: false, value: \"one\" }");
+    assert_eq!(items[7].repr(), "IteratorStep { done: false, value: \"two\" }");
+    assert_eq!(items[8].repr(), "IteratorStep { done: false, value: \"\" }");
+    assert_eq!(items[9].repr(), "IteratorStep { done: false, value: \"three\" }");
+    assert_eq!(items[10].repr(), "IteratorStep { done: true, value: none }");
 
     // Iterator exhaustion is sticky; close is idempotent and later next()
     // is an error, not done.
@@ -634,8 +634,8 @@ for c in f2.chunks(3) {{ tail.append(c.hex()) }}
     assert_eq!(seen[0].0, "io");
     assert_eq!(seen[1], ("value", "chunks() size must be positive"));
     assert_eq!(seen[2], ("value", "chunks() size must be positive"));
-    assert_eq!(seen[3], ("type", "chunks() size must be an integer"));
-    assert_eq!(seen[4], ("type", "chunks() size must be a number, got string"));
+    assert_eq!(seen[3], ("type", "chunks() size must be an integer, got float"));
+    assert_eq!(seen[4], ("type", "chunks() size must be an integer, got string"));
     assert_eq!(seen[5].0, "io");
     assert_eq!(seen[6].0, "value");
     assert_eq!(seen[7].0, "arity");

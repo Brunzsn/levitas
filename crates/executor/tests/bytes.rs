@@ -53,7 +53,7 @@ fn caught_pair(source: &str) -> Vec<String> {
 #[test]
 fn bytes_type_truthy_display_repr_and_string() {
     assert_eq!(repr_of(r#"type(b"hi")"#), "\"bytes\"");
-    assert_eq!(repr_of(r#"type(b"hi"[0])"#), "\"number\"");
+    assert_eq!(repr_of(r#"type(b"hi"[0])"#), "\"int\"");
     assert_eq!(repr_of(r#"boolean(b"")"#), "true");
     assert_eq!(repr_of(r#"boolean(b"hi")"#), "true");
     assert_eq!(repr_of("r = if b\"\" { 1 } else { 2 }\nr"), "1");
@@ -106,8 +106,8 @@ fn bytes_equality_ordering_min_max_and_map_keys() {
     assert_err("m = {b\"k\": 1}\nm[b\"x\"]", "key not found: b\"x\"");
     assert_err(r#"b"a" < "a""#, "cannot compare bytes and string");
     assert_err(r#""a" < b"a""#, "cannot compare string and bytes");
-    assert_err(r#"b"a" < 1"#, "cannot compare bytes and number");
-    assert_err(r#"min(b"a", 1)"#, "cannot compare number and bytes");
+    assert_err(r#"b"a" < 1"#, "cannot compare bytes and int");
+    assert_err(r#"min(b"a", 1)"#, "cannot compare int and bytes");
 }
 
 #[test]
@@ -117,16 +117,15 @@ fn bytes_builtin_conversions_and_errors() {
     assert_eq!(repr_of("bytes(\"héllo\").hex()"), "\"68c3a96c6c6f\"");
     assert_eq!(repr_of(r#"bytes([104, 105])"#), "b\"hi\"");
     assert_eq!(repr_of(r#"bytes([0, 255])"#), "b\"\\x00\\xff\"");
-    assert_eq!(repr_of(r#"bytes([104.0])"#), "b\"h\"");
     assert_eq!(repr_of(r#"bytes([])"#), "b\"\"");
     assert_eq!(repr_of(r#"bytes(b"xy")"#), "b\"xy\"");
     assert_eq!(repr_of(r#"type(bytes("x"))"#), "\"bytes\"");
     // bytes(bytes) shares the handle (COW): mutating the copy leaves the source
     assert_eq!(repr_of("a = b\"hi\"\nc = bytes(a)\nc.append(33)\nresult = [a, c]\nresult"), "[b\"hi\", b\"hi!\"]");
 
-    assert_err("bytes(5)", "cannot convert number to bytes");
-    assert_err("bytes(1.5)", "cannot convert number to bytes");
-    assert_err("bytes(0)", "cannot convert number to bytes");
+    assert_err("bytes(5)", "cannot convert int to bytes");
+    assert_err("bytes(1.5)", "cannot convert float to bytes");
+    assert_err("bytes(0)", "cannot convert int to bytes");
     assert_err("bytes(none)", "cannot convert none to bytes");
     assert_err("bytes(true)", "cannot convert bool to bytes");
     assert_err("bytes({})", "cannot convert map to bytes");
@@ -134,11 +133,12 @@ fn bytes_builtin_conversions_and_errors() {
     assert_err("bytes([256])", "byte value must be in 0..255");
     assert_err("bytes([-1])", "byte value must be in 0..255");
     assert_err("bytes([0, 300])", "byte value must be in 0..255");
-    assert_err("bytes([1.5])", "byte must be an integer");
-    assert_err(r#"bytes(["x"])"#, "byte must be a number, got string");
-    assert_err("bytes([true])", "byte must be a number, got bool");
-    assert_err("bytes([none])", "byte must be a number, got none");
-    assert_err("bytes([b\"a\"])", "byte must be a number, got bytes");
+    assert_err("bytes([1.5])", "byte must be an integer, got float");
+    assert_err("bytes([104.0])", "byte must be an integer, got float");
+    assert_err(r#"bytes(["x"])"#, "byte must be an integer, got string");
+    assert_err("bytes([true])", "byte must be an integer, got bool");
+    assert_err("bytes([none])", "byte must be an integer, got none");
+    assert_err("bytes([b\"a\"])", "byte must be an integer, got bytes");
     assert_err("bytes()", "bytes() expects 1 argument(s), got 0");
     assert_err("bytes(1, 2)", "bytes() expects 1 argument(s), got 2");
 }
@@ -153,19 +153,19 @@ fn bytes_indexing_and_get() {
     assert_eq!(repr_of(r#"b"\x00"[0]"#), "0");
     assert_eq!(repr_of(r#"b"abc".get(1)"#), "98");
     assert_eq!(repr_of(r#"b"abc".get(-2)"#), "98");
-    assert_eq!(repr_of(r#"b"abc"[1.0]"#), "98");
 
     assert_err(r#"b"abc"[3]"#, "index out of bounds: 3 (length 3)");
     assert_err(r#"b"abc"[-4]"#, "index out of bounds: -4 (length 3)");
     assert_err(r#"b""[0]"#, "index out of bounds: 0 (length 0)");
     assert_err(r#"b"abc".get(99)"#, "index out of bounds: 99 (length 3)");
     assert_err(r#"b"abc".get(-99)"#, "index out of bounds: -99 (length 3)");
-    assert_err(r#"b"abc"[1.5]"#, "index must be an integer");
-    assert_err(r#"b"abc"["0"]"#, "index must be a number, got string");
-    assert_err(r#"b"abc"[true]"#, "index must be a number, got bool");
+    assert_err(r#"b"abc"[1.5]"#, "index must be an integer, got float");
+    assert_err(r#"b"abc"[1.0]"#, "index must be an integer, got float");
+    assert_err(r#"b"abc"["0"]"#, "index must be an integer, got string");
+    assert_err(r#"b"abc"[true]"#, "index must be an integer, got bool");
     assert_err(r#"b"abc".get()"#, "get() expects 1 argument(s), got 0");
     assert_err(r#"b"abc".get(0, 1)"#, "get() expects 1 argument(s), got 2");
-    assert_err(r#"b"abc".get(1.5)"#, "index must be an integer");
+    assert_err(r#"b"abc".get(1.5)"#, "index must be an integer, got float");
 }
 
 #[test]
@@ -198,10 +198,10 @@ fn bytes_slicing() {
     assert_eq!(repr_of("s = b\"abcd\"\nt = s[0:2]\nt.append(88)\nresult = [s, t]\nresult"), "[b\"abcd\", b\"abX\"]");
 
     assert_err(r#"b"abc"[::0]"#, "slice step cannot be zero");
-    assert_err(r#"b"abc"[1.5:2]"#, "slice index must be an integer");
-    assert_err(r#"b"abc"["x":2]"#, "slice index must be a number, got string");
-    assert_err(r#"b"abc"[::"x"]"#, "slice step must be a number, got string");
-    assert_err(r#"b"abc"[::1.5]"#, "slice step must be an integer");
+    assert_err(r#"b"abc"[1.5:2]"#, "slice index must be an integer, got float");
+    assert_err(r#"b"abc"["x":2]"#, "slice index must be an integer, got string");
+    assert_err(r#"b"abc"[::"x"]"#, "slice step must be an integer, got string");
+    assert_err(r#"b"abc"[::1.5]"#, "slice step must be an integer, got float");
 }
 
 #[test]
@@ -215,13 +215,19 @@ fn bytes_slice_huge_step_does_not_overflow() {
 #[test]
 fn bytes_iteration_enumerate_and_snapshot() {
     assert_eq!(repr_of("total = 0\nfor v in b\"\\x01\\x02\\x03\" { total = total + v }\ntotal"), "6");
-    assert_eq!(repr_of(r#"enumerate(b"ab")"#), "[[0, 97], [1, 98]]");
+    assert_eq!(
+        repr_of(r#"enumerate(b"ab")"#),
+        "[Pair { first: 0, second: 97 }, Pair { first: 1, second: 98 }]"
+    );
     assert_eq!(repr_of(r#"enumerate(b"")"#), "[]");
-    assert_eq!(repr_of(r#"enumerate(b"\xff")"#), "[[0, 255]]");
+    assert_eq!(
+        repr_of(r#"enumerate(b"\xff")"#),
+        "[Pair { first: 0, second: 255 }]"
+    );
     // snapshot: appending inside the loop does not extend the iteration
     assert_eq!(repr_of("b = b\"ab\"\ncount = 0\nfor v in b { count = count + 1\nb.append(65) }\ncount"), "2");
     assert_eq!(repr_of("b = b\"ab\"\nfor v in b { b.append(65) }\nb"), "b\"abAA\"");
-    assert_err("enumerate(5)", "enumerate() expects a list, string, map or bytes, got number");
+    assert_err("enumerate(5)", "enumerate() expects a list, string, map or bytes, got int");
     assert_err("enumerate()", "enumerate() expects 1 argument(s), got 0");
 }
 
@@ -271,7 +277,7 @@ fn bytes_membership_contains_and_find() {
     assert_err(r#"b"abc".find(300)"#, "byte value must be in 0..255");
     assert_err(r#"b"abc".contains()"#, "contains() expects 1 argument(s), got 0");
     assert_err(r#"b"abc".find(1, 2)"#, "find() expects 1 argument(s), got 2");
-    assert_err("1 in 5", "right side of 'in' must be a list, map, string or bytes, got number");
+    assert_err("1 in 5", "right side of 'in' must be a list, map, string or bytes, got int");
 }
 
 #[test]
@@ -285,14 +291,14 @@ fn bytes_concat_and_repeat_operators() {
     assert_eq!(repr_of(r#"b"ab" * 0"#), "b\"\"");
     assert_eq!(repr_of(r#"b"ab" * -2"#), "b\"\"");
     assert_eq!(repr_of(r#"-1 * b"ab""#), "b\"\"");
-    assert_eq!(repr_of(r#"b"ab" * 2.0"#), "b\"abab\"");
+    assert_err(r#"b"ab" * 2.0"#, "repeat count must be an integer, got float");
     assert_eq!(repr_of(r#"b"" * 5"#), "b\"\"");
 
     assert_err(r#"b"a" + "b""#, "cannot add bytes and string");
     assert_err(r#""b" + b"a""#, "cannot add string and bytes");
     assert_err(r#"b"a" + [97]"#, "cannot add bytes and list");
     assert_err(r#"[97] + b"a""#, "cannot add list and bytes");
-    assert_err(r#"b"a" + 1"#, "cannot add bytes and number");
+    assert_err(r#"b"a" + 1"#, "cannot add bytes and int");
     assert_err(r#"b"a" * "x""#, "cannot multiply bytes and string");
     assert_err(r#""x" * b"a""#, "cannot multiply string and bytes");
     assert_err(r#"b"a" * [1]"#, "cannot multiply bytes and list");
@@ -318,10 +324,10 @@ fn bytes_place_assignment_and_compound() {
 
     assert_err("b = b\"hi\"\nb[0] = 256", "byte value must be in 0..255");
     assert_err("b = b\"hi\"\nb[0] = -1", "byte value must be in 0..255");
-    assert_err("b = b\"hi\"\nb[0] = 1.5", "byte must be an integer");
-    assert_err("b = b\"hi\"\nb[0] = \"x\"", "byte must be a number, got string");
-    assert_err("b = b\"hi\"\nb[0] = true", "byte must be a number, got bool");
-    assert_err("b = b\"hi\"\nb[0] = [1]", "byte must be a number, got list");
+    assert_err("b = b\"hi\"\nb[0] = 1.5", "byte must be an integer, got float");
+    assert_err("b = b\"hi\"\nb[0] = \"x\"", "byte must be an integer, got string");
+    assert_err("b = b\"hi\"\nb[0] = true", "byte must be an integer, got bool");
+    assert_err("b = b\"hi\"\nb[0] = [1]", "byte must be an integer, got list");
     assert_err("b = b\"hi\"\nb[5] = 65", "index out of bounds: 5 (length 2)");
     assert_err("b = b\"hi\"\nb[-3] = 65", "index out of bounds: -3 (length 2)");
     assert_err("b = b\"hi\"\nb[9] = 999", "index out of bounds: 9 (length 2)");
@@ -371,19 +377,19 @@ fn bytes_mutating_methods() {
     assert_err("b = b\"hi\"\nb.push()", "push() expects 1 argument(s), got 0");
     assert_err("b = b\"hi\"\nb.append(256)", "byte value must be in 0..255");
     assert_err("b = b\"hi\"\nb.append(-1)", "byte value must be in 0..255");
-    assert_err("b = b\"hi\"\nb.append(1.5)", "byte must be an integer");
-    assert_err("b = b\"hi\"\nb.append(\"x\")", "byte must be a number, got string");
-    assert_err("b = b\"hi\"\nb.push(true)", "byte must be a number, got bool");
+    assert_err("b = b\"hi\"\nb.append(1.5)", "byte must be an integer, got float");
+    assert_err("b = b\"hi\"\nb.append(\"x\")", "byte must be an integer, got string");
+    assert_err("b = b\"hi\"\nb.push(true)", "byte must be an integer, got bool");
     assert_err("b = b\"hi\"\nb.extend(\"x\")", "extend() expects bytes, got string");
     assert_err("b = b\"hi\"\nb.extend([104])", "extend() expects bytes, got list");
-    assert_err("b = b\"hi\"\nb.extend(5)", "extend() expects bytes, got number");
+    assert_err("b = b\"hi\"\nb.extend(5)", "extend() expects bytes, got int");
     assert_err("b = b\"hi\"\nb.extend()", "extend() expects 1 argument(s), got 0");
     assert_err("b = b\"\"\nb.pop()", "pop from empty bytes");
     assert_err("b = b\"\"\nb.pop(0)", "index out of bounds: 0 (length 0)");
     assert_err("b = b\"hi\"\nb.pop(9)", "index out of bounds: 9 (length 2)");
     assert_err("b = b\"hi\"\nb.pop(-3)", "index out of bounds: -3 (length 2)");
-    assert_err("b = b\"hi\"\nb.pop(1.5)", "index must be an integer");
-    assert_err("b = b\"hi\"\nb.pop(\"x\")", "index must be a number, got string");
+    assert_err("b = b\"hi\"\nb.pop(1.5)", "index must be an integer, got float");
+    assert_err("b = b\"hi\"\nb.pop(\"x\")", "index must be an integer, got string");
     assert_err("b = b\"hi\"\nb.pop(1, 2)", "pop() expects 0 or 1 argument(s), got 2");
     assert_err("b = b\"hi\"\nb.clear(1)", "clear() expects 0 argument(s), got 1");
     assert_err("b = b\"hi\"\nb.reverse(1)", "reverse() expects 0 argument(s), got 1");
@@ -455,9 +461,9 @@ fn bytes_errors_carry_upstream_kinds() {
         ("", r#"x = b"hi"[5]"#, "index", "index out of bounds: 5 (length 2)"),
         ("", r#"x = b"hi"[-3]"#, "index", "index out of bounds: -3 (length 2)"),
         ("b = b\"hi\"\n", "b.append(256)", "value", "byte value must be in 0..255"),
-        ("b = b\"hi\"\n", "b.append(\"x\")", "type", "byte must be a number, got string"),
-        ("b = b\"hi\"\n", "b.append(1.5)", "value", "byte must be an integer"),
-        ("", "x = bytes(5)", "type", "cannot convert number to bytes"),
+        ("b = b\"hi\"\n", "b.append(\"x\")", "type", "byte must be an integer, got string"),
+        ("b = b\"hi\"\n", "b.append(1.5)", "type", "byte must be an integer, got float"),
+        ("", "x = bytes(5)", "type", "cannot convert int to bytes"),
         ("", "x = bytes([256])", "value", "byte value must be in 0..255"),
         ("b = b\"hi\"\n", "x = b.foo()", "type", "bytes has no method 'foo'"),
         ("b = b\"hi\"\n", "b.extend(\"x\")", "type", "extend() expects bytes, got string"),
@@ -467,9 +473,9 @@ fn bytes_errors_carry_upstream_kinds() {
         ("b = b\"\"\n", "x = b.pop()", "value", "pop from empty bytes"),
         ("", r#"x = b"hi" + "a""#, "type", "cannot add bytes and string"),
         ("b = b\"hi\"\n", r#"x = b.contains("a")"#, "type", "contains() argument must be a byte integer or bytes, got string"),
-        ("", r#"x = b"hi"[1.5]"#, "value", "index must be an integer"),
+        ("", r#"x = b"hi"[1.5]"#, "type", "index must be an integer, got float"),
         ("b = b\"hi\"\n", "x = b.get()", "arity", "get() expects 1 argument(s), got 0"),
-        ("b = b\"hi\"\n", "b[0] = \"x\"", "type", "byte must be a number, got string"),
+        ("b = b\"hi\"\n", "b[0] = \"x\"", "type", "byte must be an integer, got string"),
     ];
     for (setup, stmt, kind, msg) in cases {
         let source = format!("{}try {{ {} }} catch e {{ result = [e.kind, e.message] }}\nresult", setup, stmt);

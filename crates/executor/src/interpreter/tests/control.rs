@@ -51,8 +51,12 @@ fn repetition_counts() {
     assert_display("\"a\" * 0", "");
     assert_display("\"a\" * -3", "");
     assert_eq!(eval_repr("[1] * 0"), "[]");
-    assert_display("\"a\" * 2.0", "aa");
-    assert_error("\"a\" * 2.5", "repeat count must be an integer");
+    // Repeat counts require actual int values (SPEC 5.7); floats reject.
+    assert_error("\"a\" * 2.0", "repeat count must be an integer, got float");
+    assert_error("\"a\" * 2.5", "repeat count must be an integer, got float");
+    assert_error("2.0 * \"a\"", "repeat count must be an integer, got float");
+    assert_error("[1] * 2.0", "repeat count must be an integer, got float");
+    assert_error("b\"a\" * 2.0", "repeat count must be an integer, got float");
     assert_int("length(\"a\" * 1000000)", 1000000);
     assert_error("\"a\" * 1000001", "repeat count is too large");
     assert_error("9223372036854775807 * \"a\"", "repeat count is too large");
@@ -61,26 +65,43 @@ fn repetition_counts() {
 
 #[test]
 fn integer_requirement_applications() {
-    assert_int("[10, 20, 30][1.0]", 20);
-    assert_display("\"abc\"[1.0]", "b");
-    assert_int("[10, 20, 30].get(1.0)", 20);
-    assert_int("l = [10, 20, 30]\nl.pop(1.0)", 20);
-    assert_eq!(eval_repr("l = [1, 3]\nl.insert(1.0, 2)\nl"), "[1, 2, 3]");
-    assert_eq!(eval_repr("[1, 2, 3, 4][1.0:3.0]"), "[2, 3]");
-    assert_eq!(eval_repr("[1, 2, 3, 4, 5][::2.0]"), "[1, 3, 5]");
-    assert_display("\"abcd\"[1.0:3.0]", "bc");
-    assert_eq!(eval_repr("l = [1, 2]\nl[1.0] = 99\nl"), "[1, 99]");
+    // Valid int sites still work.
+    assert_int("[10, 20, 30][1]", 20);
+    assert_display("\"abc\"[1]", "b");
+    assert_int("[10, 20, 30].get(1)", 20);
+    assert_int("l = [10, 20, 30]\nl.pop(1)", 20);
+    assert_eq!(eval_repr("l = [1, 3]\nl.insert(1, 2)\nl"), "[1, 2, 3]");
+    assert_eq!(eval_repr("[1, 2, 3, 4][1:3]"), "[2, 3]");
+    assert_eq!(eval_repr("[1, 2, 3, 4, 5][::2]"), "[1, 3, 5]");
+    assert_display("\"abcd\"[1:3]", "bc");
+    assert_eq!(eval_repr("l = [1, 2]\nl[1] = 99\nl"), "[1, 99]");
     assert_eq!(eval_repr("[0, 1, 2][::9223372036854775807]"), "[0]");
     assert_eq!(eval_repr("s = -9223372036854775807 - 1; [0, 1, 2][::s]"), "[2]");
-    assert_error("[1][1.5]", "index must be an integer");
-    assert_error("[1][\"a\"]", "index must be a number, got string");
+    // Every int-only site rejects floats (SPEC 5.7; no float coercion).
+    for (src, expected) in [
+        ("[10, 20, 30][1.0]", "index must be an integer, got float"),
+        ("\"abc\"[1.0]", "index must be an integer, got float"),
+        ("[10, 20, 30].get(1.0)", "index must be an integer, got float"),
+        ("l = [10, 20, 30]\nl.pop(1.0)", "index must be an integer, got float"),
+        ("l = [1, 3]\nl.insert(1.0, 2)", "insert index must be an integer, got float"),
+        ("[1, 2, 3, 4][1.0:3.0]", "slice index must be an integer, got float"),
+        ("[1, 2, 3, 4, 5][::2.0]", "slice step must be an integer, got float"),
+        ("\"abcd\"[1.0:3.0]", "slice index must be an integer, got float"),
+        ("l = [1, 2]\nl[1.0] = 99", "index must be an integer, got float"),
+        ("[1][1.5]", "index must be an integer, got float"),
+        ("[1][\"a\"]", "index must be an integer, got string"),
+        ("[1][9007199254740992.0]", "index must be an integer, got float"),
+        ("[1, 2, 3][::1.5]", "slice step must be an integer, got float"),
+        ("[1, 2, 3][\"a\":]", "slice index must be an integer, got string"),
+        ("l = [1]\nl.insert(1.5, 9)", "insert index must be an integer, got float"),
+        ("exit(1.5)", "exit() argument must be an integer, got float"),
+        ("exit(\"a\")", "exit() argument must be an integer, got string"),
+        ("range(1.0)", "range() argument must be an integer, got float"),
+        ("range(0, 3, 1.0)", "range() argument must be an integer, got float"),
+    ] {
+        assert_error(src, expected);
+    }
     assert_error("[1][9007199254740993]", "index out of bounds: 9007199254740993 (length 1)");
-    assert_error("[1][9007199254740992.0]", "index out of bounds: 9007199254740992 (length 1)");
-    assert_error("[1, 2, 3][::1.5]", "slice step must be an integer");
-    assert_error("[1, 2, 3][\"a\":]", "slice index must be a number, got string");
-    assert_error("l = [1]\nl.insert(1.5, 9)", "insert index must be an integer");
-    assert_error("exit(1.5)", "exit() argument must be an integer");
-    assert_error("exit(\"a\")", "exit() argument must be a number, got string");
 }
 
 
@@ -405,7 +426,7 @@ fn semicolons_when_run() {
 #[test]
 fn defaults_raising_errors_are_catchable_with_their_kind() {
     assert_eq!(eval_repr("function f(a=1/0) { return a }\ntry { y=f() } catch e { result=[e.kind, e.message] }\nresult"), "[\"zero_division\", \"division by zero\"]");
-    assert_eq!(eval_repr("function f(a=1+\"x\") { return a }\ntry { y=f() } catch e { result=[e.kind, e.message] }\nresult"), "[\"type\", \"cannot add number and string\"]");
+    assert_eq!(eval_repr("function f(a=1+\"x\") { return a }\ntry { y=f() } catch e { result=[e.kind, e.message] }\nresult"), "[\"type\", \"cannot add int and string\"]");
     assert_eq!(eval_repr("function f(a=missing_xyz) { return a }\ntry { y=f() } catch e { result=[e.kind, e.message] }\nresult"), "[\"undefined\", \"undefined variable 'missing_xyz'\"]");
     assert_eq!(eval_repr("function boom() { throw \"bang\" }\nfunction f(a=boom()) { return a }\ntry { y=f() } catch e { result=[e.kind, e.message] }\nresult"), "[\"user\", \"bang\"]");
 }

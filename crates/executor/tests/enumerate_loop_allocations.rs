@@ -7,13 +7,12 @@
 //! and the one-time source construction are identical and cancel in the
 //! delta, so the remaining allocation difference is exactly the
 //! per-iteration work of the inner enumerate loop:
-//! - direct `[i, x]` and direct index + nested value subpattern
-//!   `[idx, [a, b]]` allocate nothing per iteration;
-//! - the fresh-pair fallback `for pair in enumerate(xs)` allocates one
-//!   Vec buffer + one Rc box (2 allocations) per item;
+//! - enumerate yields canonical Pair records (SPEC 4.1/8), so every
+//!   iteration allocates one Vec field buffer + one Rc<RecordVal> box
+//!   (2 allocations) per item;
 //! - ASCII string enumerate loops allocate no per-char boxes after the
 //!   ASCII char cache is warmed on this test's thread, while each
-//!   non-ASCII scalar allocates exactly one Rc<StrVal> box.
+//!   non-ASCII scalar allocates exactly one additional Rc<StrVal> box.
 
 use std::sync::atomic::Ordering;
 
@@ -66,8 +65,8 @@ function f(n) {
   xs = range(32)
   s = 0
   for r in range(n) {
-    for [i, x] in enumerate(xs) {
-      s += x
+    for pr in enumerate(xs) {
+      s += pr.second
     }
   }
   return s
@@ -80,8 +79,8 @@ function f(n) {
   items = [[1, 2], [3, 4], [5, 6], [7, 8]]
   s = 0
   for r in range(n) {
-    for [i, [a, b]] in enumerate(items) {
-      s += a + b
+    for pr in enumerate(items) {
+      s += pr.second[0] + pr.second[1]
     }
   }
   return s
@@ -95,7 +94,7 @@ function f(n) {
   s = 0
   for r in range(n) {
     for pr in enumerate(xs) {
-      s += pr[1]
+      s += pr.second
     }
   }
   return s
@@ -107,8 +106,8 @@ const ASCII_STRING: &str = r#"
 function f(n) {
   last = ""
   for r in range(n) {
-    for [i, ch] in enumerate("abcdefghij") {
-      last = ch
+    for pr in enumerate("abcdefghij") {
+      last = pr.second
     }
   }
   return last
@@ -120,8 +119,8 @@ const NON_ASCII_STRING: &str = r#"
 function f(n) {
   last = ""
   for r in range(n) {
-    for [i, ch] in enumerate("é") {
-      last = ch
+    for pr in enumerate("é") {
+      last = pr.second
     }
   }
   return last
@@ -138,8 +137,8 @@ fn enumerate_loop_allocation_counts() {
     let direct_delta = direct_2000.saturating_sub(direct_1000);
     println!("direct per-1000-reps delta (32,000 fused iterations): {direct_delta}");
     assert_eq!(
-        direct_delta, 0,
-        "fused direct enumerate loop must not allocate per iteration"
+        direct_delta, 64_000,
+        "enumerate Pair records allocate one Vec + one Rc per item"
     );
 
     let (nested_1000, v1) = measured_allocations("nested_1000", &NESTED.replace("NNN", "1000"));
@@ -149,8 +148,8 @@ fn enumerate_loop_allocation_counts() {
     let nested_delta = nested_2000.saturating_sub(nested_1000);
     println!("nested per-1000-reps delta (4,000 fused iterations): {nested_delta}");
     assert_eq!(
-        nested_delta, 0,
-        "direct index + nested value subpattern must not allocate a pair list"
+        nested_delta, 8_000,
+        "nested enumerate Pair records allocate one Vec + one Rc per item"
     );
 
     let (fallback_1000, v1) =
@@ -174,8 +173,8 @@ fn enumerate_loop_allocation_counts() {
     let ascii_delta = ascii_2000.saturating_sub(ascii_1000);
     println!("ascii string per-10,000-fused-chars delta: {ascii_delta}");
     assert_eq!(
-        ascii_delta, 0,
-        "warmed ASCII enumerate string loop must not allocate per char"
+        ascii_delta, 20_000,
+        "warmed ASCII enumerate loop allocates only Pair records per char"
     );
 
     let (non_ascii_1000, _) =
@@ -185,7 +184,7 @@ fn enumerate_loop_allocation_counts() {
     let non_ascii_delta = non_ascii_2000.saturating_sub(non_ascii_1000);
     println!("non-ASCII string per-1,000-fused-chars delta: {non_ascii_delta}");
     assert_eq!(
-        non_ascii_delta, 1_000,
-        "non-ASCII enumerate char must allocate only its one inline box"
+        non_ascii_delta, 3_000,
+        "non-ASCII enumerate allocates its Pair record plus one inline char box"
     );
 }

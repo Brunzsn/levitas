@@ -651,7 +651,7 @@ from std.task import spawn, yield_now
 from std.channel import channel
 async function child(ch, ch2, out) {
     r = await ch.receive()
-    out.set(r[1])
+    out.set(r.value)
     await ch2.send(out.get())
     return out.get()
 }
@@ -666,7 +666,7 @@ await yield_now()
 for i in range(300) { cells.append(cell(i)) }
 await chs.send(42)
 r2 = await chs2.receive()
-r2[1]
+r2.value
 "#);
     assert_eq!(v, Value::int(42), "suspended dropped-handle child survived nursery sweeps and completed");
     assert!(interp.nursery_sweep_count() > nursery_before, "nursery sweeps ran while the child was suspended");
@@ -686,7 +686,7 @@ from std.task import spawn, yield_now
 from std.channel import channel
 async function child(ch, ch2, out) {
     r = await ch.receive()
-    out.set(r[1])
+    out.set(r.value)
     await ch2.send(out.get())
     return out.get()
 }
@@ -702,7 +702,7 @@ await yield_now()
 for i in range(300) { cells.append(cell(i)) }
 await chs.send(43)
 r2 = await chs2.receive()
-r2[1]
+r2.value
 "#);
     assert_eq!(v, Value::int(43), "child awaited by the suspended main task survived nursery sweeps and completed");
     assert!(interp.nursery_sweep_count() > nursery_before, "nursery sweeps ran while main was suspended awaiting the child");

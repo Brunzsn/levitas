@@ -2,7 +2,7 @@ function run() {
   a = 12345
   s = 0
   for i in range(20000) {
-    if a < 12345.5 { s += 1 }
+    if float(a) < 12345.5 { s += 1 }
   }
   return s
 }

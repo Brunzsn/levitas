@@ -1,7 +1,7 @@
 use levitas_core::error::{err_kind, IResult, RuntimeError};
 use levitas_core::ops::{arity_len, compare_values, expect_number, to_byte, to_i64};
 use levitas_core::Number;
-use levitas_core::value::Value;
+use levitas_core::value::{pair_record, Value};
 use levitas_core::host::{ProcessStdio, ScriptStdio};
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -523,16 +523,16 @@ fn call_builtin_pure_impl<A: BuiltinArg>(id: BuiltinId, args: &[A], line: usize)
         BuiltinId::Enumerate => {
             arity_len(id.arity_label(), args.len(), &[1], line)?;
             // Iterate the source directly into a pre-sized outer Vec with
-            // no intermediate items Vec and no clone of a list source. The
-            // per-pair lists are inherent to the returned representation.
-            // For strings, each one-char value comes from Value::char_str:
-            // ASCII chars clone the bounded cached payload, while
-            // non-ASCII chars allocate their one inline Rc<StrVal> box.
+            // no intermediate items Vec and no clone of a list source. Each
+            // entry is the canonical prelude `Pair { first, second }` record
+            // (SPEC 4.1/8). For strings, each one-char value comes from
+            // Value::char_str: ASCII chars clone the bounded cached payload,
+            // while non-ASCII chars allocate their one inline Rc<StrVal> box.
             let out: Vec<Value> = match args[0].value() {
                 Value::List(items) => {
                     let mut out = Vec::with_capacity(items.len());
                     for (i, v) in items.iter().enumerate() {
-                        out.push(Value::list(vec![Value::int(i as i64), v.clone()]));
+                        out.push(pair_record(Value::int(i as i64), v.clone()));
                     }
                     out
                 }
@@ -540,21 +540,21 @@ fn call_builtin_pure_impl<A: BuiltinArg>(id: BuiltinId, args: &[A], line: usize)
                     // Cached scalar count: O(1) here, no rescan.
                     let mut out = Vec::with_capacity(s.char_len());
                     for (i, c) in s.chars().enumerate() {
-                        out.push(Value::list(vec![Value::int(i as i64), Value::char_str(c)]));
+                        out.push(pair_record(Value::int(i as i64), Value::char_str(c)));
                     }
                     out
                 }
                 Value::Bytes(data) => {
                     let mut out = Vec::with_capacity(data.len());
                     for (i, b) in data.iter().enumerate() {
-                        out.push(Value::list(vec![Value::int(i as i64), Value::int(i64::from(*b))]));
+                        out.push(pair_record(Value::int(i as i64), Value::int(i64::from(*b))));
                     }
                     out
                 }
                 Value::Map(pairs) => {
                     let mut out = Vec::with_capacity(pairs.len());
                     for (i, (k, _)) in pairs.iter().enumerate() {
-                        out.push(Value::list(vec![Value::int(i as i64), k.clone()]));
+                        out.push(pair_record(Value::int(i as i64), k.clone()));
                     }
                     out
                 }
@@ -743,8 +743,8 @@ mod tests {
         let cases: Vec<(Value, &str)> = vec![
             (Value::None, "none"),
             (Value::Bool(false), "bool"),
-            (Value::int(3), "number"),
-            (Value::float(3.5), "number"),
+            (Value::int(3), "int"),
+            (Value::float(3.5), "float"),
             (Value::str("s"), "string"),
             (Value::bytes(vec![9]), "bytes"),
             (Value::list(vec![Value::int(1)]), "list"),
@@ -847,9 +847,9 @@ mod tests {
         let e = call_builtin("enumerate", &[task()], 1, &[]).unwrap_err();
         assert_eq!(e.msg(), "enumerate() expects a list, string, map or bytes, got task");
         let e = call_builtin("min", &[task(), Value::int(1)], 1, &[]).unwrap_err();
-        assert_eq!(e.msg(), "cannot compare number and task");
+        assert_eq!(e.msg(), "cannot compare int and task");
         let e = call_builtin("max", &[Value::int(1), channel()], 1, &[]).unwrap_err();
-        assert_eq!(e.msg(), "cannot compare channel and number");
+        assert_eq!(e.msg(), "cannot compare channel and int");
     }
 
     #[test]
@@ -978,9 +978,13 @@ mod tests {
         assert_eq!(ints_of(&range_of(&[Value::int(5), Value::int(0), Value::int(-2)])), vec![5, 3, 1]);
         assert_eq!(ints_of(&range_of(&[Value::int(5), Value::int(5), Value::int(-1)])), Vec::<i64>::new());
         assert_eq!(ints_of(&range_of(&[Value::int(5), Value::int(0), Value::int(1)])), Vec::<i64>::new());
-        // Whole-number float arguments are exact integers (SPEC
-        // 5.7) and take the same path.
-        assert_eq!(ints_of(&range_of(&[Value::float(3.0)])), vec![0, 1, 2]);
+        // Float arguments are rejected: range() requires actual int
+        // values (SPEC 5.7/8); use integer(f) explicitly to convert.
+        let e = call_builtin("range", &[Value::float(3.0)], 7, &[]).unwrap_err();
+        assert_eq!(
+            (e.kind(), e.msg()),
+            ("type", "range() argument must be an integer, got float")
+        );
         // `type(range(...))` is still "list", equality is by
         // content, and repr is the ordinary list repr.
         let xs = range_of(&[Value::int(4)]);
@@ -1030,23 +1034,27 @@ mod tests {
         );
         assert_eq!(
             err(&[Value::None]),
-            ("type".to_string(), "range() argument must be a number, got none".to_string(), 7)
+            ("type".to_string(), "range() argument must be an integer, got none".to_string(), 7)
         );
         assert_eq!(
             err(&[Value::str("x")]),
-            ("type".to_string(), "range() argument must be a number, got string".to_string(), 7)
+            ("type".to_string(), "range() argument must be an integer, got string".to_string(), 7)
         );
         assert_eq!(
             err(&[Value::int(0), Value::list(vec![])]),
-            ("type".to_string(), "range() argument must be a number, got list".to_string(), 7)
+            ("type".to_string(), "range() argument must be an integer, got list".to_string(), 7)
         );
         assert_eq!(
             err(&[Value::float(1.5)]),
-            ("value".to_string(), "range() argument must be an integer".to_string(), 7)
+            ("type".to_string(), "range() argument must be an integer, got float".to_string(), 7)
+        );
+        assert_eq!(
+            err(&[Value::float(3.0)]),
+            ("type".to_string(), "range() argument must be an integer, got float".to_string(), 7)
         );
         assert_eq!(
             err(&[Value::int(0), Value::int(5), Value::float(0.5)]),
-            ("value".to_string(), "range() argument must be an integer".to_string(), 7)
+            ("type".to_string(), "range() argument must be an integer, got float".to_string(), 7)
         );
         // The 10,000,000 boundary itself is accepted by
         // `range_spec` (checked there so the test does not have

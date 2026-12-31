@@ -1,6 +1,6 @@
 function run() {
   x = 3
-  s = 0
+  s = 0.0
   for i in range(10000) {
     s = x ** 3
   }

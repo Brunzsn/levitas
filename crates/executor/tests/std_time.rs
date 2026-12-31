@@ -148,7 +148,7 @@ try { sleep(1, 2) } catch e { msgs.append(e.kind + "|" + e.message) }
 try { await sleep("x") } catch e { msgs.append(e.kind + "|" + e.message) }
 try { await sleep(true) } catch e { msgs.append(e.kind + "|" + e.message) }
 try { await sleep(0 - 1) } catch e { msgs.append(e.kind + "|" + e.message) }
-try { await sleep(0 - 0.5) } catch e { msgs.append(e.kind + "|" + e.message) }
+try { await sleep(0.0 - 0.5) } catch e { msgs.append(e.kind + "|" + e.message) }
 inf = 1e308 * 10.0
 try { await sleep(inf) } catch e { msgs.append(e.kind + "|" + e.message) }
 try { await sleep(inf - inf) } catch e { msgs.append(e.kind + "|" + e.message) }
@@ -243,13 +243,13 @@ import std.time
     let ms_after = SystemTime::now().duration_since(UNIX_EPOCH).expect("system time").as_millis() as i64;
     let items = value.as_list().expect("list result");
     assert_eq!(items.len(), 4);
-    let secs = items[0].as_i64().expect("unix is an exact integer");
+    let secs = items[0].as_f64().expect("unix is a float");
     let ms = items[1].as_i64().expect("unix_ms is an exact integer");
-    assert_eq!(items[2].repr(), "\"number\"");
-    assert_eq!(items[3].repr(), "\"number\"");
+    assert_eq!(items[2].repr(), "\"float\"");
+    assert_eq!(items[3].repr(), "\"int\"");
     assert!(ms >= ms_before && ms <= ms_after, "unix_ms {ms} outside [{ms_before}, {ms_after}]");
-    assert!((ms / 1000 - secs).abs() <= 1, "unix_ms {ms} disagrees with unix {secs}");
-    assert!(secs >= ms_before / 1000 - 1 && secs <= ms_after / 1000 + 1);
+    assert!((ms as f64 / 1000.0 - secs).abs() <= 0.1, "unix_ms {ms} disagrees with unix {secs}");
+    assert!(secs >= (ms_before / 1000) as f64 - 1.0 && secs <= (ms_after / 1000) as f64 + 1.0);
 }
 
 #[test]

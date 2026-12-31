@@ -12,7 +12,7 @@ async function main() {
     got = 0
     while true {
       pair = await ch.receive()
-      if not pair[0] {
+      if pair.done {
         break
       }
       got += 1

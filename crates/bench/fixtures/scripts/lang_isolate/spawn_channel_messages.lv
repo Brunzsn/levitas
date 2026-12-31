@@ -13,7 +13,7 @@ async function main() {
   s = 0
   for i in range(8) {
     pair = await ch.receive()
-    s += pair[1]
+    s += pair.value
   }
   return s + r
 }

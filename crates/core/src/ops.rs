@@ -573,15 +573,18 @@ pub fn resolve_index(key: &Value, len: usize, line: usize) -> IResult<usize> {
     Ok(idx as usize)
 }
 
+/// Require an exact runtime `int` at an int-only site (SPEC 5.7): float
+/// values are rejected with a catchable type error (no integral-float
+/// coercion); non-numbers likewise. `what` names the checked site.
 pub fn to_i64(value: &Value, line: usize, what: &str) -> IResult<i64> {
     match value {
-        Value::Number(n) => n.to_i64().ok_or_else(|| err_kind(line, "value", format!("{} must be an integer", what))),
-        other => Err(err_kind(line, "type", format!("{} must be a number, got {}", what, other.type_name()))),
+        Value::Number(Number::Int(i)) => Ok(*i),
+        other => Err(err_kind(line, "type", format!("{} must be an integer, got {}", what, other.type_name()))),
     }
 }
 
-/// Byte rule (SPEC 4.12): a number satisfying the integer rule (label `byte`)
-/// and lying in 0..=255. Never truncates or wraps.
+/// Byte rule (SPEC 4.12): an exact `int` (label `byte`) lying in 0..=255.
+/// Never truncates or wraps.
 pub fn to_byte(value: &Value, line: usize) -> IResult<u8> {
     let n = to_i64(value, line, "byte")?;
     if !(0..=255).contains(&n) {
@@ -670,7 +673,12 @@ pub fn expect_number(value: &Value, line: usize, what: &str) -> IResult<Number> 
 
 pub fn compare_values(a: &Value, b: &Value, line: usize) -> IResult<Ordering> {
     match (a, b) {
-        (Value::Number(x), Value::Number(y)) => numbers_cmp(*x, *y).ok_or_else(|| err_kind(line, "value", "cannot compare NaN")),
+        (Value::Number(x), Value::Number(y)) => match (x, y) {
+            (Number::Int(_), Number::Int(_)) | (Number::Float(_), Number::Float(_)) => {
+                numbers_cmp(*x, *y).ok_or_else(|| err_kind(line, "value", "cannot compare NaN"))
+            }
+            _ => Err(err_kind(line, "type", format!("cannot compare {} and {}", a.type_name(), b.type_name()))),
+        },
         (Value::Str(x), Value::Str(y)) => Ok(x.cmp(y)),
         (Value::Bytes(x), Value::Bytes(y)) => Ok(x.cmp(y)),
         _ => Err(err_kind(line, "type", format!("cannot compare {} and {}", a.type_name(), b.type_name()))),
@@ -750,7 +758,12 @@ pub fn apply_binary(op: BinaryOp, l: &Value, r: &Value, line: usize) -> IResult<
             }))
         }
         BinaryOp::Add => match (l, r) {
-            (Value::Number(a), Value::Number(b)) => add_numbers(*a, *b, line),
+            (Value::Number(a), Value::Number(b)) => {
+                if !same_numeric_kind(*a, *b) {
+                    return Err(mixed_numeric_error(op, l, r, line));
+                }
+                add_numbers(*a, *b, line)
+            }
             (Value::Str(a), Value::Str(b)) => {
                 // Each operand length already fits in a live allocation
                 // (<= isize::MAX bytes), so a.len() + b.len() fits usize;
@@ -777,6 +790,9 @@ pub fn apply_binary(op: BinaryOp, l: &Value, r: &Value, line: usize) -> IResult<
         },
         BinaryOp::Mul => {
             if let (Value::Number(a), Value::Number(b)) = (l, r) {
+                if !same_numeric_kind(*a, *b) {
+                    return Err(mixed_numeric_error(op, l, r, line));
+                }
                 return mul_numbers(*a, *b, line);
             }
             match (l, r) {
@@ -788,6 +804,9 @@ pub fn apply_binary(op: BinaryOp, l: &Value, r: &Value, line: usize) -> IResult<
         BinaryOp::Sub | BinaryOp::Div | BinaryOp::Rem | BinaryOp::Pow => {
             let x = expect_number(l, line, "left operand")?;
             let y = expect_number(r, line, "right operand")?;
+            if !same_numeric_kind(x, y) {
+                return Err(mixed_numeric_error(op, l, r, line));
+            }
             numeric_binary(op, x, y, line)
         }
         BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor => {
@@ -810,57 +829,88 @@ pub fn apply_binary(op: BinaryOp, l: &Value, r: &Value, line: usize) -> IResult<
     }
 }
 
+/// Whether two runtime numbers share one numeric type (int/int or
+/// float/float). Mixed int/float operands never mix implicitly (SPEC 5.2).
+fn same_numeric_kind(a: Number, b: Number) -> bool {
+    matches!((a, b), (Number::Int(_), Number::Int(_)) | (Number::Float(_), Number::Float(_)))
+}
+
+fn mixed_numeric_error(op: BinaryOp, l: &Value, r: &Value, line: usize) -> crate::error::RuntimeError {
+    let verb = match op {
+        BinaryOp::Add => "add",
+        BinaryOp::Sub => "subtract",
+        BinaryOp::Mul => "multiply",
+        BinaryOp::Div => "divide",
+        BinaryOp::Rem => "take remainder of",
+        BinaryOp::Pow => "exponentiate",
+        _ => "combine",
+    };
+    err_kind(line, "type", format!("cannot {} {} and {}", verb, l.type_name(), r.type_name()))
+}
+
 fn add_numbers(a: Number, b: Number, line: usize) -> IResult<Value> {
     match (a, b) {
         (Number::Int(x), Number::Int(y)) => x.checked_add(y).map(Value::int).ok_or_else(|| integer_overflow(line)),
-        _ => Ok(Value::float(a.as_f64() + b.as_f64())),
+        (Number::Float(x), Number::Float(y)) => Ok(Value::float(x + y)),
+        _ => unreachable!("same-type numeric pair checked by caller"),
+    }
+}
+
+fn sub_numbers(a: Number, b: Number, line: usize) -> IResult<Value> {
+    match (a, b) {
+        (Number::Int(x), Number::Int(y)) => x.checked_sub(y).map(Value::int).ok_or_else(|| integer_overflow(line)),
+        (Number::Float(x), Number::Float(y)) => Ok(Value::float(x - y)),
+        _ => unreachable!("same-type numeric pair checked by caller"),
     }
 }
 
 fn mul_numbers(a: Number, b: Number, line: usize) -> IResult<Value> {
     match (a, b) {
         (Number::Int(x), Number::Int(y)) => x.checked_mul(y).map(Value::int).ok_or_else(|| integer_overflow(line)),
-        _ => Ok(Value::float(a.as_f64() * b.as_f64())),
+        (Number::Float(x), Number::Float(y)) => Ok(Value::float(x * y)),
+        _ => unreachable!("same-type numeric pair checked by caller"),
     }
 }
 
-fn pow_numbers(a: Number, b: Number, line: usize) -> IResult<Value> {
-    if let (Number::Int(base), Number::Int(exp)) = (a, b) {
-        if exp >= 0 {
-            if exp <= u32::MAX as i64 {
-                return base.checked_pow(exp as u32).map(Value::int).ok_or_else(|| integer_overflow(line));
-            }
-            // Exponent does not fit u32: only bases -1, 0, 1 avoid overflow.
-            return match base {
-                0 => Ok(Value::int(0)),
-                1 => Ok(Value::int(1)),
-                -1 => Ok(Value::int(if exp % 2 == 0 { 1 } else { -1 })),
-                _ => Err(integer_overflow(line)),
-            };
+/// `/` always produces a float for both int/int and float/float (SPEC 5.2).
+fn div_numbers(a: Number, b: Number, line: usize) -> IResult<Value> {
+    match (a, b) {
+        (Number::Int(x), Number::Int(y)) => {
+            if y == 0 { return Err(err_kind(line, "zero_division", "division by zero")); }
+            Ok(Value::float(x as f64 / y as f64))
         }
+        (Number::Float(x), Number::Float(y)) => {
+            if y == 0.0 { return Err(err_kind(line, "zero_division", "division by zero")); }
+            Ok(Value::float(x / y))
+        }
+        _ => unreachable!("same-type numeric pair checked by caller"),
     }
-    Ok(Value::float(a.as_f64().powf(b.as_f64())))
+}
+
+/// `**` always produces a float (f64 powf) for both int/int and float/float;
+/// there is no integer exact-power result or overflow path (SPEC 5.2).
+fn pow_numbers(a: Number, b: Number, _line: usize) -> IResult<Value> {
+    match (a, b) {
+        (Number::Int(x), Number::Int(y)) => Ok(Value::float((x as f64).powf(y as f64))),
+        (Number::Float(x), Number::Float(y)) => Ok(Value::float(x.powf(y))),
+        _ => unreachable!("same-type numeric pair checked by caller"),
+    }
 }
 
 fn numeric_binary(op: BinaryOp, a: Number, b: Number, line: usize) -> IResult<Value> {
     match op {
-        BinaryOp::Sub => match (a, b) {
-            (Number::Int(x), Number::Int(y)) => x.checked_sub(y).map(Value::int).ok_or_else(|| integer_overflow(line)),
-            _ => Ok(Value::float(a.as_f64() - b.as_f64())),
-        },
-        BinaryOp::Div => {
-            if b.as_f64() == 0.0 { return Err(err_kind(line, "zero_division", "division by zero")); }
-            Ok(Value::float(a.as_f64() / b.as_f64()))
-        }
+        BinaryOp::Sub => sub_numbers(a, b, line),
+        BinaryOp::Div => div_numbers(a, b, line),
         BinaryOp::Rem => match (a, b) {
             (Number::Int(x), Number::Int(y)) => {
                 if y == 0 { return Err(err_kind(line, "zero_division", "division by zero (in '%')")); }
                 if x == i64::MIN && y == -1 { Ok(Value::int(0)) } else { Ok(Value::int(x % y)) }
             }
-            _ => {
-                if b.as_f64() == 0.0 { return Err(err_kind(line, "zero_division", "division by zero (in '%')")); }
-                Ok(Value::float(a.as_f64() % b.as_f64()))
+            (Number::Float(x), Number::Float(y)) => {
+                if y == 0.0 { return Err(err_kind(line, "zero_division", "division by zero (in '%')")); }
+                Ok(Value::float(x % y))
             }
+            _ => unreachable!("same-type numeric pair checked by caller"),
         },
         BinaryOp::Pow => pow_numbers(a, b, line),
         _ => unreachable!("numeric_binary called only for Sub/Div/Rem/Pow"),
@@ -976,14 +1026,14 @@ mod tests {
         assert_eq!(apply_binary(BinaryOp::Eq, &t, &Value::task(1), 1).unwrap(), Value::Bool(false));
         assert_eq!(apply_binary(BinaryOp::NotEq, &ch, &t, 1).unwrap(), Value::Bool(true));
         assert_eq!(err(compare_values(&t, &t, 1)), ("type".into(), "cannot compare task and task".into()));
-        assert_eq!(err(apply_binary(BinaryOp::Add, &t, &Value::int(1), 1)), ("type".into(), "cannot add task and number".into()));
-        assert_eq!(err(apply_binary(BinaryOp::Add, &Value::int(1), &ch, 1)), ("type".into(), "cannot add number and channel".into()));
-        assert_eq!(err(apply_binary(BinaryOp::Mul, &t, &Value::int(2), 1)), ("type".into(), "cannot multiply task and number".into()));
+        assert_eq!(err(apply_binary(BinaryOp::Add, &t, &Value::int(1), 1)), ("type".into(), "cannot add task and int".into()));
+        assert_eq!(err(apply_binary(BinaryOp::Add, &Value::int(1), &ch, 1)), ("type".into(), "cannot add int and channel".into()));
+        assert_eq!(err(apply_binary(BinaryOp::Mul, &t, &Value::int(2), 1)), ("type".into(), "cannot multiply task and int".into()));
         assert_eq!(err(apply_binary(BinaryOp::Sub, &t, &Value::int(1), 1)), ("type".into(), "left operand must be a number, got task".into()));
-        assert_eq!(err(apply_binary(BinaryOp::BitAnd, &ch, &Value::int(1), 1)), ("type".into(), "bitwise operand must be a number, got channel".into()));
-        assert_eq!(err(apply_binary(BinaryOp::Shl, &Value::int(1), &t, 1)), ("type".into(), "bitwise operand must be a number, got task".into()));
+        assert_eq!(err(apply_binary(BinaryOp::BitAnd, &ch, &Value::int(1), 1)), ("type".into(), "bitwise operand must be an integer, got channel".into()));
+        assert_eq!(err(apply_binary(BinaryOp::Shl, &Value::int(1), &t, 1)), ("type".into(), "bitwise operand must be an integer, got task".into()));
         assert_eq!(err(apply_unary(UnaryOp::Neg, &t, 1)), ("type".into(), "operand of '-' must be a number, got task".into()));
-        assert_eq!(err(apply_unary(UnaryOp::BitNot, &ch, 1)), ("type".into(), "bitwise operand must be a number, got channel".into()));
+        assert_eq!(err(apply_unary(UnaryOp::BitNot, &ch, 1)), ("type".into(), "bitwise operand must be an integer, got channel".into()));
         assert_eq!(apply_unary(UnaryOp::Not, &t, 1).unwrap(), Value::Bool(false));
         assert_eq!(apply_unary(UnaryOp::Not, &ch, 1).unwrap(), Value::Bool(false));
         assert_eq!(err(index_value(&t, &Value::int(0), 1)), ("type".into(), "cannot index <task> (type task)".into()));
@@ -1022,8 +1072,8 @@ mod tests {
         assert_eq!(err(index_value(&Value::str(s), &Value::int(-6), 1)), ("index".into(), "index out of bounds: -6 (length 5)".into()));
         assert_eq!(err(index_value(&Value::str(""), &Value::int(0), 1)), ("index".into(), "index out of bounds: 0 (length 0)".into()));
         assert_eq!(err(index_value(&Value::str("ab"), &Value::int(i64::MIN), 1)), ("index".into(), format!("index out of bounds: {} (length 2)", i64::MIN)));
-        assert_eq!(err(index_value(&Value::str("ab"), &Value::float(1.5), 1)), ("value".into(), "index must be an integer".into()));
-        assert_eq!(err(index_value(&Value::str("ab"), &Value::str("x"), 1)), ("type".into(), "index must be a number, got string".into()));
+        assert_eq!(err(index_value(&Value::str("ab"), &Value::float(1.5), 1)), ("type".into(), "index must be an integer, got float".into()));
+        assert_eq!(err(index_value(&Value::str("ab"), &Value::str("x"), 1)), ("type".into(), "index must be an integer, got string".into()));
     }
 
     #[test]
@@ -1060,10 +1110,10 @@ mod tests {
         // Errors (kind + exact message) are unchanged.
         assert_eq!(err(index_slice(&Value::str("abc"), None, None, Some(&Value::int(0)), 1)), ("value".into(), "slice step cannot be zero".into()));
         assert_eq!(err(index_slice(&Value::str(""), None, None, Some(&Value::int(0)), 1)), ("value".into(), "slice step cannot be zero".into()));
-        assert_eq!(err(index_slice(&Value::str("abc"), None, None, Some(&Value::float(1.5)), 1)), ("value".into(), "slice step must be an integer".into()));
-        assert_eq!(err(index_slice(&Value::str("abc"), None, None, Some(&Value::str("x")), 1)), ("type".into(), "slice step must be a number, got string".into()));
-        assert_eq!(err(index_slice(&Value::str("abc"), Some(&Value::str("a")), None, None, 1)), ("type".into(), "slice index must be a number, got string".into()));
-        assert_eq!(err(index_slice(&Value::str("abc"), Some(&Value::float(1.5)), None, None, 1)), ("value".into(), "slice index must be an integer".into()));
+        assert_eq!(err(index_slice(&Value::str("abc"), None, None, Some(&Value::float(1.5)), 1)), ("type".into(), "slice step must be an integer, got float".into()));
+        assert_eq!(err(index_slice(&Value::str("abc"), None, None, Some(&Value::str("x")), 1)), ("type".into(), "slice step must be an integer, got string".into()));
+        assert_eq!(err(index_slice(&Value::str("abc"), Some(&Value::str("a")), None, None, 1)), ("type".into(), "slice index must be an integer, got string".into()));
+        assert_eq!(err(index_slice(&Value::str("abc"), Some(&Value::float(1.5)), None, None, 1)), ("type".into(), "slice index must be an integer, got float".into()));
         // List and bytes slicing/indexing are unchanged.
         let list = Value::list(vec![Value::int(1), Value::int(2), Value::int(3)]);
         assert_eq!(index_slice(&list, None, None, Some(&Value::int(-1)), 1).unwrap(), Value::list(vec![Value::int(3), Value::int(2), Value::int(1)]));
@@ -1299,7 +1349,7 @@ mod tests {
         // Errors are unchanged (kind + exact message).
         assert_eq!(err(bytes_find_arg(&haystack, &Value::int(256), 7, || "unused".to_string())), ("value".into(), "byte value must be in 0..255".into()));
         assert_eq!(err(bytes_find_arg(&haystack, &Value::int(-1), 7, || "unused".to_string())), ("value".into(), "byte value must be in 0..255".into()));
-        assert_eq!(err(bytes_find_arg(&haystack, &Value::float(1.5), 7, || "unused".to_string())), ("value".into(), "byte must be an integer".into()));
+        assert_eq!(err(bytes_find_arg(&haystack, &Value::float(1.5), 7, || "unused".to_string())), ("type".into(), "byte must be an integer, got float".into()));
         assert_eq!(err(bytes_find_arg(&haystack, &Value::str("x"), 7, || "wrong type here".to_string())), ("type".into(), "wrong type here".into()));
         // The bytes `in` path (apply_binary) for both operand forms.
         assert_eq!(apply_binary(BinaryOp::In, &Value::bytes(vec![3, 2]), &Value::bytes(haystack.to_vec()), 1).unwrap(), Value::Bool(true));
@@ -1316,7 +1366,7 @@ mod tests {
         let e = apply_binary(BinaryOp::In, &Value::int(300), &Value::bytes(vec![1]), 13).unwrap_err();
         assert_eq!((e.kind(), e.msg(), e.line()), ("value", "byte value must be in 0..255", 13));
         let e = apply_binary(BinaryOp::In, &Value::float(1.5), &Value::bytes(vec![1]), 17).unwrap_err();
-        assert_eq!((e.kind(), e.msg(), e.line()), ("value", "byte must be an integer", 17));
+        assert_eq!((e.kind(), e.msg(), e.line()), ("type", "byte must be an integer, got float", 17));
     }
 
     #[test]
@@ -1339,7 +1389,7 @@ mod tests {
         // wrong-type message: closure still untouched, exact errors.
         assert_eq!(err(bytes_find_arg(&haystack, &Value::int(256), 7, || { built.set(true); "unused".to_string() })), ("value".into(), "byte value must be in 0..255".into()));
         assert!(!built.get());
-        assert_eq!(err(bytes_find_arg(&haystack, &Value::float(1.5), 7, || { built.set(true); "unused".to_string() })), ("value".into(), "byte must be an integer".into()));
+        assert_eq!(err(bytes_find_arg(&haystack, &Value::float(1.5), 7, || { built.set(true); "unused".to_string() })), ("type".into(), "byte must be an integer, got float".into()));
         assert!(!built.get());
         // Wrong type: closure runs (exactly the error arm) and the
         // kind/message/line are exactly the supplied message at `line`.

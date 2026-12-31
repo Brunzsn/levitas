@@ -37,7 +37,9 @@ function run_once() {
   }
   sorted = merge_sort(values)
   checksum = 0
-  for [idx, value] in enumerate(sorted) {
+  for entry in enumerate(sorted) {
+    idx = entry.first
+    value = entry.second
     checksum += value * (idx + 1)
   }
   first = sorted[0]
@@ -58,10 +60,10 @@ function bench(run_once) {
     result = run_once()
     times.append(now() - t0)
     count += 1
-    if count >= 30 and now() - started >= 300 {
+    if count >= 30 and now() - started >= 300.0 {
       break
     }
-    if count >= 1000 or now() - started >= 3000 {
+    if count >= 1000 or now() - started >= 3000.0 {
       break
     }
   }
@@ -70,7 +72,7 @@ function bench(run_once) {
   median = if length(times) % 2 == 1 {
     times[mid]
   } else {
-    (times[mid - 1] + times[mid]) / 2
+    (times[mid - 1] + times[mid]) / 2.0
   }
   return [result, median]
 }

@@ -740,12 +740,60 @@ pub fn canonical_enum_type_with_id(
     })
 }
 
+thread_local! {
+    /// Per-thread direct cache for the three compiler-known prelude record
+    /// declarations so repeated `enumerate`/`items()`/`Pair` construction
+    /// does not rebuild schema strings or cache keys on every value.
+    static PRELUDE_RECORD_TYPES: RefCell<Vec<(&'static str, Rc<RecordTypeVal>)>> =
+        RefCell::new(Vec::new());
+}
+
 /// Return the canonical shared declaration for a compiler-known prelude
 /// record, creating it once per thread on first use.
 pub fn prelude_record_type(name: &str) -> Option<Rc<RecordTypeVal>> {
     let (id, fields) = prelude_record_schema(name)?;
-    let fields: Vec<String> = fields.iter().map(|f| (*f).to_string()).collect();
-    Some(canonical_record_type_with_id(id, name, &fields))
+    let key: &'static str = match name {
+        "Pair" => "Pair",
+        "IteratorStep" => "IteratorStep",
+        "RecvResult" => "RecvResult",
+        _ => return None,
+    };
+    PRELUDE_RECORD_TYPES.with(|cache| {
+        let hit = cache
+            .borrow()
+            .iter()
+            .find(|(cached_name, _)| *cached_name == key)
+            .map(|(_, existing)| existing.clone());
+        if let Some(existing) = hit {
+            return Some(existing);
+        }
+        let fields: Vec<String> = fields.iter().map(|f| (*f).to_string()).collect();
+        let typ = canonical_record_type_with_id(id, key, &fields);
+        cache.borrow_mut().push((key, typ.clone()));
+        Some(typ)
+    })
+}
+
+/// Construct a value of a compiler-known prelude record with fields in
+/// declaration order (SPEC 4.1): `Pair`, `IteratorStep`, or `RecvResult`.
+pub fn prelude_record_value(name: &str, fields: Vec<Value>) -> Value {
+    let typ = prelude_record_type(name).expect("known prelude record name");
+    Value::Record(Rc::new(RecordVal { typ, fields }))
+}
+
+/// Canonical `Pair<A, B> { first, second }` record (SPEC 4.1, 7.4, 8).
+pub fn pair_record(first: Value, second: Value) -> Value {
+    prelude_record_value("Pair", vec![first, second])
+}
+
+/// Canonical `IteratorStep<T> { done, value }` record (SPEC 4.1, 10.3).
+pub fn iterator_step_record(done: bool, value: Value) -> Value {
+    prelude_record_value("IteratorStep", vec![Value::Bool(done), value])
+}
+
+/// Canonical `RecvResult<T> { done, value }` record (SPEC 4.1, 10.5, 10.7).
+pub fn recv_result_record(done: bool, value: Value) -> Value {
+    prelude_record_value("RecvResult", vec![Value::Bool(done), value])
 }
 
 /// Return the canonical declaration for a bundled catalog record type.

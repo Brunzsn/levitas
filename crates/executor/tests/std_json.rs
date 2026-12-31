@@ -110,7 +110,7 @@ result = [type(parse("null")), type(parse("true")), type(parse("1")), type(parse
     );
     assert_eq!(
         v.repr(),
-        "[\"none\", \"bool\", \"number\", \"number\", \"string\", \"list\", \"map\", \"{\\\"a\\\":3,\\\"b\\\":2}\", [\"a\", \"b\"]]"
+        "[\"none\", \"bool\", \"int\", \"float\", \"string\", \"list\", \"map\", \"{\\\"a\\\":3,\\\"b\\\":2}\", [\"a\", \"b\"]]"
     );
 }
 
@@ -146,7 +146,7 @@ fn parse_errors_catchable_with_kind_and_position() {
     );
     assert_eq!(
         catch_repr("type-arg", setup, "parse(1)"),
-        "[\"type\", \"parse() argument must be a string, got number\"]"
+        "[\"type\", \"parse() argument must be a string, got int\"]"
     );
     assert_eq!(
         catch_repr("type-list", setup, "parse([])"),

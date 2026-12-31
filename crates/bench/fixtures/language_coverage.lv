@@ -7,7 +7,7 @@
 
 import std.math
 import std.json as js
-from std.math import floor as floor2, ceil, abs as abs2
+from std.math import floor as floor2, ceil
 from std.json import parse as json_parse
 from std.cell import cell
 from std.task import yield_now
@@ -43,7 +43,8 @@ enum Color { Red, Green, Blue }
 
 // ---- literals, operators, builtins ----
 function fn_literals_and_operators(a, b) {
-  x = 10 + 20 - 3 * 4 / 2 % 5 ** 2
+  scaled = 3 * 4 / 2
+  x = 10 + 20 - integer(scaled) % integer(5 ** 2)
   bits = (a & 255) | ((b << 2) ^ (a >> 1)) & ~b
   cmp = [a == b, a != b, a < b, a <= b, a > b, a >= b, a in [1, 2, 3]]
   logic = (a > 0 and not (b > 0)) or (a == 0 or b == 0)
@@ -162,8 +163,16 @@ function fn_control_flow(n, xs, m) {
   for ch in "abc" { total += 1 }
   for byte in b"abc" { total += byte }
   for k in m { total += 1 }
-  for [idx, val] in enumerate(xs) { total += idx + val }
-  for [k, v] in m.items() { total += v }
+  for entry in enumerate(xs) {
+    idx = entry.first
+    val = entry.second
+    total += idx + val
+  }
+  for entry in m.items() {
+    k = entry.first
+    v = entry.second
+    total += v
+  }
   for [a, [b, c]] in [[1, [2, 3]]] { total += a + b + c }
 
   xs[0] = 5
@@ -186,13 +195,15 @@ function fn_control_flow(n, xs, m) {
 // ---- destructuring assignment and compound operators ----
 function fn_destructuring_and_ops(a, b, c) {
   [a, [b, c]] = [a + 1, [b + 2, c + 3]]
-  a += 1
-  a -= 1
-  a *= 2
-  a /= 2
-  a %= 5
-  a **= 2
+  a = float(a)
+  a += 1.0
+  a -= 1.0
+  a *= 2.0
+  a /= 2.0
+  a %= 5.0
+  a **= 2.0
   b += c
+  c = float(c)
   c -= a
   return [a, b, c]
 }
@@ -336,7 +347,7 @@ async function fn_async_await(n) {
   ch = channel(4)
   await ch.send(s)
   pair = await ch.receive()
-  s += pair[1]
+  s += pair.value
   result = await spawn(fn_worker, s, 1)
   s += result
   return s
@@ -344,16 +355,16 @@ async function fn_async_await(n) {
 
 // ---- modules and std library calls ----
 function fn_modules_and_std(text) {
-  a = std.math.floor(1.5)
+  a = floor2(1.5)
   b = js.stringify({"n": 1})
   c = json_parse("{\"a\": 1}")
   d = floor2(2.25)
   e = ceil(2.25)
-  f = abs2(-3)
+  f = abs(-3)
   cell_value = cell(0)
   cell_value.set(cell_value.get() + 1)
   t = unix()
-  content = read_text2("missing.txt")
+  try { content = read_text2("missing.txt") } catch e { content = e.kind }
   return [a, b, c, d, e, f, cell_value.get(), t, content]
 }
 

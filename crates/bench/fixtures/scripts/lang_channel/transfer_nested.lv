@@ -6,7 +6,7 @@ async function main() {
   for i in range(400) {
     await ch.send(payload)
     pair = await ch.receive()
-    s += pair[1][0]
+    s += pair.value[0]
   }
   return s
 }

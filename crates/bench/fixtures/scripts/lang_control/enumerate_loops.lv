@@ -6,10 +6,16 @@ function run() {
   }
   s = 0
   for r in range(100) {
-    for [i, x] in enumerate(xs) {
+    for entry in enumerate(xs) {
+      i = entry.first
+      x = entry.second
       s += i + x
     }
-    for [idx, [a, b]] in enumerate(items) {
+    for outer in enumerate(items) {
+      idx = outer.first
+      pair = outer.second
+      a = pair[0]
+      b = pair[1]
       s += idx + a + b
     }
   }

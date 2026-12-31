@@ -13,10 +13,10 @@ async function main() {
   s = 0
   while true {
     pair = await ch.receive()
-    if not pair[0] {
+    if pair.done {
       break
     }
-    s += pair[1]
+    s += pair.value
   }
   await p
   return s

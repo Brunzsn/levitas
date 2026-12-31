@@ -3,13 +3,13 @@
 //
 // map.items() on an N-entry map allocates exactly the fresh-list
 // materialization its semantics require under the current
-// Value::List(Rc<Vec<Value>>) representation: one outer Vec buffer +
-// one outer Rc box + per entry one pair Vec buffer + one pair Rc box
-// = 2 + 2*N allocations, and zero reallocations (the outer Vec and
-// every pair Vec are presized to their exact final capacity). The
-// per-pair allocations are intrinsic to that representation: each
-// returned pair is an independently mutable list, so pairs cannot be
-// shared or cached across calls.
+// Value::List(Rc<Vec<Value>>) + canonical Pair record representation:
+// one outer Vec buffer + one outer Rc box + per entry one Pair fields
+// Vec buffer + one Rc<RecordVal> box = 2 + 2*N allocations, and zero
+// reallocations (the outer Vec and every fields Vec are presized to
+// their exact final capacity). The per-pair allocations are intrinsic
+// to that representation: each returned Pair is an independently
+// mutable record, so pairs cannot be shared or cached across calls.
 //
 // keys()/values() are the control: one Vec buffer + one Rc box = 2.
 //
@@ -55,8 +55,9 @@ fn map_items_allocation_floor_is_exact_and_realloc_free() {
     let warmed_empty = call_method_on_value(&mut empty, "items", &[], 1).unwrap();
     std::hint::black_box(&warmed_empty);
 
-    // items(): outer Vec (1) + outer Rc box (1) + 64 pair Vec buffers
-    // + 64 pair Rc boxes = 130 fresh allocations, 0 reallocations.
+    // items(): outer Vec (1) + outer Rc box (1) + 64 Pair fields Vec
+    // buffers + 64 Rc<RecordVal> boxes = 130 fresh allocations, 0
+    // reallocations.
     let before = counts();
     let items = call_method_on_value(&mut map64, "items", &[], 1).unwrap();
     std::hint::black_box(&items);

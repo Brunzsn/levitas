@@ -253,12 +253,7 @@ a[1].set("b", 2)
 fn map_duplicate_first_key_retention_and_insertion_order() {
     let out = run_repr(r#"
 function key_kind(k) {
-  try {
-    k + 9223372036854775807
-    return "float"
-  } catch e {
-    return "int:" + e.kind
-  }
+  return type(k)
 }
 dup1 = {1: "a", 1.0: "b", 2: "c"}
 dup2 = {1.0: "a", 1: "b"}
@@ -268,7 +263,7 @@ order_b = {"y": 2, "z": 3, "x": 1}
 "#);
     assert_eq!(
         out,
-        "[\"b\", \"b\", 2, [1, 2], \"int:value\", \"float\", [[\"x\", \"y\", \"z\"], [\"y\", \"z\", \"x\"]]]"
+        "[\"a\", \"b\", 3, [1, 1, 2], \"int\", \"float\", [[\"x\", \"y\", \"z\"], [\"y\", \"z\", \"x\"]]]"
     );
 }
 
@@ -309,12 +304,7 @@ m = {t("k1"): t(1), t("k2"): t(2), t("k1"): t(3)}
 fn container_constant_pool_preserves_number_subtype_and_map_order() {
     let out = run_repr(r#"
 function kind_number(k) {
-  try {
-    k + 9223372036854775807
-    return "float"
-  } catch e {
-    return "int"
-  }
+  return type(k)
 }
 a = [1]
 b = [1.0]

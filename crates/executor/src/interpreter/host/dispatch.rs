@@ -32,13 +32,15 @@ impl Interpreter {
             HostMethodDispatch::Value(value) => {
                 self.register_cells_deep(&value);
                 self.host_return_safepoint();
-                // The iterator protocol wraps each stepped value in a
-                // [true, value] pair list (core host bridge), so also
-                // register the payload element directly (O(1) for a cell).
+                // The iterator protocol returns a canonical IteratorStep
+                // record (core host bridge), so also register the payload
+                // field directly (O(1) for a cell).
                 if method == "next" {
-                    if let Value::List(items) = &value {
-                        if let Some(payload) = items.get(1) {
-                            self.register_cells_deep(payload);
+                    if let Value::Record(rec) = &value {
+                        if let Some(index) = rec.typ.field_position("value") {
+                            if let Some(payload) = rec.fields.get(index) {
+                                self.register_cells_deep(payload);
+                            }
                         }
                     }
                 }

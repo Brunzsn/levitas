@@ -105,9 +105,9 @@ fn task_and_channel_script_errors() {
         ("y = t[0]", "type", "cannot index <task> (type task)"),
         ("y = ch[0]", "type", "cannot index <channel> (type channel)"),
         ("y = t[0:1]", "type", "cannot slice <task> (type task)"),
-        ("y = t + 1", "type", "cannot add task and number"),
-        ("y = 1 + ch", "type", "cannot add number and channel"),
-        ("y = t < 1", "type", "cannot compare task and number"),
+        ("y = t + 1", "type", "cannot add task and int"),
+        ("y = 1 + ch", "type", "cannot add int and channel"),
+        ("y = t < 1", "type", "cannot compare task and int"),
         (
             "y = -t",
             "type",
@@ -116,7 +116,7 @@ fn task_and_channel_script_errors() {
         (
             "y = t & 1",
             "type",
-            "bitwise operand must be a number, got task",
+            "bitwise operand must be an integer, got task",
         ),
         (
             "y = 1 in t",

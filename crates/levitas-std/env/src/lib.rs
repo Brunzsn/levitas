@@ -187,6 +187,14 @@ fn vars_snapshot() -> NativeResult {
 fn get_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
     let name = string_arg(&args[0], "get", "name")?;
     validate_name(name, "get")?;
+    if let Some(default) = args.get(1) {
+        if !matches!(default, Value::Str(_)) {
+            return Err(HostError::type_error(format!(
+                "get() default must be a string, got {}",
+                default.type_name()
+            )));
+        }
+    }
     get_lookup(name, args.get(1))
 }
 
@@ -275,7 +283,7 @@ mod tests {
 
         let e = string_arg(&Value::int(1), "get", "name").unwrap_err();
         assert_eq!(e.kind(), "type");
-        assert_eq!(e.message(), "get() name must be a string, got number");
+        assert_eq!(e.message(), "get() name must be a string, got int");
         let e = string_arg(&Value::None, "set", "value").unwrap_err();
         assert_eq!(e.kind(), "type");
         assert_eq!(e.message(), "set() value must be a string, got none");
@@ -286,7 +294,7 @@ mod tests {
         let key = unique_key("ROUNDTRIP");
         sys::remove(&key).expect("remove test env var");
         assert_eq!(get_lookup(&key, None).unwrap(), Value::None);
-        let fallback = Value::list(vec![Value::int(1), Value::str("fallback")]);
+        let fallback = Value::str("fallback");
         assert_eq!(get_lookup(&key, Some(&fallback)).unwrap(), fallback);
         assert!(!has_value(&key));
 

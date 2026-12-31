@@ -182,13 +182,17 @@ fn value_map_is_single_buffer() {
     assert_eq!(built.as_ptr(), input_ptr, "fold reuses the caller's pair buffer in place");
     assert!(built.capacity() >= 100, "input capacity retained; truncate does not shrink");
 
-    // Small duplicate folding keeps the first key object (Int over
-    // Float) with the last value.
+    // Distinct numeric runtime types are distinct keys: int(1) and
+    // float(1.0) coexist in insertion order.
     let m = Value::map(vec![
         (Value::int(1), Value::str("a")),
         (Value::float(1.0), Value::str("b")),
     ])
-    .expect("small dup map");
-    assert_eq!(m.repr(), "{1: \"b\"}");
+    .expect("distinct int/float map keys");
+    assert_eq!(m.map_pairs().expect("map").len(), 2);
+    assert_eq!(m.repr(), "{1: \"a\", 1: \"b\"}");
+    assert_eq!(m.map_get(&Value::int(1)), Some(&Value::str("a")));
+    assert_eq!(m.map_get(&Value::float(1.0)), Some(&Value::str("b")));
     assert!(matches!(&m.map_pairs().expect("map")[0].0, Value::Number(levitas_core::Number::Int(1))));
+    assert!(matches!(&m.map_pairs().expect("map")[1].0, Value::Number(levitas_core::Number::Float(_))));
 }

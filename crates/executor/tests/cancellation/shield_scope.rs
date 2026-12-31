@@ -201,7 +201,7 @@ kw = await scope(() => needs(a = 3))
 "#);
     assert_eq!(
         v,
-        "[[\"arity|native function std.task.scope() does not accept keyword arguments\", \"type|std.task.scope() first argument must be callable, got number\", \"type|std.task.scope() first argument must be callable, got string\", \"type|std.task.shield() first argument must be callable, got none\", \"type|std.task.shield() first argument must be callable, got list\", \"arity|function 'needs' missing required argument(s): 'a'\", \"arity|function 'needs' expects at most 1 argument(s), got 2\", \"cancelled|task cancelled\"], [], 3]"
+        "[[\"arity|native function std.task.scope() does not accept keyword arguments\", \"type|std.task.scope() first argument must be callable, got int\", \"type|std.task.scope() first argument must be callable, got string\", \"type|std.task.shield() first argument must be callable, got none\", \"type|std.task.shield() first argument must be callable, got list\", \"arity|function 'needs' missing required argument(s): 'a'\", \"arity|function 'needs' expects at most 1 argument(s), got 2\", \"cancelled|task cancelled\"], [], 3]"
     );
 }
 
@@ -713,7 +713,7 @@ msgs = []"#,
     ));
     assert_eq!(
         v,
-        r##"[[3, "42", "number", 5, 3, true], ["arity|string() expects 1 argument(s), got 0", "zero_division|division by zero", "arity|idiv() expects 2 argument(s), got 1"]]"##
+        r##"[[3, "42", "int", 5, 3, true], ["arity|string() expects 1 argument(s), got 0", "zero_division|division by zero", "arity|idiv() expects 2 argument(s), got 1"]]"##
     );
 }
 
@@ -869,7 +869,7 @@ async function parent_hostop() {
     after_scope = async_calls()
     return [pr[0], send_msg, sent == none, pair, mid - before, pr2[0], hostop_msg, after_spawn - before, scoped, after_scope - before]"#,
     ));
-    assert_eq!(v, r##"[["send-await:cancelled"], "cancelled|task cancelled", true, [true, 7], 0, ["hostop-await:cancelled"], "cancelled|task cancelled", 0, 11, 1]"##);
+    assert_eq!(v, r##"[["send-await:cancelled"], "cancelled|task cancelled", true, RecvResult { done: false, value: 7 }, 0, ["hostop-await:cancelled"], "cancelled|task cancelled", 0, 11, 1]"##);
 }
 
 
@@ -947,7 +947,7 @@ function wrapper_send_cancelled() {
     out.append(await ch.receive())
     return out"#,
     ));
-    assert_eq!(v, r##"[none, [true, 42], "cancelled|task cancelled", [true, 7]]"##);
+    assert_eq!(v, r##"[none, RecvResult { done: false, value: 42 }, "cancelled|task cancelled", RecvResult { done: false, value: 7 }]"##);
 }
 
 

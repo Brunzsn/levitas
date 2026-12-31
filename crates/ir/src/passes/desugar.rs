@@ -80,6 +80,7 @@ fn desugar_function_inner(function: &mut HirFunction, stats: &mut DesugarStats) 
 
     {
         let constants = &mut function.constants;
+        let names = &mut function.names;
         let patterns = &mut function.patterns;
         let local_decls = &mut function.local_decls;
         let value_classes = &mut function.value_classes;
@@ -87,6 +88,7 @@ fn desugar_function_inner(function: &mut HirFunction, stats: &mut DesugarStats) 
         let body = &mut function.body;
         let mut ctx = Ctx {
             constants,
+            names,
             patterns,
             local_decls,
             value_classes,
@@ -107,6 +109,7 @@ fn desugar_function_inner(function: &mut HirFunction, stats: &mut DesugarStats) 
 
 struct Ctx<'a> {
     constants: &'a mut Vec<Constant>,
+    names: &'a mut Vec<String>,
     patterns: &'a mut Vec<Pattern>,
     local_decls: &'a mut Vec<LocalDecl>,
     value_classes: &'a mut HashMap<ValueId, ValueClass>,
@@ -706,6 +709,12 @@ impl Ctx<'_> {
             }
             EnumerateBind::Pair(target) => {
                 let pair_value = pair_val.expect("allocated for pair binding");
+                let pair_head = self.add_const(Value::RecordType(
+                    levitas_core::value::prelude_record_type("Pair")
+                        .expect("prelude Pair record type"),
+                ));
+                let first_name = self.intern_name("first");
+                let second_name = self.intern_name("second");
                 loop_body.push(HirStmt::Inst(HirInst::new(
                     HirInstKind::LoadLocal(item),
                     vec![item_val],
@@ -717,7 +726,13 @@ impl Ctx<'_> {
                     line,
                 )));
                 loop_body.push(HirStmt::Inst(HirInst::new(
-                    HirInstKind::List(vec![Operand::Value(idx_val), Operand::Value(item_val)]),
+                    HirInstKind::Construct {
+                        head: ConstructHead::Value(Operand::Const(pair_head)),
+                        fields: vec![
+                            (first_name, Operand::Value(idx_val)),
+                            (second_name, Operand::Value(item_val)),
+                        ],
+                    },
                     vec![pair_value],
                     line,
                 )));
@@ -1190,6 +1205,15 @@ impl Ctx<'_> {
     fn add_const(&mut self, value: Value) -> ConstId {
         let id = ConstId(self.constants.len() as u32);
         self.constants.push(value);
+        id
+    }
+
+    fn intern_name(&mut self, name: &str) -> NameId {
+        if let Some(index) = self.names.iter().position(|existing| existing == name) {
+            return NameId(index as u32);
+        }
+        let id = NameId(self.names.len() as u32);
+        self.names.push(name.to_string());
         id
     }
 }

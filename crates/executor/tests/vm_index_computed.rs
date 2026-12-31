@@ -125,15 +125,22 @@ fn computed_offsets_strings_bytes_maps() {
     // Non-offset computed ops and generic fallback for non-int/mixed keys.
     assert_eq!(
         repr_of(
-            "a = [10, 20, 30, 40]\nf = 1.0\ni = 4\nr1 = [a[f + 1], a[i / 2], a[i % 3]]\nm = {\"a\": 1, \"b\": 2}\nempty = \"\"\nr2 = m[empty + \"a\"]\n[r1, r2]"
+            "a = [10, 20, 30, 40]\ni = 4\nr1 = [a[i - 1], a[integer(i / 2)], a[i % 3]]\nm = {\"a\": 1, \"b\": 2}\nempty = \"\"\nr2 = m[empty + \"a\"]\n[r1, r2]"
         ),
-        "[[30, 30, 20], 1]"
+        "[[40, 30, 20], 1]"
     );
-    assert_eq!(
-        repr_of(
-            "a = [10, 20, 30, 40]\ni = 1\n[a[i + 1.0], a[i + 0.5 - 0.5]]"
-        ),
-        "[30, 20]"
+    // Mixed int/float index expressions fail as catchable type errors.
+    assert_err(
+        "a = [10, 20, 30, 40]\ni = 1\na[i + 1.0]",
+        "type",
+        "cannot add int and float",
+        3,
+    );
+    assert_err(
+        "a = [10, 20, 30, 40]\ni = 1\na[i + 0.5 - 0.5]",
+        "type",
+        "cannot add int and float",
+        3,
     );
 }
 
@@ -170,26 +177,26 @@ fn computed_index_errors_and_overflow() {
     // Non-integer / non-number keys and arithmetic errors.
     assert_err(
         "a = [1, 2, 3]\ni = 1.5\na[i + 1]",
-        "value",
-        "index must be an integer",
+        "type",
+        "cannot add float and int",
         3,
     );
     assert_err(
         "a = [1, 2, 3]\ni = 5\na[i / 2]",
-        "value",
-        "index must be an integer",
+        "type",
+        "index must be an integer, got float",
         3,
     );
     assert_err(
         "a = [1, 2, 3]\ni = \"x\"\na[i + 1]",
         "type",
-        "cannot add string and number",
+        "cannot add string and int",
         3,
     );
     assert_err(
         "a = [1, 2, 3]\ni = true\na[i + 1]",
         "type",
-        "cannot add bool and number",
+        "cannot add bool and int",
         3,
     );
     assert_err(
@@ -233,15 +240,15 @@ fn computed_index_errors_and_overflow() {
 
     // NaN / infinity keys.
     assert_err(
-        "a = [1, 2, 3]\ni = (1e308 * 10) - (1e308 * 10)\na[i + 1]",
-        "value",
-        "index must be an integer",
+        "a = [1, 2, 3]\ni = (1e308 * 10.0) - (1e308 * 10.0)\na[i]",
+        "type",
+        "index must be an integer, got float",
         3,
     );
     assert_err(
-        "a = [1, 2, 3]\ni = 1e308 * 10\na[i + 1]",
-        "value",
-        "index must be an integer",
+        "a = [1, 2, 3]\ni = 1e308 * 10.0\na[i]",
+        "type",
+        "index must be an integer, got float",
         3,
     );
 
@@ -277,7 +284,7 @@ fn computed_index_errors_and_overflow() {
         3,
     );
     assert_err(
-        "m = {1: \"a\"}\ni = (1e308 * 10) - (1e308 * 10)\nm[i + 1]",
+        "m = {1: \"a\"}\ni = (1e308 * 10.0) - (1e308 * 10.0)\nm[i]",
         "value",
         "cannot use NaN as a map key",
         3,
@@ -285,7 +292,7 @@ fn computed_index_errors_and_overflow() {
     assert_err(
         "x = 5\ni = 1\nx[i - 1]",
         "type",
-        "cannot index 5 (type number)",
+        "cannot index 5 (type int)",
         3,
     );
 
@@ -295,7 +302,7 @@ fn computed_index_errors_and_overflow() {
     assert_err(
         "function f(xs, i) {\n  return xs[\n    i + 1\n  ]\n}\nf(5, 0)",
         "type",
-        "cannot index 5 (type number)",
+        "cannot index 5 (type int)",
         2,
     );
     assert_err(
@@ -377,8 +384,8 @@ fn computed_index_differential_against_generic_path() {
         "1.0",
         "1.5",
         "\"x\"",
-        "1e308 * 10",
-        "(1e308 * 10) - (1e308 * 10)",
+        "1e308 * 10.0",
+        "(1e308 * 10.0) - (1e308 * 10.0)",
     ];
     let ops: &[(&str, &str)] = &[
         ("+", "1"),
@@ -416,7 +423,7 @@ fn computed_index_differential_against_generic_path() {
 
     // Top-level global operands across the same base/key shapes.
     for container in containers {
-        for val in ["0", "3", "-1", "1.5", "\"x\"", "9223372036854775807", "(1e308 * 10) - (1e308 * 10)"] {
+        for val in ["0", "3", "-1", "1.5", "\"x\"", "9223372036854775807", "(1e308 * 10.0) - (1e308 * 10.0)"] {
             for (op, konst) in [("+", "1"), ("-", "1"), ("%", "3"), ("/", "2"), ("+", "1.0")] {
                 let direct = format!(
                     "a = {container}\ni = {val}\nk = 0\nout = a[i {op} ({konst})]\nout"

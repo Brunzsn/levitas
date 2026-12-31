@@ -10,8 +10,8 @@ fn number_literals_have_exact_subtypes() {
     assert_float("1e3", 1000.0);
     assert_float("1e+3", 1000.0);
     assert_float("1e-2", 0.01);
-    assert_display("type(1)", "number");
-    assert_display("type(1.0)", "number");
+    assert_display("type(1)", "int");
+    assert_display("type(1.0)", "float");
     assert_error("9223372036854775808", "integer literal out of range");
     assert_error("99999999999999999999999999", "integer literal out of range");
     assert_error("-9223372036854775808", "integer literal out of range");
@@ -39,17 +39,17 @@ fn exact_mixed_equality() {
         ("9007199254740993 == 9007199254740992.0", "false"),
         ("9007199254740993 != 9007199254740992.0", "true"),
         ("9007199254740993 == 9007199254740993", "true"),
-        ("1 == 1.0", "true"),
-        ("1.0 == 1", "true"),
-        ("-0.0 == 0", "true"),
+        ("1 == 1.0", "false"),
+        ("1.0 == 1", "false"),
+        ("-0.0 == 0", "false"),
         ("0.0 == -0.0", "true"),
         ("float(\"NaN\") == float(\"NaN\")", "false"),
         ("float(\"NaN\") != float(\"NaN\")", "true"),
         ("[9007199254740993] == [9007199254740992.0]", "false"),
-        ("[1] == [1.0]", "true"),
-        ("{1: \"a\"} == {1.0: \"a\"}", "true"),
+        ("[1] == [1.0]", "false"),
+        ("{1: \"a\"} == {1.0: \"a\"}", "false"),
         ("9223372036854775807 == 9223372036854775808.0", "false"),
-        ("(-9223372036854775807 - 1) == -9223372036854775808.0", "true"),
+        ("(-9223372036854775807 - 1) == -9223372036854775808.0", "false"),
         ("1 == 1.5", "false"),
     ] {
         assert_display(src, expected);
@@ -59,34 +59,41 @@ fn exact_mixed_equality() {
 
 
 #[test]
-fn exact_mixed_ordering_and_min_max() {
+fn split_ordering_and_min_max() {
     for (src, expected) in [
-        ("9007199254740993 > 9007199254740992.0", "true"),
-        ("9007199254740993 < 9007199254740992.0", "false"),
-        ("9007199254740993 <= 9007199254740992.0", "false"),
-        ("9007199254740992.0 < 9007199254740993", "true"),
-        ("1 < 1.5", "true"),
-        ("-1 > -1.5", "true"),
-        ("-1 < -1.5", "false"),
-        ("1 <= 1.0", "true"),
-        ("1 >= 1.0", "true"),
-        ("9223372036854775807 < 9223372036854775808.0", "true"),
-        ("max(9007199254740992.0, 9007199254740993)", "9007199254740993"),
+        ("1 < 2", "true"),
+        ("2 <= 2", "true"),
+        ("-1 > -2", "true"),
+        ("1.5 < 2.5", "true"),
+        ("-1.0 > -1.5", "true"),
+        ("-1.0 < -1.5", "false"),
+        ("1.0 <= 1.0", "true"),
+        ("1.0 >= 1.0", "true"),
         ("min(3, 1, 2)", "1"),
         ("max(\"a\", \"b\")", "b"),
     ] {
         assert_display(src, expected);
     }
-    // Ties keep the earlier argument, preserving its subtype.
-    assert_int("max(1, 1.0)", 1);
-    assert_float("max(1.0, 1)", 1.0);
-    assert_float("min(2.0, 2)", 2.0);
-    assert_int("min(1, 2.5)", 1);
-    assert_error("float(\"NaN\") < 1", "cannot compare NaN");
-    assert_error("1 < float(\"NaN\")", "cannot compare NaN");
-    assert_error("min(float(\"NaN\"), 1)", "cannot compare NaN");
-    assert_error("1 < \"a\"", "cannot compare number and string");
-    assert_error("\"a\" < 1", "cannot compare string and number");
+    // Mixed int/float ordering and min/max are catchable type errors.
+    for (src, expected) in [
+        ("9007199254740993 > 9007199254740992.0", "cannot compare int and float"),
+        ("1 < 1.5", "cannot compare int and float"),
+        ("-1 > -1.5", "cannot compare int and float"),
+        ("1 <= 1.0", "cannot compare int and float"),
+        ("max(9007199254740992.0, 9007199254740993)", "cannot compare int and float"),
+        ("max(1, 1.0)", "cannot compare float and int"),
+        ("min(1.0, 1)", "cannot compare int and float"),
+    ] {
+        assert_error(src, expected);
+    }
+    // Ties keep the earlier argument.
+    assert_int("max(1, 1)", 1);
+    assert_float("max(1.0, 1.0)", 1.0);
+    assert_error("float(\"NaN\") < 1.0", "cannot compare NaN");
+    assert_error("1.0 < float(\"NaN\")", "cannot compare NaN");
+    assert_error("min(float(\"NaN\"), 1.0)", "cannot compare NaN");
+    assert_error("1 < \"a\"", "cannot compare int and string");
+    assert_error("\"a\" < 1", "cannot compare string and int");
     assert_error("min(1, \"a\")", "cannot compare");
     assert_error("min()", "min() expects at least 1 argument, got 0");
     assert_error("max()", "max() expects at least 1 argument, got 0");
@@ -94,22 +101,27 @@ fn exact_mixed_ordering_and_min_max() {
 
 
 #[test]
-fn map_keys_exact_across_subtypes() {
-    assert_display("m = {1: \"a\"}\nm[1.0]", "a");
-    assert_display("m = {1.0: \"a\"}\nm[1]", "a");
-    assert_display("length({1: \"a\", 1.0: \"b\"})", "1");
-    assert_display("{1: \"a\", 1.0: \"b\"}[1]", "b");
-    assert_display("1.0 in {1: \"a\"}", "true");
+fn map_keys_are_distinct_across_int_and_float() {
+    // int and float keys never identify (SPEC 4.8); lookups with the other
+    // numeric type miss rather than coercing.
+    assert_error("m = {1: \"a\"}\nm[1.0]", "key not found");
+    assert_error("m = {1.0: \"a\"}\nm[1]", "key not found");
+    assert_display("length({1: \"a\", 1.0: \"b\"})", "2");
+    assert_display("{1: \"a\", 1.0: \"b\"}[1]", "a");
+    assert_display("{1: \"a\", 1.0: \"b\"}[1.0]", "b");
+    assert_display("1.0 in {1: \"a\"}", "false");
+    assert_display("1 in {1: \"a\"}", "true");
     assert_display("9007199254740992.0 in {9007199254740993: \"a\"}", "false");
-    assert_eq!(eval_repr("m = {1: \"a\", 2: \"b\"}\nm[1.0] = \"c\"\nm"), "{1: \"c\", 2: \"b\"}");
-    assert_eq!(eval_repr("m = {1: \"a\", 2: \"b\"}\nm[1.0] = \"c\"\nm.keys()"), "[1, 2]");
-    assert_display("m = {1: \"a\"}\nm.get(1.0)", "a");
+    assert_eq!(eval_repr("m = {1: \"a\", 2: \"b\"}\nm[1.0] = \"c\"\nm"), "{1: \"a\", 2: \"b\", 1: \"c\"}");
+    assert_eq!(eval_repr("m = {1: \"a\", 2: \"b\"}\nm[1.0] = \"c\"\nm.keys()"), "[1, 2, 1]");
+    assert_display("m = {1: \"a\"}\nm.get(1.0)", "none");
     assert_display("m = {}\nm.get(1.0, \"d\")", "d");
-    assert_eq!(eval_repr("m = {1: \"a\", 2: \"b\"}\nm.set(1.0, \"c\")\nm"), "{1: \"c\", 2: \"b\"}");
-    assert_display("m = {1: \"a\"}\nm.contains(1.0)", "true");
-    assert_display("m = {1: \"a\"}\nm.has(1.0)", "true");
-    assert_eq!(eval_repr("m = {1: \"a\", 2: \"b\"}\nx = m.pop(1.0); [x, m]"), "[\"a\", {2: \"b\"}]");
-    assert_eq!(eval_repr("m = {1: \"a\", 2: \"b\"}\nx = m.remove(1.0); [x, m]"), "[\"a\", {2: \"b\"}]");
+    assert_eq!(eval_repr("m = {1: \"a\", 2: \"b\"}\nm.set(1.0, \"c\")\nm"), "{1: \"a\", 2: \"b\", 1: \"c\"}");
+    assert_display("m = {1: \"a\"}\nm.contains(1.0)", "false");
+    assert_display("m = {1: \"a\"}\nm.has(1.0)", "false");
+    assert_eq!(eval_repr("m = {1: \"a\", 2: \"b\"}\nx = m.pop(1); [x, m]"), "[\"a\", {2: \"b\"}]");
+    assert_eq!(eval_repr("m = {1: \"a\", 2: \"b\"}\nx = m.remove(1); [x, m]"), "[\"a\", {2: \"b\"}]");
+    assert_error("m = {1: \"a\"}\nm.pop(1.0)", "key not found");
     assert_error("{9007199254740993: \"a\"}[9007199254740992.0]", "key not found");
     // NaN keys are rejected everywhere a key is used.
     assert_error("{float(\"NaN\"): 1}", "cannot use NaN as a map key");
@@ -125,36 +137,44 @@ fn map_keys_exact_across_subtypes() {
 fn checked_exact_arithmetic() {
     assert_int("9223372036854775807 - 1", 9223372036854775806);
     assert_display("9007199254740993 * 3", "27021597764222979");
-    assert_int("2 ** 62", 4611686018427387904);
-    assert_int("2 ** 10", 1024);
-    assert_int("(-2) ** 3", -8);
-    assert_int("0 ** 0", 1);
+    // ** always produces float for both int/int and float/float (SPEC 5.2).
+    assert_float("2 ** 62", 4611686018427387904.0);
+    assert_float("2 ** 10", 1024.0);
+    assert_float("(-2) ** 3", -8.0);
+    assert_float("0 ** 0", 1.0);
+    assert_float("2 ** 3", 8.0);
     assert_int("5 % 3", 2);
     assert_int("-5 % 3", -2);
     assert_int("5 % -3", 2);
-    assert_display("5.5 % 2", "1.5");
+    assert_display("5.5 % 2.0", "1.5");
     assert_int("x = -9223372036854775807 - 1\nx % -1", 0);
     assert_float("x = -9223372036854775807 - 1\nx / -1", 9223372036854775808.0);
     assert_float("5 / 2", 2.5);
     assert_float("2 ** -1", 0.5);
-    assert_float("4 ** 0.5", 2.0);
-    assert_float("2.0 ** 3", 8.0);
-    assert_float("1 + 0.5", 1.5);
-    assert_float("2 * 1.5", 3.0);
-    assert_float("9223372036854775807 + 1.0", 9223372036854775808.0);
+    assert_float("4.0 ** 0.5", 2.0);
+    assert_float("2.0 ** 3.0", 8.0);
+    assert_float("1.0 + 0.5", 1.5);
+    assert_float("2.0 * 1.5", 3.0);
+    assert_float("9223372036854775807.0 + 1.0", 9223372036854775808.0);
     assert_float("x = 4\nx /= 2\nx", 2.0);
-    assert_int("x = 2\nx **= 10\nx", 1024);
+    assert_float("x = 2\nx **= 10\nx", 1024.0);
     assert_error("9223372036854775807 + 1", "integer overflow");
     assert_error("9223372036854775807 * 2", "integer overflow");
     assert_error("4611686018427387904 * 2", "integer overflow");
     assert_error("(-9223372036854775807 - 1) - 1", "integer overflow");
     assert_error("x = -9223372036854775807 - 1; -x", "integer overflow");
     assert_error("x = 9223372036854775807\nx += 1", "integer overflow");
-    assert_error("2 ** 63", "integer overflow");
-    assert_error("10 ** 19", "integer overflow");
+    // Mixed numeric operands never mix implicitly (SPEC 5.2).
+    assert_error("1 + 0.5", "cannot add int and float");
+    assert_error("1.5 + 1", "cannot add float and int");
+    assert_error("1 - 0.5", "cannot subtract int and float");
+    assert_error("2 * 1.5", "cannot multiply int and float");
+    assert_error("1 / 2.0", "cannot divide int and float");
+    assert_error("1 % 2.0", "cannot take remainder of int and float");
+    assert_error("1 ** 2.0", "cannot exponentiate int and float");
     assert_error("1 / 0", "division by zero");
-    assert_error("1 / 0.0", "division by zero");
-    assert_error("1 / -0.0", "division by zero");
+    assert_error("1.0 / 0.0", "division by zero");
+    assert_error("1.0 / -0.0", "division by zero");
     assert_error("5 % 0", "division by zero (in '%')");
     assert_error("5.5 % 0.0", "division by zero (in '%')");
 }
@@ -162,8 +182,8 @@ fn checked_exact_arithmetic() {
 
 #[test]
 fn arithmetic_type_errors() {
-    assert_error("\"a\" + 1", "cannot add string and number");
-    assert_error("1 + \"a\"", "cannot add number and string");
+    assert_error("\"a\" + 1", "cannot add string and int");
+    assert_error("1 + \"a\"", "cannot add int and string");
     assert_error("\"a\" * \"b\"", "cannot multiply string and string");
     assert_error("[1] * \"b\"", "cannot multiply list and string");
     assert_error("\"a\" - 1", "left operand must be a number, got string");
@@ -174,6 +194,7 @@ fn arithmetic_type_errors() {
     assert_error("1 ** \"a\"", "right operand must be a number, got string");
     assert_error("-\"a\"", "operand of '-' must be a number, got string");
     assert_error("-[1]", "operand of '-' must be a number, got list");
+    assert_error("1 + 1.0", "cannot add int and float");
 }
 
 
@@ -189,7 +210,7 @@ fn bitwise_operators_and_precedence() {
         ("1 | 2 & 3", "3"), ("1 ^ 3 & 1", "0"), ("1 | 2 ^ 3", "1"),
         ("4 & 1 << 2", "4"), ("1 << 2 + 1", "8"), ("1 + 2 << 1", "6"),
         ("1 | 2 == 3", "true"), ("1 & 3 == 1", "true"),
-        ("~2 ** 2", "-5"), ("-2 ** 2", "-4"), ("2 ** -1", "0.5"), ("2 ** ~0", "0.5"),
+        ("-2 ** 2", "-4"), ("2 ** -1", "0.5"), ("2 ** ~0", "0.5"),
         ("--5", "5"), ("~1 + 1", "-1"),
     ] {
         assert_display(src, expected);
@@ -197,23 +218,29 @@ fn bitwise_operators_and_precedence() {
     assert_int("5 & 3", 1);
     assert_int("1 << 4", 16);
     assert_int("~0", -1);
-    // Integral floats satisfy the integer rule for bitwise operands.
-    assert_display("5.0 & 3", "1");
-    assert_display("5 & 3.0", "1");
-    assert_display("~1.0", "-2");
-    assert_display("1 << 4.0", "16");
-    assert_error("1.5 & 1", "bitwise operand must be an integer");
-    assert_error("1 & 1.5", "bitwise operand must be an integer");
-    assert_error("~1.5", "bitwise operand must be an integer");
-    assert_error("\"a\" & 1", "bitwise operand must be a number, got string");
-    assert_error("1 | \"a\"", "bitwise operand must be a number, got string");
-    assert_error("~\"a\"", "bitwise operand must be a number, got string");
-    assert_error("1.5 << 1", "bitwise operand must be an integer");
-    assert_error("1 << 1.5", "bitwise operand must be an integer");
-    assert_error("1 << 64", "shift count out of range");
-    assert_error("1 << -1", "shift count out of range");
-    assert_error("1 >> 64.0", "shift count out of range");
-    assert_error("1 << 9223372036854775807", "shift count out of range");
+    // Bitwise and shift operators require actual int operands (SPEC 5.2/5.7):
+    // floats are rejected even when integral.
+    for (src, expected) in [
+        ("5.0 & 3", "bitwise operand must be an integer, got float"),
+        ("5 & 3.0", "bitwise operand must be an integer, got float"),
+        ("~1.0", "bitwise operand must be an integer, got float"),
+        ("1 << 4.0", "bitwise operand must be an integer, got float"),
+        ("1.5 & 1", "bitwise operand must be an integer, got float"),
+        ("1 & 1.5", "bitwise operand must be an integer, got float"),
+        ("~1.5", "bitwise operand must be an integer, got float"),
+        ("\"a\" & 1", "bitwise operand must be an integer, got string"),
+        ("1 | \"a\"", "bitwise operand must be an integer, got string"),
+        ("~\"a\"", "bitwise operand must be an integer, got string"),
+        ("1.5 << 1", "bitwise operand must be an integer, got float"),
+        ("1 << 1.5", "bitwise operand must be an integer, got float"),
+        ("1 >> 64.0", "bitwise operand must be an integer, got float"),
+        ("~2 ** 2", "bitwise operand must be an integer, got float"),
+        ("1 << 64", "shift count out of range"),
+        ("1 << -1", "shift count out of range"),
+        ("1 << 9223372036854775807", "shift count out of range"),
+    ] {
+        assert_error(src, expected);
+    }
 }
 
 #[test]
@@ -268,9 +295,9 @@ fn numeric_errors_carry_spec_kinds() {
         ("x = -9223372036854775807 - 1; x = -x", "value:integer overflow"),
         ("x = 1 / 0", "zero_division:division by zero"),
         ("x = 5 % 0", "zero_division:division by zero (in '%')"),
-        ("x = 1.5 & 1", "value:bitwise operand must be an integer"),
-        ("x = \"a\" & 1", "type:bitwise operand must be a number, got string"),
-        ("x = ~1.5", "value:bitwise operand must be an integer"),
+        ("x = 1.5 & 1", "type:bitwise operand must be an integer, got float"),
+        ("x = \"a\" & 1", "type:bitwise operand must be an integer, got string"),
+        ("x = ~1.5", "type:bitwise operand must be an integer, got float"),
         ("x = 1 << 64", "value:shift count out of range"),
         ("x = integer(1e30)", "value:cannot convert number to integer"),
         ("x = integer(\"abc\")", "value:invalid integer: \"abc\""),
@@ -282,13 +309,14 @@ fn numeric_errors_carry_spec_kinds() {
         ("x = range(0, 10000001)", "value:range() is too large"),
         ("x = range(0, 10, 0)", "value:range() step must not be zero"),
         ("x = \"a\" * 1000001", "value:repeat count is too large"),
-        ("x = \"a\" + 1", "type:cannot add string and number"),
-        ("x = 1 < \"a\"", "type:cannot compare number and string"),
-        ("x = float(\"NaN\") < 1", "value:cannot compare NaN"),
+        ("x = \"a\" + 1", "type:cannot add string and int"),
+        ("x = 1 < \"a\"", "type:cannot compare int and string"),
+        ("x = 1 < 1.0", "type:cannot compare int and float"),
+        ("x = float(\"NaN\") < 1.0", "value:cannot compare NaN"),
         ("x = [1][5]", "index:index out of bounds: 5 (length 1)"),
-        ("x = [1][1.5]", "value:index must be an integer"),
+        ("x = [1][1.5]", "type:index must be an integer, got float"),
         ("m = {}; m[float(\"NaN\")] = 1", "value:cannot use NaN as a map key"),
-        ("x = exit(1.5)", "value:exit() argument must be an integer"),
+        ("x = exit(1.5)", "type:exit() argument must be an integer, got float"),
     ];
     for &(stmt, expected) in cases {
         let source = format!(
@@ -321,7 +349,7 @@ fn function_values_display_unchanged() {
 #[test]
 fn trailing_operators_evaluate_on_next_line() {
     assert!(matches!(value_of("x = 10 -\n3\nx"), Value::Number(Number::Int(7))));
-    assert!(matches!(value_of("x = 2 **\n3\nx"), Value::Number(Number::Int(8))));
+    assert!(matches!(value_of("x = 2 **\n3\nx"), Value::Number(Number::Float(f)) if f == 8.0));
     assert!(matches!(value_of("x = 1\nx +=\n5\nx"), Value::Number(Number::Int(6))));
     assert!(matches!(value_of("x = 1\nx *=\n4\nx"), Value::Number(Number::Int(4))));
     assert!(matches!(value_of("x = true and\nfalse\nx"), Value::Bool(false)));
@@ -345,10 +373,10 @@ fn leading_operators_when_run() {
 
 #[test]
 fn destructuring_errors_are_exact() {
-    assert_error("[a, b] = 5", "cannot destructure 5 (type number) as a list");
+    assert_error("[a, b] = 5", "cannot destructure 5 (type int) as a list");
     assert_error("[a, b] = [1, 2, 3]", "cannot destructure list of length 3 into 2 names");
     assert_error("[a, [b, c]] = [1, [2]]", "cannot destructure list of length 1 into 2 names");
-    assert_error("[a, [b, c]] = [1, 2]", "cannot destructure 2 (type number) as a list");
+    assert_error("[a, [b, c]] = [1, 2]", "cannot destructure 2 (type int) as a list");
 }
 
 
@@ -390,14 +418,15 @@ fn bytes_values_are_exact_integers_and_keys() {
     assert_int("b = b\"\\x00\\xff\"\nb[1]", 255);
     assert_int("b\"\\xff\"[0] & 15", 15);
     assert_int("length(b\"abc\")", 3);
-    assert_int("enumerate(b\"ab\")[1][0]", 1);
-    assert_int("enumerate(b\"ab\")[1][1]", 98);
+    assert_int("enumerate(b\"ab\")[1].first", 1);
+    assert_int("enumerate(b\"ab\")[1].second", 98);
     assert_eq!(eval_repr("b = b\"ab\" + b\"cd\"\nb"), "b\"abcd\"");
     assert_eq!(eval_repr("l = [b\"b\", b\"a\"]\nl.sort()\nl"), "[b\"a\", b\"b\"]");
     assert_display("m = {b\"k\": 1}\nm[b\"k\"]", "1");
-    assert_eq!(eval_repr("b = bytes([65.0, 66])\nb"), "b\"AB\"");
+    assert_eq!(eval_repr("b = bytes([65, 66])\nb"), "b\"AB\"");
     assert_error("b = bytes([256])", "byte value must be in 0..255");
-    assert_error("b = bytes([1.5])", "byte must be an integer");
+    assert_error("b = bytes([1.5])", "byte must be an integer, got float");
+    assert_error("b = bytes([65.0, 66])", "byte must be an integer, got float");
 }
 
 #[test]

@@ -37,10 +37,8 @@ fn unix_duration() -> Result<Duration, HostError> {
 }
 
 fn unix_fn(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
-    let secs = unix_duration()?.as_secs();
-    i64::try_from(secs)
-        .map(Value::int)
-        .map_err(|_| HostError::value("unix time is out of range"))
+    // SPEC 10.5: unix() -> float (seconds since the Unix epoch).
+    Ok(Value::float(unix_duration()?.as_secs_f64()))
 }
 
 fn unix_ms_fn(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {

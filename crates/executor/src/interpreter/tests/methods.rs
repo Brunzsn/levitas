@@ -24,7 +24,7 @@ fn parenthesized_mutating_receivers_discard_mutation() {
 fn method_extraction_is_an_error_for_other_types() {
     err_contains("y = \"hi\".upper", "string has no attribute 'upper' (methods must be called)");
     err_contains("xs = [1]\ny = xs.append", "list has no attribute 'append' (methods must be called)");
-    err_contains("y = (1).foo", "number has no attribute 'foo' (methods must be called)");
+    err_contains("y = (1).foo", "int has no attribute 'foo' (methods must be called)");
     err_contains("y = true.foo", "bool has no attribute 'foo' (methods must be called)");
     err_contains("y = none.foo", "none has no attribute 'foo' (methods must be called)");
     assert_eq!(repr_of("m = {\"a\": 1}\nm.a"), "1");
@@ -33,7 +33,7 @@ fn method_extraction_is_an_error_for_other_types() {
 
 #[test]
 fn sort_rejects_nan_keys() {
-    let err = run_source("values = [float(\"NaN\"), 1]\nvalues.sort()").unwrap_err();
+    let err = run_source("values = [float(\"NaN\"), 1.0]\nvalues.sort()").unwrap_err();
     assert!(err.msg().contains("cannot compare NaN"), "{}", err.msg());
 }
 
@@ -46,14 +46,14 @@ fn range_length_enumerate_and_indices_are_exact() {
     assert_eq!(eval_repr("range(0)"), "[]");
     assert_eq!(eval_repr("range(5, 0)"), "[]");
     assert_eq!(eval_repr("range(0, 10, 3)"), "[0, 3, 6, 9]");
-    assert_eq!(eval_repr("range(1.0, 4.0)"), "[1, 2, 3]");
+    assert_error("range(1.0, 4.0)", "range() argument must be an integer, got float");
     assert_eq!(eval_repr("range(9007199254740993, 9007199254740996)"), "[9007199254740993, 9007199254740994, 9007199254740995]");
     match eval_value("range(9007199254740993, 9007199254740996)") {
         Value::List(items) => assert!(matches!(items[0], Value::Number(Number::Int(9007199254740993))), "{:?}", items[0]),
         other => panic!("expected list, got {}", other.repr()),
     }
-    assert_error("range(1.5)", "range() argument must be an integer");
-    assert_error("range(\"a\")", "range() argument must be a number, got string");
+    assert_error("range(1.5)", "range() argument must be an integer, got float");
+    assert_error("range(\"a\")", "range() argument must be an integer, got string");
     assert_error("range(0, 10, 0)", "range() step must not be zero");
     assert_error("range(0, 10000001)", "range() is too large");
     assert_error("range(9223372036854775807, -9223372036854775807, -1)", "range() is too large");
@@ -61,15 +61,23 @@ fn range_length_enumerate_and_indices_are_exact() {
     assert_int("length([1, 2])", 2);
     assert_int("length(\"abc\")", 3);
     assert_int("length({1: \"a\"})", 1);
-    assert_eq!(eval_repr("enumerate([10, 20])"), "[[0, 10], [1, 20]]");
+    assert_eq!(
+        eval_repr("enumerate([10, 20])"),
+        "[Pair { first: 0, second: 10 }, Pair { first: 1, second: 20 }]"
+    );
     match eval_value("enumerate([10, 20])") {
         Value::List(items) => match &items[0] {
-            Value::List(pair) => assert!(matches!(pair[0], Value::Number(Number::Int(0))), "{:?}", pair[0]),
-            other => panic!("expected pair list, got {}", other.repr()),
+            Value::Record(rec) => {
+                assert_eq!(rec.typ.name(), "Pair");
+                assert_eq!(rec.typ.fields(), &["first".to_string(), "second".to_string()]);
+                assert!(matches!(rec.fields[0], Value::Number(Number::Int(0))), "{:?}", rec.fields[0]);
+                assert_eq!(rec.fields[1], Value::int(10));
+            }
+            other => panic!("expected Pair record, got {}", other.repr()),
         },
         other => panic!("expected list, got {}", other.repr()),
     }
-    assert_error("enumerate(1)", "enumerate() expects a list, string, map or bytes, got number");
+    assert_error("enumerate(1)", "enumerate() expects a list, string, map or bytes, got int");
     assert_int("[10, 20].index(20)", 1);
     assert_int("[1, 1, 2].count(1)", 2);
     assert_int("\"abc\".find(\"b\")", 1);
@@ -80,10 +88,17 @@ fn range_length_enumerate_and_indices_are_exact() {
 
 
 #[test]
-fn sort_uses_exact_mixed_ordering() {
+fn sort_requires_homogeneous_ordered_keys() {
+    assert_eq!(eval_repr("l = [3, 1, 2]\nl.sort()\nl"), "[1, 2, 3]");
+    assert_eq!(eval_repr("l = [3.5, 1.5, 2.5]\nl.sort()\nl"), "[1.5, 2.5, 3.5]");
     assert_eq!(
-        eval_repr("l = [9007199254740993, 9007199254740992.0]\nl.sort()\nl"),
+        eval_repr("l = [9007199254740993, 9007199254740992]\nl.sort()\nl"),
         "[9007199254740992, 9007199254740993]"
+    );
+    // Mixed int/float keys are not comparable at runtime (SPEC 7.2).
+    assert_eq!(
+        err_msg("l = [9007199254740993, 9007199254740992.0]\nl.sort()"),
+        "sort() keys must be all numbers, all strings, or all bytes"
     );
 }
 
@@ -691,14 +706,14 @@ fn unknown_method_messages_by_receiver_type() {
     assert_eq!(err_msg("\"x\".foo()"), "string has no method 'foo'");
     assert_eq!(err_msg("none.foo()"), "none has no method 'foo'");
     assert_eq!(err_msg("true.foo()"), "bool has no method 'foo'");
-    assert_eq!(err_msg("(5).foo()"), "number has no method 'foo'");
+    assert_eq!(err_msg("(5).foo()"), "int has no method 'foo'");
     assert_eq!(err_msg("function f() { return 1 }
 f.foo()"), "function has no method 'foo'");
     assert_eq!(err_msg("print.foo()"), "function has no method 'foo'");
     assert_eq!(err_msg("[1].has(1)"), "list has no method 'has'");
     // A mutating name on a bound non-container dispatches by type.
     assert_eq!(err_msg("s = \"x\"\ns.append(1)"), "string has no method 'append'");
-    assert_eq!(err_msg("n = 5\nn.append(1)"), "number has no method 'append'");
+    assert_eq!(err_msg("n = 5\nn.append(1)"), "int has no method 'append'");
 }
 
 
@@ -737,7 +752,7 @@ f.copy() == f"), Value::Bool(true));
 fn attribute_extraction_is_an_error_for_non_maps() {
     assert_eq!(err_msg("xs = [1]\nxs.length"), "list has no attribute 'length' (methods must be called)");
     assert_eq!(err_msg("\"x\".upper"), "string has no attribute 'upper' (methods must be called)");
-    assert_eq!(err_msg("(5).foo"), "number has no attribute 'foo' (methods must be called)");
+    assert_eq!(err_msg("(5).foo"), "int has no attribute 'foo' (methods must be called)");
     assert_eq!(err_msg("none.foo"), "none has no attribute 'foo' (methods must be called)");
 }
 
@@ -788,7 +803,7 @@ fn sort_is_stable_and_calls_key_in_item_order() {
 #[test]
 fn sort_errors() {
     assert_eq!(err_msg("\"abc\".sort()"), "sort() must be called on a list, got string");
-    assert_eq!(err_msg("(5).sort()"), "sort() must be called on a list, got number");
+    assert_eq!(err_msg("(5).sort()"), "sort() must be called on a list, got int");
     assert_eq!(err_msg("m = {}\nm.sort()"), "sort() must be called on a list, got map");
     assert_eq!(
         err_msg("xs = [1, \"a\"]\nxs.sort()"),
@@ -806,10 +821,14 @@ xs.sort(key)"),
     );
     assert_eq!(err_msg("[1, 2].sort((x) => float(\"NaN\"))"), "cannot compare NaN");
     assert_eq!(
+        err_msg("xs = [1, 2]\nxs.sort((x) => if x == 1 { 1.0 } else { 2 })"),
+        "sort() keys must be all numbers, all strings, or all bytes"
+    );
+    assert_eq!(
         err_msg("function key(x) { return x.foo }
 xs = [1]
 xs.sort(key)"),
-        "number has no attribute 'foo' (methods must be called)"
+        "int has no attribute 'foo' (methods must be called)"
     );
     assert_eq!(err_msg("[1].sort(1, 2)"), "sort() expects 0 or 1 argument(s), got 2");
 }
@@ -943,7 +962,7 @@ fn list_method_semantics_edges() {
         val("xs = [1, 2]\nxs.insert(-99, 0)\nxs.insert(99, 3)\nxs"),
         list(vec![num(0.0), num(1.0), num(2.0), num(3.0)])
     );
-    assert_eq!(err_msg("xs = [1]\nxs.insert(\"a\", 1)"), "insert index must be a number, got string");
+    assert_eq!(err_msg("xs = [1]\nxs.insert(\"a\", 1)"), "insert index must be an integer, got string");
     assert_eq!(err_msg("[1].extend(\"x\")"), "extend() expects a list, got string");
     assert_eq!(err_msg("xs = [1]\nxs.remove(9)"), "remove: value not in list: 9");
     assert_eq!(err_msg("xs = [1]\nxs.index(9)"), "index: value not in list: 9");
@@ -974,12 +993,8 @@ fn map_method_semantics_and_nan_keys() {
     assert_eq!(err_msg("m = {\"a\": 1}\nm.pop(\"x\")"), "key not found: \"x\"");
     assert_eq!(val("m = {\"a\": 1}\nm.pop(\"x\", 9)"), num(9.0));
     assert_eq!(
-        val("m = {\"a\": 1, \"b\": 2}\nm.set(\"a\", 9)\nm.set(\"c\", 3)\nm.items()"),
-        list(vec![
-            list(vec![s("a"), num(9.0)]),
-            list(vec![s("b"), num(2.0)]),
-            list(vec![s("c"), num(3.0)]),
-        ])
+        eval_repr("m = {\"a\": 1, \"b\": 2}\nm.set(\"a\", 9)\nm.set(\"c\", 3)\nm.items()"),
+        "[Pair { first: \"a\", second: 9 }, Pair { first: \"b\", second: 2 }, Pair { first: \"c\", second: 3 }]"
     );
     assert_eq!(val("m = {\"a\": 1}\nm.values()"), list(vec![num(1.0)]));
     assert_eq!(err_msg("m = {}\nm.get(float(\"NaN\"))"), "cannot use NaN as a map key");
@@ -994,17 +1009,18 @@ fn large_map_indexed_operations_end_to_end() {
     // Index get/contains (`in`, contains/has methods) at 256
     // entries, including the float spelling of an int key.
     assert_eq!(
-        val("m = {}\nfor i in range(256) { m[i] = i * 2 }\ns = 0\nfor i in range(256) { s += m[i] }\n[s, m[255], m[255.0], 255 in m, 999 in m, m.contains(128), m.has(999)]"),
+        val("m = {}\nfor i in range(256) { m[i] = i * 2 }\ns = 0\nfor i in range(256) { s += m[i] }\n[s, m[255], 255 in m, 999 in m, m.contains(128), m.has(999), 255.0 in m]"),
         list(vec![
             num(65280.0),
             num(510.0),
-            num(510.0),
             Value::Bool(true),
             Value::Bool(false),
             Value::Bool(true),
+            Value::Bool(false),
             Value::Bool(false),
         ])
     );
+    assert!(err_msg("m = {}\nfor i in range(256) { m[i] = i * 2 }\nm[255.0]").contains("key not found"));
     // Index set (existing keeps position, new appends), pop and
     // remove return the value, pop default covers a miss, and
     // survivors keep their order.
@@ -1086,15 +1102,15 @@ fn string_method_semantics_and_errors() {
         val("[\"hello\".contains(\"ell\"), \"hello\".starts_with(\"he\"), \"hello\".ends_with(\"lo\"), \"hello\".find(\"l\"), \"hello\".find(\"z\")]"),
         list(vec![Value::Bool(true), Value::Bool(true), Value::Bool(true), num(2.0), num(-1.0)])
     );
-    assert_eq!(err_msg("\"x\".split(1)"), "split() separator must be a string, got number");
+    assert_eq!(err_msg("\"x\".split(1)"), "split() separator must be a string, got int");
     assert_eq!(err_msg("\"x\".split(\"\")"), "split() separator must not be empty");
     assert_eq!(err_msg("\"x\".join(\"ab\")"), "join() expects a list, got string");
-    assert_eq!(err_msg("\"x\".replace(1, \"y\")"), "replace() first argument must be a string, got number");
-    assert_eq!(err_msg("\"x\".replace(\"y\", 1)"), "replace() second argument must be a string, got number");
-    assert_eq!(err_msg("\"x\".contains(1)"), "contains() argument must be a string, got number");
-    assert_eq!(err_msg("\"x\".starts_with(1)"), "starts_with() argument must be a string, got number");
-    assert_eq!(err_msg("\"x\".ends_with(1)"), "ends_with() argument must be a string, got number");
-    assert_eq!(err_msg("\"x\".find(1)"), "find() argument must be a string, got number");
+    assert_eq!(err_msg("\"x\".replace(1, \"y\")"), "replace() first argument must be a string, got int");
+    assert_eq!(err_msg("\"x\".replace(\"y\", 1)"), "replace() second argument must be a string, got int");
+    assert_eq!(err_msg("\"x\".contains(1)"), "contains() argument must be a string, got int");
+    assert_eq!(err_msg("\"x\".starts_with(1)"), "starts_with() argument must be a string, got int");
+    assert_eq!(err_msg("\"x\".ends_with(1)"), "ends_with() argument must be a string, got int");
+    assert_eq!(err_msg("\"x\".find(1)"), "find() argument must be a string, got int");
 }
 
 
@@ -1114,7 +1130,7 @@ fn mutating_method_receiver_uses_attribute_read_semantics() {
     assert_eq!(err_msg("m = {\"xs\": [1]}\nm.xs.foo.append(1)"), "list has no attribute 'foo' (methods must be called)");
     assert_eq!(err_msg("s = \"abc\"\ns[0].append(1)"), "string has no method 'append'");
     assert_eq!(err_msg("m = {}\nm.foo.append(1)"), "key not found: \"foo\"");
-    assert_eq!(err_msg("n = 5\nn[0].append(1)"), "cannot index 5 (type number)");
+    assert_eq!(err_msg("n = 5\nn[0].append(1)"), "cannot index 5 (type int)");
     assert_eq!(
         val("m = {\"xs\": [1]}\nm.xs.append(2)\nm"),
         map_of(vec![(s("xs"), list(vec![num(1.0), num(2.0)]))])
@@ -1200,7 +1216,7 @@ r = (b).pop()
     // Unknown-method and builtin-only-root errors for bytes names.
     assert_eq!(err_msg(r#"b"hi".foo()"#), "bytes has no method 'foo'");
     assert_eq!(err_msg("print.reverse()"), "undefined variable 'print'");
-    assert_eq!(err_msg("b = b\"hi\"\nb[0].append(33)"), "number has no method 'append'");
+    assert_eq!(err_msg("b = b\"hi\"\nb[0].append(33)"), "int has no method 'append'");
     // sort() with bytes keys (items themselves and via a key function).
     assert_eq!(
         val("xs = [b\"b\", b\"a\"]\nxs.sort()\nxs"),

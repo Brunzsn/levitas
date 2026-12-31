@@ -18,7 +18,9 @@ function run_once() {
     }
   }
   checksum = 0
-  for [idx, v] in enumerate(dp) {
+  for entry in enumerate(dp) {
+    idx = entry.first
+    v = entry.second
     checksum = (checksum + v * (idx % 97 + 1)) % 1000000007
   }
   return f"{dp[capacity]} {checksum}"
@@ -37,10 +39,10 @@ function bench(run_once) {
     result = run_once()
     times.append(now() - t0)
     count += 1
-    if count >= 30 and now() - started >= 300 {
+    if count >= 30 and now() - started >= 300.0 {
       break
     }
-    if count >= 1000 or now() - started >= 3000 {
+    if count >= 1000 or now() - started >= 3000.0 {
       break
     }
   }
@@ -49,7 +51,7 @@ function bench(run_once) {
   median = if length(times) % 2 == 1 {
     times[mid]
   } else {
-    (times[mid - 1] + times[mid]) / 2
+    (times[mid - 1] + times[mid]) / 2.0
   }
   return [result, median]
 }

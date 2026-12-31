@@ -133,8 +133,8 @@ fn construction_head_resolution() {
     // Via a dotted path through a map holding the type value.
     assert_eq!(ok(&format!("{SHAPE}shapes = {{\"Shape\": Shape}}\nshapes.Shape.Circle {{ radius: 3 }}")).repr(), "Shape.Circle { radius: 3 }");
     // A non-type head value.
-    assert!(err("x = 5\nx {}").contains("cannot construct record from 5 (type number)"));
-    assert!(err(&format!("{SHAPE}m = {{\"v\": 5}}\nm.v {{}}")).contains("cannot construct record from 5 (type number)"));
+    assert!(err("x = 5\nx {}").contains("cannot construct record from 5 (type int)"));
+    assert!(err(&format!("{SHAPE}m = {{\"v\": 5}}\nm.v {{}}")).contains("cannot construct record from 5 (type int)"));
     // Ordinary lookup errors propagate from the head.
     assert!(err("Nope.Circle { radius: 1 }").contains("undefined variable 'Nope'"));
     assert!(err(&format!("{SHAPE}Shape = 5\nShape.Circle {{ radius: 1 }}")).contains("has no attribute 'Circle'"));
@@ -240,7 +240,7 @@ fn match_wildcard_and_binding_patterns() {
 fn match_literal_patterns() {
     let src = "function classify(v) { return match v { none => \"none\"; true => \"t\"; false => \"f\"; -1 => \"neg1\"; -2.5 => \"negfloat\"; 0 => \"zero\"; \"hi\" => \"hi\"; _ => \"other\" } }\n";
     let v = ok(&format!("{src}[classify(none), classify(true), classify(false), classify(-1), classify(-2.5), classify(0), classify(0.0), classify(-0.0), classify(\"hi\"), classify(2.5)]"));
-    assert_eq!(v.repr(), "[\"none\", \"t\", \"f\", \"neg1\", \"negfloat\", \"zero\", \"zero\", \"zero\", \"hi\", \"other\"]");
+    assert_eq!(v.repr(), "[\"none\", \"t\", \"f\", \"neg1\", \"negfloat\", \"zero\", \"other\", \"other\", \"hi\", \"other\"]");
     // Literal patterns only match the same type (true is not 1, \"1\" is not 1).
     assert_eq!(string("match 1 { true => \"bool\" 1 => \"num\" }"), "num");
     assert_eq!(string("match \"1\" { 1 => \"num\" _ => \"other\" }"), "other");
@@ -285,7 +285,7 @@ fn match_guards() {
 fn match_heads_resolved_before_any_arm() {
     // An earlier wildcard arm would match, but head errors win.
     assert!(err("match 1 { _ => \"w\" Nope.Variant => \"v\" }").contains("undefined variable 'Nope'"));
-    assert!(err("x = 5\nmatch 1 { _ => \"w\" x.Variant => \"v\" }").contains("variant pattern requires an enum type value, got 5 (type number)"));
+    assert!(err("x = 5\nmatch 1 { _ => \"w\" x.Variant => \"v\" }").contains("variant pattern requires an enum type value, got 5 (type int)"));
     assert!(err(&format!("{SHAPE}match 1 {{ _ => \"w\" Shape.Nope => \"v\" }}")).contains("enum Shape has no variant 'Nope'"));
     assert!(err(&format!("{SHAPE}match 1 {{ _ => \"w\" Shape.Circle {{ bad: _ }} => \"v\" }}")).contains("variant Shape.Circle has no field 'bad'"));
     // Nested heads are resolved up front too.
@@ -537,12 +537,15 @@ fn bytes_literal_patterns() {
 }
 #[test]
 fn numeric_literal_patterns_exact() {
-    // Exact mixed int/float equality (SPEC 4.4/6.6): 1 matches 1.0 both ways.
-    assert_eq!(string("match 1.0 { 1 => 'int-pat' _ => 'no' }"), "int-pat");
-    assert_eq!(string("match 1 { 1.0 => 'float-pat' _ => 'no' }"), "float-pat");
-    assert_eq!(string("match -0.0 { 0 => 'zero' _ => 'no' }"), "zero");
-    assert_eq!(string("match 0 { -0.0 => 'negzero' _ => 'no' }"), "negzero");
-    assert_eq!(string("match 2 { 2.0 => 'two' _ => 'no' }"), "two");
+    // Split numeric equality (SPEC 4.4/6.6): int patterns never match
+    // float values and vice versa; same-type literals match exactly.
+    assert_eq!(string("match 1.0 { 1 => 'int-pat' _ => 'no' }"), "no");
+    assert_eq!(string("match 1 { 1.0 => 'float-pat' _ => 'no' }"), "no");
+    assert_eq!(string("match -0.0 { 0 => 'zero' _ => 'no' }"), "no");
+    assert_eq!(string("match 0 { -0.0 => 'negzero' _ => 'no' }"), "no");
+    assert_eq!(string("match 2 { 2.0 => 'two' _ => 'no' }"), "no");
+    assert_eq!(string("match 1 { 1 => 'int-pat' _ => 'no' }"), "int-pat");
+    assert_eq!(string("match 1.0 { 1.0 => 'float-pat' _ => 'no' }"), "float-pat");
     // Big integers beyond 2^53 stay exact: no float rounding anywhere.
     let src = "function check(v) { return match v { 9007199254740993 => 'exact' _ => 'no' } }\n";
     assert_eq!(ok(&format!("{src}[check(9007199254740993), check(9007199254740992.0), check(9007199254740992)]")).repr(), "[\"exact\", \"no\", \"no\"]");
@@ -551,7 +554,8 @@ fn numeric_literal_patterns_exact() {
     assert!(err("match 1 { -9223372036854775808 => 'x' _ => 'no' }").contains("out of range"));
     // Enum fields keep exact integers in display and equality.
     assert_eq!(ok("enum E { V { x } }\nE.V { x: 9007199254740993 }").repr(), "E.V { x: 9007199254740993 }");
-    assert!(boolean("enum E { V { x } }\nE.V { x: 1 } == E.V { x: 1.0 }"));
+    assert!(!boolean("enum E { V { x } }\nE.V { x: 1 } == E.V { x: 1.0 }"));
+    assert!(boolean("enum E { V { x } }\nE.V { x: 1 } == E.V { x: 1 }"));
     assert!(!boolean("enum E { V { x } }\nE.V { x: 9007199254740993 } == E.V { x: 9007199254740992.0 }"));
     // Bitwise operators work in guards (upstream number model).
     assert_eq!(string("match 12 { x if (x & 4) == 4 => 'y' _ => 'n' }"), "y");

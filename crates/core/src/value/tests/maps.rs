@@ -11,11 +11,12 @@ fn contains_nan_deep() {
 
 
 #[test]
-fn map_keys_match_exactly_across_subtypes() {
+fn map_keys_are_distinct_across_int_and_float() {
     let mut pairs: Vec<(Value, Value)> = Vec::new();
     map_insert(&mut pairs, Value::int(1), Value::str("a"));
     map_insert(&mut pairs, Value::float(1.0), Value::str("b"));
-    assert_eq!(pairs.len(), 1);
+    assert_eq!(pairs.len(), 2);
+    assert_eq!(map_get(&pairs, &Value::int(1)), Some(&Value::str("a")));
     assert_eq!(map_get(&pairs, &Value::float(1.0)), Some(&Value::str("b")));
     let mut big: Vec<(Value, Value)> = Vec::new();
     map_insert(&mut big, Value::int(9007199254740993), Value::str("a"));
@@ -133,8 +134,10 @@ fn map_constructor_is_checked_and_folds_keys() {
         (Value::float(1.0), Value::str("b")),
     ])
     .expect("valid map");
-    assert_eq!(m.repr(), "{1: \"b\"}");
-    assert_eq!(m.map_pairs().expect("map").len(), 1);
+    assert_eq!(m.repr(), "{1: \"a\", 1: \"b\"}");
+    assert_eq!(m.map_pairs().expect("map").len(), 2);
+    assert_eq!(m.map_get(&Value::int(1)), Some(&Value::str("a")));
+    assert_eq!(m.map_get(&Value::float(1.0)), Some(&Value::str("b")));
 }
 
 
@@ -160,29 +163,26 @@ fn map_construction_large_indexed_fold_matches_linear_semantics() {
     let m = Value::map(pairs).expect("valid map");
     assert_eq!(m.map_pairs().expect("map"), &indexed);
     let built = m.map_pairs().expect("map");
-    assert_eq!(built.len(), 28);
-    // First numeric key object retained as Int(1), value from the
-    // later Float(1.0) duplicate.
-    assert!(
-        matches!(&built[0].0, Value::Number(Number::Int(1))),
-        "first key object retained, got {:?}",
-        built[0].0
-    );
-    assert_eq!(built[0].1, Value::str("b"));
+    // int 1 / float 1.0 keys and [1] / [1.0] list keys are all distinct.
+    assert_eq!(built.len(), 30);
+    assert!(matches!(&built[0].0, Value::Number(Number::Int(1))));
+    assert_eq!(built[0].1, Value::str("a"));
     assert_eq!(built[1].0, Value::str("x"));
-    // First list key object retained (same Rc allocation), even
-    // though the duplicate arrived as [1.0].
+    assert!(matches!(&built[2].0, Value::Number(Number::Float(f)) if *f == 1.0));
+    assert_eq!(built[2].1, Value::str("b"));
     assert!(
-        matches!(&built[2].0, Value::List(rc) if matches!(&first_list, Value::List(first_rc) if Rc::ptr_eq(rc, first_rc))),
+        matches!(&built[3].0, Value::List(rc) if matches!(&first_list, Value::List(first_rc) if Rc::ptr_eq(rc, first_rc))),
         "first list key object retained"
     );
-    assert_eq!(built[2].1, Value::str("l2"));
-    assert_eq!(built[3].0, Value::str("y"));
-    assert_eq!(built[4].0, Value::str("pad0"));
-    assert_eq!(built[27].0, Value::str("pad23"));
-    assert_eq!(built[27].1, Value::int(23));
+    assert_eq!(built[3].1, Value::str("l1"));
+    assert_eq!(built[4].0, Value::str("y"));
+    assert!(matches!(&built[5].0, Value::List(rc) if rc.len() == 1 && rc[0] == Value::float(1.0)));
+    assert_eq!(built[5].1, Value::str("l2"));
+    assert_eq!(built[6].0, Value::str("pad0"));
+    assert_eq!(built[29].0, Value::str("pad23"));
+    assert_eq!(built[29].1, Value::int(23));
 
-    // Reversed numeric order retains the Float variant instead.
+    // Reversed numeric order keeps both float 2.0 and int 2 keys.
     let mut rev: Vec<(Value, Value)> = vec![(Value::float(2.0), Value::str("first"))];
     rev.push((Value::int(2), Value::str("second")));
     for i in 0..24 {
@@ -191,8 +191,10 @@ fn map_construction_large_indexed_fold_matches_linear_semantics() {
     let m2 = Value::map(rev).expect("valid map");
     let built2 = m2.map_pairs().expect("map");
     assert!(matches!(&built2[0].0, Value::Number(Number::Float(f)) if *f == 2.0));
-    assert_eq!(built2[0].1, Value::str("second"));
-    assert_eq!(built2.len(), 25);
+    assert_eq!(built2[0].1, Value::str("first"));
+    assert!(matches!(&built2[1].0, Value::Number(Number::Int(2))));
+    assert_eq!(built2[1].1, Value::str("second"));
+    assert_eq!(built2.len(), 26);
 
     // The exact-integer near miss (9007199254740993 vs the float
     // 9007199254740992.0) stays distinct at scale.
@@ -416,23 +418,23 @@ fn map_index_duplicates_first_match_and_first_key_retained() {
         .collect();
     pairs.push((Value::int(1), Value::str("first")));
     pairs.push((Value::str("mid"), Value::int(0)));
-    pairs.push((Value::float(1.0), Value::str("second")));
+    pairs.push((Value::int(1), Value::str("second")));
     let mut m = raw_map(pairs);
-    // First entry wins for both get and position, from either
-    // numeric subtype spelling of the search key.
+    // First entry wins for get and position; float 1.0 is a distinct key.
     assert_eq!(m.map_get(&Value::int(1)), Some(&Value::str("first")));
-    assert_eq!(m.map_get(&Value::float(1.0)), Some(&Value::str("first")));
-    assert_eq!(m.map_position(&Value::float(1.0)), Some(20));
+    assert_eq!(m.map_get(&Value::float(1.0)), None);
+    assert_eq!(m.map_position(&Value::int(1)), Some(20));
     assert_eq!(m.map_position_str("mid"), Some(21));
-    // Replace: value at the first position, first key object
-    // (the Int) retained, length and order unchanged.
-    m.map_insert(Value::float(1.0), Value::str("replaced")).unwrap();
+    // Replace: value at the first position, first key object retained,
+    // length and order unchanged.
+    m.map_insert(Value::int(1), Value::str("replaced")).unwrap();
     let built = m.map_pairs().expect("map");
     assert_eq!(built.len(), 23);
     assert!(matches!(built[20].0, Value::Number(Number::Int(1))));
     assert_eq!(built[20].1, Value::str("replaced"));
     assert_eq!(built[22].1, Value::str("second"), "shadowed duplicate untouched");
     assert_eq!(m.map_get(&Value::int(1)), Some(&Value::str("replaced")));
+    assert_eq!(m.map_get(&Value::float(1.0)), None);
 }
 
 
@@ -452,16 +454,17 @@ fn map_index_mixed_key_types_match_linear_scan() {
     }
     let m = raw_map(pairs);
     let linear = m.map_pairs().expect("map").clone();
-    // int 1 and float 1.0 are the same key; bool true, "1" and
-    // b"1" are different keys from it and from each other.
+    // int 1 and float 1.0 are distinct keys; bool true, "1" and
+    // b"1" are different keys from both and from each other.
     for (key, expected) in [
         (Value::int(1), Some("int-one")),
-        (Value::float(1.0), Some("int-one")),
+        (Value::float(1.0), None),
         (Value::Bool(true), Some("bool-true")),
         (Value::str("1"), Some("str-one")),
-        (Value::int(0), Some("neg-zero")),
+        (Value::int(0), None),
         (Value::float(0.0), Some("neg-zero")),
-        (Value::list(vec![Value::float(1.0), Value::str("x")]), Some("list")),
+        (Value::list(vec![Value::float(1.0), Value::str("x")]), None),
+        (Value::list(vec![Value::int(1), Value::str("x")]), Some("list")),
         (Value::None, Some("none")),
         (Value::bytes(b"1".to_vec()), Some("bytes")),
     ] {
@@ -517,7 +520,7 @@ fn map_index_removal_maintains_collision_buckets() {
         .collect();
     pairs.push((Value::int(1), Value::str("first")));
     pairs.push((Value::str("pad"), Value::int(0)));
-    pairs.push((Value::float(1.0), Value::str("second")));
+    pairs.push((Value::int(1), Value::str("second")));
     let mut m = raw_map(pairs);
     assert_eq!(m.map_get(&Value::int(1)), Some(&Value::str("first")));
     let (entries, _, extra) = ready_stats(&m).expect("ready");
@@ -528,10 +531,11 @@ fn map_index_removal_maintains_collision_buckets() {
     let (entries, _, extra) = ready_stats(&m).expect("maintained");
     assert_eq!((entries, extra), (22, 0), "promoted duplicate leaves extra bucket");
     assert_eq!(m.map_get(&Value::int(1)), Some(&Value::str("second")));
-    assert_eq!(m.map_position(&Value::float(1.0)), Some(21));
+    assert_eq!(m.map_get(&Value::float(1.0)), None);
+    assert_eq!(m.map_position(&Value::int(1)), Some(21));
     assert_eq!(m.map_position(&Value::str("pad")), Some(20));
     assert_eq!(m.map_position(&Value::int(20)), Some(18));
-    assert_eq!(m.map_remove(&Value::float(1.0)).unwrap(), Some(Value::str("second")));
+    assert_eq!(m.map_remove(&Value::int(1)).unwrap(), Some(Value::str("second")));
     assert_eq!(m.map_get(&Value::int(1)), None);
     assert_eq!(ready_stats(&m).expect("maintained").0, 21);
     assert_eq!(m.map_position(&Value::str("pad")), Some(20));
@@ -742,8 +746,8 @@ fn type_name_borrowed_and_interned_value_for_every_variant() {
     let cases: Vec<(Value, &str)> = vec![
         (Value::None, "none"),
         (Value::Bool(true), "bool"),
-        (Value::int(1), "number"),
-        (Value::float(1.5), "number"),
+        (Value::int(1), "int"),
+        (Value::float(1.5), "float"),
         (Value::str("x"), "string"),
         (Value::bytes(vec![1, 2]), "bytes"),
         (Value::list(vec![Value::int(1)]), "list"),
@@ -785,17 +789,22 @@ fn type_name_borrowed_and_interned_value_for_every_variant() {
 
     // Static labels share one interned payload per label: two
     // distinct values with the same static type name return the
-    // identical Rc<StrVal> allocation, while a dynamic name equal
-    // to a static label (a record type named "number") is not
-    // interned and returns a fresh payload.
-    let number_a = Value::int(1).type_name_value();
-    let number_b = Value::float(2.5).type_name_value();
-    match (&number_a, &number_b) {
+    // identical Rc<StrVal> allocation; int and float are distinct
+    // labels; a dynamic name equal to a static label is not interned
+    // and returns a fresh payload.
+    let int_a = Value::int(1).type_name_value();
+    let int_b = Value::int(2).type_name_value();
+    match (&int_a, &int_b) {
         (Value::Str(a), Value::Str(b)) => assert!(Rc::ptr_eq(a, b)),
         other => panic!("expected interned strings, got {other:?}"),
     }
+    let float_a = Value::float(2.5).type_name_value();
+    match (&int_a, &float_a) {
+        (Value::Str(a), Value::Str(b)) => assert!(!Rc::ptr_eq(a, b)),
+        other => panic!("expected distinct payloads, got {other:?}"),
+    }
     let dynamic_number = record_value("number", &[], vec![]).type_name_value();
-    match (&dynamic_number, &number_a) {
+    match (&dynamic_number, &int_a) {
         (Value::Str(a), Value::Str(b)) => assert!(!Rc::ptr_eq(a, b)),
         other => panic!("expected distinct payloads, got {other:?}"),
     }
@@ -961,7 +970,24 @@ fn map_equality_mixed_numeric_keys_and_values() {
         (Value::float(f64::INFINITY), Value::str("inf")),
         (Value::float(f64::NEG_INFINITY), Value::str("-inf")),
     ]);
-    let b = padded_map(vec![
+    // Same key and value types compare equal (including -0.0 == 0.0).
+    let b_same = padded_map(vec![
+        (Value::float(0.0), Value::str("zero")),
+        (Value::float(f64::NEG_INFINITY), Value::str("-inf")),
+        (Value::float(f64::INFINITY), Value::str("inf")),
+        (Value::float(1.5), Value::str("half")),
+        (Value::int(i64::MIN), Value::str("min")),
+        (Value::int(2), Value::float(2.0)),
+        (Value::int(1), Value::str("one")),
+    ]);
+    assert_eq!(a, b_same);
+    assert_eq!(b_same, a);
+    assert_eq!(
+        maps_equal_indexed(a.map_pairs().unwrap(), b_same.map_pairs().unwrap()),
+        Some(true)
+    );
+    // Mixed int/float keys and values are never equal (SPEC 4.4).
+    let b_mixed = padded_map(vec![
         (Value::float(1.0), Value::str("one")),
         (Value::float(2.0), Value::int(2)),
         (Value::int(0), Value::str("zero")),
@@ -970,22 +996,19 @@ fn map_equality_mixed_numeric_keys_and_values() {
         (Value::float(f64::INFINITY), Value::str("inf")),
         (Value::float(f64::NEG_INFINITY), Value::str("-inf")),
     ]);
-    assert_eq!(a, b);
-    assert_eq!(b, a);
-    assert_eq!(
-        maps_equal_indexed(a.map_pairs().unwrap(), b.map_pairs().unwrap()),
-        Some(true)
-    );
+    assert_ne!(a, b_mixed);
+    assert_ne!(b_mixed, a);
 
     // Exact mixed comparison: 9007199254740993 (int) is not
     // 9007199254740992.0 (float), i64::MAX is not 9223372036854775808.0,
-    // and 1 is not 1.5 — as keys and as values.
+    // and 1 is not 1.0 or 1.5 — as keys and as values.
     for (x, y) in [
         (
             Value::int(9007199254740993),
             Value::float(9007199254740992.0),
         ),
         (Value::int(i64::MAX), Value::float(9223372036854775808.0)),
+        (Value::int(1), Value::float(1.0)),
         (Value::int(1), Value::float(1.5)),
     ] {
         let ka = padded_map(vec![(x.clone(), Value::str("v"))]);
@@ -1104,10 +1127,15 @@ fn map_equality_record_enum_list_bytes_and_scalar_keys() {
         }))
     };
     let r1 = record(&point_typ, Value::int(1), Value::float(2.0));
-    let r2 = record(&point_typ, Value::float(1.0), Value::int(2));
+    let r2 = record(&point_typ, Value::int(1), Value::float(2.0));
     assert_eq!(
         padded_map(vec![(r1.clone(), Value::str("p"))]),
         padded_map(vec![(r2, Value::str("p"))])
+    );
+    let r_mixed = record(&point_typ, Value::float(1.0), Value::int(2));
+    assert_ne!(
+        padded_map(vec![(r1.clone(), Value::str("p"))]),
+        padded_map(vec![(r_mixed, Value::str("p"))])
     );
     let other_typ = Rc::new(RecordTypeVal::new("Point", vec!["x".to_string(), "y".to_string()]));
     let r_other = record(&other_typ, Value::int(1), Value::float(2.0));
@@ -1128,10 +1156,15 @@ fn map_equality_record_enum_list_bytes_and_scalar_keys() {
         Value::EnumValue(Rc::new(EnumVal::new(typ.clone(), variant, vec![("w".to_string(), w), ("h".to_string(), h)])))
     };
     let e1 = enum_val(&shape_typ, "Rect", Value::int(1), Value::float(2.0));
-    let e2 = enum_val(&shape_typ, "Rect", Value::float(1.0), Value::int(2));
+    let e2 = enum_val(&shape_typ, "Rect", Value::int(1), Value::float(2.0));
     assert_eq!(
         padded_map(vec![(e1.clone(), Value::int(9))]),
         padded_map(vec![(e2, Value::int(9))])
+    );
+    let e_mixed = enum_val(&shape_typ, "Rect", Value::float(1.0), Value::int(2));
+    assert_ne!(
+        padded_map(vec![(e1.clone(), Value::int(9))]),
+        padded_map(vec![(e_mixed, Value::int(9))])
     );
     let e_variant = enum_val(&shape_typ, "Circle", Value::int(1), Value::float(2.0));
     assert_ne!(
@@ -1145,7 +1178,7 @@ fn map_equality_record_enum_list_bytes_and_scalar_keys() {
         padded_map(vec![(e_other_typ, Value::int(9))])
     );
 
-    // Lists as keys: element-wise, mixed numeric elements included.
+    // Lists as keys: element-wise with split numeric equality.
     let list_key = |second: Value| {
         Value::list(vec![
             Value::int(1),
@@ -1154,6 +1187,17 @@ fn map_equality_record_enum_list_bytes_and_scalar_keys() {
         ])
     };
     assert_eq!(
+        padded_map(vec![(list_key(Value::str("a")), Value::None)]),
+        padded_map(vec![(
+            Value::list(vec![
+                Value::int(1),
+                Value::str("a"),
+                Value::list(vec![Value::int(3)])
+            ]),
+            Value::None
+        )])
+    );
+    assert_ne!(
         padded_map(vec![(list_key(Value::str("a")), Value::None)]),
         padded_map(vec![(
             Value::list(vec![
@@ -1349,10 +1393,15 @@ fn map_equality_nested_maps_and_duplicate_inner_maps() {
         (Value::str("k"), Value::float(2.0)),
     ]);
     let inner_b = raw_map(vec![
+        (Value::str("k"), Value::float(2.0)),
+        (Value::int(1), Value::str("a")),
+    ]);
+    assert_eq!(inner_a, inner_b);
+    let inner_mixed = raw_map(vec![
         (Value::str("k"), Value::int(2)),
         (Value::float(1.0), Value::str("a")),
     ]);
-    assert_eq!(inner_a, inner_b);
+    assert_ne!(inner_a, inner_mixed);
 
     // Normalized nested maps as keys hash order-insensitively.
     let outer_a = padded_map(vec![(inner_a.clone(), Value::int(1))]);

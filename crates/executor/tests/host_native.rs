@@ -836,7 +836,7 @@ try { it.next(1) } catch e { seen = seen + [e.kind, e.message] }
 "#);
     assert_eq!(
         v.repr(),
-        "[[true, none], [true, 7], [false, none], [false, none], 3, [\"arity\", \"next() expects 0 argument(s), got 1\"], \"<host seq>\"]"
+        "[IteratorStep { done: false, value: none }, IteratorStep { done: false, value: 7 }, IteratorStep { done: true, value: none }, IteratorStep { done: true, value: none }, 3, [\"arity\", \"next() expects 0 argument(s), got 1\"], \"<host seq>\"]"
     );
 }
 
@@ -916,16 +916,17 @@ from myapp.test import to_int_strict, to_float_strict, to_bool_strict, to_text_s
 seen = []
 try { to_int_strict(1.0) } catch e { seen = seen + [e.kind, e.message] }
 try { to_int_strict("x") } catch e { seen = seen + [e.kind, e.message] }
+try { to_float_strict(2) } catch e { seen = seen + [e.kind, e.message] }
 try { to_float_strict("x") } catch e { seen = seen + [e.kind, e.message] }
 try { to_bool_strict(1) } catch e { seen = seen + [e.kind, e.message] }
 try { to_text_strict(1) } catch e { seen = seen + [e.kind, e.message] }
 try { to_bytes_strict("x") } catch e { seen = seen + [e.kind, e.message] }
 try { list_len_checked(1) } catch e { seen = seen + [e.kind, e.message] }
-[to_int_strict(3), to_float_strict(2), to_bool_strict(true), to_text_strict("hi"), string(to_bytes_strict(b"hi")), list_len_checked([1, 2]), seen]
+[to_int_strict(3), to_float_strict(2.0), to_bool_strict(true), to_text_strict("hi"), string(to_bytes_strict(b"hi")), list_len_checked([1, 2]), seen]
 "#);
     assert_eq!(
         v.repr(),
-        "[3, 2, true, \"hi\", \"b\\\"hi\\\"\", 2, [\"type\", \"expected integer, got number\", \"type\", \"expected integer, got string\", \"type\", \"expected number, got string\", \"type\", \"expected bool, got number\", \"type\", \"expected string, got number\", \"type\", \"expected bytes, got string\", \"type\", \"expected list, got number\"]]"
+        "[3, 2, true, \"hi\", \"b\\\"hi\\\"\", 2, [\"type\", \"expected integer, got float\", \"type\", \"expected integer, got string\", \"type\", \"expected float, got int\", \"type\", \"expected float, got string\", \"type\", \"expected bool, got int\", \"type\", \"expected string, got int\", \"type\", \"expected bytes, got string\", \"type\", \"expected list, got int\"]]"
     );
 }
 
@@ -939,7 +940,7 @@ try { make_nan_map() } catch e { seen = seen + [e.kind, e.message] }
 m = make_num_map()
 [seen, m.length(), m[1], m[1.0]]
 "#);
-    assert_eq!(v.repr(), "[[\"value\", \"cannot use NaN as a map key\"], 1, \"float\", \"float\"]");
+    assert_eq!(v.repr(), "[[\"value\", \"cannot use NaN as a map key\"], 2, \"int\", \"float\"]");
 }
 
 #[test]

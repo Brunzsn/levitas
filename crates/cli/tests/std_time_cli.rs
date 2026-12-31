@@ -13,7 +13,7 @@ fn cli_run_std_time_sleep_and_unix() {
     let project = TempProject::new("run");
     project.write(
         "main.lv",
-        "import std.time\nprint(type(time.sleep))\nprint(string(time.sleep))\nprint(time.unix() > 0)\nprint(time.unix_ms() > 0)\nawait time.sleep(20)\nprint(\"slept\")\n",
+        "import std.time\nprint(type(time.sleep))\nprint(string(time.sleep))\nprint(time.unix() > 0.0)\nprint(time.unix_ms() > 0)\nawait time.sleep(20)\nprint(\"slept\")\n",
     );
     let entry = project.entry();
     let out = run_cli(&["run", entry.to_str().expect("path")], None);
@@ -57,7 +57,7 @@ fn cli_test_runs_std_time_sleep() {
     let project = TempProject::new("test");
     project.write(
         "time_test.lv",
-        "from std.time import sleep, unix\nawait sleep(5)\nif unix() <= 0 { x = 1 / 0 }\nprint(\"ran\")\n",
+        "from std.time import sleep, unix\nawait sleep(5)\nif unix() <= 0.0 { x = 1 / 0 }\nprint(\"ran\")\n",
     );
     let entry = project.dir.join("time_test.lv");
     let out = run_cli(&["test", entry.to_str().expect("path")], None);

@@ -83,7 +83,6 @@ fn list_slice_bounds_steps_and_clamping() {
         ("xs[100::-1]", "[5, 4, 3, 2, 1, 0]"),
         ("xs[-100::-1]", "[]"),
         ("xs[:-100:-1]", "[5, 4, 3, 2, 1, 0]"),
-        ("xs[1.0:3.0]", "[1, 2]"),
         ("xs[1 + 1:2 * 2]", "[2, 3]"),
         ("xs[(1):(4)]", "[1, 2, 3]"),
         ("xs[1::9223372036854775807]", "[1]"),
@@ -176,31 +175,32 @@ fn slice_results_are_independent_snapshots() {
 #[test]
 fn slice_errors_exact_kind_message_line() {
     assert_err("xs = [1, 2, 3]\nxs[::0]", "value", "slice step cannot be zero", 2);
-    assert_err("[1, 2, 3][1.5:2]", "value", "slice index must be an integer", 1);
-    assert_err("[1, 2, 3][:1.5]", "value", "slice index must be an integer", 1);
+    assert_err("[1, 2, 3][1.5:2]", "type", "slice index must be an integer, got float", 1);
+    assert_err("[1, 2, 3][:1.5]", "type", "slice index must be an integer, got float", 1);
+    assert_err("[1, 2, 3][1.0:3.0]", "type", "slice index must be an integer, got float", 1);
     assert_err(
         "[1, 2, 3][\"a\":]",
         "type",
-        "slice index must be a number, got string",
+        "slice index must be an integer, got string",
         1,
     );
     assert_err(
         "[1, 2, 3][::\"x\"]",
         "type",
-        "slice step must be a number, got string",
+        "slice step must be an integer, got string",
         1,
     );
-    assert_err("[1, 2, 3][::1.5]", "value", "slice step must be an integer", 1);
+    assert_err("[1, 2, 3][::1.5]", "type", "slice step must be an integer, got float", 1);
     assert_err(
         "[1, 2, 3][true:]",
         "type",
-        "slice index must be a number, got bool",
+        "slice index must be an integer, got bool",
         1,
     );
     assert_err(
         "[1, 2, 3][none:]",
         "type",
-        "slice index must be a number, got none",
+        "slice index must be an integer, got none",
         1,
     );
     // Step is validated before the bounds inside index_slice, so a
@@ -210,25 +210,25 @@ fn slice_errors_exact_kind_message_line() {
     assert_err(
         "[1, 2, 3][\"a\":1.5]",
         "type",
-        "slice index must be a number, got string",
+        "slice index must be an integer, got string",
         1,
     );
-    assert_err("[1, 2, 3][1.5:\"b\"]", "value", "slice index must be an integer", 1);
+    assert_err("[1, 2, 3][1.5:\"b\"]", "type", "slice index must be an integer, got float", 1);
     // Non-sliceable base (checked after the step).
-    assert_err("x = 5\nx[0:1]", "type", "cannot slice 5 (type number)", 2);
+    assert_err("x = 5\nx[0:1]", "type", "cannot slice 5 (type int)", 2);
     assert_err("x = 5\nx[::0]", "value", "slice step cannot be zero", 2);
     // Register (variable) bounds error identically to constants.
     assert_err(
         "a = \"x\"\n[1, 2, 3][a:]",
         "type",
-        "slice index must be a number, got string",
+        "slice index must be an integer, got string",
         2,
     );
     assert_err("s = 0\n[1, 2, 3][::s]", "value", "slice step cannot be zero", 2);
     assert_err(
         "s = 1.5\n[1, 2, 3][::s]",
-        "value",
-        "slice step must be an integer",
+        "type",
+        "slice step must be an integer, got float",
         2,
     );
 }

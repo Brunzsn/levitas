@@ -1687,7 +1687,7 @@ mod tests {
         let mut ctx = NoopContext;
         let e = parse_native(&mut ctx, &[Value::int(1)]).expect_err("non-string must fail");
         assert_eq!(e.kind(), "type");
-        assert_eq!(e.message(), "parse() argument must be a string, got number");
+        assert_eq!(e.message(), "parse() argument must be a string, got int");
         let e = parse_native(&mut ctx, &[Value::list(vec![])]).expect_err("non-string must fail");
         assert_eq!(e.message(), "parse() argument must be a string, got list");
         let e = parse_native(&mut ctx, &[]).expect_err("arity guard must stay safe");

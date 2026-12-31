@@ -67,13 +67,8 @@ pub(in crate::interpreter) fn fast_binary_value(
                             Some(Value::int(a % b))
                         }
                     }
-                    CoreOp::Pow => {
-                        if b >= 0 && b <= u32::MAX as i64 {
-                            a.checked_pow(b as u32).map(Value::int)
-                        } else {
-                            None
-                        }
-                    }
+                    // `**` always produces a float (SPEC 5.2), even int/int.
+                    CoreOp::Pow => Some(Value::float((a as f64).powf(b as f64))),
                     CoreOp::BitAnd => Some(Value::int(a & b)),
                     CoreOp::BitOr => Some(Value::int(a | b)),
                     CoreOp::BitXor => Some(Value::int(a ^ b)),
@@ -94,31 +89,30 @@ pub(in crate::interpreter) fn fast_binary_value(
                     CoreOp::Lt => Some(Value::Bool(a < b)),
                     CoreOp::LtEq => Some(Value::Bool(a <= b)),
                     CoreOp::Gt => Some(Value::Bool(a > b)),
-                    _ => Some(Value::Bool(a >= b)),
+                    CoreOp::GtEq => Some(Value::Bool(a >= b)),
+                    _ => None,
                 },
-                _ => match op {
-                    CoreOp::Add => Some(Value::float(x.as_f64() + y.as_f64())),
-                    CoreOp::Sub => Some(Value::float(x.as_f64() - y.as_f64())),
-                    CoreOp::Mul => Some(Value::float(x.as_f64() * y.as_f64())),
+                (Number::Float(a), Number::Float(b)) => match op {
+                    CoreOp::Add => Some(Value::float(a + b)),
+                    CoreOp::Sub => Some(Value::float(a - b)),
+                    CoreOp::Mul => Some(Value::float(a * b)),
                     CoreOp::Div => {
-                        let d = y.as_f64();
-                        if d == 0.0 {
+                        if b == 0.0 {
                             None
                         } else {
-                            Some(Value::float(x.as_f64() / d))
+                            Some(Value::float(a / b))
                         }
                     }
                     CoreOp::Rem => {
-                        let d = y.as_f64();
-                        if d == 0.0 {
+                        if b == 0.0 {
                             None
                         } else {
-                            Some(Value::float(x.as_f64() % d))
+                            Some(Value::float(a % b))
                         }
                     }
-                    CoreOp::Pow => Some(Value::float(x.as_f64().powf(y.as_f64()))),
+                    CoreOp::Pow => Some(Value::float(a.powf(b))),
                     CoreOp::Lt | CoreOp::LtEq | CoreOp::Gt | CoreOp::GtEq => {
-                        let ord = levitas_core::number::numbers_cmp(*x, *y)?;
+                        let ord = a.partial_cmp(&b)?;
                         Some(Value::Bool(match op {
                             CoreOp::Lt => ord == std::cmp::Ordering::Less,
                             CoreOp::LtEq => ord != std::cmp::Ordering::Greater,
@@ -128,6 +122,9 @@ pub(in crate::interpreter) fn fast_binary_value(
                     }
                     _ => None,
                 },
+                // Mixed int/float never mixes implicitly (SPEC 5.2): fall back
+                // to the generic path for the exact catchable type error.
+                _ => None,
             }
         }
         _ => None,
@@ -247,7 +244,7 @@ pub(in crate::interpreter) fn fast_unary_value(op: CoreOp, v: &Value) -> Option<
         },
         CoreOp::UnaryNot => Some(Value::Bool(!v.truthy())),
         CoreOp::UnaryBitNot => match v {
-            Value::Number(n) => n.to_i64().map(|i| Value::int(!i)),
+            Value::Number(Number::Int(i)) => Some(Value::int(!i)),
             _ => None,
         },
         _ => None,

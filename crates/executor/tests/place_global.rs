@@ -119,7 +119,7 @@ fn local_compound_reuses_index_values() {
     // Compound apply error precedes the mutation.
     assert_eq!(
         err_of("function main() { xs = [1]; xs[0] += \"a\"; return xs }\nmain()"),
-        "err:type:cannot add number and string:1"
+        "err:type:cannot add int and string:1"
     );
 }
 

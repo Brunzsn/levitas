@@ -2,51 +2,31 @@ use super::*;
 
 
 #[test]
-fn exact_mixed_equality() {
-    let big = Number::Int(9007199254740993);
-    let big_f = Number::Float(9007199254740992.0);
-    assert!(!numbers_eq(big, big_f));
-    assert!(numbers_eq(big, big));
-    assert!(numbers_eq(Number::Int(1), Number::Float(1.0)));
-    assert!(numbers_eq(Number::Float(1.0), Number::Int(1)));
-    assert!(numbers_eq(Number::Float(-0.0), Number::Int(0)));
+fn split_numeric_equality() {
+    // int and float are distinct runtime types: never equal across types
+    // (SPEC 4.4), even when their mathematical values coincide.
+    assert!(numbers_eq(Number::Int(1), Number::Int(1)));
+    assert!(!numbers_eq(Number::Int(1), Number::Float(1.0)));
+    assert!(!numbers_eq(Number::Float(1.0), Number::Int(1)));
+    assert!(!numbers_eq(Number::Float(-0.0), Number::Int(0)));
     assert!(numbers_eq(Number::Float(-0.0), Number::Float(0.0)));
     assert!(!numbers_eq(Number::Float(f64::NAN), Number::Float(f64::NAN)));
-    assert!(!numbers_eq(Number::Int(i64::MAX), Number::Float(9223372036854775808.0)));
-    assert!(numbers_eq(Number::Int(i64::MIN), Number::Float(-9223372036854775808.0)));
+    assert!(!numbers_eq(Number::Int(i64::MIN), Number::Float(-9223372036854775808.0)));
     assert!(!numbers_eq(Number::Int(1), Number::Float(1.5)));
     assert!(!numbers_eq(Number::Int(1), Number::Float(f64::INFINITY)));
 }
 
 
 #[test]
-fn exact_mixed_ordering() {
-    let big = Number::Int(9007199254740993);
-    let big_f = Number::Float(9007199254740992.0);
-    assert_eq!(numbers_cmp(big, big_f), Some(Ordering::Greater));
-    assert_eq!(numbers_cmp(big_f, big), Some(Ordering::Less));
-    assert_eq!(numbers_cmp(Number::Int(1), Number::Float(1.5)), Some(Ordering::Less));
-    assert_eq!(numbers_cmp(Number::Int(-1), Number::Float(-1.5)), Some(Ordering::Greater));
-    assert_eq!(numbers_cmp(Number::Float(-1.5), Number::Int(-1)), Some(Ordering::Less));
-    assert_eq!(numbers_cmp(Number::Int(1), Number::Float(1.0)), Some(Ordering::Equal));
-    assert_eq!(numbers_cmp(Number::Int(i64::MAX), Number::Float(9223372036854775808.0)), Some(Ordering::Less));
-    assert_eq!(numbers_cmp(Number::Int(i64::MIN), Number::Float(-9223372036854775808.0)), Some(Ordering::Equal));
-    assert_eq!(numbers_cmp(Number::Int(i64::MAX), Number::Float(f64::INFINITY)), Some(Ordering::Less));
-    assert_eq!(numbers_cmp(Number::Float(f64::NEG_INFINITY), Number::Int(i64::MIN)), Some(Ordering::Less));
-    assert_eq!(numbers_cmp(Number::Int(0), Number::Float(f64::NAN)), None);
+fn split_numeric_ordering() {
+    // Same-type ordering only; mixed int/float returns None (callers raise
+    // the catchable type error), and NaN has no ordering.
+    assert_eq!(numbers_cmp(Number::Int(1), Number::Int(2)), Some(Ordering::Less));
+    assert_eq!(numbers_cmp(Number::Float(1.5), Number::Float(2.5)), Some(Ordering::Less));
+    assert_eq!(numbers_cmp(Number::Int(1), Number::Float(1.0)), None);
+    assert_eq!(numbers_cmp(Number::Float(1.0), Number::Int(1)), None);
     assert_eq!(numbers_cmp(Number::Float(f64::NAN), Number::Float(1.0)), None);
-}
-
-
-#[test]
-fn float_to_i64_bounds() {
-    assert_eq!(float_to_i64(-9223372036854775808.0), Some(i64::MIN));
-    assert_eq!(float_to_i64(9223372036854775808.0), None);
-    assert_eq!(float_to_i64(1.5), None);
-    assert_eq!(float_to_i64(f64::INFINITY), None);
-    assert_eq!(float_to_i64(f64::NAN), None);
-    assert_eq!(float_to_i64(-0.0), Some(0));
-    assert_eq!(Number::Int(i64::MIN).to_i64(), Some(i64::MIN));
+    assert_eq!(numbers_cmp(Number::Float(f64::NEG_INFINITY), Number::Float(0.0)), Some(Ordering::Less));
 }
 
 
@@ -277,13 +257,14 @@ fn descriptor_indexes_first_wins_and_enum_field_fallback() {
 
 #[test]
 fn value_equality_hash_contract_per_variant() {
-    // Equal values (including cross-subtype and cross-variant equal
-    // pairs) hash alike; provably unhashable values return None.
-    assert_eq!(
+    // Equal values (including cross-variant equal pairs) hash alike;
+    // split int/float values hash under distinct tags; unhashable values
+    // return None.
+    assert_ne!(
         value_equality_hash(&Value::int(1)),
         value_equality_hash(&Value::float(1.0))
     );
-    assert_eq!(
+    assert_ne!(
         value_equality_hash(&Value::float(-0.0)),
         value_equality_hash(&Value::int(0))
     );
@@ -291,7 +272,7 @@ fn value_equality_hash_contract_per_variant() {
         value_equality_hash(&Value::float(-0.0)),
         value_equality_hash(&Value::float(0.0))
     );
-    assert_eq!(
+    assert_ne!(
         value_equality_hash(&Value::int(i64::MIN)),
         value_equality_hash(&Value::float(-9223372036854775808.0))
     );
@@ -325,13 +306,20 @@ fn value_equality_hash_contract_per_variant() {
         (Value::str("k"), Value::int(2)),
     ]);
     let m2 = raw_map(vec![
-        (Value::str("k"), Value::float(2.0)),
-        (Value::float(1.0), Value::str("a")),
+        (Value::str("k"), Value::int(2)),
+        (Value::int(1), Value::str("a")),
     ]);
     assert_eq!(value_equality_hash(&m1), value_equality_hash(&m2));
-    let dup = raw_map(vec![
+    // Mixed int/float keys are distinct keys, not duplicates, so the map is
+    // normalized and hashable.
+    let mixed_keys = raw_map(vec![
         (Value::int(1), Value::str("a")),
         (Value::float(1.0), Value::str("a")),
+    ]);
+    assert!(value_equality_hash(&mixed_keys).is_some());
+    let dup = raw_map(vec![
+        (Value::int(1), Value::str("a")),
+        (Value::int(1), Value::str("b")),
     ]);
     assert_eq!(value_equality_hash(&dup), None);
     let with_nan_value = raw_map(vec![(Value::str("k"), nan())]);

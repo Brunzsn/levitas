@@ -103,7 +103,7 @@ fn constants_namespace_and_from_import_identity() {
     );
     assert_eq!(
         v.repr(),
-        "[\"module\", \"<module std.math>\", \"number\", \"number\", \"function\", \"<native std.math.idiv>\", \"<native std.math.floor>\", \"<native std.math.ceil>\", \"<native std.math.round>\", \"<native std.math.divmod>\", true, true, true, true, true, true, 3.141592653589793, 2.718281828459045]"
+        "[\"module\", \"<module std.math>\", \"float\", \"float\", \"function\", \"<native std.math.idiv>\", \"<native std.math.floor>\", \"<native std.math.ceil>\", \"<native std.math.round>\", \"<native std.math.divmod>\", true, true, true, true, true, true, 3.141592653589793, 2.718281828459045]"
     );
 }
 
@@ -113,12 +113,12 @@ fn idiv_and_divmod_values_and_destructuring() {
         "idiv",
         &[(
             "main.lv",
-            "from std.math import idiv, divmod\npair = divmod(-7, 2)\n[q, r] = pair\nresult = [idiv(7, 2), idiv(-7, 2), idiv(7, -2), idiv(-7, -2), idiv(7.0, 2), idiv(7, 2.0), idiv(-7.0, -2.0), idiv(6, 3), idiv(0, 5), idiv(1, 3), idiv(-1, 3), divmod(7, 2), divmod(-7, 2), divmod(7, -2), divmod(-7, -2), divmod(6, 3), divmod(0, -5), divmod(5, 0 - 9223372036854775807 - 1), divmod(0 - 9223372036854775807 - 1, 9223372036854775807), [q, r]]\n",
+            "from std.math import idiv, divmod\npair = divmod(-7, 2)\nq = pair.first\nr = pair.second\nresult = [idiv(7, 2), idiv(-7, 2), idiv(7, -2), idiv(-7, -2), idiv(6, 3), idiv(0, 5), idiv(1, 3), idiv(-1, 3), divmod(7, 2), divmod(-7, 2), divmod(7, -2), divmod(-7, -2), divmod(6, 3), divmod(0, -5), divmod(5, 0 - 9223372036854775807 - 1), divmod(0 - 9223372036854775807 - 1, 9223372036854775807), [q, r]]\n",
         )],
     );
     assert_eq!(
         v.repr(),
-        "[3, -4, -4, 3, 3, 3, 3, 2, 0, 0, -1, [3, 1], [-4, 1], [-4, -1], [3, -1], [2, 0], [0, 0], [-1, -9223372036854775803], [-2, 9223372036854775806], [-4, 1]]"
+        "[3, -4, -4, 3, 2, 0, 0, -1, Pair { first: 3, second: 1 }, Pair { first: -4, second: 1 }, Pair { first: -4, second: -1 }, Pair { first: 3, second: -1 }, Pair { first: 2, second: 0 }, Pair { first: 0, second: 0 }, Pair { first: -1, second: -9223372036854775803 }, Pair { first: -2, second: 9223372036854775806 }, [-4, 1]]"
     );
 }
 
@@ -133,7 +133,7 @@ fn floor_ceil_round_values() {
     );
     assert_eq!(
         v.repr(),
-        "[2, -3, 2, -2, 7, -7, 0, -1, 2, -3, 3, -2, 2, -2, 7, -7, 1, 0, 3, -2, 3, -3, 2, -2, 3, -3, 1, -1, 0, 0, 7, -7, 7, -7, [\"number\", \"number\", \"number\"]]"
+        "[2, -3, 2, -2, 7, -7, 0, -1, 2, -3, 3, -2, 2, -2, 7, -7, 1, 0, 3, -2, 3, -3, 2, -2, 3, -3, 1, -1, 0, 0, 7, -7, 7, -7, [\"int\", \"int\", \"int\"]]"
     );
 }
 
@@ -160,7 +160,7 @@ fn idiv_divmod_error_kinds_and_messages() {
     );
     assert_eq!(
         pairs_repr(&v),
-        "[[\"zero_division\", \"division by zero\"], [\"zero_division\", \"division by zero\"], [\"value\", \"integer overflow\"], [\"value\", \"integer overflow\"], [\"type\", \"idiv() argument must be an integer\"], [\"type\", \"idiv() argument must be an integer\"], [\"type\", \"idiv() argument must be an integer\"], [\"type\", \"idiv() argument must be an integer\"], [\"type\", \"divmod() argument must be an integer\"], [\"type\", \"idiv() argument must be a number, got string\"], [\"type\", \"idiv() argument must be a number, got none\"], [\"type\", \"divmod() argument must be a number, got bool\"], [\"type\", \"divmod() argument must be a number, got list\"]]"
+        "[[\"zero_division\", \"division by zero\"], [\"zero_division\", \"division by zero\"], [\"value\", \"integer overflow\"], [\"value\", \"integer overflow\"], [\"type\", \"idiv() argument must be an integer, got float\"], [\"type\", \"idiv() argument must be an integer, got float\"], [\"type\", \"idiv() argument must be an integer, got float\"], [\"type\", \"idiv() argument must be an integer, got float\"], [\"type\", \"divmod() argument must be an integer, got float\"], [\"type\", \"idiv() argument must be an integer, got string\"], [\"type\", \"idiv() argument must be an integer, got none\"], [\"type\", \"divmod() argument must be an integer, got bool\"], [\"type\", \"divmod() argument must be an integer, got list\"]]"
     );
 }
 
@@ -225,7 +225,7 @@ fn arity_and_keyword_errors() {
         &mut interp,
         "[idiv(a = 7, b = 2), divmod(a = 7, b = 2), floor(x = 2.5), ceil(x = 2.5), round(x = 2.5)]\n",
     );
-    assert_eq!(value.repr(), "[3, [3, 1], 2, 3, 3]");
+    assert_eq!(value.repr(), "[3, Pair { first: 3, second: 1 }, 2, 3, 3]");
 }
 
 #[test]

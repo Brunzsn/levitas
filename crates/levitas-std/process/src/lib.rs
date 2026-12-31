@@ -227,7 +227,7 @@ mod tests {
     fn validation_rules_and_messages() {
         let e = program_arg(&Value::int(1), "run", "program").unwrap_err();
         assert_eq!(e.kind(), "type");
-        assert_eq!(e.message(), "run() program must be a string, got number");
+        assert_eq!(e.message(), "run() program must be a string, got int");
         let e = program_arg(&Value::str(""), "spawn", "program").unwrap_err();
         assert_eq!(e.kind(), "value");
         assert_eq!(e.message(), "spawn() program must not be empty");
@@ -237,11 +237,11 @@ mod tests {
 
         let e = parse_args("run", &Value::int(1)).unwrap_err();
         assert_eq!(e.kind(), "type");
-        assert_eq!(e.message(), "run() args must be a list, got number");
+        assert_eq!(e.message(), "run() args must be a list, got int");
         let bad = Value::list(vec![Value::str("ok"), Value::int(2)]);
         let e = parse_args("spawn", &bad).unwrap_err();
         assert_eq!(e.kind(), "type");
-        assert_eq!(e.message(), "spawn() args[1] must be a string, got number");
+        assert_eq!(e.message(), "spawn() args[1] must be a string, got int");
         let nul = Value::list(vec![Value::str("a\0b")]);
         let e = parse_args("run", &nul).unwrap_err();
         assert_eq!(e.kind(), "value");
@@ -258,7 +258,7 @@ mod tests {
         assert_eq!(e.message(), "wait() timeout_ms must not be negative");
         let e = timeout_arg(&Value::Number(Number::Float(1.5)), "wait").unwrap_err();
         assert_eq!(e.kind(), "type");
-        assert_eq!(e.message(), "wait() timeout_ms must be an integer");
+        assert_eq!(e.message(), "wait() timeout_ms must be an integer, got float");
     }
 
     #[test]

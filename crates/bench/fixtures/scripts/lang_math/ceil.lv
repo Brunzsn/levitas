@@ -1,8 +1,8 @@
 from std.math import ceil
 function run() {
-  s = 0.0
+  s = 0
   for i in range(10000) {
-    s += ceil(i + 0.5)
+    s += ceil(float(i) + 0.5)
   }
   return s
 }

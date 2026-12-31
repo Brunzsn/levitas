@@ -117,7 +117,7 @@ fn construction_head_errors() {
     );
     err_contains(
         "record Point { x }\nn = 42\np = n { x: 1 }",
-        "cannot construct record from 42 (type number)",
+        "cannot construct record from 42 (type int)",
     );
     err_contains(
         "record Point { x }\ns = \"hi\"\np = s { x: 1 }",
@@ -155,7 +155,7 @@ fn record_type_redeclaration_and_reassignment() {
     assert_eq!(repr_of(&format!("{src}old_val")), "Point { x: 1 }");
     assert_eq!(repr_of(&format!("{src}type(old_val)")), "\"Point\"");
     let src2 = "record Point { x }\np = Point { x: 1 }\nPoint = 42\n";
-    assert_eq!(repr_of(&format!("{src2}type(Point)")), "\"number\"");
+    assert_eq!(repr_of(&format!("{src2}type(Point)")), "\"int\"");
     assert_eq!(repr_of(&format!("{src2}p")), "Point { x: 1 }");
     assert_eq!(repr_of(&format!("{src2}type(p)")), "\"Point\"");
 }
@@ -223,10 +223,13 @@ fn records_with_exact_numbers_and_paren_dispatch() {
     assert_eq!(repr_of("record Point { x }\nPoint { x: 9007199254740993 }"), "Point { x: 9007199254740993 }");
     assert_eq!(repr_of("record Point { x }\np = Point { x: 9007199254740993 }\np.x + 1"), "9007199254740994");
     assert_eq!(repr_of("record Point { x }\nPoint { x: 9007199254740993 } == Point { x: 9007199254740992.0 }"), "false");
-    // Whole-number floats equal the corresponding integers, including
-    // as record fields and as record map keys.
-    assert_eq!(repr_of("record Point { x }\nPoint { x: 1 } == Point { x: 1.0 }"), "true");
-    assert_eq!(repr_of("record Point { x }\nm = {Point { x: 1 }: \"intkey\"}\nm[Point { x: 1.0 }]"), "\"intkey\"");
+    // Split numeric equality: int and float record fields/keys never
+    // compare equal; same-type fields/keys compare structurally.
+    assert_eq!(repr_of("record Point { x }\nPoint { x: 1 } == Point { x: 1.0 }"), "false");
+    assert_eq!(repr_of("record Point { x }\nPoint { x: 1 } == Point { x: 1 }"), "true");
+    assert_eq!(repr_of("record Point { x }\nPoint { x: 1.0 } == Point { x: 1.0 }"), "true");
+    assert_eq!(repr_of("record Point { x }\nm = {Point { x: 1 }: \"intkey\"}\nm[Point { x: 1 }]"), "\"intkey\"");
+    assert_eq!(repr_of("record Point { x }\nm = {Point { x: 1 }: \"intkey\"}\nr = \"\"\ntry { m[Point { x: 1.0 }] } catch e { r = e.kind }\nr"), "\"key\"");
     // Bitwise operators work on exact integer fields.
     assert_eq!(repr_of("record Point { x }\nPoint { x: 12 }.x & 10"), "8");
     assert_eq!(repr_of("record Point { x }\np = Point { x: 12 }\n~p.x"), "-13");
@@ -315,7 +318,7 @@ fn records_in_try_catch_elif_and_fstrings() {
     );
     assert_eq!(
         repr_of("record Point { x }\nn = 42\ntry { q = n { x: 1 } } catch e { result = [e.kind, e.message] }\nresult"),
-        "[\"type\", \"cannot construct record from 42 (type number)\"]"
+        "[\"type\", \"cannot construct record from 42 (type int)\"]"
     );
     // finally runs after a caught record error.
     assert_eq!(
@@ -598,15 +601,14 @@ fn map_dot_access_unchanged_with_records() {
 #[test]
 fn map_literal_large_construction_folds_and_preserves_order() {
     // OP_MAKE_MAP over a generated literal above the construction
-    // threshold: the numeric duplicate (1, then 1.0) folds to one
-    // entry at the first position with the last value, order is
-    // first-occurrence, and lookups stay exact.
+    // threshold: int 1 and float 1.0 are distinct keys, order is
+    // insertion order, and lookups stay exact.
     let mut src = String::from("m = {1: \"a\"");
     for i in 0..512 {
         src.push_str(&format!(", \"k{i}\": {i}"));
     }
     src.push_str(", 1.0: \"b\"}\nks = m.keys()\n[length(m), m[1.0], m[\"k511\"], ks[0], ks[1], ks[512]]");
-    assert_eq!(eval_repr(&src), "[513, \"b\", 511, 1, \"k0\", \"k511\"]");
+    assert_eq!(eval_repr(&src), "[514, \"b\", 511, 1, \"k0\", \"k511\"]");
     // A NaN key above the threshold is still rejected through
     // the VM map-literal path.
     let mut src = String::from("m = {");

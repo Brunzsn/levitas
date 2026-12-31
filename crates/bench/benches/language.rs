@@ -339,7 +339,9 @@ fn core_ops_benches(c: &mut Criterion) {
     binary!(group, "float_add", BinaryOp::Add, float_a, float_b);
     binary!(group, "float_mul", BinaryOp::Mul, float_a, float_b);
     binary!(group, "float_div", BinaryOp::Div, float_a, float_b);
-    binary!(group, "mixed_add", BinaryOp::Add, int_a, float_b);
+    group.bench_function("mixed_add", |b| {
+        b.iter(|| black_box(apply_binary(BinaryOp::Add, &int_a, &float_b, 1)))
+    });
     binary!(group, "string_concat", BinaryOp::Add, str_a, str_b);
     binary!(group, "list_concat", BinaryOp::Add, list_a, list_b);
     binary!(group, "bytes_concat", BinaryOp::Add, bytes_a, bytes_b);
@@ -373,7 +375,9 @@ fn core_ops_benches(c: &mut Criterion) {
     binary!(group, "float_gt", BinaryOp::Gt, float_a, float_b);
     binary!(group, "float_ge", BinaryOp::GtEq, float_a, float_b);
     binary!(group, "mixed_eq", BinaryOp::Eq, int_a, Value::float(12345.0));
-    binary!(group, "mixed_lt", BinaryOp::Lt, int_a, float_a);
+    group.bench_function("mixed_lt", |b| {
+        b.iter(|| black_box(apply_binary(BinaryOp::Lt, &int_a, &float_a, 1)))
+    });
     binary!(group, "string_lt", BinaryOp::Lt, str_a, str_b);
     binary!(group, "bytes_lt", BinaryOp::Lt, bytes_a, bytes_b);
     binary!(group, "in_list", BinaryOp::In, Value::int(15), list_a);
@@ -385,7 +389,7 @@ fn core_ops_benches(c: &mut Criterion) {
     });
     group.bench_function("compare_mixed", |b| {
         let f = Value::float(12345.5);
-        b.iter(|| black_box(compare_values(&int_a, &f, 1).expect("cmp")))
+        b.iter(|| black_box(compare_values(&int_a, &f, 1)))
     });
     group.bench_function("compare_string", |b| {
         b.iter(|| black_box(compare_values(&str_a, &str_b, 1).expect("cmp")))
@@ -440,9 +444,9 @@ fn core_ops_benches(c: &mut Criterion) {
     group.bench_function("to_i64_int", |b| {
         b.iter(|| black_box(to_i64(&int_a, 1, "index").expect("to_i64")))
     });
-    group.bench_function("to_i64_integral_float", |b| {
+    group.bench_function("to_i64_float_rejected", |b| {
         let f = Value::float(15.0);
-        b.iter(|| black_box(to_i64(&f, 1, "index").expect("to_i64")))
+        b.iter(|| black_box(to_i64(&f, 1, "index")))
     });
     group.bench_function("to_byte", |b| {
         let bval = Value::int(200);

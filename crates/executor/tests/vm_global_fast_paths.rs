@@ -113,7 +113,7 @@ fn imported_bindings_stay_read_only_and_readable() {
     vm.run_repl(&parse("from std.math import pi\n")).expect("import step");
     let out = vm
         .run_repl(&parse(
-            "seen = []\ntry { pi = pi + 1 } catch e { seen.append([e.kind, e.message]) }\ntry { pi += 1 } catch e { seen.append([e.kind, e.message]) }\n[seen, pi > 3, pi < 4]",
+            "seen = []\ntry { pi = pi + 1.0 } catch e { seen.append([e.kind, e.message]) }\ntry { pi += 1.0 } catch e { seen.append([e.kind, e.message]) }\n[seen, pi > 3.0, pi < 4.0]",
         ))
         .expect("assign step")
         .expect("value");
@@ -123,7 +123,7 @@ fn imported_bindings_stay_read_only_and_readable() {
     );
     check(
         "imported_rhs",
-        "from std.math import pi\ns = 1\ns = s + pi\n[s > 4, s < 5]",
+        "from std.math import pi\ns = 2.5\ns = s + pi\n[s > 5.0, s < 6.0]",
         "ok:[true, true]",
     );
 }

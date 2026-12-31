@@ -8,7 +8,11 @@ function run_once(repetitions = 3000) {
   }
 
   score = 0
-  for [idx, [word, count]] in enumerate(counts.items()) {
+  for outer in enumerate(counts.items()) {
+    idx = outer.first
+    item = outer.second
+    word = item.first
+    count = item.second
     score += count * (idx + 1) * length(word)
   }
   unique = length(counts)
@@ -30,10 +34,10 @@ function bench(run_once) {
     result = run_once()
     times.append(now() - t0)
     count += 1
-    if count >= 30 and now() - started >= 300 {
+    if count >= 30 and now() - started >= 300.0 {
       break
     }
-    if count >= 1000 or now() - started >= 3000 {
+    if count >= 1000 or now() - started >= 3000.0 {
       break
     }
   }
@@ -42,7 +46,7 @@ function bench(run_once) {
   median = if length(times) % 2 == 1 {
     times[mid]
   } else {
-    (times[mid - 1] + times[mid]) / 2
+    (times[mid - 1] + times[mid]) / 2.0
   }
   return [result, median]
 }
