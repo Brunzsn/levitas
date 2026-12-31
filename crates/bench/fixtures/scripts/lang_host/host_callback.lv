@@ -5,10 +5,7 @@ function inc(x: int) -> int {
 function run() -> int {
   s = 0
   for i in range(3000) {
-    r = h.apply(inc, s)
-    if r is int {
-      s = r
-    }
+    s = h.apply(inc, s)
   }
   return s
 }

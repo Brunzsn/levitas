@@ -1,3 +1,5 @@
+// The callee raises a runtime conversion error (not a dynamic type error);
+// the caller catches the error from the call while preserving the loop.
 function bad(x: int) -> int {
   return integer("not-a-number") + x
 }

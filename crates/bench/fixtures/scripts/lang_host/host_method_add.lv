@@ -1,12 +1,9 @@
 import bench.host as h
-_c = h.counter(0)
+c: h.counter = h.counter(0)
 function run() -> int {
   s = 0
   for i in range(5000) {
-    r = _c.add(1)
-    if r is int {
-      s += r
-    }
+    s += c.add(1)
   }
   return s
 }

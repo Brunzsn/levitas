@@ -1134,6 +1134,23 @@ impl<'w> Checker<'w> {
                     }
                     return Some(Ty::Never);
                 }
+                // Trusted native/embedder signatures may declare concrete
+                // parameter and return types; untyped plugin ABI methods stay
+                // `any` boundaries.
+                if let Some(sig) = &decl_method.sig {
+                    if !self.check_method_arity(method, args, &[sig.params.len()], line) {
+                        return Some(Ty::Never);
+                    }
+                    for (arg, param) in args.iter().zip(sig.params.iter()) {
+                        self.check_arg(arg, &param.ty);
+                    }
+                    let ret = self.resolve(&sig.ret);
+                    return Some(if decl_method.is_async || sig.is_async {
+                        Ty::task(ret)
+                    } else {
+                        ret
+                    });
+                }
                 for arg in args {
                     self.check_arg(arg, &Ty::Any);
                 }

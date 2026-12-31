@@ -2,10 +2,7 @@ import bench.host as h
 function run() -> int {
   s = 0
   for i in range(5000) {
-    r = h.add(s, i)
-    if r is int {
-      s = r
-    }
+    s = h.add(s, i)
   }
   return s
 }

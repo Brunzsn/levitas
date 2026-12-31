@@ -1,7 +1,33 @@
 use crate::diag::TypeDiagnostic;
-use crate::ty::{ModuleInterface, Ty};
+use crate::ty::{HostTypeDecl, ModuleInterface, Ty};
 use levitas_syntax::ast::Stmt;
 use std::path::PathBuf;
+
+/// Typed signature for a native module supplied by the embedder or a bundled
+/// native catalog. Registered modules resolve by their dotted name for any
+/// namespace (not only `std.*`), and their host types participate in static
+/// method/property checking.
+#[derive(Debug, Clone)]
+pub struct NativeModuleSignature {
+    pub name: String,
+    pub interface: ModuleInterface,
+    pub host_types: Vec<HostTypeDecl>,
+}
+
+impl NativeModuleSignature {
+    pub fn new(name: impl Into<String>, interface: ModuleInterface) -> Self {
+        NativeModuleSignature {
+            name: name.into(),
+            interface,
+            host_types: Vec::new(),
+        }
+    }
+
+    pub fn host_type(mut self, decl: HostTypeDecl) -> Self {
+        self.host_types.push(decl);
+        self
+    }
+}
 
 /// Options for a compile-gate check. `root` overrides project-root discovery;
 /// otherwise tool/embedding callers fall back to the manifest search rules of
@@ -10,11 +36,18 @@ use std::path::PathBuf;
 pub struct CheckOptions {
     pub root: Option<PathBuf>,
     pub dynamic_plugins: bool,
+    /// Native module signatures registered by an embedder (in addition to the
+    /// built-in catalog modules).
+    pub native_modules: Vec<NativeModuleSignature>,
 }
 
 impl Default for CheckOptions {
     fn default() -> Self {
-        CheckOptions { root: None, dynamic_plugins: true }
+        CheckOptions {
+            root: None,
+            dynamic_plugins: true,
+            native_modules: Vec::new(),
+        }
     }
 }
 
@@ -30,6 +63,11 @@ impl CheckOptions {
 
     pub fn dynamic_plugins(mut self, enabled: bool) -> Self {
         self.dynamic_plugins = enabled;
+        self
+    }
+
+    pub fn native_module(mut self, signature: NativeModuleSignature) -> Self {
+        self.native_modules.push(signature);
         self
     }
 }

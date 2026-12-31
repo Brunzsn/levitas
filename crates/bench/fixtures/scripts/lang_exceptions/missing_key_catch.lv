@@ -1,3 +1,4 @@
+// Runtime key error from a missing map lookup, caught at the call boundary.
 function f() -> none {
   m: map<string, int> = {}
   x = m["missing"]

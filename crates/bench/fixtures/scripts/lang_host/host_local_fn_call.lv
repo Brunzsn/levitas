@@ -1,12 +1,9 @@
 from bench.host import add
-_f = add
+f: (a: int, b: int) -> int = add
 function run() -> int {
   s = 0
   for i in range(5000) {
-    r = _f(s, i)
-    if r is int {
-      s = r
-    }
+    s = f(s, i)
   }
   return s
 }

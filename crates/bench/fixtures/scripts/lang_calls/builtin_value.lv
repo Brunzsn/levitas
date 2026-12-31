@@ -1,5 +1,5 @@
 function run() -> int {
-  f = (x: int) => abs(x)
+  f = abs
   s = 0
   for i in range(10000) {
     s += f(-i)
