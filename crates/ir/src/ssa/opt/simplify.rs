@@ -23,6 +23,7 @@ use super::cfg;
 use super::util;
 use levitas_core::ops::{BinaryOp, UnaryOp, apply_binary, apply_unary};
 use levitas_core::value::Value;
+use levitas_stdlib::{call_builtin_id_pure_borrowed, BuiltinId};
 use std::collections::{HashMap, HashSet};
 
 const MAX_SIMPLIFY_ITERATIONS: usize = 32;
@@ -189,6 +190,26 @@ fn try_fold_inst(
                 })),
                 _ => apply_binary(*op, &left, &right, line).ok(),
             }
+        }
+        InstKind::Call { callee, args, kwargs } if kwargs.is_empty() => {
+            let callee_name = match *callee {
+                Operand::Const(id) => match function.constants.get(id.index())? {
+                    Value::BuiltinRef(name) => *name,
+                    Value::Builtin(name) => name.as_str(),
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            let id = BuiltinId::from_name(callee_name)?;
+            if !id.is_pure() {
+                return None;
+            }
+            let mut values = Vec::with_capacity(args.len());
+            for arg in args {
+                values.push(resolve_scalar_operand(*arg, &function.constants, const_defs)?);
+            }
+            let refs: Vec<&Value> = values.iter().collect();
+            call_builtin_id_pure_borrowed(id, &refs, line).ok()
         }
         _ => None,
     };

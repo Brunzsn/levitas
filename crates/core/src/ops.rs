@@ -11,7 +11,7 @@ pub enum BinaryOp {
     And, Or,
 }
 
-use crate::error::{err_kind, err_kind_fmt, IResult};
+use crate::error::{err_kind, err_kind_fmt, err_kind_static, IResult};
 use crate::number::{numbers_cmp, Number};
 use crate::value::{validate_map_key, StrVal, Value};
 use std::cmp::Ordering;
@@ -681,11 +681,12 @@ pub fn compare_values(a: &Value, b: &Value, line: usize) -> IResult<Ordering> {
             (Number::Int(_), Number::Int(_)) | (Number::Float(_), Number::Float(_)) => {
                 numbers_cmp(*x, *y).ok_or_else(|| err_kind(line, "value", "cannot compare NaN"))
             }
-            _ => Err(err_kind_fmt(
-                line,
-                "type",
-                format_args!("cannot compare {} and {}", a.type_name(), b.type_name()),
-            )),
+            (Number::Int(_), Number::Float(_)) => {
+                Err(err_kind_static(line, "type", "cannot compare int and float"))
+            }
+            (Number::Float(_), Number::Int(_)) => {
+                Err(err_kind_static(line, "type", "cannot compare float and int"))
+            }
         },
         (Value::Str(x), Value::Str(y)) => Ok(x.cmp(y)),
         (Value::Bytes(x), Value::Bytes(y)) => Ok(x.cmp(y)),
@@ -848,20 +849,23 @@ fn same_numeric_kind(a: Number, b: Number) -> bool {
 }
 
 fn mixed_numeric_error(op: BinaryOp, l: &Value, r: &Value, line: usize) -> crate::error::RuntimeError {
-    let verb = match op {
-        BinaryOp::Add => "add",
-        BinaryOp::Sub => "subtract",
-        BinaryOp::Mul => "multiply",
-        BinaryOp::Div => "divide",
-        BinaryOp::Rem => "take remainder of",
-        BinaryOp::Pow => "exponentiate",
-        _ => "combine",
+    let l_int = matches!(l, Value::Number(Number::Int(_)));
+    let msg = match (op, l_int) {
+        (BinaryOp::Add, true) => "cannot add int and float",
+        (BinaryOp::Add, false) => "cannot add float and int",
+        (BinaryOp::Sub, true) => "cannot subtract int and float",
+        (BinaryOp::Sub, false) => "cannot subtract float and int",
+        (BinaryOp::Mul, true) => "cannot multiply int and float",
+        (BinaryOp::Mul, false) => "cannot multiply float and int",
+        (BinaryOp::Div, true) => "cannot divide int and float",
+        (BinaryOp::Div, false) => "cannot divide float and int",
+        (BinaryOp::Rem, true) => "cannot take remainder of int and float",
+        (BinaryOp::Rem, false) => "cannot take remainder of float and int",
+        (BinaryOp::Pow, true) => "cannot exponentiate int and float",
+        (BinaryOp::Pow, false) => "cannot exponentiate float and int",
+        _ => return err_kind_fmt(line, "type", format_args!("cannot combine {} and {}", l.type_name(), r.type_name())),
     };
-    err_kind_fmt(
-        line,
-        "type",
-        format_args!("cannot {} {} and {}", verb, l.type_name(), r.type_name()),
-    )
+    err_kind_static(line, "type", msg)
 }
 
 fn add_numbers(a: Number, b: Number, line: usize) -> IResult<Value> {

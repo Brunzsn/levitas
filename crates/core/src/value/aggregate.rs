@@ -135,6 +135,7 @@ pub enum ErrorText {
     Owned(String),
     Shared(Rc<StrVal>),
     Inline { len: u8, bytes: [u8; ERROR_TEXT_INLINE_CAP] },
+    Static(&'static str),
 }
 
 impl ErrorText {
@@ -158,6 +159,7 @@ impl ErrorText {
         match self {
             ErrorText::Owned(text) => text.as_str(),
             ErrorText::Shared(text) => text.as_str(),
+            ErrorText::Static(text) => text,
             ErrorText::Inline { len, bytes } => {
                 std::str::from_utf8(&bytes[..*len as usize]).expect("inline error text is UTF-8")
             }
@@ -167,6 +169,7 @@ impl ErrorText {
         match self {
             ErrorText::Owned(text) => text,
             ErrorText::Shared(text) => text.as_str().to_owned(),
+            ErrorText::Static(text) => text.to_owned(),
             ErrorText::Inline { len, bytes } => String::from_utf8(bytes[..len as usize].to_vec())
                 .expect("inline error text is UTF-8"),
         }
@@ -277,7 +280,7 @@ impl ErrorVal {
     pub fn kind_value(&self) -> Value {
         match &self.kind {
             ErrorText::Shared(text) => Value::Str(text.clone()),
-            ErrorText::Owned(_) | ErrorText::Inline { .. } => {
+            ErrorText::Owned(_) | ErrorText::Inline { .. } | ErrorText::Static(_) => {
                 if let Some(value) = self.kind_value.borrow().as_ref() {
                     return value.clone();
                 }
@@ -291,7 +294,7 @@ impl ErrorVal {
     pub fn message_value(&self) -> Value {
         match &self.message {
             ErrorText::Shared(text) => Value::Str(text.clone()),
-            ErrorText::Owned(_) | ErrorText::Inline { .. } => {
+            ErrorText::Owned(_) | ErrorText::Inline { .. } | ErrorText::Static(_) => {
                 if let Some(value) = self.message_value.borrow().as_ref() {
                     return value.clone();
                 }

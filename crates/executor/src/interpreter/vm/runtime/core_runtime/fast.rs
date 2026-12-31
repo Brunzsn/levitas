@@ -1894,22 +1894,21 @@ pub(in crate::interpreter) fn try_core_fast_step(
                         };
                         fast_pure_builtin_unary(builtin_id, value)
                     };
-                    let Some(result) = result else {
-                        return false;
-                    };
-                    if let CoreValue::Register(reg) = arg_source {
-                        let reg = reg as usize;
-                        if reg >= proto.local_count as usize {
-                            core_release_temp_slot(&mut regs[reg]);
+                    if let Some(result) = result {
+                        if let CoreValue::Register(reg) = arg_source {
+                            let reg = reg as usize;
+                            if reg >= proto.local_count as usize {
+                                core_release_temp_slot(&mut regs[reg]);
+                            }
                         }
+                        regs[a_idx] = if desc.discard {
+                            Some(Value::None)
+                        } else {
+                            Some(result)
+                        };
+                        *ip = next;
+                        return true;
                     }
-                    regs[a_idx] = if desc.discard {
-                        Some(Value::None)
-                    } else {
-                        Some(result)
-                    };
-                    *ip = next;
-                    return true;
                 }
                 if !builtin_id.is_pure() || desc.args.len() > 8 {
                     return false;

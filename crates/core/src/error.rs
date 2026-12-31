@@ -168,6 +168,12 @@ pub fn err_kind_fmt(line: usize, kind: &str, args: fmt::Arguments<'_>) -> Runtim
     RuntimeError::from_kind_message(line, kind, error_text_from_fmt(args))
 }
 
+/// Error constructor for a static message: no formatting, no message copy,
+/// and repeated identical (line, kind, message) errors hit the intern cache.
+pub fn err_kind_static(line: usize, kind: &str, msg: &'static str) -> RuntimeError {
+    RuntimeError::from_kind_message(line, kind, ErrorText::Static(msg))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

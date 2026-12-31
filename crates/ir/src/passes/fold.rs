@@ -26,6 +26,7 @@ use super::super::hir::{HirFunction, HirInst, HirInstKind, HirStmt, Region};
 use super::super::{ConstId, Operand, ValueId};
 use levitas_core::ops::{apply_binary, apply_unary, index_slice, index_value, BinaryOp, UnaryOp};
 use levitas_core::value::Value;
+use levitas_stdlib::{call_builtin_id_pure_borrowed, BuiltinId};
 use std::collections::HashMap;
 
 /// Summary of one constant-folding run over a function tree.
@@ -236,6 +237,9 @@ fn fold_inst(
         HirInstKind::Truthy(value) => {
             resolve_operand(value, constants, known).map(|value| Value::Bool(value.truthy()))
         }
+        HirInstKind::Call { callee, args, kwargs } => {
+            fold_builtin_call(callee, args, kwargs, constants, known, line)
+        }
         HirInstKind::Index { base, key } => {
             let base_value = resolve_operand(base, constants, known);
             let key_value = resolve_operand(key, constants, known);
@@ -277,6 +281,40 @@ fn fold_inst(
     inst.kind = HirInstKind::Const(id);
     known.insert(inst.results[0], value);
     stats.folded_insts += 1;
+}
+
+fn fold_builtin_call(
+    callee: &Operand,
+    args: &[Operand],
+    kwargs: &[(crate::NameId, Operand)],
+    constants: &[Value],
+    known: &HashMap<ValueId, Value>,
+    line: usize,
+) -> Option<Value> {
+    if !kwargs.is_empty() {
+        return None;
+    }
+    let callee_value = match callee {
+        Operand::Const(id) => constants.get(id.index())?,
+        _ => return None,
+    };
+    let name = match callee_value {
+        Value::BuiltinRef(name) => *name,
+        Value::Builtin(name) => name.as_str(),
+        _ => return None,
+    };
+    let id = BuiltinId::from_name(name)?;
+    if !id.is_pure() {
+        return None;
+    }
+    let mut values = Vec::with_capacity(args.len());
+    for arg in args {
+        values.push(resolve_operand(arg, constants, known)?);
+    }
+    let refs: Vec<&Value> = values.iter().collect();
+    call_builtin_id_pure_borrowed(id, &refs, line)
+        .ok()
+        .filter(is_foldable_literal)
 }
 
 fn resolve_optional_operand(
