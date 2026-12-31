@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
-use std::io::Cursor;
+use std::collections::VecDeque;
+use std::io::{self, BufRead, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -72,6 +73,50 @@ fn run_repl(root: Option<&Path>, plugins_enabled: bool, input: &str) -> (i32, St
         String::from_utf8(stdout).expect("utf8 stdout"),
         String::from_utf8(stderr).expect("utf8 stderr"),
     )
+}
+
+
+struct ScriptedInput {
+    actions: VecDeque<(Option<(PathBuf, String)>, String)>,
+    current: Vec<u8>,
+}
+
+impl ScriptedInput {
+    fn new(actions: Vec<(Option<(PathBuf, String)>, String)>) -> Self {
+        ScriptedInput {
+            actions: actions.into(),
+            current: Vec::new(),
+        }
+    }
+}
+
+impl Read for ScriptedInput {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let data = self.fill_buf()?;
+        let n = data.len().min(buf.len());
+        buf[..n].copy_from_slice(&data[..n]);
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl BufRead for ScriptedInput {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.current.is_empty() {
+            if let Some((edit, line)) = self.actions.pop_front() {
+                if let Some((path, content)) = edit {
+                    std::fs::write(path, content).expect("edit scripted file");
+                }
+                self.current = line.into_bytes();
+            }
+        }
+        Ok(&self.current)
+    }
+
+    fn consume(&mut self, amt: usize) {
+        let n = amt.min(self.current.len());
+        self.current.drain(..n);
+    }
 }
 
 #[test]
@@ -234,27 +279,173 @@ exit
 fn generic_function_redeclaration_checks_structure_and_constraints() {
     let project = TempProject::new("generic_redeclare");
     let input = "\
-function id<T>(x: T) -> T { return x }
+function id<T: Eq>(x: T) -> T { return x }
 id(5)
 function id<T>(x: T) -> T { return x }
 id(6)
-function id<T: Eq>(x: T) -> T { return x }
+function id<T: Ord>(x: T) -> T { if x < x { return x } else { return x } }
 id(7)
-function id<T: Eq>(x: T) -> string { return \"no\" }
+function id<T: Eq>(x: T) -> T { return x }
 id(8)
-function id<T>(x: T) -> T { return x }
+function id<T>(x: T) -> string { return \"no\" }
 id(9)
-id(10)
 exit
 ";
     let (code, stdout, stderr) = run_repl(Some(&project.dir), true, input);
     assert_eq!(code, 0, "stderr={stderr}");
-    for expected in ["5\n", "6\n", "7\n", "8\n", "9\n", "10\n"] {
+    for expected in ["5\n", "6\n", "7\n", "8\n", "9\n"] {
         assert!(stdout.contains(expected), "missing {expected:?} in stdout={stdout}");
     }
     assert!(!stdout.contains("no\n"), "incompatible body must not run: {stdout}");
     assert!(stderr.contains("type mismatch"), "stderr={stderr}");
-    assert!(stderr.contains("weakens constraints"), "stderr={stderr}");
+    assert!(stderr.contains("strengthens constraints"), "stderr={stderr}");
+}
+
+#[test]
+fn generic_redeclaration_cannot_strengthen_constraints_for_prior_callers() {
+    let project = TempProject::new("generic_constraint_regression");
+    let input = "\
+function apply(f: (x: int) -> int) -> int { return f(41) }
+function id<T>(x: T) -> T { return x }
+function g<T>(x: T) -> T { return id(x) }
+function id<T: Ord>(x: T) -> T { if x < x { return x } else { return x } }
+apply(g((x: int) => x))
+exit
+";
+    let (code, stdout, stderr) = run_repl(Some(&project.dir), true, input);
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert!(stdout.contains("41\n"), "old function must remain usable: {stdout}");
+    assert!(stderr.contains("strengthens constraints"), "stderr={stderr}");
+    assert!(
+        !stderr.contains("Error: cannot order") && !stderr.contains("Error: line "),
+        "new ordering body must not execute: {stderr}"
+    );
+}
+
+#[test]
+fn runtime_error_keeps_preexisting_binding_type() {
+    let project = TempProject::new("runtime_existing_type");
+    let input = "\
+function f() -> int? { return none }
+throw \"boom\"; function f() -> int { return 1 }
+f() + 1
+f() == none
+exit
+";
+    let (code, stdout, stderr) = run_repl(Some(&project.dir), true, input);
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert!(stdout.contains("true\n"), "old runtime f remains optional: {stdout}");
+    assert!(
+        stderr.contains("Error: <source>:"),
+        "f()+1 must be rejected at compile time with old type: {stderr}"
+    );
+    assert!(stderr.contains("Error: boom"), "stderr={stderr}");
+}
+
+#[test]
+fn unexecuted_conditional_declaration_does_not_enter_typed_environment() {
+    let project = TempProject::new("conditional_decl");
+    let input = "\
+if false { y: int = 2 }
+y
+y: int = 3
+y
+exit
+";
+    let (code, stdout, stderr) = run_repl(Some(&project.dir), true, input);
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert!(stdout.contains("3\n"), "stdout={stdout}");
+    assert!(!stdout.contains("2\n"), "stdout={stdout}");
+    assert!(stderr.contains("undefined name 'y'"), "stderr={stderr}");
+    assert!(stderr.contains("<source>:"), "compile diagnostic expected: {stderr}");
+}
+
+#[test]
+fn unexecuted_conditional_redeclaration_keeps_existing_binding_type() {
+    let project = TempProject::new("conditional_redeclare");
+    let input = "\
+function f() -> int? { return none }
+if false { function f() -> int { return 1 } }
+f() + 1
+f() == none
+exit
+";
+    let (code, stdout, stderr) = run_repl(Some(&project.dir), true, input);
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert!(stdout.contains("true\n"), "stdout={stdout}");
+    assert!(stderr.contains("Error: <source>:"), "stderr={stderr}");
+}
+
+#[test]
+fn failed_import_dependency_cache_stays_aligned_with_interpreter() {
+    let project = TempProject::new("import_dependency_cache");
+    project.write("a.lv", "import b\nthrow \"a-boom\"\n");
+    project.write("b.lv", "value: int = 1\n");
+    let b_path = project.dir.join("b.lv");
+    let edit_b = Some((b_path, "value: string = \"changed\"\n".to_string()));
+    let actions = vec![
+        (None, "import a\n".to_string()),
+        (edit_b, "import b\n".to_string()),
+        (None, "b.value + 1\n".to_string()),
+        (None, "exit\n".to_string()),
+    ];
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = levitas_repl::run_io(
+        "0.2.0-test",
+        Some(project.dir.clone()),
+        true,
+        ScriptedInput::new(actions),
+        &mut stdout,
+        &mut stderr,
+    );
+    let stdout = String::from_utf8(stdout).expect("utf8 stdout");
+    let stderr = String::from_utf8(stderr).expect("utf8 stderr");
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert!(stdout.contains("2\n"), "cached old b interface/value expected: {stdout}");
+    assert!(stderr.contains("a-boom"), "stderr={stderr}");
+    assert!(!stderr.contains("type mismatch"), "stderr={stderr}");
+}
+
+#[test]
+fn repeated_failed_imports_compact_checker_state_and_retry_cleanly() {
+    let project = TempProject::new("repeat_failed_import");
+    project.write(
+        "a.lv",
+        "record ARec { x: int }\nimport b\nthrow \"a-boom\"\n",
+    );
+    project.write(
+        "b.lv",
+        "record BRec { v: int }\nvalue: int = 1\n",
+    );
+    let a_path = project.dir.join("a.lv");
+    let edit_a = Some((
+        a_path,
+        "record ARec { x: int }\nimport b\nvalue: int = 5\n".to_string(),
+    ));
+    let actions = vec![
+        (None, "import a\n".to_string()),
+        (None, "import a\n".to_string()),
+        (None, "import a\n".to_string()),
+        (edit_a, "import a\n".to_string()),
+        (None, "a.value + 1\n".to_string()),
+        (None, "exit\n".to_string()),
+    ];
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = levitas_repl::run_io(
+        "0.2.0-test",
+        Some(project.dir.clone()),
+        true,
+        ScriptedInput::new(actions),
+        &mut stdout,
+        &mut stderr,
+    );
+    let stdout = String::from_utf8(stdout).expect("utf8 stdout");
+    let stderr = String::from_utf8(stderr).expect("utf8 stderr");
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert_eq!(stderr.matches("a-boom").count(), 3, "stderr={stderr}");
+    assert!(stdout.contains("6\n"), "retry after fix should work: {stdout}");
 }
 
 #[test]

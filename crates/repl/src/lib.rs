@@ -105,6 +105,7 @@ pub fn run_io<R: BufRead, W: Write, E: Write>(
             Ok(stmts) => {
                 let source = std::mem::take(&mut buffer);
                 prompt = "lv> ";
+                let before = checker.clone();
                 let checked = checker.check_source(&source);
                 if checked.has_errors() {
                     for diagnostic in checked.errors() {
@@ -112,21 +113,48 @@ pub fn run_io<R: BufRead, W: Write, E: Write>(
                     }
                     continue;
                 }
-                match interp.run_repl(&stmts) {
-                    Ok(Some(value)) if !matches!(value, Value::None) => {
-                        let _ = writeln!(out, "{}", value.repr());
+                let runtime_before: std::collections::HashMap<String, Option<Value>> = before
+                    .value_binding_names()
+                    .into_iter()
+                    .map(|name| {
+                        let value = interp.get_global(&name);
+                        (name, value)
+                    })
+                    .collect();
+                let result = interp.run_repl(&stmts);
+                match result {
+                    Ok(value) => {
+                        checker.reconcile_after_execution(
+                            &before,
+                            false,
+                            |name| interp.get_global(name).is_some(),
+                            |dotted| interp.is_module_initialized(dotted),
+                            |name| {
+                                runtime_before
+                                    .get(name)
+                                    .is_some_and(|old| interp.get_global(name) == *old)
+                            },
+                        );
+                        if let Some(value) = value {
+                            if !matches!(value, Value::None) {
+                                let _ = writeln!(out, "{}", value.repr());
+                            }
+                        }
                     }
-                    Ok(_) => {}
                     Err(e) => {
                         // Runtime execution can fail before every declaration
                         // or import in this input is installed in the root
                         // module. Reconcile the persistent typed environment
-                        // with the bindings actually present at runtime so
-                        // compile checks never accept a binding that does not
-                        // exist at runtime.
-                        checker.retain_installed_bindings(|name| {
-                            interp.get_global(name).is_some()
-                        });
+                        // with the pre-input snapshot and bindings actually
+                        // installed at runtime so compile checks never accept
+                        // a binding that does not exist at runtime.
+                        checker.reconcile_after_execution(
+                            &before,
+                            true,
+                            |name| interp.get_global(name).is_some(),
+                            |dotted| interp.is_module_initialized(dotted),
+                            |_| false,
+                        );
                         let _ = writeln!(err, "Error: {}", e.msg());
                     }
                 }

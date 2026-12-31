@@ -966,6 +966,14 @@ fn collect_nested_imports_expr(expr: &Expr, out: &mut Vec<usize>) {
 /// and dependency modules/plugins loaded by earlier valid inputs stay cached
 /// (no hot reload). Top-level `await` is allowed and typed like any module
 /// top-level expression.
+#[derive(Clone, Copy, Debug, Default)]
+struct ModuleNominalRange {
+    records_start: usize,
+    records_end: usize,
+    enums_start: usize,
+    enums_end: usize,
+}
+
 #[derive(Clone)]
 pub struct CheckerSession {
     loader: Loader,
@@ -974,8 +982,14 @@ pub struct CheckerSession {
     /// Root import binding name -> graph module id of its dependency.
     import_deps: HashMap<String, usize>,
     /// Dependency module graph ids newly loaded by the most recently accepted
-    /// input (used to evict caches if that input fails at runtime).
+    /// input (used to evict uninitialized modules after execution).
     last_input_module_ids: Vec<usize>,
+    /// World nominal allocation ranges for each graph module id.
+    module_nominals: HashMap<usize, ModuleNominalRange>,
+    /// World nominal allocation starts recorded before checking the root
+    /// module of the most recent accepted input.
+    last_root_records_start: usize,
+    last_root_enums_start: usize,
 }
 
 impl CheckerSession {
@@ -992,6 +1006,9 @@ impl CheckerSession {
             checked_order: 0,
             import_deps: HashMap::new(),
             last_input_module_ids: Vec::new(),
+            module_nominals: HashMap::new(),
+            last_root_records_start: 0,
+            last_root_enums_start: 0,
         }
     }
 
@@ -999,6 +1016,26 @@ impl CheckerSession {
     /// inputs so far.
     pub fn root_interface(&self) -> &ModuleInterface {
         &self.root_module.interface
+    }
+
+    /// Names of root value/import bindings currently installed in this session.
+    pub fn value_binding_names(&self) -> Vec<String> {
+        self.root_module
+            .globals
+            .iter()
+            .filter(|(_, binding)| {
+                matches!(
+                    binding.kind,
+                    GlobalKind::OwnValue
+                        | GlobalKind::OwnFunction
+                        | GlobalKind::OwnInferred
+                        | GlobalKind::ImportValue
+                        | GlobalKind::ImportNamespace
+                        | GlobalKind::ImportType
+                )
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 
     /// Typecheck one REPL input against the accumulated typed environment.
@@ -1023,88 +1060,262 @@ impl CheckerSession {
         }
     }
 
-    /// Reconcile the persistent typed environment after a runtime error in the
-    /// most recently checked input. Runtime execution may fail before some
-    /// declared/imported bindings are installed in the interpreter root
-    /// module; remove typed bindings for which `installed` is false and evict
-    /// dependency cache entries newly loaded by that failed input that are no
-    /// longer reachable from any remaining root import.
-    pub fn retain_installed_bindings<F: Fn(&str) -> bool>(&mut self, installed: F) {
-        let keys: Vec<String> = self.root_module.globals.keys().cloned().collect();
-        let mut removed_imports: Vec<String> = Vec::new();
-        for name in keys {
-            let Some(binding) = self.root_module.globals.get(&name) else {
-                continue;
-            };
-            let value_binding = matches!(
-                binding.kind,
-                GlobalKind::OwnValue
-                    | GlobalKind::OwnFunction
-                    | GlobalKind::OwnInferred
-                    | GlobalKind::ImportValue
-                    | GlobalKind::ImportNamespace
-                    | GlobalKind::ImportType
-            );
-            if !value_binding {
-                continue;
-            }
-            if !installed(&name) {
-                let imported = matches!(
+    /// Reconcile the persistent typed environment after one REPL input has
+    /// been checked and executed. `before` is the pre-input snapshot, so on a
+    /// runtime failure pre-existing bindings keep their prior (sound) types
+    /// while newly introduced bindings are retained only if the interpreter
+    /// installed them. On success, newly declared bindings that never ran (for
+    /// example inside a false conditional) are removed. Dependency modules
+    /// are reconciled with the interpreter's initialized-module set, evicting
+    /// and compacting only modules the interpreter did not retain.
+    pub fn reconcile_after_execution<F, G, H>(
+        &mut self,
+        before: &CheckerSession,
+        runtime_error: bool,
+        installed: F,
+        module_initialized: G,
+        unchanged: H,
+    ) where
+        F: Fn(&str) -> bool,
+        G: Fn(&str) -> bool,
+        H: Fn(&str) -> bool,
+    {
+        let current = std::mem::replace(
+            &mut self.root_module,
+            ModuleCtx::empty(0, 0, String::new()),
+        );
+        let next_root = if runtime_error {
+            let mut restored = before.root_module.clone();
+            for (name, binding) in &current.globals {
+                if before.root_module.globals.contains_key(name) {
+                    continue;
+                }
+                let value_binding = matches!(
+                    binding.kind,
+                    GlobalKind::OwnValue
+                        | GlobalKind::OwnFunction
+                        | GlobalKind::OwnInferred
+                        | GlobalKind::ImportValue
+                        | GlobalKind::ImportNamespace
+                        | GlobalKind::ImportType
+                );
+                if !value_binding || !installed(name) {
+                    continue;
+                }
+                restored.globals.insert(name.clone(), binding.clone());
+                if matches!(
                     binding.kind,
                     GlobalKind::ImportValue
                         | GlobalKind::ImportNamespace
                         | GlobalKind::ImportType
-                );
-                self.root_module.globals.remove(&name);
-                if imported {
-                    removed_imports.push(name);
+                ) {
+                    if current.import_bindings.iter().any(|n| n == name)
+                        && !restored.import_bindings.contains(name)
+                    {
+                        restored.import_bindings.push(name.clone());
+                    }
+                    if let Some(ns) = current.namespaces.get(name) {
+                        restored.namespaces.insert(name.clone(), ns.clone());
+                    }
+                    if let Some(export) = current.imported_types.get(name) {
+                        restored.imported_types.insert(name.clone(), export.clone());
+                    }
                 }
             }
-        }
-        for name in removed_imports {
-            self.import_deps.remove(&name);
-        }
-        self.root_module
-            .import_bindings
-            .retain(|name| self.root_module.globals.contains_key(name));
+            restored
+        } else {
+            let mut next = current;
+            let keys: Vec<String> = next.globals.keys().cloned().collect();
+            for name in keys {
+                let Some(binding) = next.globals.get(&name) else {
+                    continue;
+                };
+                let value_binding = matches!(
+                    binding.kind,
+                    GlobalKind::OwnValue
+                        | GlobalKind::OwnFunction
+                        | GlobalKind::OwnInferred
+                        | GlobalKind::ImportValue
+                        | GlobalKind::ImportNamespace
+                        | GlobalKind::ImportType
+                );
+                if value_binding && !installed(&name) {
+                    next.globals.remove(&name);
+                } else if let Some(old_binding) = before.root_module.globals.get(&name) {
+                    // An existing binding whose type changed but whose runtime
+                    // value is unchanged was not actually reassigned/redefined
+                    // by this input (for example a declaration in a false
+                    // branch). Keep its pre-input type, which matches the
+                    // still-installed value.
+                    let type_changed = next
+                        .globals
+                        .get(&name)
+                        .is_some_and(|binding| binding.ty != old_binding.ty);
+                    if type_changed && unchanged(&name) {
+                        next.globals.insert(name.clone(), old_binding.clone());
+                    }
+                }
+            }
+            next
+        };
+        self.root_module = next_root;
+        let own_names = std::mem::take(&mut self.root_module.own_names);
+        self.root_module.own_names = own_names
+            .into_iter()
+            .filter(|name| self.root_module.globals.contains_key(name))
+            .collect();
+        let predeclared = std::mem::take(&mut self.root_module.predeclared_functions);
+        self.root_module.predeclared_functions = predeclared
+            .into_iter()
+            .filter(|name| {
+                matches!(
+                    self.root_module.globals.get(name).map(|binding| binding.kind),
+                    Some(GlobalKind::OwnFunction)
+                )
+            })
+            .collect();
+        self.root_module.import_bindings.retain(|name| {
+            matches!(
+                self.root_module.globals.get(name).map(|b| b.kind),
+                Some(
+                    GlobalKind::ImportValue
+                        | GlobalKind::ImportNamespace
+                        | GlobalKind::ImportType
+                )
+            )
+        });
         self.root_module
             .imported_types
             .retain(|name, _| self.root_module.globals.contains_key(name));
         self.root_module
             .namespaces
             .retain(|name, _| self.root_module.globals.contains_key(name));
-        self.import_deps
-            .retain(|name, _| self.root_module.globals.contains_key(name));
+        let import_names: HashSet<String> =
+            self.root_module.import_bindings.iter().cloned().collect();
+        self.import_deps.retain(|name, _| import_names.contains(name));
 
-        let kept_roots: Vec<usize> = self
-            .root_module
-            .import_bindings
-            .iter()
-            .filter_map(|name| self.import_deps.get(name).copied())
-            .collect();
-        let mut reachable: HashSet<usize> = HashSet::new();
-        let mut stack = kept_roots;
-        while let Some(id) = stack.pop() {
-            if !reachable.insert(id) {
-                continue;
-            }
-            if let Some(module) = self.loader.modules.get(id) {
-                for import in &module.resolved_imports {
-                    stack.push(import.dep_graph_id);
+        // Match checker module retention with interpreter initialized state.
+        let mut evicted: HashSet<usize> = HashSet::new();
+        for id in &self.last_input_module_ids {
+            if let Some(module) = self.loader.modules.get(*id) {
+                if !module_initialized(&module.dotted) {
+                    evicted.insert(*id);
                 }
             }
         }
-        let evicted: HashSet<usize> = self
-            .last_input_module_ids
-            .iter()
-            .copied()
-            .filter(|id| !reachable.contains(id))
-            .collect();
-        if !evicted.is_empty() {
-            self.loader.by_canonical.retain(|_, id| !evicted.contains(id));
-            self.loader.native_cache.retain(|_, id| !evicted.contains(id));
-            self.loader.plugin_cache.retain(|_, id| !evicted.contains(id));
+
+        // Drop nominal allocations that belong only to evicted/unexecuted
+        // failed inputs. This is a suffix truncation guarded so kept module
+        // ranges are never cut.
+        if runtime_error {
+            let mut cut_records = self.last_root_records_start;
+            let mut cut_enums = self.last_root_enums_start;
+            for id in &evicted {
+                if let Some(range) = self.module_nominals.get(id) {
+                    cut_records = cut_records.min(range.records_start);
+                    cut_enums = cut_enums.min(range.enums_start);
+                }
+            }
+            let records_len = self.loader.world.records.len();
+            let enums_len = self.loader.world.enums.len();
+            let records_safe = cut_records >= records_len
+                || self.module_nominals.iter().all(|(id, range)| {
+                    evicted.contains(id) || range.records_end <= cut_records
+                });
+            let enums_safe = cut_enums >= enums_len
+                || self.module_nominals.iter().all(|(id, range)| {
+                    evicted.contains(id) || range.enums_end <= cut_enums
+                });
+            if cut_records < records_len && records_safe {
+                self.loader.world.records.truncate(cut_records);
+            }
+            if cut_enums < enums_len && enums_safe {
+                self.loader.world.enums.truncate(cut_enums);
+            }
         }
+
+        if !evicted.is_empty() {
+            let mut evicted_namespaces: HashSet<u32> = HashSet::new();
+            let mut evicted_plugins: Vec<String> = Vec::new();
+            for id in &evicted {
+                if let Some(module) = self.loader.modules.get(*id) {
+                    evicted_namespaces.insert(module.namespace_id);
+                    if module.kind == ModuleKind::DynamicPlugin {
+                        evicted_plugins.push(module.dotted.clone());
+                    }
+                }
+            }
+            if !evicted_namespaces.is_empty() {
+                self.loader
+                    .world
+                    .module_interfaces
+                    .retain(|namespace_id, _| !evicted_namespaces.contains(namespace_id));
+            }
+            if !evicted_plugins.is_empty() {
+                self.loader.world.host_types.retain(|key, _| {
+                    !evicted_plugins
+                        .iter()
+                        .any(|dotted| key.starts_with(&format!("{}.", dotted)))
+                });
+            }
+            let old_modules = std::mem::take(&mut self.loader.modules);
+            let mut id_map: HashMap<usize, usize> = HashMap::new();
+            let mut new_modules = Vec::with_capacity(old_modules.len().saturating_sub(evicted.len()));
+            for (old_id, mut module) in old_modules.into_iter().enumerate() {
+                if evicted.contains(&old_id) {
+                    continue;
+                }
+                let new_id = new_modules.len();
+                id_map.insert(old_id, new_id);
+                module.id = new_id;
+                new_modules.push(module);
+            }
+            for module in &mut new_modules {
+                for import in &mut module.resolved_imports {
+                    if let Some(&new_dep) = id_map.get(&import.dep_graph_id) {
+                        import.dep_graph_id = new_dep;
+                    }
+                }
+                for (_, dep) in &mut module.namespace_imports {
+                    if let Some(&new_dep) = id_map.get(dep) {
+                        *dep = new_dep;
+                    }
+                }
+            }
+            self.loader.modules = new_modules;
+            self.loader.order = self
+                .loader
+                .order
+                .iter()
+                .filter_map(|id| id_map.get(id).copied())
+                .collect();
+            self.loader.entry_ids = self
+                .loader
+                .entry_ids
+                .iter()
+                .filter_map(|id| id_map.get(id).copied())
+                .collect();
+            remap_dep_cache(&mut self.loader.by_canonical, &id_map);
+            remap_dep_cache(&mut self.loader.native_cache, &id_map);
+            remap_dep_cache(&mut self.loader.plugin_cache, &id_map);
+            let old_nominals = std::mem::take(&mut self.module_nominals);
+            self.module_nominals = old_nominals
+                .into_iter()
+                .filter_map(|(old_id, range)| {
+                    id_map.get(&old_id).copied().map(|new_id| (new_id, range))
+                })
+                .collect();
+            self.import_deps.retain(|_, dep| id_map.contains_key(dep));
+            for dep in self.import_deps.values_mut() {
+                *dep = id_map[dep];
+            }
+            for namespace in self.root_module.namespaces.values_mut() {
+                if let Some(&new_dep) = id_map.get(&namespace.dep_graph_id) {
+                    namespace.dep_graph_id = new_dep;
+                }
+            }
+        }
+        self.checked_order = self.loader.order.len();
         self.last_input_module_ids.clear();
 
         let mut root_ctx = std::mem::replace(
@@ -1245,6 +1456,7 @@ impl CheckerSession {
         let old_checked = self.checked_order;
         let order_len = self.loader.order.len();
         let mut outputs: Vec<(usize, crate::checker::interface::ModuleCheckOutput)> = Vec::new();
+        let mut new_nominals: HashMap<usize, ModuleNominalRange> = HashMap::new();
         {
             let checker_inputs: Vec<ModuleInput> = self.loader.order[old_checked..order_len]
                 .iter()
@@ -1267,7 +1479,20 @@ impl CheckerSession {
             let mut checker = Checker::new(&mut self.loader.world);
             for input in checker_inputs {
                 let id = input.id;
+                let records_start = checker.world.records.len();
+                let enums_start = checker.world.enums.len();
                 let output = checker.check_source_module(input);
+                let records_end = checker.world.records.len();
+                let enums_end = checker.world.enums.len();
+                new_nominals.insert(
+                    id,
+                    ModuleNominalRange {
+                        records_start,
+                        records_end,
+                        enums_start,
+                        enums_end,
+                    },
+                );
                 outputs.push((id, output));
             }
             self.loader.diagnostics.append(&mut checker.diagnostics);
@@ -1287,6 +1512,8 @@ impl CheckerSession {
         }
 
         // Check the input incrementally against the persistent root module.
+        let root_records_start = self.loader.world.records.len();
+        let root_enums_start = self.loader.world.enums.len();
         let mut root_ctx = self.root_module.clone();
         root_ctx.path = None;
         root_ctx.display = "main".to_string();
@@ -1337,8 +1564,20 @@ impl CheckerSession {
             }
         }
         self.last_input_module_ids = self.loader.order[old_checked..order_len].to_vec();
+        for (id, range) in new_nominals {
+            self.module_nominals.insert(id, range);
+        }
+        self.last_root_records_start = root_records_start;
+        self.last_root_enums_start = root_enums_start;
         self.loader.diagnostics.extend(diagnostics);
         true
+    }
+}
+
+fn remap_dep_cache(cache: &mut HashMap<String, usize>, id_map: &HashMap<usize, usize>) {
+    cache.retain(|_, id| id_map.contains_key(id));
+    for id in cache.values_mut() {
+        *id = id_map[id];
     }
 }
 

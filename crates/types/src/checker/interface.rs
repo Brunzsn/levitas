@@ -380,15 +380,28 @@ impl<'w> Checker<'w> {
             return false;
         }
         for (old_tp, new_tp) in old.type_params.iter().zip(new.type_params.iter()) {
-            if !new_tp.constraints.contains(old_tp.constraints) {
+            // New declaration must accept at least every type argument the
+            // persisted declaration accepted, so its constraints must be a
+            // subset of the old constraints.
+            if !old_tp.constraints.contains(new_tp.constraints) {
+                let old_desc = if old_tp.constraints.is_empty() {
+                    "no constraints".to_string()
+                } else {
+                    old_tp.constraints.describe()
+                };
+                let new_desc = if new_tp.constraints.is_empty() {
+                    "no constraints".to_string()
+                } else {
+                    new_tp.constraints.describe()
+                };
                 self.error_at(
                     site,
                     format!(
-                        "generic function '{}' redeclaration weakens constraints on type parameter '{}': expected at least {}, found {}",
+                        "generic function '{}' redeclaration strengthens constraints on type parameter '{}': persisted declaration guaranteed {}, new declaration requires {}",
                         name,
                         old_tp.name,
-                        old_tp.constraints.describe(),
-                        new_tp.constraints.describe()
+                        old_desc,
+                        new_desc
                     ),
                 );
                 return false;

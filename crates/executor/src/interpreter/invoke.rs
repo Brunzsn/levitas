@@ -418,6 +418,16 @@ impl Interpreter {
         env.global_get(name).or_else(|| env.import_get(name)).cloned()
     }
 
+    /// Whether this interpreter currently holds an initialized module with
+    /// the given display/dotted name. A failed module initialization leaves
+    /// no initialized cache entry; initialized dependencies remain cached.
+    pub fn is_module_initialized(&self, dotted: &str) -> bool {
+        self.loader
+            .modules
+            .iter()
+            .any(|env| env.display == dotted && env.initialized)
+    }
+
     /// Read exported binding 'name' from a module namespace value owned
     /// by this interpreter. A namespace belonging to another interpreter
     /// is a catchable 'host' error (SPEC 10.6 identity rule).
