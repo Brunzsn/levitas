@@ -27,8 +27,7 @@ mod loader;
 use loader::{
     absolutize_path, canonical_identity, extract_import_decls, find_project_root_from,
     loaded_module_index, strip_verbatim_prefix, validate_import_decls,
-    CompileGenerations, ImportDeclInfo, LoadFrame, LoadStack, LoadedModule, ModuleEnv,
-    ModuleInitCheckpoint,
+    ImportDeclInfo, LoadFrame, LoadStack, LoadedModule, ModuleEnv, ModuleInitCheckpoint,
 };
 pub mod vm;
 pub mod transfer;
@@ -245,17 +244,12 @@ pub struct Interpreter {
     /// Persistent per-interpreter canonical record/enum declarations used by
     /// all transfer resolvers so repeated materializations share one Rc.
     pub(crate) nominal_types: Rc<RefCell<transfer::NominalTypeRegistry>>,
-    /// Whether the interpreter's existing modules/proto constants have been
-    /// scanned into `nominal_types`. Newly compiled declarations are added
-    /// directly by compile canonicalization, so repeated channel receives and
-    /// isolate results do not rescan the whole program each time.
-    pub(crate) nominal_types_synced: std::cell::Cell<bool>,
     /// Unique scope serial for declarations compiled by dynamic REPL/source
     /// units so same-line declarations in later batches never reuse IDs.
     pub(crate) next_dynamic_compile_serial: u64,
     /// Per-module-env compile generation: recompiling an entry/root/source
     /// module in the same interpreter gets a fresh declaration ID scope.
-    pub(in crate::interpreter) module_compile_generations: CompileGenerations,
+    pub(crate) module_compile_generations: HashMap<String, u64>,
     /// Immutable encoded core bytecode protos (73-op core ISA). Functions
     /// executing these protos store their index in `VmFunctionVal::proto_id`.
     /// Freed quarantined ranges are overwritten with an empty placeholder
@@ -389,9 +383,8 @@ impl Interpreter {
             next_channel_id: 1,
             channel_wakes: OnceLock::new(),
             nominal_types: Rc::new(RefCell::new(transfer::NominalTypeRegistry::default())),
-            nominal_types_synced: std::cell::Cell::new(false),
             next_dynamic_compile_serial: 0,
-            module_compile_generations: CompileGenerations::default(),
+            module_compile_generations: HashMap::new(),
             vm_core_protos: Vec::new(),
             active_proto_count: 0,
             free_proto_ranges: Vec::new(),
@@ -607,7 +600,7 @@ impl Interpreter {
             dest_interpreter_id: self.id,
             identity_modules,
             native_exports,
-            nominal_types: Some(self.nominal_types.clone()),
+            nominal_types: self.nominal_types.clone(),
             env_bound,
         })
     }

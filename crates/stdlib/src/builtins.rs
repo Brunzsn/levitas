@@ -1,7 +1,7 @@
 use levitas_core::error::{err_kind, IResult, RuntimeError};
 use levitas_core::ops::{arity_len, compare_values, expect_number, to_byte, to_i64};
 use levitas_core::Number;
-use levitas_core::value::{prelude_record_type, RecordVal, Value};
+use levitas_core::value::{pair_record, Value};
 use levitas_core::host::{ProcessStdio, ScriptStdio};
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -528,18 +528,11 @@ fn call_builtin_pure_impl<A: BuiltinArg>(id: BuiltinId, args: &[A], line: usize)
             // (SPEC 4.1/8). For strings, each one-char value comes from
             // Value::char_str: ASCII chars clone the bounded cached payload,
             // while non-ASCII chars allocate their one inline Rc<StrVal> box.
-            let pair_type = prelude_record_type("Pair").expect("prelude Pair record type");
-            let make_pair = |first: Value, second: Value| {
-                Value::Record(Rc::new(RecordVal {
-                    typ: pair_type.clone(),
-                    fields: vec![first, second],
-                }))
-            };
             let out: Vec<Value> = match args[0].value() {
                 Value::List(items) => {
                     let mut out = Vec::with_capacity(items.len());
                     for (i, v) in items.iter().enumerate() {
-                        out.push(make_pair(Value::int(i as i64), v.clone()));
+                        out.push(pair_record(Value::int(i as i64), v.clone()));
                     }
                     out
                 }
@@ -547,21 +540,21 @@ fn call_builtin_pure_impl<A: BuiltinArg>(id: BuiltinId, args: &[A], line: usize)
                     // Cached scalar count: O(1) here, no rescan.
                     let mut out = Vec::with_capacity(s.char_len());
                     for (i, c) in s.chars().enumerate() {
-                        out.push(make_pair(Value::int(i as i64), Value::char_str(c)));
+                        out.push(pair_record(Value::int(i as i64), Value::char_str(c)));
                     }
                     out
                 }
                 Value::Bytes(data) => {
                     let mut out = Vec::with_capacity(data.len());
                     for (i, b) in data.iter().enumerate() {
-                        out.push(make_pair(Value::int(i as i64), Value::int(i64::from(*b))));
+                        out.push(pair_record(Value::int(i as i64), Value::int(i64::from(*b))));
                     }
                     out
                 }
                 Value::Map(pairs) => {
                     let mut out = Vec::with_capacity(pairs.len());
                     for (i, (k, _)) in pairs.iter().enumerate() {
-                        out.push(make_pair(Value::int(i as i64), k.clone()));
+                        out.push(pair_record(Value::int(i as i64), k.clone()));
                     }
                     out
                 }

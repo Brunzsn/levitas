@@ -349,12 +349,6 @@ impl Interpreter {
             env.initialized = false;
         }
         self.loader.module_cache.insert(identity.clone(), 0);
-        if stmts.is_empty() {
-            self.freeze_exports(0);
-            self.reclaim_unreachable_quarantined_modules();
-            self.collect_scoped_cycles();
-            return Ok(());
-        }
         let mut loaded: Vec<LoadedModule> = vec![LoadedModule { id: 0, stmts: stmts.to_vec(), decls }];
         let mut stack = LoadStack::with_root(LoadFrame { identity: identity.clone(), display: stem.clone() });
         for i in 0..loaded[0].decls.len() {

@@ -172,11 +172,6 @@ thread_local! {
 }
 
 static NEXT_CALLBACK_SCOPE_TOKEN: AtomicU64 = AtomicU64::new(1);
-/// Number of callback removals queued in per-scope pending lists. The hot
-/// callback and drain paths use this counter to skip all registry/queue work
-/// when no deferred removals exist.
-static PENDING_CALLBACK_REMOVALS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
 
 fn register_callback_scope(scope: Weak<CallbackScope>) -> (u64, Arc<std::sync::Mutex<Vec<u64>>>) {
     let token = NEXT_CALLBACK_SCOPE_TOKEN.fetch_add(1, Ordering::SeqCst);
@@ -244,9 +239,6 @@ fn try_remove_callback_now(scope_token: u64, id: u64) -> bool {
 /// borrowed. Must be called on a thread before it inspects or mutates its
 /// callback scope; safe to call from any thread.
 pub fn drain_pending_callback_removals() {
-    if PENDING_CALLBACK_REMOVALS.load(Ordering::Acquire) == 0 {
-        return;
-    }
     let _ = CALLBACK_SCOPES.try_with(|cell| {
         let tokens: Vec<(u64, Arc<std::sync::Mutex<Vec<u64>>>)> = {
             let mut map = match cell.try_borrow_mut() {
@@ -268,7 +260,6 @@ pub fn drain_pending_callback_removals() {
                 }
                 std::mem::take(&mut *queue)
             };
-            let id_count = ids.len();
             let scope_result = match cell.try_borrow() {
                 Ok(map) => Ok(map.get(&token).and_then(|entry| entry.scope.upgrade())),
                 Err(_) => Err(()),
@@ -284,20 +275,12 @@ pub fn drain_pending_callback_removals() {
                     if let Ok(mut map) = cell.try_borrow_mut() {
                         map.remove(&token);
                     }
-                    PENDING_CALLBACK_REMOVALS.fetch_sub(
-                        id_count,
-                        std::sync::atomic::Ordering::AcqRel,
-                    );
                 }
                 Ok(Some(scope)) => match scope.try_borrow_mut() {
                     Ok(mut values) => {
                         for id in ids {
                             values.remove(&id);
                         }
-                        PENDING_CALLBACK_REMOVALS.fetch_sub(
-                            id_count,
-                            std::sync::atomic::Ordering::AcqRel,
-                        );
                     }
                     Err(_) => {
                         let mut queue = pending
@@ -372,7 +355,6 @@ impl Drop for Callback {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 queue.push(self.id);
-                PENDING_CALLBACK_REMOVALS.fetch_add(1, Ordering::Release);
             }
             return;
         }
@@ -381,7 +363,6 @@ impl Drop for Callback {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         queue.push(self.id);
-        PENDING_CALLBACK_REMOVALS.fetch_add(1, Ordering::Release);
     }
 }
 

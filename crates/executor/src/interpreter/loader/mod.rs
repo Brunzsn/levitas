@@ -14,7 +14,7 @@ pub(in crate::interpreter) use loading::{
 pub(in crate::interpreter) use paths::{
     absolutize_path, canonical_identity, find_project_root_from, strip_verbatim_prefix,
 };
-pub(in crate::interpreter) use registry::{CompileGenerations, ModuleEnv, ModuleInitCheckpoint};
+pub(in crate::interpreter) use registry::{ModuleEnv, ModuleInitCheckpoint};
 
 use crate::interpreter::Interpreter;
 use levitas_core::error::{err_kind, IResult};
@@ -447,7 +447,6 @@ impl Interpreter {
         for value in exports.values() {
             self.register_cells_deep(value);
         }
-        self.nominal_types_synced.set(false);
         let id = self
             .loader
             .alloc_module_env(dotted.to_string(), Rc::from(identity.as_str()));

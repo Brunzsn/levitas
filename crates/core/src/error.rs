@@ -1,88 +1,35 @@
 use crate::value::{error_kind_text, ErrorText, ErrorVal, StrVal, Value};
-use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 
 /// A runtime failure carrying an error kind, a human-readable
 /// message, and the source line that produced it.
 ///
-/// The payload lives behind an `Rc` so this type is a single
+/// The payload lives behind a Box so this type is a single
 /// pointer wide. That keeps IResult<T> = Result<T, RuntimeError>
 /// compact on the success path (it fits in registers instead of a
 /// 56-byte sret slot) for every hot helper that returns it, while the
 /// kind/msg/line values and their Display rendering stay identical.
 /// Construction happens only on the cold error path;
-/// moving/cloning a success result never touches the payload. The inner
+/// moving/cloning a success result never touches the box. The inner
 /// `Rc<ErrorVal>` is shared with the caught `Value::Error` when a
 /// handler catches or rethrows the failure, so catch/rethrow and
-/// kind/message attribute reads do not clone kind/message text. Fixed
-/// diagnostics are cached per thread by `(kind, message, line)`, so
-/// repeatedly raising the same static diagnostic allocates nothing.
+/// kind/message attribute reads do not clone kind/message text.
 #[derive(Clone)]
 pub struct RuntimeError {
-    inner: Rc<RuntimeErrorInner>,
+    inner: Box<RuntimeErrorInner>,
 }
 
+#[derive(Clone)]
 struct RuntimeErrorInner {
     error: Rc<ErrorVal>,
     line: usize,
 }
 
-/// Direct-mapped cache size for repeated static error payloads per thread.
-/// Fixed diagnostics are a small closed set of source locations and hot
-/// loops repeat the same few locations; collisions simply evict and rebuild.
-const STATIC_ERROR_CACHE_SLOTS: usize = 128;
-
-thread_local! {
-    static STATIC_ERRORS: RefCell<Vec<Option<((usize, usize, usize), Rc<RuntimeErrorInner>)>>> =
-        RefCell::new(Vec::new());
-}
-
-fn static_error_hash(key: (usize, usize, usize)) -> usize {
-    let mut h = key.0
-        .wrapping_mul(0x9E37_79B1_85EB_CA87)
-        ^ key.1.rotate_left(17)
-        ^ key.2.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
-    h ^= h >> 29;
-    h & (STATIC_ERROR_CACHE_SLOTS - 1)
-}
-
-fn static_error_inner(
-    line: usize,
-    kind: &'static str,
-    msg: &'static str,
-) -> Rc<RuntimeErrorInner> {
-    // Static string literals have stable addresses for the program's
-    // lifetime; the key avoids string comparisons on the repeated-error
-    // fast path and is exact for distinct literals.
-    let key = (kind.as_ptr() as usize, msg.as_ptr() as usize, line);
-    let slot = static_error_hash(key);
-    STATIC_ERRORS.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if cache.is_empty() {
-            cache.resize_with(STATIC_ERROR_CACHE_SLOTS, || None);
-        }
-        if let Some((existing_key, inner)) = &cache[slot] {
-            if *existing_key == key {
-                return inner.clone();
-            }
-        }
-        let inner = Rc::new(RuntimeErrorInner {
-            error: Rc::new(ErrorVal::from_text(
-                error_kind_text(kind),
-                ErrorText::Static(msg),
-            )),
-            line,
-        });
-        cache[slot] = Some((key, inner.clone()));
-        inner
-    })
-}
-
 impl RuntimeError {
     fn from_text(line: usize, kind: ErrorText, message: ErrorText) -> Self {
         RuntimeError {
-            inner: Rc::new(RuntimeErrorInner {
+            inner: Box::new(RuntimeErrorInner {
                 error: Rc::new(ErrorVal::from_text(kind, message)),
                 line,
             }),
@@ -95,16 +42,6 @@ impl RuntimeError {
 
     fn with_kind_str(line: usize, kind: &str, msg: impl Into<String>) -> Self {
         Self::from_kind_message(line, kind, ErrorText::Owned(msg.into()))
-    }
-
-    /// Construct a runtime error whose message is a static string, avoiding
-    /// the message String allocation on hot fixed-diagnostic error paths.
-    /// The shared payload is cached per `(kind, message, line)`, so raising,
-    /// catching, and rethrowing repeated fixed diagnostics allocate nothing.
-    pub fn with_kind_static(line: usize, kind: &'static str, msg: &'static str) -> Self {
-        RuntimeError {
-            inner: static_error_inner(line, kind, msg),
-        }
     }
 
     pub fn new(line: usize, msg: impl Into<String>) -> Self {
@@ -141,25 +78,17 @@ impl RuntimeError {
     /// Consume the error, returning (kind, msg, line) and moving
     /// the owned strings out instead of cloning them when possible.
     pub fn into_parts(self) -> (String, String, usize) {
-        match Rc::try_unwrap(self.inner) {
-            Ok(inner) => {
-                let line = inner.line;
-                match Rc::try_unwrap(inner.error) {
-                    Ok(error) => {
-                        let (kind, msg) = error.into_parts();
-                        (kind, msg, line)
-                    }
-                    Err(error) => (
-                        error.kind.as_str().to_owned(),
-                        error.message.as_str().to_owned(),
-                        line,
-                    ),
-                }
+        let inner = *self.inner;
+        let line = inner.line;
+        match Rc::try_unwrap(inner.error) {
+            Ok(error) => {
+                let (kind, msg) = error.into_parts();
+                (kind, msg, line)
             }
-            Err(inner) => (
-                inner.error.kind.as_str().to_owned(),
-                inner.error.message.as_str().to_owned(),
-                inner.line,
+            Err(error) => (
+                error.kind.as_str().to_owned(),
+                error.message.as_str().to_owned(),
+                line,
             ),
         }
     }
@@ -173,7 +102,7 @@ impl RuntimeError {
     pub fn from_value(value: &Value, line: usize) -> Option<RuntimeError> {
         match value {
             Value::Error(payload) => Some(RuntimeError {
-                inner: Rc::new(RuntimeErrorInner { error: payload.clone(), line }),
+                inner: Box::new(RuntimeErrorInner { error: payload.clone(), line }),
             }),
             _ => None,
         }
@@ -207,10 +136,6 @@ pub type IResult<T> = Result<T, RuntimeError>;
 
 pub fn err_kind(line: usize, kind: &str, msg: impl Into<String>) -> RuntimeError {
     RuntimeError::with_kind_str(line, kind, msg)
-}
-
-pub fn err_kind_static(line: usize, kind: &'static str, msg: &'static str) -> RuntimeError {
-    RuntimeError::with_kind_static(line, kind, msg)
 }
 
 #[cfg(test)]
@@ -258,23 +183,5 @@ mod tests {
         assert_eq!((cloned.kind(), cloned.msg(), cloned.line()), ("user", "boom", 3));
         let (kind, msg, line) = e.into_parts();
         assert_eq!((kind.as_str(), msg.as_str(), line), ("user", "boom", 3));
-    }
-
-    #[test]
-    fn static_errors_share_payload_and_keep_values() {
-        let a = RuntimeError::with_kind_static(1, "zero_division", "division by zero");
-        let b = RuntimeError::with_kind_static(1, "zero_division", "division by zero");
-        assert!(Rc::ptr_eq(&a.inner, &b.inner));
-        let va = a.to_value();
-        let vb = b.to_value();
-        match (&va, &vb) {
-            (Value::Error(a), Value::Error(b)) => assert!(Rc::ptr_eq(a, b)),
-            _ => panic!("expected error values"),
-        }
-        assert_eq!(a.msg(), "division by zero");
-        let raised = RuntimeError::from_value(&va, 3).expect("error value round-trips");
-        assert_eq!((raised.kind(), raised.msg(), raised.line()), ("zero_division", "division by zero", 3));
-        let (kind, msg, line) = raised.into_parts();
-        assert_eq!((kind.as_str(), msg.as_str(), line), ("zero_division", "division by zero", 3));
     }
 }

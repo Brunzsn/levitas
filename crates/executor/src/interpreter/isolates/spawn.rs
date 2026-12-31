@@ -167,6 +167,23 @@ impl Interpreter {
                 visit(constant, &mut records, &mut enums);
             }
         }
+        // Compiler-known prelude/catalog record declarations may not appear in
+        // module globals, but transferred values still need this isolate's
+        // canonical declaration by stable identity.
+        for name in ["Pair", "IteratorStep", "RecvResult"] {
+            if let Some(typ) = levitas_core::value::prelude_record_type(name) {
+                records
+                    .entry(RecordTypeKey::from_type(&typ))
+                    .or_insert(typ);
+            }
+        }
+        for name in ["ProcessResult", "ProcessStatus"] {
+            if let Some(typ) = levitas_core::value::catalog_record_type(name) {
+                records
+                    .entry(RecordTypeKey::from_type(&typ))
+                    .or_insert(typ);
+            }
+        }
         (records, enums)
     }
 
@@ -174,9 +191,6 @@ impl Interpreter {
     /// known modules/protos (existing registry entries win, so a fallback
     /// declaration materialized earlier stays canonical).
     pub(crate) fn sync_nominal_types(&self) {
-        if self.nominal_types_synced.get() {
-            return;
-        }
         let (records, enums) = self.parent_type_registry();
         let mut registry = self.nominal_types.borrow_mut();
         for (key, typ) in records {
@@ -185,7 +199,6 @@ impl Interpreter {
         for (key, typ) in enums {
             registry.seed_enum(key, typ);
         }
-        self.nominal_types_synced.set(true);
     }
 
     pub(crate) fn materialize_isolate_result(

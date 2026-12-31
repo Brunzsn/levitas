@@ -102,8 +102,8 @@ thread_local! {
     // built it, each thread lazily builds (and at thread exit drops)
     // its own copies, and thread_local! gives that lazy per-thread
     // initialization with no unsafe and no Sync bound.
-    static STATIC_TYPE_NAME_STRINGS: RefCell<[Option<Rc<StrVal>>; 16]> =
-        RefCell::new([None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None]);
+    static STATIC_TYPE_NAME_STRINGS: RefCell<HashMap<&'static str, Rc<StrVal>>> =
+        RefCell::new(HashMap::new());
 }
 
 thread_local! {
@@ -130,35 +130,12 @@ thread_local! {
 /// a label builds its Rc<StrVal> payload, later calls clone that Rc
 /// (a refcount bump, no allocation).
 fn interned_static_type_name(label: &'static str) -> Value {
-    let index = match label {
-        "none" => 0,
-        "bool" => 1,
-        "int" => 2,
-        "float" => 3,
-        "string" => 4,
-        "bytes" => 5,
-        "list" => 6,
-        "map" => 7,
-        "function" => 8,
-        "host" => 9,
-        "cell" => 10,
-        "task" => 11,
-        "channel" => 12,
-        "module" => 13,
-        "error" => 14,
-        "type" => 15,
-        _ => unreachable!("static type label must be one of the fixed labels"),
-    };
     let payload = STATIC_TYPE_NAME_STRINGS.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        match &cache[index] {
-            Some(payload) => payload.clone(),
-            None => {
-                let payload = Rc::new(StrVal::from_borrowed(label));
-                cache[index] = Some(payload.clone());
-                payload
-            }
-        }
+        cache
+            .borrow_mut()
+            .entry(label)
+            .or_insert_with(|| Rc::new(StrVal::from_borrowed(label)))
+            .clone()
     });
     Value::Str(payload)
 }
@@ -476,17 +453,15 @@ impl Value {
     }
 
     /// The type() builtin result for this value: static labels return a
-    /// clone of the interned Value::Str; dynamic enum/record names return a
-    /// per-declaration cached Value::Str. Both paths are allocation-free
-    /// after their one-time per-label/per-declaration warm-up.
+    /// clone of the interned Value::Str (no allocation after the per-label
+    /// warm-up); dynamic enum/record names go through Value::str on the
+    /// borrowed name slice, so short names (<= 16 bytes) allocate only
+    /// the Rc<StrVal> box (1) while longer names allocate a heap String
+    /// copy plus the box (2), with no temporary type-name String.
     pub fn type_name_value(&self) -> Value {
         match self.type_name_parts() {
             TypeName::Static(label) => interned_static_type_name(label),
-            TypeName::Dynamic(_) => match self {
-                Value::Record(rec) => rec.typ.type_name_value(),
-                Value::EnumValue(ev) => ev.enum_type().type_name_value(),
-                _ => unreachable!("dynamic type names come from records/enums"),
-            },
+            TypeName::Dynamic(name) => Value::str(name),
         }
     }
 

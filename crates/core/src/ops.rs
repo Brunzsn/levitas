@@ -11,8 +11,8 @@ pub enum BinaryOp {
     And, Or,
 }
 
-use crate::error::{err_kind, err_kind_static, IResult};
-use crate::number::Number;
+use crate::error::{err_kind, IResult};
+use crate::number::{numbers_cmp, Number};
 use crate::value::{validate_map_key, StrVal, Value};
 use std::cmp::Ordering;
 
@@ -472,7 +472,7 @@ fn slice_str(sval: &StrVal, start: Option<&Value>, stop: Option<&Value>, step: i
 /// Python-style slicing for lists and strings: [start:stop:step], all parts optional.
 pub fn index_slice(base: &Value, start: Option<&Value>, stop: Option<&Value>, step: Option<&Value>, line: usize) -> IResult<Value> {
     let step: i64 = match step { Some(v) => to_i64(v, line, "slice step")?, None => 1 };
-    if step == 0 { return Err(err_kind_static(line, "value", "slice step cannot be zero")); }
+    if step == 0 { return Err(err_kind(line, "value", "slice step cannot be zero")); }
 
     if let Value::Str(s) = base {
         return slice_str(s, start, stop, step, line);
@@ -588,7 +588,7 @@ pub fn to_i64(value: &Value, line: usize, what: &str) -> IResult<i64> {
 pub fn to_byte(value: &Value, line: usize) -> IResult<u8> {
     let n = to_i64(value, line, "byte")?;
     if !(0..=255).contains(&n) {
-        return Err(err_kind_static(line, "value", "byte value must be in 0..255"));
+        return Err(err_kind(line, "value", "byte value must be in 0..255"));
     }
     Ok(n as u8)
 }
@@ -674,19 +674,10 @@ pub fn expect_number(value: &Value, line: usize, what: &str) -> IResult<Number> 
 pub fn compare_values(a: &Value, b: &Value, line: usize) -> IResult<Ordering> {
     match (a, b) {
         (Value::Number(x), Value::Number(y)) => match (x, y) {
-            (Number::Int(x), Number::Int(y)) => Ok(x.cmp(y)),
-            (Number::Float(x), Number::Float(y)) => {
-                x.partial_cmp(y).ok_or_else(|| err_kind_static(line, "value", "cannot compare NaN"))
+            (Number::Int(_), Number::Int(_)) | (Number::Float(_), Number::Float(_)) => {
+                numbers_cmp(*x, *y).ok_or_else(|| err_kind(line, "value", "cannot compare NaN"))
             }
-            _ => Err(err_kind_static(
-                line,
-                "type",
-                match (x, y) {
-                    (Number::Int(_), Number::Float(_)) => "cannot compare int and float",
-                    (Number::Float(_), Number::Int(_)) => "cannot compare float and int",
-                    _ => "cannot compare numbers",
-                },
-            )),
+            _ => Err(err_kind(line, "type", format!("cannot compare {} and {}", a.type_name(), b.type_name()))),
         },
         (Value::Str(x), Value::Str(y)) => Ok(x.cmp(y)),
         (Value::Bytes(x), Value::Bytes(y)) => Ok(x.cmp(y)),
@@ -695,7 +686,7 @@ pub fn compare_values(a: &Value, b: &Value, line: usize) -> IResult<Ordering> {
 }
 
 fn integer_overflow(line: usize) -> crate::error::RuntimeError {
-    err_kind_static(line, "value", "integer overflow")
+    err_kind(line, "value", "integer overflow")
 }
 
 pub fn apply_unary(op: UnaryOp, v: &Value, line: usize) -> IResult<Value> {
@@ -709,7 +700,7 @@ pub fn apply_unary(op: UnaryOp, v: &Value, line: usize) -> IResult<Value> {
         // 'await' is a VM suspension (SPEC 6.7), never a plain unary
         // operation: the compiler emits OP_AWAIT, handled by the task
         // scheduler. Reaching this arm is an internal error.
-        UnaryOp::Await => Err(err_kind_static(line, "value", "internal error: 'await' outside the async VM")),
+        UnaryOp::Await => Err(err_kind(line, "value", "internal error: 'await' outside the async VM")), 
     }
 }
 
@@ -717,7 +708,7 @@ pub fn repeat(value: &Value, count: i64, line: usize) -> IResult<Value> {
     if count <= 0 {
         return Ok(match value { Value::Str(_) => Value::str(""), Value::Bytes(_) => Value::bytes(vec![]), _ => Value::list(vec![]) });
     }
-    if count > 1_000_000 { return Err(err_kind_static(line, "value", "repeat count is too large")); }
+    if count > 1_000_000 { return Err(err_kind(line, "value", "repeat count is too large")); }
     Ok(match value {
         Value::Str(s) => Value::str_owned(s.repeat(count as usize)),
         Value::Bytes(data) => {
@@ -769,7 +760,7 @@ pub fn apply_binary(op: BinaryOp, l: &Value, r: &Value, line: usize) -> IResult<
         BinaryOp::Add => match (l, r) {
             (Value::Number(a), Value::Number(b)) => {
                 if !same_numeric_kind(*a, *b) {
-                    return Err(mixed_numeric_error(op, *a, *b, line));
+                    return Err(mixed_numeric_error(op, l, r, line));
                 }
                 add_numbers(*a, *b, line)
             }
@@ -800,7 +791,7 @@ pub fn apply_binary(op: BinaryOp, l: &Value, r: &Value, line: usize) -> IResult<
         BinaryOp::Mul => {
             if let (Value::Number(a), Value::Number(b)) = (l, r) {
                 if !same_numeric_kind(*a, *b) {
-                    return Err(mixed_numeric_error(op, *a, *b, line));
+                    return Err(mixed_numeric_error(op, l, r, line));
                 }
                 return mul_numbers(*a, *b, line);
             }
@@ -814,7 +805,7 @@ pub fn apply_binary(op: BinaryOp, l: &Value, r: &Value, line: usize) -> IResult<
             let x = expect_number(l, line, "left operand")?;
             let y = expect_number(r, line, "right operand")?;
             if !same_numeric_kind(x, y) {
-                return Err(mixed_numeric_error(op, x, y, line));
+                return Err(mixed_numeric_error(op, l, r, line));
             }
             numeric_binary(op, x, y, line)
         }
@@ -830,7 +821,7 @@ pub fn apply_binary(op: BinaryOp, l: &Value, r: &Value, line: usize) -> IResult<
         BinaryOp::Shl | BinaryOp::Shr => {
             let x = to_i64(l, line, "bitwise operand")?;
             let n = to_i64(r, line, "bitwise operand")?;
-            if !(0..64).contains(&n) { return Err(err_kind_static(line, "value", "shift count out of range")); }
+            if !(0..64).contains(&n) { return Err(err_kind(line, "value", "shift count out of range")); }
             let n = n as u32;
             Ok(Value::int(if op == BinaryOp::Shl { x.wrapping_shl(n) } else { x.wrapping_shr(n) }))
         }
@@ -844,23 +835,17 @@ fn same_numeric_kind(a: Number, b: Number) -> bool {
     matches!((a, b), (Number::Int(_), Number::Int(_)) | (Number::Float(_), Number::Float(_)))
 }
 
-fn mixed_numeric_error(op: BinaryOp, a: Number, b: Number, line: usize) -> crate::error::RuntimeError {
-    let message = match (op, a, b) {
-        (BinaryOp::Add, Number::Int(_), Number::Float(_)) => "cannot add int and float",
-        (BinaryOp::Add, Number::Float(_), Number::Int(_)) => "cannot add float and int",
-        (BinaryOp::Sub, Number::Int(_), Number::Float(_)) => "cannot subtract int and float",
-        (BinaryOp::Sub, Number::Float(_), Number::Int(_)) => "cannot subtract float and int",
-        (BinaryOp::Mul, Number::Int(_), Number::Float(_)) => "cannot multiply int and float",
-        (BinaryOp::Mul, Number::Float(_), Number::Int(_)) => "cannot multiply float and int",
-        (BinaryOp::Div, Number::Int(_), Number::Float(_)) => "cannot divide int and float",
-        (BinaryOp::Div, Number::Float(_), Number::Int(_)) => "cannot divide float and int",
-        (BinaryOp::Rem, Number::Int(_), Number::Float(_)) => "cannot take remainder of int and float",
-        (BinaryOp::Rem, Number::Float(_), Number::Int(_)) => "cannot take remainder of float and int",
-        (BinaryOp::Pow, Number::Int(_), Number::Float(_)) => "cannot exponentiate int and float",
-        (BinaryOp::Pow, Number::Float(_), Number::Int(_)) => "cannot exponentiate float and int",
-        _ => "cannot combine mixed numeric types",
+fn mixed_numeric_error(op: BinaryOp, l: &Value, r: &Value, line: usize) -> crate::error::RuntimeError {
+    let verb = match op {
+        BinaryOp::Add => "add",
+        BinaryOp::Sub => "subtract",
+        BinaryOp::Mul => "multiply",
+        BinaryOp::Div => "divide",
+        BinaryOp::Rem => "take remainder of",
+        BinaryOp::Pow => "exponentiate",
+        _ => "combine",
     };
-    err_kind_static(line, "type", message)
+    err_kind(line, "type", format!("cannot {} {} and {}", verb, l.type_name(), r.type_name()))
 }
 
 fn add_numbers(a: Number, b: Number, line: usize) -> IResult<Value> {
@@ -891,11 +876,11 @@ fn mul_numbers(a: Number, b: Number, line: usize) -> IResult<Value> {
 fn div_numbers(a: Number, b: Number, line: usize) -> IResult<Value> {
     match (a, b) {
         (Number::Int(x), Number::Int(y)) => {
-            if y == 0 { return Err(err_kind_static(line, "zero_division", "division by zero")); }
+            if y == 0 { return Err(err_kind(line, "zero_division", "division by zero")); }
             Ok(Value::float(x as f64 / y as f64))
         }
         (Number::Float(x), Number::Float(y)) => {
-            if y == 0.0 { return Err(err_kind_static(line, "zero_division", "division by zero")); }
+            if y == 0.0 { return Err(err_kind(line, "zero_division", "division by zero")); }
             Ok(Value::float(x / y))
         }
         _ => unreachable!("same-type numeric pair checked by caller"),
@@ -906,34 +891,8 @@ fn div_numbers(a: Number, b: Number, line: usize) -> IResult<Value> {
 /// there is no integer exact-power result or overflow path (SPEC 5.2).
 fn pow_numbers(a: Number, b: Number, _line: usize) -> IResult<Value> {
     match (a, b) {
-        (Number::Int(x), Number::Int(y)) => {
-            if (0..=3).contains(&y) && x.unsigned_abs() <= 100_000 {
-                let base = x as f64;
-                let value = match y {
-                    0 => 1.0,
-                    1 => base,
-                    2 => base * base,
-                    _ => base * base * base,
-                };
-                Ok(Value::float(value))
-            } else {
-                Ok(Value::float((x as f64).powf(y as f64)))
-            }
-        }
-        (Number::Float(x), Number::Float(y)) => {
-            let value = if y == 0.0 {
-                1.0
-            } else if y == 1.0 {
-                x
-            } else if y == 2.0 && x.fract() == 0.0 && x.abs() <= 100_000.0 {
-                x * x
-            } else if y == 3.0 && x.fract() == 0.0 && x.abs() <= 100_000.0 {
-                x * x * x
-            } else {
-                x.powf(y)
-            };
-            Ok(Value::float(value))
-        }
+        (Number::Int(x), Number::Int(y)) => Ok(Value::float((x as f64).powf(y as f64))),
+        (Number::Float(x), Number::Float(y)) => Ok(Value::float(x.powf(y))),
         _ => unreachable!("same-type numeric pair checked by caller"),
     }
 }
@@ -944,11 +903,11 @@ fn numeric_binary(op: BinaryOp, a: Number, b: Number, line: usize) -> IResult<Va
         BinaryOp::Div => div_numbers(a, b, line),
         BinaryOp::Rem => match (a, b) {
             (Number::Int(x), Number::Int(y)) => {
-                if y == 0 { return Err(err_kind_static(line, "zero_division", "division by zero (in '%')")); }
+                if y == 0 { return Err(err_kind(line, "zero_division", "division by zero (in '%')")); }
                 if x == i64::MIN && y == -1 { Ok(Value::int(0)) } else { Ok(Value::int(x % y)) }
             }
             (Number::Float(x), Number::Float(y)) => {
-                if y == 0.0 { return Err(err_kind_static(line, "zero_division", "division by zero (in '%')")); }
+                if y == 0.0 { return Err(err_kind(line, "zero_division", "division by zero (in '%')")); }
                 Ok(Value::float(x % y))
             }
             _ => unreachable!("same-type numeric pair checked by caller"),

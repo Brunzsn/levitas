@@ -1,7 +1,6 @@
 //! Native function value types, exports, validation, and native module descriptors.
 
 use super::*;
-use std::rc::Rc;
 
 pub type NativeFn = fn(&mut dyn HostContext, &[Value]) -> NativeResult;
 
@@ -312,11 +311,12 @@ pub fn validate_export_params(arity: Arity, params: &[String]) -> Result<(), Str
     if params.is_empty() {
         return Ok(());
     }
-    for (index, param) in params.iter().enumerate() {
+    let mut seen: HashSet<&str> = HashSet::with_capacity(params.len());
+    for param in params {
         if !is_valid_export_name(param) {
             return Err(format!("invalid parameter name '{}'", param));
         }
-        if params[..index].iter().any(|prev| prev == param) {
+        if !seen.insert(param.as_str()) {
             return Err(format!("duplicate parameter '{}'", param));
         }
     }
@@ -337,12 +337,13 @@ pub fn validate_export_params(arity: Arity, params: &[String]) -> Result<(), Str
 }
 
 pub fn validate_exports(module_name: &str, exports: &[NativeExport]) -> Result<(), String> {
-    for (index, export) in exports.iter().enumerate() {
+    let mut seen: HashSet<&str> = HashSet::new();
+    for export in exports {
         let name = export.name();
         if !is_valid_export_name(name) {
             return Err(format!("invalid export name '{}' in native module '{}'", name, module_name));
         }
-        if exports[..index].iter().any(|prev| prev.name() == name) {
+        if !seen.insert(name) {
             return Err(format!("duplicate export '{}' in native module '{}'", name, module_name));
         }
         if let Some(arity) = export.arity() {
@@ -356,50 +357,28 @@ pub fn validate_exports(module_name: &str, exports: &[NativeExport]) -> Result<(
 }
 
 #[derive(Clone)]
-struct NativeModuleInner {
+pub struct NativeModule {
     name: String,
     exports: Vec<NativeExport>,
     host_types: Vec<Rc<HostDescriptor>>,
     init: Option<NativeInitFn>,
-    validated: std::cell::Cell<bool>,
-}
-
-/// Immutable native module descriptor. Clones share the descriptor payload
-/// through one `Rc`; builder methods use copy-on-write so a cloned
-/// descriptor can still be extended without disturbing the original.
-#[derive(Clone)]
-pub struct NativeModule {
-    inner: Rc<NativeModuleInner>,
 }
 
 impl std::fmt::Debug for NativeModule {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NativeModule")
-            .field("name", &self.inner.name)
-            .field("exports", &self.inner.exports.iter().map(|e| e.name()).collect::<Vec<_>>())
+            .field("name", &self.name)
+            .field("exports", &self.exports.iter().map(|e| e.name()).collect::<Vec<_>>())
             .finish_non_exhaustive()
     }
 }
 
 impl NativeModule {
-    fn inner_mut(&mut self) -> &mut NativeModuleInner {
-        let inner = Rc::make_mut(&mut self.inner);
-        inner.validated.set(false);
-        inner
-    }
     pub fn new(name: impl Into<String>) -> Self {
-        NativeModule {
-            inner: Rc::new(NativeModuleInner {
-                name: name.into(),
-                exports: Vec::new(),
-                host_types: Vec::new(),
-                init: None,
-                validated: std::cell::Cell::new(false),
-            }),
-        }
+        NativeModule { name: name.into(), exports: Vec::new(), host_types: Vec::new(), init: None }
     }
     pub fn function(mut self, name: impl Into<String>, arity: Arity, func: NativeFn) -> Self {
-        self.inner_mut().exports.push(NativeExport::function(name, arity, func));
+        self.exports.push(NativeExport::function(name, arity, func));
         self
     }
     /// Declare a synchronous native function export with parameter names for
@@ -411,7 +390,7 @@ impl NativeModule {
         params: impl IntoIterator<Item = impl Into<String>>,
         func: NativeFn,
     ) -> Self {
-        self.inner_mut().exports.push(NativeExport::function_with_params(name, arity, params, func));
+        self.exports.push(NativeExport::function_with_params(name, arity, params, func));
         self
     }
     /// Declare an async native function export (SPEC 10.6): the
@@ -419,7 +398,7 @@ impl NativeModule {
     /// calling it (through the executor bridge) returns an
     /// unstarted lazy task whose start runs `func` as the producer.
     pub fn async_function(mut self, name: impl Into<String>, arity: Arity, func: AsyncNativeFn) -> Self {
-        self.inner_mut().exports.push(NativeExport::async_function(name, arity, func));
+        self.exports.push(NativeExport::async_function(name, arity, func));
         self
     }
     /// Declare an async native function export with parameter names for
@@ -431,100 +410,92 @@ impl NativeModule {
         params: impl IntoIterator<Item = impl Into<String>>,
         func: AsyncNativeFn,
     ) -> Self {
-        self.inner_mut().exports.push(NativeExport::async_function_with_params(name, arity, params, func));
+        self.exports.push(NativeExport::async_function_with_params(name, arity, params, func));
         self
     }
     pub fn constant(mut self, name: impl Into<String>, value: Value) -> Self {
-        self.inner_mut().exports.push(NativeExport::constant(name, value));
+        self.exports.push(NativeExport::constant(name, value));
         self
     }
     pub fn export(mut self, export: NativeExport) -> Self {
-        self.inner_mut().exports.push(export);
+        self.exports.push(export);
         self
     }
     pub fn host_type(mut self, descriptor: Rc<HostDescriptor>) -> Self {
         // A host type declared by a NativeModule belongs to that module.
         // Normalize the descriptor's module identity so runtime namespace
         // exposure and nominal type tests agree with the checker interface.
-        let module_name = self.inner.name.clone();
         let descriptor = if descriptor.module().is_none() {
             let mut normalized = (*descriptor).clone();
-            normalized.module = Some(module_name);
+            normalized.module = Some(self.name.clone());
             Rc::new(normalized)
         } else {
             descriptor
         };
-        self.inner_mut().host_types.push(descriptor);
+        self.host_types.push(descriptor);
         self
     }
     /// Register a built-in static host descriptor that remains type-name-only
     /// (no namespace HostType export / nominal module identity), matching the
     /// interpreter's built-in host types (SPEC §10.5).
     pub fn host_type_builtin(mut self, descriptor: Rc<HostDescriptor>) -> Self {
-        self.inner_mut().host_types.push(descriptor);
+        self.host_types.push(descriptor);
         self
     }
     pub fn init(mut self, hook: NativeInitFn) -> Self {
-        self.inner_mut().init = Some(hook);
+        self.init = Some(hook);
         self
     }
-    pub fn name(&self) -> &str { &self.inner.name }
-    pub fn exports(&self) -> &[NativeExport] { &self.inner.exports }
-    pub fn host_types(&self) -> &[Rc<HostDescriptor>] { &self.inner.host_types }
-    pub fn init_hook(&self) -> Option<NativeInitFn> { self.inner.init }
+    pub fn name(&self) -> &str { &self.name }
+    pub fn exports(&self) -> &[NativeExport] { &self.exports }
+    pub fn host_types(&self) -> &[Rc<HostDescriptor>] { &self.host_types }
+    pub fn init_hook(&self) -> Option<NativeInitFn> { self.init }
     pub fn validate(&self) -> Result<(), String> {
-        if self.inner.validated.get() {
-            return Ok(());
-        }
-        let name = &self.inner.name;
-        let exports = &self.inner.exports;
-        if !is_valid_dotted_name(name) {
+        if !is_valid_dotted_name(&self.name) {
             return Err(format!(
                 "invalid native module name '{}': expected a dotted name made of identifiers",
-                name
+                self.name
             ));
         }
-        validate_exports(name, exports)?;
-        for (index, desc) in self.inner.host_types.iter().enumerate() {
+        validate_exports(&self.name, &self.exports)?;
+        let export_names: HashSet<&str> = self.exports.iter().map(|e| e.name()).collect();
+        let mut host_names: HashSet<&str> = HashSet::new();
+        for desc in &self.host_types {
             desc.validate()?;
             let host_name = desc.name();
             if let Some(module) = desc.module() {
-                if module != name {
+                if module != self.name {
                     return Err(format!(
                         "native module '{}' declares host type '{}' with defining module '{}'",
-                        name, host_name, module
+                        self.name, host_name, module
                     ));
                 }
             }
-            if exports.iter().any(|export| export.name() == host_name) {
+            if export_names.contains(host_name) {
                 return Err(format!(
                     "native module '{}' declares host type '{}' with the same name as a value export",
-                    name, host_name
+                    self.name, host_name
                 ));
             }
-            if self.inner.host_types[..index]
-                .iter()
-                .any(|prev| prev.name() == host_name)
-            {
+            if !host_names.insert(host_name) {
                 return Err(format!(
                     "native module '{}' declares duplicate host type '{}'",
-                    name, host_name
+                    self.name, host_name
                 ));
             }
             if desc.is_iterator() && desc.method("next").is_some() {
                 return Err(format!(
                     "native module '{}' host type '{}' declares method 'next' which collides with its iterator hook",
-                    name, host_name
+                    self.name, host_name
                 ));
             }
             if desc.has_close() && desc.method("close").is_some() {
                 return Err(format!(
                     "native module '{}' host type '{}' declares method 'close' which collides with its close hook",
-                    name, host_name
+                    self.name, host_name
                 ));
             }
         }
-        self.inner.validated.set(true);
         Ok(())
     }
     pub fn build(self) -> Result<Self, String> {

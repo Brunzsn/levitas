@@ -54,26 +54,7 @@ pub fn numbers_cmp(a: Number, b: Number) -> Option<std::cmp::Ordering> {
 /// NaN). Writing through `fmt::Write` allocates nothing in the sink itself.
 pub fn write_number<W: fmt::Write>(out: &mut W, n: Number) -> fmt::Result {
     match n {
-        Number::Int(i) => {
-            let mut buf = [0u8; 20];
-            let mut pos = buf.len();
-            let negative = i < 0;
-            let mut magnitude = i.unsigned_abs();
-            if magnitude == 0 {
-                buf[pos - 1] = b'0';
-                pos -= 1;
-            } else {
-                while magnitude > 0 {
-                    pos -= 1;
-                    buf[pos] = b'0' + (magnitude % 10) as u8;
-                    magnitude /= 10;
-                }
-            }
-            if negative {
-                out.write_char('-')?;
-            }
-            out.write_str(std::str::from_utf8(&buf[pos..]).expect("ASCII digits"))
-        }
+        Number::Int(i) => write!(out, "{}", i),
         Number::Float(f) => {
             if f == 0.0 { out.write_str("0") } else { write!(out, "{}", f) }
         }

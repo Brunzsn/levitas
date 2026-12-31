@@ -15,7 +15,6 @@ use std::collections::{HashMap, HashSet};
 mod control;
 mod local_folding;
 mod ops;
-mod sroa;
 mod temp_coalescing;
 
 /// Facts from the source SSA/lowering pass that guide peephole decisions but
@@ -893,8 +892,6 @@ impl<'a> Peephole<'a> {
             self.rule_a();
             self.rule_x();
             self.rule_s();
-            self.rule_cf();
-            self.rule_sroa();
             self.rule_c();
             self.rule_y();
             self.rule_bp();

@@ -22,16 +22,14 @@ use super::std_task_module;
 #[cfg(feature = "time")]
 use super::std_time_module;
 
-// Every bundled native module (SPEC 10.5/10.6), as descriptors only:
-// building this list allocates no namespaces and runs no module code, so
-// an embedder that never imports a module pays nothing for it. The CLI
-// enables all bundled modules; embedders may register a subset. Future
-// bundled modules register themselves here, and the embedding
-// builder's enable-all/subset selection picks them up.
-thread_local! {
-    /// Descriptors are immutable and cheap to clone (shared `Rc` payload),
-    /// so each thread builds the registry once and hands out shallow clones.
-    static BUNDLED_MODULES_CACHE: Vec<NativeModule> = vec![
+/// Every bundled native module (SPEC 10.5/10.6), as descriptors only:
+/// building this list allocates no namespaces and runs no module code, so
+/// an embedder that never imports a module pays nothing for it. The CLI
+/// enables all bundled modules; embedders may register a subset. Future
+/// bundled modules register themselves here, and the embedding
+/// builder's enable-all/subset selection picks them up.
+pub fn bundled_modules() -> Vec<NativeModule> {
+    vec![
         #[cfg(feature = "math")]
         math_module(),
         #[cfg(feature = "json")]
@@ -52,15 +50,11 @@ thread_local! {
         std_env_module(),
         #[cfg(feature = "process")]
         std_process_module(),
-    ];
-}
-
-pub fn bundled_modules() -> Vec<NativeModule> {
-    BUNDLED_MODULES_CACHE.with(|modules| modules.clone())
+    ]
 }
 
 /// Names of the bundled modules in 'bundled_modules()', in registry order.
 pub fn bundled_module_names() -> Vec<String> {
-    BUNDLED_MODULES_CACHE.with(|modules| modules.iter().map(|m| m.name().to_string()).collect())
+    bundled_modules().iter().map(|m| m.name().to_string()).collect()
 }
 

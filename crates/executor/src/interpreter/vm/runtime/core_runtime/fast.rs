@@ -8,13 +8,11 @@
 
 use super::*;
 use crate::interpreter::vm::bytecode::core::{
-    sign_extend_16, sign_extend_24, word_a, word_b, word_c, word_opcode, CoreCallDesc,
-    CoreConstructDesc, CoreConstructHead, CoreForDesc, CoreMethodDesc, CoreMethodReceiver, CorePattern,
-    CorePlaceSegment, CoreSlotRef, CoreTypeTestDesc, CoreValue, COMPACT_CONST_FLAG,
+    sign_extend_16, sign_extend_24, word_a, word_b, word_c, word_opcode, CoreForDesc,
+    CoreMethodReceiver, CorePlaceSegment, CoreSlotRef, CoreValue, COMPACT_CONST_FLAG,
 };
 use crate::interpreter::vm::bytecode::core_isa::CoreOp;
 use levitas_core::ops::MethodId;
-use levitas_core::value::RecordVal;
 use levitas_core::Number;
 
 /// Direct numeric/comparison fast path mirroring the success cases of
@@ -70,19 +68,7 @@ pub(in crate::interpreter) fn fast_binary_value(
                         }
                     }
                     // `**` always produces a float (SPEC 5.2), even int/int.
-                    CoreOp::Pow => {
-                        if (0..=3).contains(&b) && a.unsigned_abs() <= 100_000 {
-                            let base = a as f64;
-                            Some(Value::float(match b {
-                                0 => 1.0,
-                                1 => base,
-                                2 => base * base,
-                                _ => base * base * base,
-                            }))
-                        } else {
-                            Some(Value::float((a as f64).powf(b as f64)))
-                        }
-                    }
+                    CoreOp::Pow => Some(Value::float((a as f64).powf(b as f64))),
                     CoreOp::BitAnd => Some(Value::int(a & b)),
                     CoreOp::BitOr => Some(Value::int(a | b)),
                     CoreOp::BitXor => Some(Value::int(a ^ b)),
@@ -124,17 +110,7 @@ pub(in crate::interpreter) fn fast_binary_value(
                             Some(Value::float(a % b))
                         }
                     }
-                    CoreOp::Pow => Some(Value::float(if b == 0.0 {
-                        1.0
-                    } else if b == 1.0 {
-                        a
-                    } else if b == 2.0 && a.fract() == 0.0 && a.abs() <= 100_000.0 {
-                        a * a
-                    } else if b == 3.0 && a.fract() == 0.0 && a.abs() <= 100_000.0 {
-                        a * a * a
-                    } else {
-                        a.powf(b)
-                    })),
+                    CoreOp::Pow => Some(Value::float(a.powf(b))),
                     CoreOp::Lt | CoreOp::LtEq | CoreOp::Gt | CoreOp::GtEq => {
                         let ord = a.partial_cmp(&b)?;
                         Some(Value::Bool(match op {
@@ -382,329 +358,6 @@ fn fast_for_next_step(
                 Some(done)
             }
         }
-        _ => None,
-    }
-}
-
-#[inline(always)]
-fn fast_finish_call(
-    proto: &CoreProto,
-    regs: &mut [Option<Value>],
-    desc: &CoreCallDesc,
-    a_idx: usize,
-    result: Value,
-    ip: &mut usize,
-    next: usize,
-) -> bool {
-    if a_idx >= regs.len() {
-        return false;
-    }
-    for source in &desc.args {
-        if let CoreValue::Register(reg) = *source {
-            let reg = reg as usize;
-            if reg >= proto.local_count as usize && reg < regs.len() {
-                core_release_temp_slot(&mut regs[reg]);
-            }
-        }
-    }
-    regs[a_idx] = if desc.discard {
-        Some(Value::None)
-    } else {
-        Some(result)
-    };
-    *ip = next;
-    true
-}
-
-#[inline(always)]
-fn fast_finish_method_result(
-    proto: &CoreProto,
-    regs: &mut [Option<Value>],
-    desc: &CoreMethodDesc,
-    a_idx: usize,
-    result: Value,
-    ip: &mut usize,
-    next: usize,
-) -> bool {
-    regs[a_idx] = if desc.discard {
-        Some(Value::None)
-    } else {
-        Some(result)
-    };
-    *ip = next;
-    if !desc.discard {
-        if let Some(fused_ip) = fast_fuse_after_call(proto, regs, next, a_idx as u32) {
-            *ip = fused_ip;
-        }
-    }
-    true
-}
-
-/// Fuse a completed single-argument builtin call with the immediately
-/// following binary operation or branch that reads its result register.
-/// Returns the next instruction pointer on success, or `None` to leave the
-/// following instruction for the normal dispatch step.
-#[inline(always)]
-fn fast_fuse_after_call(
-    proto: &CoreProto,
-    regs: &mut [Option<Value>],
-    next_ip: usize,
-    call_dst: u32,
-) -> Option<usize> {
-    if call_dst >= 0x80 {
-        return None;
-    }
-    let next_word = *proto.code.get(next_ip)?;
-    if word_opcode(next_word) == CoreOp::Wide.opcode() {
-        return None;
-    }
-    let op = CoreOp::from_opcode(word_opcode(next_word))?;
-    if op == CoreOp::JumpIfFalse {
-        if word_a(next_word) != call_dst {
-            return None;
-        }
-        let a = call_dst as usize;
-        if a >= regs.len() {
-            return None;
-        }
-        let cond = regs[a].as_ref()?;
-        let next_after = if !cond.truthy() {
-            let delta = sign_extend_16(next_word >> 16);
-            let target = next_ip as i64 + delta as i64;
-            if target < 0 || target as usize > proto.code.len() {
-                return None;
-            }
-            target as usize
-        } else {
-            next_ip + 1
-        };
-        if !proto.consume_masks.is_empty() {
-            if let Some(&mask) = proto.consume_masks.get(next_ip) {
-                if mask & 1 != 0 && a >= proto.local_count as usize {
-                    regs[a] = Some(Value::None);
-                }
-            }
-        }
-        return Some(next_after);
-    }
-    if !matches!(
-        op,
-        CoreOp::Add
-            | CoreOp::Sub
-            | CoreOp::Mul
-            | CoreOp::Div
-            | CoreOp::Rem
-            | CoreOp::Pow
-            | CoreOp::BitAnd
-            | CoreOp::BitOr
-            | CoreOp::BitXor
-            | CoreOp::Shl
-            | CoreOp::Shr
-            | CoreOp::Eq
-            | CoreOp::NotEq
-            | CoreOp::Lt
-            | CoreOp::LtEq
-            | CoreOp::Gt
-            | CoreOp::GtEq
-    ) {
-        return None;
-    }
-    let b = word_b(next_word);
-    let c = word_c(next_word);
-    let uses_b = b & COMPACT_CONST_FLAG == 0 && b as u32 == call_dst;
-    let uses_c = c & COMPACT_CONST_FLAG == 0 && c as u32 == call_dst;
-    if !uses_b && !uses_c {
-        return None;
-    }
-    let a_dest = word_a(next_word) as usize;
-    if a_dest >= regs.len() {
-        return None;
-    }
-    let out = {
-        let l = fast_compact_rk_ref(regs, proto, b)?;
-        let r = fast_compact_rk_ref(regs, proto, c)?;
-        fast_binary_value(op, l, r)?
-    };
-    let branch_truthy = out.truthy();
-    regs[a_dest] = Some(out);
-    if !proto.consume_masks.is_empty() {
-        if let Some(&mask) = proto.consume_masks.get(next_ip) {
-            if mask & 1 != 0 && b & COMPACT_CONST_FLAG == 0 {
-                let reg = b as usize;
-                if reg >= proto.local_count as usize && reg < regs.len() {
-                    regs[reg] = Some(Value::None);
-                }
-            }
-            if mask & 2 != 0 && c & COMPACT_CONST_FLAG == 0 {
-                let reg = c as usize;
-                if reg >= proto.local_count as usize && reg < regs.len() {
-                    regs[reg] = Some(Value::None);
-                }
-            }
-        }
-    }
-    if matches!(
-        op,
-        CoreOp::Eq | CoreOp::NotEq | CoreOp::Lt | CoreOp::LtEq | CoreOp::Gt | CoreOp::GtEq
-    ) {
-        if let Some(&branch_word) = proto.code.get(next_ip + 1) {
-            if word_opcode(branch_word) == CoreOp::JumpIfFalse.opcode()
-                && word_a(branch_word) == a_dest as u32
-            {
-                let delta = sign_extend_16(branch_word >> 16);
-                let target = (next_ip + 1) as i64 + delta as i64;
-                if target >= 0 && target as usize <= proto.code.len() {
-                    return Some(if branch_truthy {
-                        next_ip + 2
-                    } else {
-                        target as usize
-                    });
-                }
-            }
-        }
-    }
-    Some(next_ip + 1)
-}
-
-#[inline(always)]
-fn fast_single_arg_builtin(
-    name: &str,
-    proto: &CoreProto,
-    regs: &[Option<Value>],
-    source: CoreValue,
-) -> Option<Value> {
-    let arg = fast_operand_ref(regs, proto, source)?;
-    match name {
-        "float" => match arg {
-            Value::Number(Number::Int(i)) => Some(Value::float(*i as f64)),
-            Value::Number(Number::Float(f)) => Some(Value::float(*f)),
-            Value::Bool(b) => Some(Value::float(f64::from(*b as u8))),
-            _ => None,
-        },
-        "integer" => match arg {
-            Value::Number(Number::Int(i)) => Some(Value::int(*i)),
-            Value::Number(Number::Float(f)) => {
-                let t = f.trunc();
-                if f.is_finite()
-                    && t >= -9223372036854775808.0
-                    && t < 9223372036854775808.0
-                {
-                    Some(Value::int(t as i64))
-                } else {
-                    None
-                }
-            }
-            Value::Bool(b) => Some(Value::int(i64::from(*b))),
-            _ => None,
-        },
-        "boolean" => Some(Value::Bool(arg.truthy())),
-        "type" => Some(arg.type_name_value()),
-        "length" => fast_length(arg).map(Value::int),
-        "string" => match arg {
-            Value::Str(_) => Some(arg.clone()),
-            _ => None,
-        },
-        "bytes" => match arg {
-            Value::Bytes(_) => Some(arg.clone()),
-            _ => None,
-        },
-        "abs" => match arg {
-            Value::Number(Number::Int(i)) => i.checked_abs().map(Value::int),
-            Value::Number(Number::Float(f)) => Some(Value::float(f.abs())),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// Non-fallible subset of runtime type tests: returns `None` when the
-/// descriptor needs nominal/type-registry resolution or function metadata
-/// and must go through the generic pattern path.
-#[inline(always)]
-fn fast_type_test_leaf(desc: &CoreTypeTestDesc, value: &Value) -> Option<bool> {
-    match desc {
-        CoreTypeTestDesc::Any => Some(true),
-        CoreTypeTestDesc::Never => Some(false),
-        CoreTypeTestDesc::None => Some(matches!(value, Value::None)),
-        CoreTypeTestDesc::Bool => Some(matches!(value, Value::Bool(_))),
-        CoreTypeTestDesc::Int => Some(matches!(value, Value::Number(Number::Int(_)))),
-        CoreTypeTestDesc::Float => Some(matches!(value, Value::Number(Number::Float(_)))),
-        CoreTypeTestDesc::String => Some(matches!(value, Value::Str(_))),
-        CoreTypeTestDesc::Bytes => Some(matches!(value, Value::Bytes(_))),
-        CoreTypeTestDesc::Error => Some(matches!(value, Value::Error(_))),
-        CoreTypeTestDesc::Task(_) => Some(matches!(value, Value::Task(_))),
-        CoreTypeTestDesc::Channel(_) => Some(matches!(value, Value::Channel(_))),
-        CoreTypeTestDesc::Cell(_) => Some(matches!(value, Value::Cell(_))),
-        CoreTypeTestDesc::Iterator(_) => Some(match value {
-            Value::Host(host) => host.descriptor().is_iterator(),
-            _ => false,
-        }),
-        _ => None,
-    }
-}
-
-#[inline]
-fn fast_type_test(
-    proto: &CoreProto,
-    desc: &CoreTypeTestDesc,
-    value: &Value,
-) -> Option<bool> {
-    if let Some(result) = fast_type_test_leaf(desc, value) {
-        return Some(result);
-    }
-    match desc {
-        CoreTypeTestDesc::List(inner) => match value {
-            Value::List(items) => {
-                for item in items.iter() {
-                    let matched = match fast_type_test_leaf(inner, item) {
-                        Some(result) => result,
-                        None => fast_type_test(proto, inner, item)?,
-                    };
-                    if !matched {
-                        return Some(false);
-                    }
-                }
-                Some(true)
-            }
-            _ => Some(false),
-        },
-        CoreTypeTestDesc::Map(key_desc, value_desc) => match value {
-            Value::Map(pairs) => {
-                for (key, val) in pairs.iter() {
-                    let key_ok = match fast_type_test_leaf(key_desc, key) {
-                        Some(result) => result,
-                        None => fast_type_test(proto, key_desc, key)?,
-                    };
-                    if !key_ok {
-                        return Some(false);
-                    }
-                    let value_ok = match fast_type_test_leaf(value_desc, val) {
-                        Some(result) => result,
-                        None => fast_type_test(proto, value_desc, val)?,
-                    };
-                    if !value_ok {
-                        return Some(false);
-                    }
-                }
-                Some(true)
-            }
-            _ => Some(false),
-        },
-        CoreTypeTestDesc::Optional(inner) => match value {
-            Value::None => Some(true),
-            other => match fast_type_test_leaf(inner, other) {
-                Some(result) => Some(result),
-                None => fast_type_test(proto, inner, other),
-            },
-        },
-        CoreTypeTestDesc::Host(name_idx) => {
-            let name = proto.names.get(*name_idx as usize)?.as_str();
-            Some(match value {
-                Value::Host(host) => host.type_name() == name,
-                _ => false,
-            })
-        }
-        CoreTypeTestDesc::Function { .. } | CoreTypeTestDesc::Nominal { .. } => None,
         _ => None,
     }
 }
@@ -1153,177 +806,6 @@ pub(in crate::interpreter) fn try_core_fast_step(
             *ip = next_ip;
             true
         }
-        CoreOp::MakeList => {
-            let Some(desc) = proto.list_descs.get(b as usize) else {
-                return false;
-            };
-            let a_idx = a as usize;
-            if a_idx >= regs.len() {
-                return false;
-            }
-            for item in &desc.items {
-                let exists = match *item {
-                    CoreValue::Const(idx) => proto.constants.get(idx as usize).is_some(),
-                    CoreValue::Register(reg) => regs
-                        .get(reg as usize)
-                        .and_then(|v| v.as_ref())
-                        .is_some(),
-                };
-                if !exists {
-                    return false;
-                }
-            }
-            for (idx, item) in desc.items.iter().enumerate() {
-                if let CoreValue::Register(reg) = *item {
-                    let reg = reg as usize;
-                    if reg >= proto.local_count as usize
-                        && !regs
-                            .get(reg)
-                            .and_then(|v| v.as_ref())
-                            .is_some_and(core_scalar_value)
-                        && desc.items[..idx]
-                            .iter()
-                            .any(|prev| matches!(prev, CoreValue::Register(p) if *p as usize == reg))
-                    {
-                        return false;
-                    }
-                }
-            }
-            let mut items = Vec::with_capacity(desc.items.len());
-            for item in &desc.items {
-                let Some(value) = fast_take_operand(proto, regs, *item) else {
-                    return false;
-                };
-                items.push(value);
-            }
-            regs[a_idx] = Some(Value::list(items));
-            *ip = next;
-            true
-        }
-        CoreOp::TestPattern => {
-            let Some(desc) = proto.patterns.get(a as usize) else {
-                return false;
-            };
-            let b_idx = b as usize;
-            let c_idx = c as usize;
-            if b_idx >= regs.len() || c_idx >= regs.len() {
-                return false;
-            }
-            let Some(value) = regs[b_idx].as_ref() else {
-                return false;
-            };
-            let matched = match desc {
-                CorePattern::Wildcard => true,
-                CorePattern::Literal(idx) => {
-                    let Some(literal) = proto.constants.get(*idx as usize) else {
-                        return false;
-                    };
-                    literal == value
-                }
-                CorePattern::TypeTest(test) => {
-                    let Some(matched) = fast_type_test(proto, test, value) else {
-                        return false;
-                    };
-                    matched
-                }
-                _ => return false,
-            };
-            regs[c_idx] = Some(Value::Bool(matched));
-            // Fuse an immediately following JUMP_IF_FALSE on the test result
-            // (the common `if x is T` shape) into this dispatch step.
-            if let Some(&next_word) = proto.code.get(next) {
-                if word_opcode(next_word) == CoreOp::JumpIfFalse.opcode()
-                    && word_a(next_word) == c
-                {
-                    let delta = sign_extend_16(next_word >> 16);
-                    let target = next as i64 + delta as i64;
-                    if target >= 0 && target as usize <= proto.code.len() {
-                        *ip = if matched {
-                            next + 1
-                        } else {
-                            target as usize
-                        };
-                        return true;
-                    }
-                }
-            }
-            *ip = next;
-            true
-        }
-        CoreOp::Construct => {
-            let Some(desc) = proto.constructs.get(b as usize) else {
-                return false;
-            };
-            let CoreConstructDesc::Construct {
-                head: CoreConstructHead::Value(CoreValue::Const(head_idx)),
-                fields,
-            } = desc
-            else {
-                return false;
-            };
-            let Some(Value::RecordType(record_type)) = proto.constants.get(*head_idx as usize)
-            else {
-                return false;
-            };
-            let declared = record_type.fields();
-            if declared.len() != fields.len()
-                || fields.len() != fields.iter().zip(declared.iter()).filter(|((name_idx, _), decl)| {
-                    proto
-                        .names
-                        .get(*name_idx as usize)
-                        .is_some_and(|name| name == *decl)
-                }).count()
-                || declared.iter().enumerate().any(|(idx, name)| declared[..idx].contains(name))
-            {
-                return false;
-            }
-            let a_idx = a as usize;
-            if a_idx >= regs.len() {
-                return false;
-            }
-            for (_, source) in fields {
-                let exists = match *source {
-                    CoreValue::Const(idx) => proto.constants.get(idx as usize).is_some(),
-                    CoreValue::Register(reg) => regs
-                        .get(reg as usize)
-                        .and_then(|v| v.as_ref())
-                        .is_some(),
-                };
-                if !exists {
-                    return false;
-                }
-            }
-            for (idx, (_, source)) in fields.iter().enumerate() {
-                if let CoreValue::Register(reg) = *source {
-                    let reg = reg as usize;
-                    if reg >= proto.local_count as usize
-                        && !regs
-                            .get(reg)
-                            .and_then(|v| v.as_ref())
-                            .is_some_and(core_scalar_value)
-                        && fields[..idx].iter().any(|(_, prev)| {
-                            matches!(prev, CoreValue::Register(p) if *p as usize == reg)
-                        })
-                    {
-                        return false;
-                    }
-                }
-            }
-            let record_type = record_type.clone();
-            let mut values = Vec::with_capacity(declared.len());
-            for (_, source) in fields {
-                let Some(value) = fast_take_operand(proto, regs, *source) else {
-                    return false;
-                };
-                values.push(value);
-            }
-            regs[a_idx] = Some(Value::Record(Rc::new(RecordVal {
-                typ: record_type,
-                fields: values,
-            })));
-            *ip = next;
-            true
-        }
         CoreOp::GetIndex => {
             let Some(desc) = proto.index_descs.get(c as usize) else {
                 return false;
@@ -1426,32 +908,6 @@ pub(in crate::interpreter) fn try_core_fast_step(
                 return false;
             }
             match desc.method_id {
-                MethodId::Copy => {
-                    if !desc.args.is_empty() {
-                        return false;
-                    }
-                    let result = match &desc.receiver {
-                        CoreMethodReceiver::Place(place) => {
-                            if !place.segments.is_empty() {
-                                return false;
-                            }
-                            let CoreSlotRef::Local(local) = place.root else {
-                                return false;
-                            };
-                            let Some(Some(value)) = regs.get(local as usize) else {
-                                return false;
-                            };
-                            value.clone()
-                        }
-                        CoreMethodReceiver::Value(source) => {
-                            let Some(value) = fast_take_operand(proto, regs, *source) else {
-                                return false;
-                            };
-                            value
-                        }
-                    };
-                    fast_finish_method_result(proto, regs, desc, a_idx, result, ip, next)
-                }
                 MethodId::Get => {
                     if !matches!(desc.args.len(), 1 | 2) {
                         return false;
@@ -1530,7 +986,13 @@ pub(in crate::interpreter) fn try_core_fast_step(
                         },
                         _ => return false,
                     };
-                    fast_finish_method_result(proto, regs, desc, a_idx, result, ip, next)
+                    regs[a_idx] = if desc.discard {
+                        Some(Value::None)
+                    } else {
+                        Some(result)
+                    };
+                    *ip = next;
+                    true
                 }
                 MethodId::Find => {
                     if desc.args.len() != 1 {
@@ -2292,26 +1754,6 @@ pub(in crate::interpreter) fn try_core_fast_step(
             if let Some(callee_name) = static_builtin_name {
                 if !desc.kwargs.is_empty() {
                     return false;
-                }
-                if desc.args.len() == 1 {
-                    let a_idx = a as usize;
-                    if a_idx >= regs.len() {
-                        return false;
-                    }
-                    if let Some(result) =
-                        fast_single_arg_builtin(callee_name, proto, regs, desc.args[0])
-                    {
-                        let finished =
-                            fast_finish_call(proto, regs, desc, a_idx, result, ip, next);
-                        if finished && !desc.discard {
-                            if let Some(fused_ip) =
-                                fast_fuse_after_call(proto, regs, next, a_idx as u32)
-                            {
-                                *ip = fused_ip;
-                            }
-                        }
-                        return finished;
-                    }
                 }
                 let Some(builtin_id) = levitas_stdlib::BuiltinId::from_name(callee_name) else {
                     return false;
