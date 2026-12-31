@@ -1,9 +1,14 @@
 import lvtestplugin as p
-items = range(5000)
-function run() {
+items: list<int> = range(5000)
+function run() -> int {
   s = 0
-  for x in p.make_seq(items) {
-    s += x
+  raw = p.make_seq(items)
+  if raw is p.seq {
+    for x in raw {
+      if x is int {
+        s += x
+      }
+    }
   }
   return s
 }

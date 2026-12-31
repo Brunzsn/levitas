@@ -1118,33 +1118,69 @@ impl<'w> Checker<'w> {
             },
             HostKind::Plugin { module, name } => {
                 let decl = self.world.host_type(&module, &name).cloned()?;
-                let decl_method = decl.methods.into_iter().find(|m| m.name == method)?;
-                if !decl_method.arity.allows(args.len()) {
-                    self.error_at(
-                        site,
-                        format!(
-                            "{}() expects {} argument(s), got {}",
-                            method,
-                            decl_method.arity.describe(),
-                            args.len()
-                        ),
-                    );
-                    for arg in args {
-                        self.check_expr(&arg.expr, None);
+                // Runtime synchronous dispatch checks protocol hooks before
+                // declared methods (core HostValue::dispatch_sync_method), so
+                // the checker mirrors that order. NativeModule/plugin metadata
+                // validation also rejects declared close/next methods that
+                // collide with the corresponding protocol hooks.
+                if method == "next" && decl.is_iterator {
+                    if !self.check_method_arity(method, args, &[0], line) {
+                        return Some(Ty::Never);
                     }
-                    return Some(Ty::Never);
+                    return Some(self.prelude_record("IteratorStep", vec![Ty::Any]));
                 }
-                for arg in args {
-                    self.check_arg(arg, &Ty::Any);
+                if method == "close" && decl.has_close {
+                    if !self.check_method_arity(method, args, &[0], line) {
+                        return Some(Ty::Never);
+                    }
+                    return Some(Ty::None);
                 }
-                // Mutating plugin host methods act through the shared handle
-                // (SPEC §7.1): allowed on locals, globals, captured/imported
-                // bindings, module namespaces, and temporaries alike.
-                Some(if decl_method.is_async {
-                    Ty::task(Ty::Any)
-                } else {
-                    Ty::Any
-                })
+                if let Some(decl_method) = decl.methods.into_iter().find(|m| m.name == method) {
+                    if !decl_method.arity.allows(args.len()) {
+                        self.error_at(
+                            site,
+                            format!(
+                                "{}() expects {} argument(s), got {}",
+                                method,
+                                decl_method.arity.describe(),
+                                args.len()
+                            ),
+                        );
+                        for arg in args {
+                            self.check_expr(&arg.expr, None);
+                        }
+                        return Some(Ty::Never);
+                    }
+                    // Trusted native/embedder signatures may declare concrete
+                    // parameter and return types; untyped plugin ABI methods
+                    // stay `any` boundaries.
+                    if let Some(sig) = &decl_method.sig {
+                        if !self.check_method_arity(method, args, &[sig.params.len()], line) {
+                            return Some(Ty::Never);
+                        }
+                        for (arg, param) in args.iter().zip(sig.params.iter()) {
+                            self.check_arg(arg, &param.ty);
+                        }
+                        let ret = self.resolve(&sig.ret);
+                        return Some(if decl_method.is_async || sig.is_async {
+                            Ty::task(ret)
+                        } else {
+                            ret
+                        });
+                    }
+                    for arg in args {
+                        self.check_arg(arg, &Ty::Any);
+                    }
+                    // Mutating plugin host methods act through the shared handle
+                    // (SPEC §7.1): allowed on locals, globals, captured/imported
+                    // bindings, module namespaces, and temporaries alike.
+                    return Some(if decl_method.is_async {
+                        Ty::task(Ty::Any)
+                    } else {
+                        Ty::Any
+                    });
+                }
+                None
             }
         }
     }

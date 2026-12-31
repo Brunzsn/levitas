@@ -1,8 +1,9 @@
 from std.json import stringify
-function run() {
-  v = []
+record Item { id: int, name: string, values: list<int> }
+function run() -> int {
+  v: list<Item> = []
   for i in range(32) {
-    v.append({"id": i, "name": "item" + string(i), "values": [i, i + 1, i + 2]})
+    v.append(Item { id: i, name: "item" + string(i), values: [i, i + 1, i + 2] })
   }
   s = 0
   for i in range(100) {

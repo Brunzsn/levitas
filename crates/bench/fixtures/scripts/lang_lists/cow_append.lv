@@ -1,4 +1,4 @@
-function run() {
+function run() -> int {
   base = range(64)
   s = 0
   for i in range(500) {

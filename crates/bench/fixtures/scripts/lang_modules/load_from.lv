@@ -1,2 +1,2 @@
 from util import triple
-x = triple(2)
+x: int = triple(2)

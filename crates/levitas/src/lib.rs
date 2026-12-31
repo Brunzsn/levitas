@@ -27,8 +27,11 @@
 //! project-root-relative `src` directory.
 
 use levitas_core::error::RuntimeError;
-use levitas_syntax::ast::Stmt;
+use levitas_syntax::ast::{Stmt, StmtKind};
 pub use levitas_core::Value;
+pub use levitas_types::{
+    CheckResult, CheckedModule, DiagnosticStyle, ModuleKind, TypeDiagnostic,
+};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -43,13 +46,16 @@ pub use levitas_core::host::{
 pub use levitas_core::host::Poll;
 pub use levitas_core::host::{HostOp, HostOpContext, HostWaker, WakeHandler};
 pub use levitas_executor::{DedicatedThreadIsolateSpawner, IsolateJoinHandle, IsolateSpawner};
+use std::rc::Rc;
 use std::sync::Arc;
 pub use levitas_core::Number;
 
 /// An uncaught-error report from a run entry point (SPEC 10.6/11.1).
-/// Carries the error `kind`, `message`, and source location. Display
-/// renders the SPEC 11.1 forms: parse errors as `PATH: line:col: msg`,
-/// runtime errors as `Error: line N: msg` (`Error: msg` for line 0).
+/// Carries the error `kind`, `message`, source location, and (for compile
+/// failures) all collected `diagnostics`. Display renders the SPEC 11.1
+/// forms: lex/parse errors as `PATH: line:col: msg`, compile/type errors as
+/// `PATH: line:col: error: MESSAGE` with optional notes, and runtime errors
+/// as `Error: line N: msg` (`Error: msg` for line 0).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ErrorReport {
     pub kind: String,
@@ -57,6 +63,9 @@ pub struct ErrorReport {
     pub line: usize,
     pub column: usize,
     pub path: Option<String>,
+    /// All compile-gate diagnostics collected in one pass (SPEC §11.1).
+    /// Empty for lex/parse/runtime reports; populated for compile failures.
+    pub diagnostics: Vec<TypeDiagnostic>,
 }
 
 impl ErrorReport {
@@ -73,6 +82,7 @@ impl ErrorReport {
             line,
             column,
             path,
+            diagnostics: Vec::new(),
         }
     }
 
@@ -92,14 +102,30 @@ impl ErrorReport {
         self.path.as_deref()
     }
 
-    /// Render as in SPEC 11.1 (file wrapper output for file runs).
+    /// Compile diagnostics attached to this report, in source order.
+    pub fn diagnostics(&self) -> &[TypeDiagnostic] {
+        &self.diagnostics
+    }
+
+    /// Render as in SPEC 11.1 (file wrapper output for file runs):
+    /// lex/parse position errors as `PATH: line:col: msg`, compile
+    /// diagnostics as `PATH: line:col: error: MESSAGE`, and runtime errors
+    /// as `Error: line N: msg` (`Error: msg` for line 0).
     pub fn render(&self) -> String {
+        if !self.diagnostics.is_empty() {
+            return self
+                .diagnostics
+                .iter()
+                .map(|d| d.render_with_notes())
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
         // Lex/parse position errors carry a column; runtime errors
         // whose kind is merely "parse" (e.g. from std.json) have
         // column 0 and render in the runtime `Error: line N:` form.
         if self.kind == "parse" && self.line > 0 && self.column > 0 {
             format!(
-                "{}:{}:{}: {}",
+                "{}: {}:{}: {}",
                 self.path.as_deref().unwrap_or("<source>"),
                 self.line,
                 self.column,
@@ -121,6 +147,7 @@ impl ErrorReport {
                 line,
                 column,
                 path: Some(path),
+                diagnostics: Vec::new(),
             };
         }
         let (kind, message, line) = e.into_parts();
@@ -130,6 +157,24 @@ impl ErrorReport {
             line,
             column: 0,
             path: None,
+            diagnostics: Vec::new(),
+        }
+    }
+
+    fn from_compile_diagnostics(diagnostics: Vec<TypeDiagnostic>) -> Self {
+        let syntax_only = !diagnostics.is_empty()
+            && diagnostics
+                .iter()
+                .all(|d| d.style == DiagnosticStyle::Syntax);
+        let first = diagnostics.first();
+        let kind = if syntax_only { "parse" } else { "compile" };
+        ErrorReport {
+            kind: kind.to_string(),
+            message: first.map(|d| d.message.clone()).unwrap_or_default(),
+            line: first.map(|d| d.line).unwrap_or(0),
+            column: first.map(|d| d.col).unwrap_or(0),
+            path: first.and_then(|d| d.path.clone()),
+            diagnostics,
         }
     }
 }
@@ -499,6 +544,9 @@ impl InterpreterBuilder {
     /// or duplicated.
     pub fn build(self) -> Result<Interpreter, BuildError> {
         let mut engine = levitas_executor::Interpreter::new();
+        let explicit_project_root = self.project_root.clone();
+        let dynamic_plugins = self.dynamic_plugins;
+        let plugin_search_dirs = self.plugin_search_dirs.clone();
         if let Some(root) = &self.project_root {
             engine.set_project_root(root.clone());
         }
@@ -570,13 +618,21 @@ impl InterpreterBuilder {
                 modules
             }
         };
+        let mut all_native_modules = enabled_modules.clone();
+        all_native_modules.extend(self.native_modules.iter().cloned());
         for module in enabled_modules {
             engine.register_bundled_module(module)?;
         }
         for module in self.native_modules {
             engine.register_native_module(module)?;
         }
-        Ok(Interpreter { inner: engine })
+        Ok(Interpreter {
+            inner: engine,
+            explicit_project_root,
+            dynamic_plugins,
+            plugin_search_dirs,
+            native_modules: all_native_modules,
+        })
     }
 }
 
@@ -587,6 +643,7 @@ fn parse_with_report(source: &str, display: &str) -> Result<Vec<Stmt>, ErrorRepo
         line: e.line,
         column: e.col,
         path: Some(display.to_string()),
+        diagnostics: Vec::new(),
     })
 }
 
@@ -596,6 +653,14 @@ fn parse_with_report(source: &str, display: &str) -> Result<Vec<Stmt>, ErrorRepo
 /// `call_function`.
 pub struct Interpreter {
     inner: levitas_executor::Interpreter,
+    /// Explicit project-root override supplied through the builder, if any.
+    explicit_project_root: Option<PathBuf>,
+    dynamic_plugins: bool,
+    plugin_search_dirs: Vec<PathBuf>,
+    /// Enabled bundled and embedder-registered native module descriptors.
+    /// Passed to the compile gate so enabled-module resolution and interfaces
+    /// match the executor's native registry exactly.
+    native_modules: Vec<NativeModule>,
 }
 
 impl std::fmt::Debug for Interpreter {
@@ -658,6 +723,13 @@ impl Interpreter {
 
     /// Run a source string as the entry module in the project-root
     /// environment. Parse errors are reported against `<source>`.
+    /// The whole reachable module graph is typechecked before any
+    /// module body executes (SPEC §4.13.7, §9.5).
+    ///
+    /// The gate always validates the current on-disk reachable sources even
+    /// when the executor has already cached an initialized module; edits to
+    /// an initialized dependency therefore surface as compile diagnostics
+    /// (stricter than the executor's initialized-module cache).
     pub fn run_source(&mut self, source: &str) -> Result<(), ErrorReport> {
         self.run_source_named("<source>", source)
     }
@@ -665,6 +737,9 @@ impl Interpreter {
     /// Like `run_source`, naming the source `name` in diagnostics.
     pub fn run_source_named(&mut self, name: &str, source: &str) -> Result<(), ErrorReport> {
         let stmts = parse_with_report(source, name)?;
+        let root = self.inner.project_root().to_path_buf();
+        let result = self.gate_source(name, source, &root, &stmts);
+        reject_compile_result(result)?;
         // Every run executes as a fresh entry module in the
         // project-root environment, regardless of whether the source
         // contains imports: entry globals from a previous run do not
@@ -676,7 +751,8 @@ impl Interpreter {
     }
 
     /// Run a file as the entry module in the project-root environment
-    /// (project-root discovery per SPEC 9.2 unless overridden).
+    /// (project-root discovery per SPEC 9.2 unless overridden). The whole
+    /// reachable module graph is typechecked before any module body runs.
     pub fn run_file(&mut self, path: impl AsRef<Path>) -> Result<(), ErrorReport> {
         let path = path.as_ref();
         let display = path.display().to_string();
@@ -686,8 +762,12 @@ impl Interpreter {
             line: 0,
             column: 0,
             path: Some(display.clone()),
+            diagnostics: Vec::new(),
         })?;
         let stmts = parse_with_report(&source, &display)?;
+        let root = self.root_for_entry_file(path, &stmts);
+        let result = self.gate_file(path, &root, &stmts);
+        reject_compile_result(result)?;
         // Always the entry-module path: the entry file's directory is
         // the project-root fallback for import-free files (no manifest
         // probes, SPEC 9.2), and the result is remembered so follow-up
@@ -698,11 +778,157 @@ impl Interpreter {
     }
 
     /// Load a module by dotted name, initializing it (and its
-    /// dependencies) once, and return its namespace value.
+    /// dependencies) once, and return its namespace value. The loaded
+    /// module's reachable graph is typechecked before initialization.
+    /// As with `run_source`, the gate validates current on-disk sources
+    /// even if the runtime module cache already holds an initialized copy.
     pub fn load_module(&mut self, name: &str) -> Result<Value, ErrorReport> {
+        if is_valid_module_name(name) {
+            let root = self.inner.project_root().to_path_buf();
+            let result = self.gate_module(name, &root);
+            reject_compile_result(result)?;
+        }
         self.inner
             .load_module_by_name(name)
             .map_err(ErrorReport::from_runtime)
+    }
+
+    /// Typecheck a source string against the interpreter's configured
+    /// project root and plugin policy, returning diagnostics without
+    /// executing any code (SPEC §10.6). The gate always validates the
+    /// current on-disk reachable sources; modules already initialized in the
+    /// executor remain cached, so later edits to an initialized dependency
+    /// are checked strictly rather than reusing its cached interface.
+    pub fn check_source(&self, source: &str) -> CheckResult {
+        self.check_source_named("<source>", source)
+    }
+
+    /// Like `check_source`, naming the source in diagnostics.
+    pub fn check_source_named(&self, name: &str, source: &str) -> CheckResult {
+        let root = self.inner.project_root().to_path_buf();
+        match levitas_syntax::parse_source(source) {
+            Ok(stmts) => self.gate_source(name, source, &root, &stmts),
+            Err(_) => {
+                // Let levitas-types produce the canonical syntax diagnostic.
+                self.run_check_source_raw(name, source, &root)
+            }
+        }
+    }
+
+    /// Typecheck a file entry and its reachable module graph without
+    /// executing any code, returning all diagnostics.
+    pub fn check_file(&self, path: impl AsRef<Path>) -> CheckResult {
+        let path = path.as_ref();
+        let root = match std::fs::read_to_string(path) {
+            Ok(source) => match levitas_syntax::parse_source(&source) {
+                Ok(stmts) => self.root_for_entry_file(path, &stmts),
+                Err(_) => self.root_for_entry_file_unparsed(path),
+            },
+            Err(_) => self.root_for_entry_file_unparsed(path),
+        };
+        self.check_file_with_root(path, &root)
+    }
+
+    /// Typecheck a module by dotted name and its reachable dependencies
+    /// without initializing it. Invalid module names yield a diagnostic
+    /// instead of injecting into the synthetic entry import.
+    pub fn check_module(&self, name: &str) -> CheckResult {
+        if !is_valid_module_name(name) {
+            return invalid_module_check_result(name);
+        }
+        let root = self.inner.project_root().to_path_buf();
+        self.gate_module(name, &root)
+    }
+
+    /// Verify a source string through the compile gate and full front-end /
+    /// bytecode compilation (SPEC §10.6), returning a verified compiled
+    /// program handle or an error report with all diagnostics.
+    pub fn compile_source(&self, source: &str) -> Result<CompiledProgram, ErrorReport> {
+        let result = self.check_source(source);
+        verify_compiled_program(result)
+    }
+
+    /// Verify a file through the compile gate and full front-end / bytecode
+    /// compilation (SPEC §10.6), returning a verified compiled program handle
+    /// or an error report with all diagnostics.
+    pub fn compile_file(&self, path: impl AsRef<Path>) -> Result<CompiledProgram, ErrorReport> {
+        let result = self.check_file(path);
+        verify_compiled_program(result)
+    }
+
+    fn gate_source(
+        &self,
+        name: &str,
+        source: &str,
+        root: &Path,
+        _stmts: &[Stmt],
+    ) -> CheckResult {
+        self.run_check_source_raw(name, source, root)
+    }
+
+    fn run_check_source_raw(&self, name: &str, source: &str, root: &Path) -> CheckResult {
+        let options = self.check_options(root);
+        let mut result = levitas_types::check_source(source, &options);
+        rename_source_diagnostics(&mut result, name);
+        result
+    }
+
+    fn gate_file(&self, path: &Path, root: &Path, _stmts: &[Stmt]) -> CheckResult {
+        self.check_file_with_root(path, root)
+    }
+
+    fn check_file_with_root(&self, path: &Path, root: &Path) -> CheckResult {
+        let options = self.check_options(root);
+        levitas_types::check_file(path, &options)
+    }
+
+    fn gate_module(&self, name: &str, root: &Path) -> CheckResult {
+        let synth = format!("import {}\n", name);
+        let options = self.check_options(root);
+        let mut result = levitas_types::check_source(&synth, &options);
+        // The synthetic entry import has no real source file; attribute
+        // synthetic diagnostics to the requested module (real module source
+        // diagnostics already carry their file path).
+        rename_module_diagnostics(&mut result, name);
+        result
+    }
+
+    fn root_for_entry_file(&self, path: &Path, stmts: &[Stmt]) -> PathBuf {
+        if let Some(root) = &self.explicit_project_root {
+            return root.clone();
+        }
+        let abs = absolutize_path(path);
+        let canonical = std::fs::canonicalize(&abs).unwrap_or(abs);
+        let parent = canonical
+            .parent()
+            .map(|p| strip_verbatim_prefix(p))
+            .unwrap_or_else(|| PathBuf::from("."));
+        if has_top_level_imports(stmts) {
+            find_manifest_upward(&parent).unwrap_or(parent)
+        } else {
+            parent
+        }
+    }
+
+    fn root_for_entry_file_unparsed(&self, path: &Path) -> PathBuf {
+        if let Some(root) = &self.explicit_project_root {
+            return root.clone();
+        }
+        let abs = absolutize_path(path);
+        let canonical = std::fs::canonicalize(&abs).unwrap_or(abs);
+        let parent = canonical
+            .parent()
+            .map(|p| strip_verbatim_prefix(p))
+            .unwrap_or_else(|| PathBuf::from("."));
+        find_manifest_upward(&parent).unwrap_or(parent)
+    }
+
+    fn check_options(&self, root: &Path) -> levitas_types::CheckOptions {
+        levitas_types::CheckOptions::new()
+            .root(root.to_path_buf())
+            .dynamic_plugins(self.dynamic_plugins)
+            .plugin_search_dirs(self.plugin_search_dirs.iter().cloned())
+            .native_modules(self.native_modules.iter().cloned())
     }
 
     /// The entry module's binding for `name`, if any.
@@ -737,6 +963,268 @@ impl Interpreter {
     }
 }
 
+
+/// One compiled source module retained by [`CompiledProgram`].
+#[derive(Debug, Clone)]
+pub struct CompiledModule {
+    /// Checked module identity (dotted module name or `main`).
+    pub dotted: String,
+    /// Real source path when the module came from a file.
+    pub path: Option<PathBuf>,
+    /// Cumulative core-proto id base used for this module's compilation.
+    pub proto_base: usize,
+    /// Immutable encoded core protos for this module (root proto last).
+    pub protos: Vec<Rc<levitas_executor::vm::CoreProto>>,
+    /// Global core-proto id of this module's root prototype.
+    pub root_id: usize,
+}
+
+impl CompiledModule {
+    /// The root prototype for this module.
+    pub fn root_proto(&self) -> Option<&levitas_executor::vm::CoreProto> {
+        let index = self.root_id.checked_sub(self.proto_base)?;
+        self.protos.get(index).map(|p| p.as_ref())
+    }
+}
+
+/// A source/file program verified through the compile gate and fully compiled
+/// through HIR/SSA/LIR/CoreProto verification (SPEC §10.6). Retains the
+/// checked module graph and the verified bytecode artifacts produced for every
+/// source module in dependency graph order.
+#[derive(Debug, Clone)]
+pub struct CompiledProgram {
+    result: CheckResult,
+    compiled_modules: Vec<CompiledModule>,
+}
+
+impl CompiledProgram {
+    /// The checked module graph and diagnostics/interface data.
+    pub fn check_result(&self) -> &CheckResult {
+        &self.result
+    }
+
+    pub fn modules(&self) -> &[CheckedModule] {
+        &self.result.modules
+    }
+
+    /// Compiled source-module artifacts in graph compilation order.
+    pub fn compiled_modules(&self) -> &[CompiledModule] {
+        &self.compiled_modules
+    }
+
+    /// Look up one compiled source module by checked module name.
+    pub fn compiled_module(&self, dotted: &str) -> Option<&CompiledModule> {
+        self.compiled_modules.iter().find(|m| m.dotted == dotted)
+    }
+
+    /// Total number of retained core prototypes across all compiled modules.
+    pub fn total_proto_count(&self) -> usize {
+        self.compiled_modules.iter().map(|m| m.protos.len()).sum()
+    }
+
+    pub fn into_check_result(self) -> CheckResult {
+        self.result
+    }
+}
+
+fn is_valid_module_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.split('.').all(|seg| {
+            let mut chars = seg.chars();
+            matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+}
+
+fn invalid_module_check_result(name: &str) -> CheckResult {
+    CheckResult {
+        diagnostics: vec![TypeDiagnostic::error(
+            None,
+            1,
+            1,
+            None,
+            format!("invalid module name '{}'", name),
+        )],
+        modules: Vec::new(),
+        entry_ids: Vec::new(),
+    }
+}
+
+fn verify_compiled_program(result: CheckResult) -> Result<CompiledProgram, ErrorReport> {
+    let errors: Vec<TypeDiagnostic> = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.is_error())
+        .cloned()
+        .collect();
+    if !errors.is_empty() {
+        return Err(ErrorReport::from_compile_diagnostics(errors));
+    }
+    let mut compiled_modules = Vec::new();
+    let mut proto_base = 0usize;
+    for module in &result.modules {
+        if module.kind != ModuleKind::Source {
+            continue;
+        }
+        let globals: std::collections::HashMap<String, u16> = module
+            .own_bindings
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.clone(), i as u16))
+            .collect();
+        let import_slots: std::collections::HashMap<String, u16> = module
+            .import_bindings
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.clone(), i as u16))
+            .collect();
+        let imports: std::collections::HashSet<String> =
+            module.import_bindings.iter().cloned().collect();
+        let mut namespace_imports: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for (binding, dep) in &module.namespace_imports {
+            namespace_imports.insert(binding.clone(), *dep);
+        }
+        let mut module_export_slots: std::collections::HashMap<
+            usize,
+            std::collections::HashMap<String, u16>,
+        > = std::collections::HashMap::new();
+        for (_, dep) in &module.namespace_imports {
+            if let Some(dep_module) = result.modules.get(*dep) {
+                let slots: std::collections::HashMap<String, u16> = dep_module
+                    .export_names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| (n.clone(), i as u16))
+                    .collect();
+                module_export_slots.insert(*dep, slots);
+            }
+        }
+        let ctx = levitas_executor::vm::ModuleContext {
+            module_identity: module.dotted.clone(),
+            globals,
+            imports,
+            import_slots,
+            namespace_imports,
+            module_export_slots,
+            dynamic: false,
+            mutable_globals: false,
+        };
+        let options = levitas_executor::vm::RootOptions::default();
+        match levitas_executor::vm::ir::compile::compile_program_at(
+            &module.stmts,
+            &ctx,
+            options,
+            proto_base,
+        ) {
+            Ok((protos, root_id)) => {
+                proto_base += protos.len();
+                compiled_modules.push(CompiledModule {
+                    dotted: module.dotted.clone(),
+                    path: module.path.clone(),
+                    proto_base: proto_base - protos.len(),
+                    protos,
+                    root_id,
+                });
+            }
+            Err(error) => {
+                let display = module
+                    .path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "<source>".to_string());
+                let line = error.line().max(1);
+                let diagnostic = TypeDiagnostic::error(
+                    Some(display),
+                    line,
+                    1,
+                    None,
+                    format!("internal compile error: {}", error.msg()),
+                );
+                return Err(ErrorReport::from_compile_diagnostics(vec![diagnostic]));
+            }
+        }
+    }
+    Ok(CompiledProgram {
+        result,
+        compiled_modules,
+    })
+}
+
+fn reject_compile_result(result: CheckResult) -> Result<(), ErrorReport> {
+    let mut errors: Vec<TypeDiagnostic> = result
+        .diagnostics
+        .into_iter()
+        .filter(|d| d.is_error())
+        .collect();
+    if errors.is_empty() {
+        return Ok(());
+    }
+    errors.sort_by(|a, b| {
+        let pa = a.path.as_deref().unwrap_or("");
+        let pb = b.path.as_deref().unwrap_or("");
+        (pa, a.line, a.col).cmp(&(pb, b.line, b.col))
+    });
+    Err(ErrorReport::from_compile_diagnostics(errors))
+}
+
+fn has_top_level_imports(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| {
+        matches!(
+            s.kind,
+            StmtKind::Import { .. } | StmtKind::FromImport { .. }
+        )
+    })
+}
+
+fn absolutize_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    }
+}
+
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{}", rest))
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn find_manifest_upward(start: &Path) -> Option<PathBuf> {
+    let mut dir = Some(start);
+    while let Some(d) = dir {
+        if d.join("levitas.toml").is_file() {
+            return Some(d.to_path_buf());
+        }
+        dir = d.parent();
+    }
+    None
+}
+
+fn rename_source_diagnostics(result: &mut CheckResult, name: &str) {
+    for diagnostic in &mut result.diagnostics {
+        if diagnostic.path.is_none() || diagnostic.path.as_deref() == Some("<source>") {
+            diagnostic.path = Some(name.to_string());
+        }
+    }
+}
+
+fn rename_module_diagnostics(result: &mut CheckResult, name: &str) {
+    for diagnostic in &mut result.diagnostics {
+        if diagnostic.path.is_none() || diagnostic.path.as_deref() == Some("<source>") {
+            diagnostic.path = Some(name.to_string());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -760,10 +1248,33 @@ mod tests {
     #[test]
     fn render_matches_spec_11_1_forms() {
         let parse = ErrorReport::new("parse", "expected expression", 3, 5, Some("main.lv".into()));
-        assert_eq!(parse.render(), "main.lv:3:5: expected expression");
+        assert_eq!(parse.render(), "main.lv: 3:5: expected expression");
         let runtime = ErrorReport::new("zero_division", "division by zero", 2, 0, None);
         assert_eq!(runtime.render(), "Error: line 2: division by zero");
         let line_zero = ErrorReport::new("value", "'return' outside a function", 0, 0, None);
         assert_eq!(line_zero.render(), "Error: 'return' outside a function");
+    }
+
+    #[test]
+    fn compile_pipeline_failure_reports_internal_diagnostic_without_execution() {
+        let mut result = levitas_types::check_source(
+            "function f() -> none { print(1) }\n",
+            &levitas_types::CheckOptions::new(),
+        );
+        assert!(!result.has_errors());
+        result.modules[0].stmts = levitas_syntax::parse_source(
+            "function f(x: int) -> bool { return x is UnknownType }\n",
+        )
+        .expect("parse");
+        result.modules[0].path = Some(PathBuf::from("pipeline_bad.lv"));
+        let err = verify_compiled_program(result).expect_err("pipeline must fail");
+        assert_eq!(err.kind(), "compile");
+        let rendered = err.render();
+        assert!(rendered.contains("pipeline_bad.lv: 1:1: error:"), "{rendered}");
+        assert!(rendered.contains("internal compile error"), "{rendered}");
+        assert!(
+            rendered.contains("UnknownType") || rendered.contains("type-test") || rendered.contains("lower"),
+            "{rendered}"
+        );
     }
 }

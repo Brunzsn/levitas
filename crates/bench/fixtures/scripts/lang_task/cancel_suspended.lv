@@ -1,10 +1,10 @@
 from std.task import cancel, spawn, yield_now
-async function victim() {
+async function victim() -> int {
   await yield_now()
   await yield_now()
   return 1
 }
-async function main() {
+async function main() -> int {
   caught = 0
   for i in range(100) {
     t = victim()

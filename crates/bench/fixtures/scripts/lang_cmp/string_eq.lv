@@ -1,4 +1,4 @@
-function run() {
+function run() -> int {
   a = "hello world"
   s = 0
   for i in range(20000) {

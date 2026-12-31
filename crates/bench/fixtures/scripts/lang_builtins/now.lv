@@ -1,4 +1,4 @@
-function run() {
+function run() -> float {
   s = 0.0
   for i in range(5000) {
     s += now()

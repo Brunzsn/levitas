@@ -1,2 +1,2 @@
 import util
-x = util.factor
+x: int = util.factor

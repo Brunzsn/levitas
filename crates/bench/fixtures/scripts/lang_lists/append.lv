@@ -1,4 +1,4 @@
-function run() {
+function run() -> int {
   xs = []
   for i in range(5000) {
     xs.append(i)

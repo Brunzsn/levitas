@@ -1,8 +1,8 @@
 from std.isolate import spawn
-function make_adder(k) {
-  return x => x + k
+function make_adder(k: int) -> (x: int) -> int {
+  return (x: int) => x + k
 }
-async function main() {
+async function main() -> int {
   s = 0
   for i in range(4) {
     add = make_adder(i)

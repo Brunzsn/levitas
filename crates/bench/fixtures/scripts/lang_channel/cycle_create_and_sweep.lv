@@ -1,9 +1,12 @@
 from std.channel import channel
-async function make_cycle() {
-  ch = channel(1)
-  await ch.send(ch)
+async function make_cycle() -> none {
+  ch: channel<() -> none> = channel(1)
+  f: () -> none = function() -> none {
+    ch.close()
+  }
+  await ch.send(f)
 }
-async function main() {
+async function main() -> int {
   for i in range(50) {
     await make_cycle()
   }

@@ -1,6 +1,6 @@
 import std.process as process
 
-function run() {
+function run() -> int {
   target = "sh"
   if process.which("cmd.exe") != none {
     target = "cmd.exe"

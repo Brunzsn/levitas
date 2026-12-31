@@ -1,5 +1,5 @@
 from std.time import sleep
-async function main() {
+async function main() -> int {
   for i in range(500) {
     await sleep(0)
   }

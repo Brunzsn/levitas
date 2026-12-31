@@ -1,4 +1,4 @@
-function run() {
+function run() -> int {
   s = 0
   for i in range(20000) {
     if i < 10000 and i >= 0 { s += 1 }

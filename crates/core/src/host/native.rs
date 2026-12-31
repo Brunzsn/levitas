@@ -422,6 +422,23 @@ impl NativeModule {
         self
     }
     pub fn host_type(mut self, descriptor: Rc<HostDescriptor>) -> Self {
+        // A host type declared by a NativeModule belongs to that module.
+        // Normalize the descriptor's module identity so runtime namespace
+        // exposure and nominal type tests agree with the checker interface.
+        let descriptor = if descriptor.module().is_none() {
+            let mut normalized = (*descriptor).clone();
+            normalized.module = Some(self.name.clone());
+            Rc::new(normalized)
+        } else {
+            descriptor
+        };
+        self.host_types.push(descriptor);
+        self
+    }
+    /// Register a built-in static host descriptor that remains type-name-only
+    /// (no namespace HostType export / nominal module identity), matching the
+    /// interpreter's built-in host types (SPEC §10.5).
+    pub fn host_type_builtin(mut self, descriptor: Rc<HostDescriptor>) -> Self {
         self.host_types.push(descriptor);
         self
     }
@@ -441,8 +458,43 @@ impl NativeModule {
             ));
         }
         validate_exports(&self.name, &self.exports)?;
+        let export_names: HashSet<&str> = self.exports.iter().map(|e| e.name()).collect();
+        let mut host_names: HashSet<&str> = HashSet::new();
         for desc in &self.host_types {
             desc.validate()?;
+            let host_name = desc.name();
+            if let Some(module) = desc.module() {
+                if module != self.name {
+                    return Err(format!(
+                        "native module '{}' declares host type '{}' with defining module '{}'",
+                        self.name, host_name, module
+                    ));
+                }
+            }
+            if export_names.contains(host_name) {
+                return Err(format!(
+                    "native module '{}' declares host type '{}' with the same name as a value export",
+                    self.name, host_name
+                ));
+            }
+            if !host_names.insert(host_name) {
+                return Err(format!(
+                    "native module '{}' declares duplicate host type '{}'",
+                    self.name, host_name
+                ));
+            }
+            if desc.is_iterator() && desc.method("next").is_some() {
+                return Err(format!(
+                    "native module '{}' host type '{}' declares method 'next' which collides with its iterator hook",
+                    self.name, host_name
+                ));
+            }
+            if desc.has_close() && desc.method("close").is_some() {
+                return Err(format!(
+                    "native module '{}' host type '{}' declares method 'close' which collides with its close hook",
+                    self.name, host_name
+                ));
+            }
         }
         Ok(())
     }

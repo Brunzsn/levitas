@@ -1,7 +1,7 @@
-record Point { x, y }
-function run() {
+record Point { x: int, y: int }
+function run() -> int {
   p = Point { x: 1, y: 2 }
-  m = {p: 7}
+  m: map<Point, int> = {p: 7}
   s = 0
   for i in range(5000) {
     s += m[p]

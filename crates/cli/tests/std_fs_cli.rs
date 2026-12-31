@@ -14,7 +14,7 @@ fn cli_run_std_fs_roundtrip_and_stderr_separation() {
     let data = project.dir.join("data.txt");
     let source = format!(
         r#"import std.fs
-p = {}
+p: string = {}
 fs.write_text(p, "hello")
 print(fs.read_text(p))
 fs.stderr("warn", 7)

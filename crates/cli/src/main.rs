@@ -312,7 +312,13 @@ fn cmd_check(rest: &[String]) -> i32 {
     };
     let options = levitas_types::CheckOptions::new()
         .root(root)
-        .dynamic_plugins(parsed.plugins_enabled);
+        .dynamic_plugins(parsed.plugins_enabled)
+        .plugin_search_dirs(if parsed.plugins_enabled {
+            vec![PathBuf::from("src")]
+        } else {
+            Vec::new()
+        })
+        .native_modules(levitas::bundled_modules());
     let result = levitas_types::check_files(&files, &options);
     print_type_diagnostics(&result);
     if result.has_errors() { 1 } else { 0 }
@@ -333,7 +339,13 @@ fn cmd_build(rest: &[String]) -> i32 {
     };
     let options = levitas_types::CheckOptions::new()
         .root(root)
-        .dynamic_plugins(parsed.plugins_enabled);
+        .dynamic_plugins(parsed.plugins_enabled)
+        .plugin_search_dirs(if parsed.plugins_enabled {
+            vec![PathBuf::from("src")]
+        } else {
+            Vec::new()
+        })
+        .native_modules(levitas::bundled_modules());
     let result = levitas_types::check_files(&files, &options);
     print_type_diagnostics(&result);
     if result.has_errors() {
@@ -516,7 +528,7 @@ fn cmd_disasm(rest: &[String]) -> i32 {
         return 2;
     }
     let stage = parsed.disasm_stage.unwrap_or(DisasmStage::Bytecode);
-    let root = resolve_root(parsed.root);
+    let root = resolve_tool_root(parsed.root, &parsed.paths);
     let files = match gather_files(&parsed.paths, &root, false) {
         Ok(files) => files,
         Err(e) => {
@@ -524,6 +536,17 @@ fn cmd_disasm(rest: &[String]) -> i32 {
             return 2;
         }
     };
+    // Diagnostic disassembly still runs the compile gate first (SPEC §12.1).
+    let check_options = levitas_types::CheckOptions::new()
+        .root(root.clone())
+        .dynamic_plugins(true)
+        .plugin_search_dirs(vec![PathBuf::from("src")])
+        .native_modules(levitas::bundled_modules());
+    let checked = levitas_types::check_files(&files, &check_options);
+    print_type_diagnostics(&checked);
+    if checked.has_errors() {
+        return 1;
+    }
     let mut failed = false;
     for (file_idx, file) in files.iter().enumerate() {
         let display = file.display().to_string();
@@ -569,7 +592,7 @@ fn cmd_lint(rest: &[String]) -> i32 {
         Ok(parsed) => parsed,
         Err(code) => return code,
     };
-    let root = resolve_root(parsed.root);
+    let root = resolve_root(parsed.root.clone());
     let files = match gather_files(&parsed.paths, &root, false) {
         Ok(files) => files,
         Err(e) => {
@@ -578,9 +601,10 @@ fn cmd_lint(rest: &[String]) -> i32 {
         }
     };
     let mut failed = false;
-    for file in files {
+    let mut syntax_ok_files = Vec::new();
+    for file in &files {
         let display = file.display().to_string();
-        let source = match std::fs::read_to_string(&file) {
+        let source = match std::fs::read_to_string(file) {
             Ok(source) => source,
             Err(e) => {
                 eprintln!("error: cannot read '{}': {}", display, e);
@@ -590,6 +614,12 @@ fn cmd_lint(rest: &[String]) -> i32 {
         };
         let source_map = SourceMap::new(&source);
         let diagnostics = levitas_lint::lint_source(&source);
+        let has_syntax_error = diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.severity == Severity::Error);
+        if !has_syntax_error {
+            syntax_ok_files.push(file.clone());
+        }
         for diagnostic in &diagnostics {
             eprintln!("{}", diagnostic.render(&display, &source_map));
             if diagnostic.severity == Severity::Error
@@ -597,6 +627,22 @@ fn cmd_lint(rest: &[String]) -> i32 {
             {
                 failed = true;
             }
+        }
+    }
+    // Lint only owns syntax and style/quality findings. When the underlying
+    // program has compile-gate errors, point the user at `lv check` instead
+    // of claiming full verification here. Dynamic plugins stay disabled so
+    // lint never loads them.
+    if !syntax_ok_files.is_empty() {
+        let mut options = levitas_types::CheckOptions::new().dynamic_plugins(false);
+        if let Some(root) = parsed.root.clone() {
+            options = options.root(root);
+        }
+        let checked = levitas_types::check_files(&syntax_ok_files, &options);
+        if checked.has_errors() {
+            eprintln!(
+                "note: lint checks syntax and style only; run 'lv check' for full type verification"
+            );
         }
     }
     if failed { 1 } else { 0 }

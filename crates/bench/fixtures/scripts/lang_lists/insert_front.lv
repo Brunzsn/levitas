@@ -1,4 +1,4 @@
-function run() {
+function run() -> int {
   xs = []
   for i in range(1000) {
     xs.insert(0, i)

@@ -1,11 +1,11 @@
-function make1(a) {
+function make1(a: int) -> (b: int) -> (c: int) -> int {
   return function(b) {
     return function(c) {
       return a + b + c
     }
   }
 }
-function run() {
+function run() -> int {
   f = make1(1)(2)
   s = 0
   for i in range(10000) {

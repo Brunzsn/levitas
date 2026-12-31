@@ -16,7 +16,7 @@ fn cli_run_import_and_from_import_std_math_over_std_file() {
     project.write("std/math.lv", "v = 999\npi = 0\n");
     project.write(
         "main.lv",
-        "import std.math\nfrom std.math import idiv, divmod, floor, ceil, round, pi, e\nprint(math.pi)\nprint(pi)\nprint(e)\nprint(idiv(-7, 2))\nprint(divmod(-7, 2))\nd = divmod(7, -2)\nq = d.first\nr = d.second\nprint(q)\nprint(r)\nprint(floor(2.5))\nprint(ceil(2.5))\nprint(round(-2.5))\nprint(string(math.idiv))\nprint(type(math.idiv))\nprint(string(math))\n",
+        "import std.math\nfrom std.math import idiv, divmod, floor, ceil, round, pi, e\nfunction main() -> none {\n    print(math.pi)\n    print(pi)\n    print(e)\n    print(idiv(-7, 2))\n    print(divmod(-7, 2))\n    d = divmod(7, -2)\n    q = d.first\n    r = d.second\n    print(q)\n    print(r)\n    print(floor(2.5))\n    print(ceil(2.5))\n    print(round(-2.5))\n    print(string(math.idiv))\n    print(type(math.idiv))\n    print(string(math))\n}\nmain()\n",
     );
     let entry = project.entry();
     let out = run_cli(&["run", entry.to_str().expect("path")], None);

@@ -315,27 +315,35 @@ impl HostMethodArity {
     }
 }
 
-/// One method signature of a plugin-declared host type. The plugin ABI
-/// carries arity and async classification; host methods act through the
-/// shared handle (SPEC §7.1), so mutating host methods need no place-mutation
-/// distinction in the static type. Parameter and return values cross the
-/// native boundary as boundary values, so they are typed as any at the static
-/// boundary.
+/// One method signature of a plugin-declared or embedder-registered host
+/// type. The plugin ABI carries arity and async classification; host methods
+/// act through the shared handle (SPEC §7.1), so mutating host methods need no
+/// place-mutation distinction in the static type. Untyped plugin methods leave
+/// `sig` as `None` and cross the native boundary as `any`; trusted native and
+/// embedder signatures may supply checked parameter/return types here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostMethodDecl {
     pub name: String,
     pub arity: HostMethodArity,
     pub is_async: bool,
+    /// Optional statically typed method signature. When present, call
+    /// arguments and the result are checked against it instead of `any`.
+    pub sig: Option<FuncType>,
 }
 
-/// Static descriptor for one plugin-declared host type.
+/// Static descriptor for one plugin-declared or embedder-registered host type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostTypeDecl {
     pub module: String,
     pub name: String,
     pub methods: Vec<HostMethodDecl>,
     pub properties: Vec<String>,
+    /// Checked property types for trusted native/embedder signatures. Any
+    /// property listed in `properties` but absent here remains `any`.
+    pub property_types: BTreeMap<String, Ty>,
     pub is_iterator: bool,
+    /// Protocol close hook is available (runtime `.close()` on this host type).
+    pub has_close: bool,
 }
 
 /// Static type of an expression/value (SPEC §4.13). Types are erased before

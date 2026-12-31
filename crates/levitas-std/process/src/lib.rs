@@ -165,11 +165,11 @@ pub fn std_process_module() -> NativeModule {
             "ProcessStatus",
             Value::RecordType(values::process_status_type()),
         )
-        .host_type(process_desc)
-        .host_type(input_desc)
-        .host_type(output_desc)
-        .host_type(lines_desc)
-        .host_type(chunks_desc)
+        .host_type_builtin(process_desc)
+        .host_type_builtin(input_desc)
+        .host_type_builtin(output_desc)
+        .host_type_builtin(lines_desc)
+        .host_type_builtin(chunks_desc)
 }
 
 #[cfg(test)]

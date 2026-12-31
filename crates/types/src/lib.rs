@@ -30,10 +30,12 @@ pub mod world;
 pub use diag::{DiagnosticStyle, TypeDiagnostic};
 pub use graph::{check_file, check_files, check_source, CheckerSession};
 pub use result::{
-    CheckOptions, CheckResult, CheckedModule, ImportBindingInfo, ModuleKind,
+    CheckNativeModule, CheckOptions, CheckResult, CheckedModule, ImportBindingInfo, ModuleKind,
+    NativeModuleSignature,
 };
 pub use ty::{
     BuiltinKind, Constraints, EnumDecl, FieldDef, FuncType, GenericFnInfo, HostKind,
-    ModuleInterface, OverloadCandidate, OverloadFn, ParamSig, RecordDecl, SpecialFn, Ty,
-    TypeExport, TypeParamDef, VariadicParam, VariantDef,
+    HostMethodArity, HostMethodDecl, HostTypeDecl, ModuleInterface, OverloadCandidate,
+    OverloadFn, ParamSig, RecordDecl, SpecialFn, Ty, TypeExport, TypeParamDef,
+    VariadicParam, VariantDef,
 };

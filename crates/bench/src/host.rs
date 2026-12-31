@@ -6,7 +6,12 @@ use levitas_core::host::{
     Arity, HostContext, HostError, HostType, NativeModule, NativeResult,
 };
 use levitas_core::Value;
+use levitas_types::{
+    FuncType, HostKind, HostMethodArity, HostMethodDecl, HostTypeDecl, ModuleInterface,
+    NativeModuleSignature, ParamSig, Ty, TypeExport,
+};
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 fn add_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
@@ -97,4 +102,127 @@ pub fn bench_host_module() -> NativeModule {
         .function("fail", Arity::exact(0), fail_fn)
         .function("counter", Arity::exact(1), make_counter_fn)
         .function("seq", Arity::exact(1), make_seq_fn)
+}
+
+/// Typed static signature for the native `bench.host` module, registered by
+/// benchmark-side checker harnesses through `CheckOptions::native_module`.
+/// The runtime module registers unnamed positional functions, so all exports
+/// are positional-only here as well.
+pub fn bench_host_signature() -> NativeModuleSignature {
+    let req = |name: &str, ty: Ty| ParamSig {
+        name: Some(name.to_string()),
+        ty,
+        optional: false,
+    };
+    let anon = |ty: Ty| ParamSig {
+        name: None,
+        ty,
+        optional: false,
+    };
+    let positional_fn = |name: &str, params: Vec<ParamSig>, ret: Ty| {
+        Ty::function(FuncType {
+            params,
+            ret,
+            is_async: false,
+            variadic: None,
+            allow_keywords: false,
+            name: Some(name.to_string()),
+        })
+    };
+    let counter_module = "bench.host".to_string();
+    let counter_ty = Ty::Host(HostKind::Plugin {
+        module: counter_module.clone(),
+        name: "counter".to_string(),
+    });
+    let host_method = |name: &str, params: Vec<ParamSig>, ret: Ty| {
+        let arity = HostMethodArity::Exact(params.len());
+        HostMethodDecl {
+            name: name.to_string(),
+            arity,
+            is_async: false,
+            sig: Some(FuncType {
+                params,
+                ret,
+                is_async: false,
+                variadic: None,
+                allow_keywords: false,
+                name: Some(name.to_string()),
+            }),
+        }
+    };
+    // Native `apply` invokes the callback positionally, so the callback
+    // parameter stays unnamed and matches any user callback parameter name.
+    let apply_callback = FuncType {
+        params: vec![anon(Ty::Int)],
+        ret: Ty::Int,
+        is_async: false,
+        variadic: None,
+        allow_keywords: true,
+        name: None,
+    };
+    let interface = ModuleInterface {
+        name: "bench.host".to_string(),
+        exports: BTreeMap::from([
+            (
+                "add".to_string(),
+                positional_fn(
+                    "add",
+                    vec![req("a", Ty::Int), req("b", Ty::Int)],
+                    Ty::Int,
+                ),
+            ),
+            (
+                "apply".to_string(),
+                positional_fn(
+                    "apply",
+                    vec![
+                        req("f", Ty::function(apply_callback)),
+                        req("x", Ty::Int),
+                    ],
+                    Ty::Int,
+                ),
+            ),
+            (
+                "fail".to_string(),
+                positional_fn("fail", vec![], Ty::None),
+            ),
+            (
+                "counter".to_string(),
+                positional_fn(
+                    "counter",
+                    vec![req("initial", Ty::Int)],
+                    counter_ty,
+                ),
+            ),
+            (
+                "seq".to_string(),
+                positional_fn(
+                    "seq",
+                    vec![req("n", Ty::Int)],
+                    Ty::iterator(Ty::Int),
+                ),
+            ),
+        ]),
+        types: BTreeMap::from([(
+            "counter".to_string(),
+            TypeExport::Host {
+                module: counter_module.clone(),
+                name: "counter".to_string(),
+            },
+        )]),
+        boundary_any: false,
+    };
+    NativeModuleSignature::new("bench.host", interface).host_type(HostTypeDecl {
+        module: counter_module,
+        name: "counter".to_string(),
+        methods: vec![
+            host_method("get", vec![], Ty::Int),
+            host_method("add", vec![req("delta", Ty::Int)], Ty::Int),
+            host_method("inc", vec![], Ty::Int),
+        ],
+        properties: vec!["value".to_string()],
+        property_types: BTreeMap::from([("value".to_string(), Ty::Int)]),
+        is_iterator: false,
+        has_close: false,
+    })
 }

@@ -1,11 +1,11 @@
 from std.task import scope
-async function leaf(x) {
+async function leaf(x: int) -> int {
   return x + 1
 }
-function wrapper(x) {
+function wrapper(x: int) -> task<int> {
   return scope(leaf, x)
 }
-async function main() {
+async function main() -> int {
   s = 0
   for i in range(200) {
     s += await scope(wrapper, i)

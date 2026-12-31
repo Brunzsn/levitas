@@ -1,4 +1,4 @@
-function run() {
+function run() -> int {
   b = b""
   for i in range(5000) {
     b = b"ab" + b"cd"

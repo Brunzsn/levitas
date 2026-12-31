@@ -1,12 +1,12 @@
-function even(n) {
+function even(n: int) -> bool {
   if n == 0 { return true }
   return odd(n - 1)
 }
-function odd(n) {
+function odd(n: int) -> bool {
   if n == 0 { return false }
   return even(n - 1)
 }
-function run() {
+function run() -> int {
   s = 0
   for i in range(20) {
     if even(200) { s += 1 }

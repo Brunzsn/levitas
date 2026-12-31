@@ -81,9 +81,12 @@ fn gate_test_file(path: &Path, root: Option<&Path>, plugins_enabled: bool) -> Re
     let effective_root = root
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let options = levitas_types::CheckOptions::new()
+    let mut options = levitas_types::CheckOptions::new()
         .root(effective_root)
         .dynamic_plugins(plugins_enabled);
+    if plugins_enabled {
+        options = options.plugin_search_dir("src");
+    }
     let result = levitas_types::check_file(path, &options);
     if !result.has_errors() {
         return Ok(());

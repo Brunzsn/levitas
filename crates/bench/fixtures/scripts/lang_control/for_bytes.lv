@@ -1,4 +1,4 @@
-function run() {
+function run() -> int {
   data = b"abcdefghijklmnopqrstuvwxyz"
   s = 0
   for r in range(200) {

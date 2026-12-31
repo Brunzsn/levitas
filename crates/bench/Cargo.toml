@@ -37,6 +37,7 @@ levitas-core = { workspace = true }
 levitas-executor = { workspace = true }
 levitas-stdlib = { workspace = true }
 levitas-syntax = { workspace = true }
+levitas-types = { workspace = true }
 
 [dev-dependencies]
 levitas = { workspace = true }

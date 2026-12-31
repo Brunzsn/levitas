@@ -1,4 +1,4 @@
-function run() {
+function run() -> string {
   s = "THE QUICK BROWN FOX JUMPS OVER THE LAZY DOG"
   t = ""
   for i in range(3000) {

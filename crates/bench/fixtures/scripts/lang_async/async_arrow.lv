@@ -1,6 +1,6 @@
-async function main() {
-  add = async (a, b = 1) => a + b
-  mul = async x => x * 2
+async function main() -> int {
+  add = async (a: int, b: int = 1) => a + b
+  mul = async (x: int) => x * 2
   s = 0
   for i in range(500) {
     s += await mul(await add(i))

@@ -1,5 +1,5 @@
-record Point { x, y }
-function run() {
+record Point { x: int, y: int }
+function run() -> int {
   p = Point { x: 0, y: 0 }
   for i in range(10000) {
     p.x = i

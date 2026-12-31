@@ -1,9 +1,9 @@
-function classify(x) {
+function classify(x: int) -> int {
   if x < 0 { return -1 }
   if x == 0 { return 0 }
   return 1
 }
-function run() {
+function run() -> int {
   s = 0
   for i in range(10000) {
     s += classify(i % 3 - 1)
