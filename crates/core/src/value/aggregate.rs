@@ -767,6 +767,7 @@ thread_local! {
     static RECV_RESULT_RECORD_TYPE: OnceCell<Rc<RecordTypeVal>> = const { OnceCell::new() };
 }
 
+#[inline]
 fn prelude_record_type_slot(
     slot: &'static std::thread::LocalKey<OnceCell<Rc<RecordTypeVal>>>,
     id: &'static str,
@@ -817,6 +818,7 @@ pub fn prelude_record_value(name: &str, fields: Vec<Value>) -> Value {
 }
 
 /// Canonical `Pair<A, B> { first, second }` record (SPEC 4.1, 7.4, 8).
+#[inline]
 pub fn pair_record(first: Value, second: Value) -> Value {
     let typ = prelude_record_type_slot(
         &PAIR_RECORD_TYPE,

@@ -7,12 +7,12 @@
 //! and the one-time source construction are identical and cancel in the
 //! delta, so the remaining allocation difference is exactly the
 //! per-iteration work of the inner enumerate loop:
-//! - enumerate yields canonical Pair records (SPEC 4.1/8), so every
-//!   iteration allocates one Vec field buffer + one Rc<RecordVal> box
-//!   (2 allocations) per item;
+//! - enumerate yields canonical Pair records (SPEC 4.1/8), but when the
+//!   loop only reads `.first`/`.second` the compiler scalar-replaces the
+//!   record, so per-item Pair allocations are eliminated;
 //! - ASCII string enumerate loops allocate no per-char boxes after the
 //!   ASCII char cache is warmed on this test's thread, while each
-//!   non-ASCII scalar allocates exactly one additional Rc<StrVal> box.
+//!   non-ASCII scalar allocates exactly one Rc<StrVal> box.
 
 use std::sync::atomic::Ordering;
 
@@ -137,8 +137,8 @@ fn enumerate_loop_allocation_counts() {
     let direct_delta = direct_2000.saturating_sub(direct_1000);
     println!("direct per-1000-reps delta (32,000 fused iterations): {direct_delta}");
     assert_eq!(
-        direct_delta, 64_000,
-        "enumerate Pair records allocate one Vec + one Rc per item"
+        direct_delta, 0,
+        "non-escaping enumerate Pair records are scalar-replaced"
     );
 
     let (nested_1000, v1) = measured_allocations("nested_1000", &NESTED.replace("NNN", "1000"));
@@ -149,7 +149,7 @@ fn enumerate_loop_allocation_counts() {
     println!("nested per-1000-reps delta (4,000 fused iterations): {nested_delta}");
     assert_eq!(
         nested_delta, 8_000,
-        "nested enumerate Pair records allocate one Vec + one Rc per item"
+        "nested Pair records with repeated field reads remain materialized"
     );
 
     let (fallback_1000, v1) =
@@ -161,8 +161,8 @@ fn enumerate_loop_allocation_counts() {
     let fallback_delta = fallback_2000.saturating_sub(fallback_1000);
     println!("fallback per-1000-reps delta (32,000 fresh pairs): {fallback_delta}");
     assert_eq!(
-        fallback_delta, 64_000,
-        "fresh-pair fallback must allocate exactly one Vec + one Rc per item"
+        fallback_delta, 0,
+        "non-escaping enumerate Pair records are scalar-replaced"
     );
 
     // Warm the ASCII char cache on this thread before measuring, then
@@ -173,8 +173,8 @@ fn enumerate_loop_allocation_counts() {
     let ascii_delta = ascii_2000.saturating_sub(ascii_1000);
     println!("ascii string per-10,000-fused-chars delta: {ascii_delta}");
     assert_eq!(
-        ascii_delta, 20_000,
-        "warmed ASCII enumerate loop allocates only Pair records per char"
+        ascii_delta, 0,
+        "warmed ASCII enumerate loop allocates no per-char or Pair values"
     );
 
     let (non_ascii_1000, _) =
@@ -184,7 +184,7 @@ fn enumerate_loop_allocation_counts() {
     let non_ascii_delta = non_ascii_2000.saturating_sub(non_ascii_1000);
     println!("non-ASCII string per-1,000-fused-chars delta: {non_ascii_delta}");
     assert_eq!(
-        non_ascii_delta, 3_000,
-        "non-ASCII enumerate allocates its Pair record plus one inline char box"
+        non_ascii_delta, 1_000,
+        "non-ASCII enumerate allocates only its inline char box"
     );
 }

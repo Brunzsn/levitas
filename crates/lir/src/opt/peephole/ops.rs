@@ -4,6 +4,8 @@
 //! updates the shared keep-set / changed flag on `Peephole`.
 
 use super::*;
+use levitas_core::ops::{apply_binary, apply_unary, BinaryOp, UnaryOp};
+use levitas_core::Number;
 
 impl Peephole<'_> {
     pub(super) fn rule_b(&mut self) {
@@ -918,4 +920,391 @@ impl Peephole<'_> {
             }
         }
     }
+
+    pub(super) fn rule_cf(&mut self) {
+        // Rule CF: constant-fold pure scalar builtin calls and scalar
+        // operations over constant operands, then fold a single-use constant
+        // temporary into the following binary operation. These are the same
+        // operations the runtime performs, so folding only preserves the
+        // successful (non-erroring) cases and leaves error paths untouched.
+        let mut changed = false;
+
+        // 1. Pure scalar builtin call with a literal constant argument.
+        for i in 0..self.len {
+            if !self.keep[i] || self.function.insts[i].op != CoreOp::Call {
+                continue;
+            }
+            let Some((desc_idx, args)) = self.pure_scalar_builtin_call(&self.function.insts[i])
+            else {
+                continue;
+            };
+            if args.len() != 1 {
+                continue;
+            }
+            let LirValue::Const(arg_id) = args[0] else {
+                continue;
+            };
+            let Some(arg) = self.function.constants.get(arg_id.index()).cloned() else {
+                continue;
+            };
+            let folded = {
+                let Some(desc) = self.function.calls.get(desc_idx) else {
+                    continue;
+                };
+                let LirValue::Const(callee_id) = desc.callee else {
+                    continue;
+                };
+                let name = match self.function.constants.get(callee_id.index()) {
+                    Some(Value::BuiltinRef(name)) => *name,
+                    Some(Value::Builtin(name)) => name.as_str(),
+                    _ => continue,
+                };
+                fold_scalar_builtin(name, &arg)
+            };
+            let Some(result) = folded else {
+                continue;
+            };
+            let discard = self
+                .function
+                .calls
+                .get(desc_idx)
+                .is_some_and(|desc| desc.discard);
+            if discard {
+                self.keep[i] = false;
+                self.changed = true;
+                changed = true;
+                continue;
+            }
+            let LirOperand::Register(dst) = self.function.insts[i].a else {
+                continue;
+            };
+            let is_scalar = lower_const_is_scalar(&result);
+            let const_id = self.intern_constant(result);
+            let inst = &mut self.function.insts[i];
+            inst.op = CoreOp::LoadConst;
+            inst.a = LirOperand::Register(dst);
+            inst.b = LirOperand::Const(const_id);
+            inst.c = LirOperand::None;
+            inst.target = None;
+            inst.consume = 0;
+            if dst >= self.function.local_count {
+                if is_scalar {
+                    self.scalar_regs.insert(dst);
+                } else {
+                    self.scalar_regs.remove(&dst);
+                }
+            }
+            self.changed = true;
+            changed = true;
+        }
+
+        // 2. Fold a single-use constant temporary directly into the next
+        // binary instruction's constant operand slot.
+        for i in 0..self.len {
+            if !self.keep[i] || self.function.insts[i].op != CoreOp::LoadConst {
+                continue;
+            }
+            let (LirOperand::Register(dst), LirOperand::Const(const_id)) =
+                (self.function.insts[i].a, self.function.insts[i].b)
+            else {
+                continue;
+            };
+            if dst < self.function.local_count {
+                continue;
+            }
+            let Some(next_j) = (i + 1..self.len).find(|&k| self.keep[k]) else {
+                continue;
+            };
+            if has_referenced_label_between(
+                &self.labels,
+                &self.referenced_labels,
+                i,
+                next_j,
+                true,
+            ) {
+                continue;
+            }
+            if core_binary_op(self.function.insts[next_j].op).is_none() {
+                continue;
+            }
+            let next_inst = &self.function.insts[next_j];
+            let uses_b = next_inst.b == LirOperand::Register(dst);
+            let uses_c = next_inst.c == LirOperand::Register(dst);
+            if !uses_b && !uses_c {
+                continue;
+            }
+            let overwrites_dst = next_inst.a == LirOperand::Register(dst);
+            let mut used_elsewhere = false;
+            for k in 0..self.len {
+                if !self.keep[k] || k == i || k == next_j {
+                    continue;
+                }
+                let inst = &self.function.insts[k];
+                if inst.op == CoreOp::LoadNone && inst.a == LirOperand::Register(dst) {
+                    continue;
+                }
+                if overwrites_dst {
+                    // Later reads observe the binary result, not the constant.
+                    if k < next_j
+                        && (inst_direct_read_count(inst, dst) > 0
+                            || self.inst_descriptor_use_count(inst, dst) > 0)
+                    {
+                        used_elsewhere = true;
+                        break;
+                    }
+                } else if inst_direct_read_count(inst, dst) > 0
+                    || self.inst_descriptor_use_count(inst, dst) > 0
+                    || self.inst_writes_reg(inst, dst)
+                {
+                    used_elsewhere = true;
+                    break;
+                }
+            }
+            if used_elsewhere {
+                continue;
+            }
+            let mut rewritten = self.function.insts[next_j].clone();
+            if uses_b {
+                rewritten.b = LirOperand::Const(const_id);
+            }
+            if uses_c {
+                rewritten.c = LirOperand::Const(const_id);
+            }
+            self.function.insts[next_j] = rewritten;
+            self.keep[i] = false;
+            self.scalar_regs.remove(&dst);
+            self.changed = true;
+            changed = true;
+        }
+
+        // 3. Constant-fold binary instructions whose operands are both
+        // literal constants. Errors keep the runtime instruction so line
+        // reporting and exception behavior stay exact.
+        for i in 0..self.len {
+            if !self.keep[i] {
+                continue;
+            }
+            let op = self.function.insts[i].op;
+            let Some(binary) = core_binary_op(op) else {
+                continue;
+            };
+            let (LirOperand::Register(dst), LirOperand::Const(lhs_id), LirOperand::Const(rhs_id)) =
+                (self.function.insts[i].a, self.function.insts[i].b, self.function.insts[i].c)
+            else {
+                continue;
+            };
+            if self.function.insts[i].consume != 0 {
+                continue;
+            }
+            let (Some(lhs), Some(rhs)) = (
+                self.function.constants.get(lhs_id.index()).cloned(),
+                self.function.constants.get(rhs_id.index()).cloned(),
+            ) else {
+                continue;
+            };
+            if !constant_fold_value(&lhs) || !constant_fold_value(&rhs) {
+                continue;
+            }
+            // Fold float-involved comparisons/arithmetic (the common
+            // mixed-type conversion idiom). Integer constant switches keep
+            // their symbolic equality branches.
+            if !matches!(lhs, Value::Number(Number::Float(_)))
+                && !matches!(rhs, Value::Number(Number::Float(_)))
+            {
+                continue;
+            }
+            let Ok(result) = apply_binary(binary, &lhs, &rhs, 0) else {
+                continue;
+            };
+            let is_scalar = lower_const_is_scalar(&result);
+            let const_id = self.intern_constant(result);
+            let inst = &mut self.function.insts[i];
+            inst.op = CoreOp::LoadConst;
+            inst.a = LirOperand::Register(dst);
+            inst.b = LirOperand::Const(const_id);
+            inst.c = LirOperand::None;
+            inst.target = None;
+            inst.consume = 0;
+            if dst >= self.function.local_count {
+                if is_scalar {
+                    self.scalar_regs.insert(dst);
+                } else {
+                    self.scalar_regs.remove(&dst);
+                }
+            }
+            self.changed = true;
+            changed = true;
+        }
+
+        // 4. Constant-fold unary scalar operations on literal constants.
+        for i in 0..self.len {
+            if !self.keep[i] {
+                continue;
+            }
+            let Some(unary) = core_unary_op(self.function.insts[i].op) else {
+                continue;
+            };
+            let (LirOperand::Register(dst), LirOperand::Const(arg_id)) =
+                (self.function.insts[i].a, self.function.insts[i].b)
+            else {
+                continue;
+            };
+            if self.function.insts[i].consume != 0 {
+                continue;
+            }
+            let Some(arg) = self.function.constants.get(arg_id.index()).cloned() else {
+                continue;
+            };
+            if !constant_fold_value(&arg) {
+                continue;
+            }
+            let Ok(result) = apply_unary(unary, &arg, 0) else {
+                continue;
+            };
+            let is_scalar = lower_const_is_scalar(&result);
+            let const_id = self.intern_constant(result);
+            let inst = &mut self.function.insts[i];
+            inst.op = CoreOp::LoadConst;
+            inst.a = LirOperand::Register(dst);
+            inst.b = LirOperand::Const(const_id);
+            inst.c = LirOperand::None;
+            inst.target = None;
+            inst.consume = 0;
+            if dst >= self.function.local_count {
+                if is_scalar {
+                    self.scalar_regs.insert(dst);
+                } else {
+                    self.scalar_regs.remove(&dst);
+                }
+            }
+            self.changed = true;
+            changed = true;
+        }
+
+        // 5. Drop a constant load into a dead temporary after branch
+        // folding removed its only user.
+        for i in 0..self.len {
+            if !self.keep[i] || self.function.insts[i].op != CoreOp::LoadConst {
+                continue;
+            }
+            let LirOperand::Register(dst) = self.function.insts[i].a else {
+                continue;
+            };
+            if dst < self.function.local_count {
+                continue;
+            }
+            let mut read = false;
+            for k in 0..self.len {
+                if !self.keep[k] || k == i {
+                    continue;
+                }
+                let inst = &self.function.insts[k];
+                if inst_direct_read_count(inst, dst) > 0
+                    || self.inst_descriptor_use_count(inst, dst) > 0
+                {
+                    read = true;
+                    break;
+                }
+            }
+            if !read {
+                self.keep[i] = false;
+                self.scalar_regs.remove(&dst);
+                self.changed = true;
+                changed = true;
+            }
+        }
+
+        if changed {
+            self.changed = true;
+        }
+    }
+
+    fn intern_constant(&mut self, value: Value) -> ConstId {
+        if let Some(index) = self.function.constants.iter().position(|v| *v == value) {
+            return ConstId(index as u32);
+        }
+        let id = ConstId(self.function.constants.len() as u32);
+        self.function.constants.push(value);
+        id
+    }
+}
+
+fn fold_scalar_builtin(name: &str, arg: &Value) -> Option<Value> {
+    match name {
+        "float" => match arg {
+            Value::Number(Number::Int(i)) => Some(Value::float(*i as f64)),
+            Value::Number(Number::Float(f)) => Some(Value::float(*f)),
+            Value::Bool(b) => Some(Value::float(f64::from(*b as u8))),
+            _ => None,
+        },
+        "integer" => match arg {
+            Value::Number(Number::Int(i)) => Some(Value::int(*i)),
+            Value::Number(Number::Float(f)) => {
+                if !f.is_finite() {
+                    return None;
+                }
+                let t = f.trunc();
+                if t >= -9223372036854775808.0 && t < 9223372036854775808.0 {
+                    Some(Value::int(t as i64))
+                } else {
+                    None
+                }
+            }
+            Value::Bool(b) => Some(Value::int(i64::from(*b))),
+            _ => None,
+        },
+        "boolean" => Some(Value::Bool(arg.truthy())),
+        "abs" => match arg {
+            Value::Number(Number::Int(i)) => i.checked_abs().map(Value::int),
+            Value::Number(Number::Float(f)) => Some(Value::float(f.abs())),
+            _ => None,
+        },
+        "length" => match arg {
+            Value::Str(s) => Some(Value::int(s.char_len() as i64)),
+            Value::Bytes(data) => Some(Value::int(data.len() as i64)),
+            Value::List(items) => Some(Value::int(items.len() as i64)),
+            Value::Map(pairs) => Some(Value::int(pairs.len() as i64)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn constant_fold_value(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::Number(_) | Value::Bool(_) | Value::None | Value::Str(_) | Value::Bytes(_)
+    )
+}
+
+fn core_binary_op(op: CoreOp) -> Option<BinaryOp> {
+    Some(match op {
+        CoreOp::Add => BinaryOp::Add,
+        CoreOp::Sub => BinaryOp::Sub,
+        CoreOp::Mul => BinaryOp::Mul,
+        CoreOp::Div => BinaryOp::Div,
+        CoreOp::Rem => BinaryOp::Rem,
+        CoreOp::Pow => BinaryOp::Pow,
+        CoreOp::BitAnd => BinaryOp::BitAnd,
+        CoreOp::BitOr => BinaryOp::BitOr,
+        CoreOp::BitXor => BinaryOp::BitXor,
+        CoreOp::Shl => BinaryOp::Shl,
+        CoreOp::Shr => BinaryOp::Shr,
+        CoreOp::Eq => BinaryOp::Eq,
+        CoreOp::NotEq => BinaryOp::NotEq,
+        CoreOp::Lt => BinaryOp::Lt,
+        CoreOp::LtEq => BinaryOp::LtEq,
+        CoreOp::Gt => BinaryOp::Gt,
+        CoreOp::GtEq => BinaryOp::GtEq,
+        _ => return None,
+    })
+}
+
+fn core_unary_op(op: CoreOp) -> Option<UnaryOp> {
+    Some(match op {
+        CoreOp::UnaryNeg => UnaryOp::Neg,
+        CoreOp::UnaryNot => UnaryOp::Not,
+        CoreOp::UnaryBitNot => UnaryOp::BitNot,
+        _ => return None,
+    })
 }
