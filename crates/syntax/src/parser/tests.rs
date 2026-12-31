@@ -1431,9 +1431,10 @@ fn arrow_detection_errors_keep_their_positions() {
 #[test]
 fn deeply_nested_parens_parse_to_matching_depth() {
     // Parser recursion, not arrow lookahead, bounds the nesting depth
-    // a test thread can parse; 64 levels keeps a wide margin under
-    // that while still exercising every nesting level's arrow check.
-    let depth = 64;
+    // a test thread can parse; 32 levels keeps a wide margin under the
+    // default test-thread stack even in unoptimized builds while still
+    // exercising every nesting level's arrow check.
+    let depth = 32;
     let src = format!("x = {}a{}\n", "(".repeat(depth), ")".repeat(depth));
     let stmts = parse_ok(&src);
     let StmtKind::Assign { value, .. } = &stmts[0].kind else { panic!("expected assignment") };
