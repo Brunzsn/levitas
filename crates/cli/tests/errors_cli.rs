@@ -88,7 +88,7 @@ fn repl_prints_message_without_line_and_continues_after_error() {
 fn repl_runs_multiline_try_catch() {
     let output = run_cli(
         &[],
-        Some("try {\n1 / 0\n} catch e {\nprint(e.kind)\n}\n"),
+        Some("try {\n1 / 0\n} catch _e {\nprint(_e.kind)\n}\n"),
     );
     assert_eq!(output.status.code(), Some(0));
     let out = stdout(&output);

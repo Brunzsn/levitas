@@ -28,7 +28,7 @@ pub mod ty;
 pub mod world;
 
 pub use diag::{DiagnosticStyle, TypeDiagnostic};
-pub use graph::{check_file, check_files, check_source};
+pub use graph::{check_file, check_files, check_source, CheckerSession};
 pub use result::{
     CheckOptions, CheckResult, CheckedModule, ImportBindingInfo, ModuleKind,
 };

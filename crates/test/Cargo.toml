@@ -37,4 +37,5 @@ time = ["levitas-executor/time"]
 [dependencies]
 levitas-core.workspace = true
 levitas-syntax.workspace = true
+levitas-types.workspace = true
 levitas-executor = { workspace = true, default-features = false }

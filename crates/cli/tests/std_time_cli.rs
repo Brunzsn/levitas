@@ -57,7 +57,7 @@ fn cli_test_runs_std_time_sleep() {
     let project = TempProject::new("test");
     project.write(
         "time_test.lv",
-        "from std.time import sleep, unix\nawait sleep(5)\nif unix() <= 0.0 { x = 1 / 0 }\nprint(\"ran\")\n",
+        "from std.time import sleep, unix\nawait sleep(5)\nif unix() <= 0.0 { _x = 1 / 0 }\nprint(\"ran\")\n",
     );
     let entry = project.dir.join("time_test.lv");
     let out = run_cli(&["test", entry.to_str().expect("path")], None);

@@ -1,6 +1,6 @@
 use crate::bindings::collect_bindings;
 use crate::checker::interface::ModuleCheckOutput;
-use crate::checker::{Checker, ImportDeclSpec, ImportSpecKind, ModuleInput};
+use crate::checker::{Checker, ImportDeclSpec, ImportSpecKind, LineMap, ModuleCtx, ModuleInput};
 use crate::diag::TypeDiagnostic;
 use crate::result::{
     CheckOptions, CheckResult, CheckedModule, ImportBindingInfo, ModuleKind,
@@ -60,6 +60,7 @@ struct StackFrame {
     display: String,
 }
 
+#[derive(Clone)]
 struct Loader {
     world: World,
     options: CheckOptions,
@@ -954,6 +955,266 @@ fn collect_nested_imports_expr(expr: &Expr, out: &mut Vec<usize>) {
             }
         }
         _ => {}
+    }
+}
+
+
+/// Persistent REPL checker session: one root module whose typed globals,
+/// functions, types, and imports accumulate across inputs (SPEC §9.7).
+/// Each input is checked transactionally against the accumulated environment;
+/// on any compile/type diagnostic the session state is rolled back unchanged,
+/// and dependency modules/plugins loaded by earlier valid inputs stay cached
+/// (no hot reload). Top-level `await` is allowed and typed like any module
+/// top-level expression.
+pub struct CheckerSession {
+    loader: Loader,
+    root_module: ModuleCtx,
+    checked_order: usize,
+}
+
+impl CheckerSession {
+    /// Create a fresh REPL root module. `options.root` fixes the project root
+    /// for import/plugin resolution; `dynamic_plugins` mirrors `--no-plugins`.
+    pub fn new(options: CheckOptions) -> Self {
+        let root = Loader::resolve_root(&[], &options);
+        let mut loader = Loader::new(root, options);
+        let namespace_id = loader.world.alloc_module_id();
+        let root_module = ModuleCtx::empty(0, namespace_id, "main".to_string());
+        CheckerSession { loader, root_module, checked_order: 0 }
+    }
+
+    /// Checked interface of the persistent REPL root module after all accepted
+    /// inputs so far.
+    pub fn root_interface(&self) -> &ModuleInterface {
+        &self.root_module.interface
+    }
+
+    /// Typecheck one REPL input against the accumulated typed environment.
+    /// Diagnostics are returned with `<source>` locations; on any error the
+    /// typed environment and dependency cache are left exactly as before.
+    pub fn check_source(&mut self, source: &str) -> CheckResult {
+        self.loader.diagnostics.clear();
+        self.loader.load_failed = false;
+        self.loader.validation_failed = false;
+        let backup_loader = self.loader.clone();
+        let backup_module = self.root_module.clone();
+        let ok = self.check_input_inner(source);
+        let diagnostics = std::mem::take(&mut self.loader.diagnostics);
+        if !ok {
+            self.loader = backup_loader;
+            self.root_module = backup_module;
+        }
+        CheckResult {
+            diagnostics,
+            modules: Vec::new(),
+            entry_ids: Vec::new(),
+        }
+    }
+
+    fn check_input_inner(&mut self, source: &str) -> bool {
+        let stmts = match levitas_syntax::parse_source(source) {
+            Ok(stmts) => stmts,
+            Err(err) => {
+                self.loader.diagnostics.push(TypeDiagnostic::syntax(
+                    None,
+                    err.line,
+                    err.col,
+                    Some(err.span),
+                    err.message,
+                ));
+                return false;
+            }
+        };
+        let mut nested = Vec::new();
+        collect_nested_imports(&stmts, true, &mut nested);
+        for line in nested {
+            self.loader.diagnostics.push(TypeDiagnostic::syntax(
+                Some("<source>".to_string()),
+                line,
+                1,
+                None,
+                "import declarations are allowed only at module top level",
+            ));
+            self.loader.validation_failed = true;
+        }
+        if self.loader.validation_failed {
+            return false;
+        }
+
+        let parsed = extract_import_decls(&stmts);
+        let mut resolved = Vec::new();
+        for decl in parsed {
+            let Some((dep_id, dep_ns, dep_display)) = self.loader.resolve_import_module(
+                &decl.dotted,
+                Some("<source>".to_string()),
+                decl.line,
+            ) else {
+                continue;
+            };
+            let kind = match decl.kind {
+                ParsedImportKind::Namespace { binding } => ImportSpecKind::Namespace { binding },
+                ParsedImportKind::From { items } => ImportSpecKind::From { items },
+            };
+            resolved.push(ImportDeclSpec {
+                dotted: decl.dotted,
+                dep_graph_id: dep_id,
+                dep_namespace_id: dep_ns,
+                dep_display,
+                line: decl.line,
+                kind,
+            });
+        }
+        if self.loader.load_failed {
+            return false;
+        }
+
+        // Import binding validation against the accumulated root module and
+        // declarations introduced by this same input.
+        let own_new = collect_bindings(&stmts);
+        let mut seen_imports: HashSet<String> = HashSet::new();
+        for decl in &resolved {
+            let bindings: Vec<String> = match &decl.kind {
+                ImportSpecKind::Namespace { binding } => vec![binding.clone()],
+                ImportSpecKind::From { items } => {
+                    items.iter().map(|(_, binding)| binding.clone()).collect()
+                }
+            };
+            for binding in bindings {
+                let mut failed = false;
+                if !seen_imports.insert(binding.clone()) {
+                    self.loader.diagnostics.push(TypeDiagnostic::error(
+                        Some("<source>".to_string()),
+                        decl.line,
+                        1,
+                        None,
+                        format!("duplicate import binding '{}'", binding),
+                    ));
+                    failed = true;
+                } else if self.root_module.import_bindings.contains(&binding) {
+                    self.loader.diagnostics.push(TypeDiagnostic::error(
+                        Some("<source>".to_string()),
+                        decl.line,
+                        1,
+                        None,
+                        format!("duplicate import binding '{}'", binding),
+                    ));
+                    failed = true;
+                } else if self.root_module.globals.contains_key(&binding)
+                    || self.root_module.own_types.contains_key(&binding)
+                    || own_new.contains(&binding)
+                {
+                    self.loader.diagnostics.push(TypeDiagnostic::error(
+                        Some("<source>".to_string()),
+                        decl.line,
+                        1,
+                        None,
+                        format!(
+                            "cannot bind import name '{}': already defined in this module",
+                            binding
+                        ),
+                    ));
+                    failed = true;
+                }
+                if failed {
+                    self.loader.validation_failed = true;
+                }
+            }
+        }
+        if self.loader.validation_failed {
+            return false;
+        }
+
+        // Validate imports of newly loaded dependency modules, then check only
+        // those modules in dependency-first order.
+        self.loader.validate_imports();
+        if self.loader.validation_failed {
+            return false;
+        }
+        let order_len = self.loader.order.len();
+        let mut outputs: Vec<(usize, crate::checker::interface::ModuleCheckOutput)> = Vec::new();
+        {
+            let checker_inputs: Vec<ModuleInput> = self.loader.order[self.checked_order..order_len]
+                .iter()
+                .filter_map(|&id| {
+                    let m = &self.loader.modules[id];
+                    if m.kind != ModuleKind::Source {
+                        return None;
+                    }
+                    Some(ModuleInput {
+                        id: m.id,
+                        namespace_id: m.namespace_id,
+                        display: m.display.clone(),
+                        path: m.path_display.clone(),
+                        source: m.source.clone(),
+                        stmts: m.stmts.clone(),
+                        imports: m.resolved_imports.clone(),
+                    })
+                })
+                .collect();
+            let mut checker = Checker::new(&mut self.loader.world);
+            for input in checker_inputs {
+                let id = input.id;
+                let output = checker.check_source_module(input);
+                outputs.push((id, output));
+            }
+            self.loader.diagnostics.append(&mut checker.diagnostics);
+        }
+        for (id, output) in outputs {
+            if let Some(m) = self.loader.modules.get_mut(id) {
+                m.interface = output.interface.clone();
+                m.own_bindings = output.own_bindings;
+                m.import_bindings = output.import_bindings;
+                m.namespace_imports = output.namespace_imports;
+                m.export_names = output.export_names;
+            }
+        }
+        self.loader.refresh_source_interfaces();
+        if self.loader.diagnostics.iter().any(|d| d.is_error()) {
+            return false;
+        }
+
+        // Check the input incrementally against the persistent root module.
+        let mut root_ctx = self.root_module.clone();
+        root_ctx.path = None;
+        root_ctx.display = "main".to_string();
+        root_ctx.source = source.to_string();
+        root_ctx.line_map = LineMap::new(source);
+        root_ctx.type_scopes.clear();
+        root_ctx.type_param_scopes.clear();
+        let mut checker = Checker::new(&mut self.loader.world);
+        checker.module = root_ctx;
+        checker.repl_mode = true;
+        checker.var_start = 0;
+        checker.checking_module_id = checker.module.id;
+        checker.check_repl_input(&stmts, &resolved);
+        let has_errors = checker.diagnostics.iter().any(|d| d.is_error());
+        let diagnostics = std::mem::take(&mut checker.diagnostics);
+        if has_errors {
+            drop(checker);
+            self.loader.diagnostics.extend(diagnostics);
+            return false;
+        }
+        // Persist only fully resolved types: the next input gets a fresh
+        // solver, so no solver-local type variable may remain in globals.
+        let keys: Vec<String> = checker.module.globals.keys().cloned().collect();
+        for key in keys {
+            let Some(ty) = checker.module.globals.get(&key).map(|b| b.ty.clone()) else {
+                continue;
+            };
+            let resolved = checker.resolve_deep(&ty);
+            if let Some(binding) = checker.module.globals.get_mut(&key) {
+                binding.ty = resolved;
+            }
+        }
+        let module = std::mem::replace(
+            &mut checker.module,
+            ModuleCtx::empty(0, 0, String::new()),
+        );
+        drop(checker);
+        self.root_module = module;
+        self.checked_order = order_len;
+        self.loader.diagnostics.extend(diagnostics);
+        true
     }
 }
 

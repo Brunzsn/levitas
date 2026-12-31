@@ -129,6 +129,28 @@ impl<'w> Checker<'w> {
             .collect();
         namespace_imports.sort_by(|a, b| a.0.cmp(&b.0));
 
+        let interface = self.build_module_interface();
+        let mut export_names: Vec<String> = interface
+            .exports
+            .keys()
+            .chain(interface.types.keys())
+            .cloned()
+            .collect();
+        export_names.sort();
+        export_names.dedup();
+        self.module.interface = interface.clone();
+        self.world.register_interface(self.module.namespace_id, interface.clone());
+        let _ = imports;
+        ModuleCheckOutput {
+            interface,
+            own_bindings,
+            import_bindings,
+            namespace_imports,
+            export_names,
+        }
+    }
+
+    fn build_module_interface(&mut self) -> ModuleInterface {
         let mut interface = ModuleInterface {
             name: self.module.display.clone(),
             exports: Default::default(),
@@ -165,24 +187,64 @@ impl<'w> Checker<'w> {
                 interface.types.insert(name, export);
             }
         }
-        let mut export_names: Vec<String> = interface
-            .exports
-            .keys()
-            .chain(interface.types.keys())
-            .cloned()
-            .collect();
-        export_names.sort();
-        export_names.dedup();
+        interface
+    }
+
+    /// Refresh the persistent root module interface from its accumulated
+    /// globals and type declarations and publish it in the world registry.
+    fn finish_repl_interface(&mut self) -> ModuleInterface {
+        let interface = self.build_module_interface();
         self.module.interface = interface.clone();
         self.world.register_interface(self.module.namespace_id, interface.clone());
-        let _ = imports;
-        ModuleCheckOutput {
-            interface,
-            own_bindings,
-            import_bindings,
-            namespace_imports,
-            export_names,
+        interface
+    }
+
+    /// Check one REPL input incrementally against an already-populated module
+    /// context (accumulated globals, functions, types, and imports). Only the
+    /// new statements are predeclared and checked; existing bindings remain.
+    pub(crate) fn check_repl_input(&mut self, stmts: &[Stmt], imports: &[ImportDeclSpec]) {
+        self.register_import_bindings(imports);
+        self.module.own_names.extend(collect_bindings(stmts));
+        let mut pending_types: Vec<PendingTypeDecl> = Vec::new();
+        for stmt in stmts {
+            match &stmt.kind {
+                StmtKind::RecordDecl { name, type_params, fields } => {
+                    let defs = self.parse_type_params_defs(type_params);
+                    self.collect_type_placeholder(
+                        PendingTypeDecl::Record {
+                            name: name.clone(),
+                            line: stmt.line,
+                            type_param_defs: defs,
+                            fields: fields.clone(),
+                        },
+                        &mut pending_types,
+                    );
+                }
+                StmtKind::EnumDecl { name, type_params, variants } => {
+                    let defs = self.parse_type_params_defs(type_params);
+                    self.collect_type_placeholder(
+                        PendingTypeDecl::Enum {
+                            name: name.clone(),
+                            line: stmt.line,
+                            type_param_defs: defs,
+                            variants: variants.clone(),
+                        },
+                        &mut pending_types,
+                    );
+                }
+                _ => {}
+            }
         }
+        self.resolve_pending_types(&pending_types);
+        let mut pending: Vec<PendingFn> = Vec::new();
+        self.predeclare_top_stmts(stmts, true, &mut pending);
+        self.detect_recursive_unannotated(&pending);
+        self.check_stmts(stmts);
+        for p in &pending {
+            self.check_pending_function(p);
+        }
+        self.report_unresolved_vars();
+        let _ = self.finish_repl_interface();
     }
 
     fn parse_type_params_defs(&mut self, params: &[TypeParam]) -> Vec<TypeParamDef> {
@@ -632,6 +694,7 @@ impl<'w> Checker<'w> {
         pending: &mut Vec<PendingFn>,
     ) {
         let exported = !name.starts_with('_');
+        let mut repl_redeclared: Option<Ty> = None;
         if let Some(existing) = self.module.globals.get(name).cloned() {
             if matches!(
                 existing.kind,
@@ -641,6 +704,10 @@ impl<'w> Checker<'w> {
                     Site::line(line),
                     format!("cannot bind '{}': already bound by an import", name),
                 );
+            } else if self.repl_mode && existing.kind == GlobalKind::OwnFunction {
+                // REPL root functions may be redeclared in a later input when
+                // the new signature is compatible with the persisted one.
+                repl_redeclared = Some(existing.ty);
             } else {
                 self.error_at(
                     Site::line(line),
@@ -739,19 +806,27 @@ impl<'w> Checker<'w> {
                 special: None,
             }))
         };
-        self.module.globals.insert(
-            name.to_string(),
-            super::GlobalBinding {
-                ty: function_ty.clone(),
-                kind: GlobalKind::OwnFunction,
-                type_export: None,
-                namespace_id: None,
-                namespace_display: None,
-                namespace_boundary: false,
-                annotated: all_params_annotated && ret_annotated,
-                line,
-            },
-        );
+        if let Some(old_ty) = repl_redeclared {
+            let new_resolved = self.resolve_deep(&function_ty);
+            let old_resolved = self.resolve_deep(&old_ty);
+            if new_resolved != old_resolved {
+                let _ = self.require_assign(&function_ty, &old_ty, Site::line(line));
+            }
+        } else {
+            self.module.globals.insert(
+                name.to_string(),
+                super::GlobalBinding {
+                    ty: function_ty.clone(),
+                    kind: GlobalKind::OwnFunction,
+                    type_export: None,
+                    namespace_id: None,
+                    namespace_display: None,
+                    namespace_boundary: false,
+                    annotated: all_params_annotated && ret_annotated,
+                    line,
+                },
+            );
+        }
         self.module.predeclared_functions.insert(name.to_string());
         pending.push(PendingFn {
             name: name.to_string(),

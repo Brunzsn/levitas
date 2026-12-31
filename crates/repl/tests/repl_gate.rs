@@ -1,0 +1,215 @@
+#![forbid(unsafe_code)]
+
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+struct TempProject {
+    dir: PathBuf,
+}
+
+impl TempProject {
+    fn new(name: &str) -> Self {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "levitas-repl-gate-{}-{}-{}",
+            std::process::id(),
+            name,
+            n
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp project");
+        TempProject { dir }
+    }
+
+    fn write(&self, rel: &str, contents: &str) -> PathBuf {
+        let path = self.dir.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create parent");
+        }
+        std::fs::write(&path, contents).expect("write file");
+        path
+    }
+}
+
+impl Drop for TempProject {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn lv_string(text: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn run_repl(root: Option<&Path>, plugins_enabled: bool, input: &str) -> (i32, String, String) {
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = levitas_repl::run_io(
+        "0.2.0-test",
+        root.map(Path::to_path_buf),
+        plugins_enabled,
+        Cursor::new(input.as_bytes()),
+        &mut stdout,
+        &mut stderr,
+    );
+    (
+        code,
+        String::from_utf8(stdout).expect("utf8 stdout"),
+        String::from_utf8(stderr).expect("utf8 stderr"),
+    )
+}
+
+#[test]
+fn persistent_globals_functions_and_annotations_across_inputs() {
+    let project = TempProject::new("persistent");
+    let input = "\
+x: int = 5
+x
+function f(a: int) -> int { return a + x }
+f(1)
+function f(a: int) -> int { return a * x }
+f(2)
+x = 99; bad: int = \"no\"; 888
+x
+x: string = \"wrong\"; 777
+f(3)
+exit
+";
+    let (code, stdout, stderr) = run_repl(Some(&project.dir), true, input);
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert!(stdout.contains("5\n"), "stdout={stdout}");
+    assert!(stdout.contains("6\n"), "stdout={stdout}");
+    assert!(stdout.contains("10\n"), "stdout={stdout}");
+    assert!(stdout.contains("15\n"), "stdout={stdout}");
+    assert!(!stdout.contains("888"), "rejected input must execute nothing: {stdout}");
+    assert!(!stdout.contains("777"), "rejected input must execute nothing: {stdout}");
+    assert!(!stdout.contains("99\n"), "rejected assignment must not persist: {stdout}");
+    assert!(stderr.contains("Error:"), "stderr={stderr}");
+    assert!(stderr.contains("type mismatch"), "stderr={stderr}");
+    assert!(stderr.contains("expected type: int"), "stderr={stderr}");
+    assert!(stderr.contains("found type: string"), "stderr={stderr}");
+}
+
+#[test]
+fn incompatible_function_redeclaration_is_rejected_and_keeps_runtime_function() {
+    let project = TempProject::new("redeclare");
+    let input = "\
+function f(a: int) -> int { return a + 1 }
+f(2)
+function f(a: string) -> string { return a }
+f(3)
+exit
+";
+    let (code, stdout, stderr) = run_repl(Some(&project.dir), true, input);
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert!(stdout.contains("3\n"), "stdout={stdout}");
+    assert!(stdout.contains("4\n"), "stdout={stdout}");
+    assert!(stderr.contains("Error:"), "stderr={stderr}");
+    assert!(stderr.contains("type mismatch"), "stderr={stderr}");
+}
+
+#[test]
+fn imports_are_static_cached_and_failed_imports_execute_nothing() {
+    let project = TempProject::new("imports");
+    let log = project.dir.join("init.log");
+    project.write(
+        "a.lv",
+        &format!(
+            "import std.fs\nlog: string = {}\nfs.append_text(log, \"x\")\nvalue: int = 33\nfunction hi() -> string {{ return \"hi\" }}\n",
+            lv_string(&log.to_string_lossy())
+        ),
+    );
+    project.write("bad.lv", "broken: int = \"no\"\n");
+    let input = "\
+import a
+a.value
+a.hi()
+from a import value as av
+av
+import bad; 555
+1 + 1
+exit
+";
+
+    let (code, stdout, stderr) = run_repl(Some(&project.dir), true, input);
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert_eq!(stdout.matches("33\n").count(), 2, "stdout={stdout}");
+    assert!(stdout.contains("\"hi\"\n"), "stdout={stdout}");
+    assert!(stdout.contains("2\n"), "REPL continues after compile error: {stdout}");
+    assert!(!stdout.contains("555"), "failed import must execute nothing: {stdout}");
+    assert_eq!(std::fs::read_to_string(&log).expect("init log"), "x");
+    assert!(stderr.contains("Error:"), "stderr={stderr}");
+    assert!(stderr.contains("bad.lv"), "stderr={stderr}");
+}
+
+#[test]
+fn compile_error_reports_diagnostics_and_does_not_execute_any_statement() {
+    let project = TempProject::new("diagnostics");
+    let input = "\
+x: int = 1
+x = 99; bad: int = \"no\"; 888
+function {
+x
+exit
+";
+    let (code, stdout, stderr) = run_repl(Some(&project.dir), true, input);
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert!(!stdout.contains("888"), "stdout={stdout}");
+    assert!(!stdout.contains("99\n"), "stdout={stdout}");
+    assert_eq!(stdout.matches("1\n").count(), 1, "global environment survives parse errors: {stdout}");
+    assert!(stderr.contains("Error:"), "stderr={stderr}");
+    assert!(stderr.contains("expected type: int"), "stderr={stderr}");
+    assert!(stderr.contains("found type: string"), "stderr={stderr}");
+    assert!(stderr.contains("1:10"), "parse error reported: {stderr}");
+}
+
+#[test]
+fn top_level_await_is_typed_and_rejections_skip_execution() {
+    let project = TempProject::new("await");
+    let input = "\
+from std.task import spawn, yield_now
+async function w() -> int { await yield_now(); return 7 }
+t: task<int> = w()
+spawn(t)
+await t
+await 1; 888
+exit
+";
+    let (code, stdout, stderr) = run_repl(Some(&project.dir), true, input);
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert!(stdout.contains("7\n"), "stdout={stdout}");
+    assert!(!stdout.contains("888"), "stdout={stdout}");
+    assert!(stderr.contains("await expects a task"), "stderr={stderr}");
+}
+
+#[test]
+fn plugin_policy_gates_repl_imports() {
+    let project = TempProject::new("plugin");
+    let input = "import missingplugin; 888\n1 + 1\nexit\n";
+    let (code, stdout, stderr) = run_repl(Some(&project.dir), true, input);
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert!(!stdout.contains("888"), "stdout={stdout}");
+    assert!(stdout.contains("2\n"), "stdout={stdout}");
+    assert!(stderr.contains("module 'missingplugin' not found"), "stderr={stderr}");
+    assert!(stderr.contains("src"), "stderr={stderr}");
+
+    let (code, stdout, stderr) = run_repl(Some(&project.dir), false, input);
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert!(stdout.contains("2\n"), "stdout={stdout}");
+    assert!(stderr.contains("dynamic plugin loading disabled"), "stderr={stderr}");
+}

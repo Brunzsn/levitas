@@ -432,6 +432,7 @@ dependencies = [
  "levitas-core",
  "levitas-executor",
  "levitas-syntax",
+ "levitas-types",
 ]
 
 [[package]]
@@ -555,6 +556,7 @@ dependencies = [
  "levitas-core",
  "levitas-executor",
  "levitas-syntax",
+ "levitas-types",
 ]
 
 [[package]]
