@@ -13,9 +13,25 @@ use crate::interpreter::SharedProgramCache;
 /// are fn pointers, and constant exports travel as transfer
 /// snapshots (materialized fresh in the child).
 pub(crate) enum SharedNativeExport {
-    Function { name: String, arity: Arity, params: Vec<String>, func: NativeFn },
-    AsyncFunction { name: String, arity: Arity, params: Vec<String>, func: AsyncNativeFn },
-    Constant { name: String, snapshot: Result<TransferSnapshot, (String, String)> },
+    Function {
+        name: String,
+        arity: Arity,
+        params: Vec<String>,
+        sig: Option<levitas_core::host::NativeCallableSig>,
+        func: NativeFn,
+    },
+    AsyncFunction {
+        name: String,
+        arity: Arity,
+        params: Vec<String>,
+        sig: Option<levitas_core::host::NativeCallableSig>,
+        func: AsyncNativeFn,
+    },
+    Constant {
+        name: String,
+        ty: Option<levitas_core::host::NativeType>,
+        snapshot: Result<TransferSnapshot, (String, String)>,
+    },
 }
 
 pub(crate) struct SharedNativeDescriptor {
@@ -31,20 +47,23 @@ impl SharedNativeDescriptor {
             .exports()
             .iter()
             .map(|export| match export {
-                NativeExport::Function { name, arity, params, func } => SharedNativeExport::Function {
+                NativeExport::Function { name, arity, params, sig, func } => SharedNativeExport::Function {
                     name: name.clone(),
                     arity: *arity,
                     params: params.clone(),
+                    sig: sig.clone(),
                     func: *func,
                 },
-                NativeExport::AsyncFunction { name, arity, params, func } => SharedNativeExport::AsyncFunction {
+                NativeExport::AsyncFunction { name, arity, params, sig, func } => SharedNativeExport::AsyncFunction {
                     name: name.clone(),
                     arity: *arity,
                     params: params.clone(),
+                    sig: sig.clone(),
                     func: *func,
                 },
-                NativeExport::Constant { name, value } => SharedNativeExport::Constant {
+                NativeExport::Constant { name, value, ty } => SharedNativeExport::Constant {
                     name: name.clone(),
+                    ty: ty.clone(),
                     snapshot: TransferSnapshot::from_value(value)
                         .map_err(|e| (e.kind().to_string(), e.message().to_string())),
                 },
@@ -68,16 +87,21 @@ impl SharedNativeDescriptor {
         }
         for export in self.exports {
             module = match export {
-                SharedNativeExport::Function { name, arity, params, func } => {
-                    module.function_with_params(name, arity, params, func)
-                }
-                SharedNativeExport::AsyncFunction { name, arity, params, func } => {
-                    module.async_function_with_params(name, arity, params, func)
-                }
-                SharedNativeExport::Constant { name, snapshot } => {
+                SharedNativeExport::Function { name, arity, params, sig, func } => match sig {
+                    Some(sig) => module.function_typed_with_params(name, arity, params, sig, func),
+                    None => module.function_with_params(name, arity, params, func),
+                },
+                SharedNativeExport::AsyncFunction { name, arity, params, sig, func } => match sig {
+                    Some(sig) => module.async_function_typed_with_params(name, arity, params, sig, func),
+                    None => module.async_function_with_params(name, arity, params, func),
+                },
+                SharedNativeExport::Constant { name, ty, snapshot } => {
                     let snapshot = snapshot.map_err(|(kind, message)| HostError::new(kind, message))?;
                     let value = snapshot.materialize_default()?;
-                    module.constant(name, value)
+                    match ty {
+                        Some(ty) => module.constant_typed(name, ty, value),
+                        None => module.constant(name, value),
+                    }
                 }
             };
         }

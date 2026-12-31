@@ -3,8 +3,8 @@
 //! liblvtestplugin.so / liblvtestplugin.dylib.
 
 use levitas_plugin::{
-    arity, export_module, AsyncNativeResult, AsyncNativeStart, Callback, Context, Error, HostOp,
-    HostOpContext, HostType, NativeResult, Poll, Value,
+    arity, export_module, sig, ty, AsyncNativeResult, AsyncNativeStart, Callback, Context, Error,
+    FnParam, HostOp, HostOpContext, HostType, NativeResult, Poll, Value,
 };
 use std::any::Any;
 use std::cell::RefCell;
@@ -72,6 +72,93 @@ fn version(_ctx: &mut Context) -> NativeResult {
 
 fn hidden(_ctx: &mut Context, _args: &[Value]) -> NativeResult {
     Ok(Value::int(7))
+}
+
+// ---- typed exports and host type (checked metadata) -----------------------
+
+fn typed_add(_ctx: &mut Context, args: &[Value]) -> NativeResult {
+    let a = args[0].as_int()?;
+    let b = args[1].as_int()?;
+    Ok(Value::int(a + b))
+}
+
+fn typed_call(ctx: &mut Context, args: &[Value]) -> NativeResult {
+    ctx.call(&args[0], &args[1..])
+}
+
+fn version_typed(_ctx: &mut Context) -> NativeResult {
+    Ok(Value::str("2.0"))
+}
+
+fn typed_async_double(_ctx: &mut Context, args: &[Value]) -> AsyncNativeResult {
+    let n = args[0].as_int()?;
+    Ok(AsyncNativeStart::ready(Value::int(n * 2)))
+}
+
+struct TypedCounter {
+    value: RefCell<i64>,
+}
+
+fn typed_counter_type() -> HostType<TypedCounter> {
+    HostType::new("typed_counter")
+        .read_only_method_typed("get", arity::exact(0), sig([], ty::INT), typed_counter_get)
+        .mutating_method_typed("add", arity::exact(1), sig([ty::INT], ty::INT), typed_counter_add)
+        .property_typed("value", ty::INT, typed_counter_property)
+        .async_method_typed("later", arity::exact(0), sig([], ty::INT), typed_counter_later)
+}
+
+fn typed_counter_get(_ctx: &mut Context, c: &TypedCounter, _args: &[Value]) -> NativeResult {
+    Ok(Value::int(*c.value.borrow()))
+}
+
+fn typed_counter_add(_ctx: &mut Context, c: &TypedCounter, args: &[Value]) -> NativeResult {
+    let delta = args[0].as_int()?;
+    let mut value = c.value.borrow_mut();
+    *value += delta;
+    Ok(Value::int(*value))
+}
+
+fn typed_counter_property(_ctx: &mut Context, c: &TypedCounter) -> NativeResult {
+    Ok(Value::int(*c.value.borrow()))
+}
+
+fn typed_counter_later(_ctx: &mut Context, c: &TypedCounter, _args: &[Value]) -> AsyncNativeResult {
+    let next = *c.value.borrow() + 1;
+    Ok(AsyncNativeStart::Pending(Box::new(ThreadValueOp::new(next))))
+}
+
+fn new_typed_counter(ctx: &mut Context, args: &[Value]) -> NativeResult {
+    let start = if args.is_empty() { 0 } else { args[0].as_int()? };
+    ctx.wrap_host(TypedCounter { value: RefCell::new(start) })
+}
+
+struct TypedSeq {
+    items: Vec<i64>,
+    pos: RefCell<usize>,
+}
+
+fn typed_seq_type() -> HostType<TypedSeq> {
+    HostType::new("typed_seq").iterator_typed(ty::INT, typed_seq_step)
+}
+
+fn typed_seq_step(s: &TypedSeq) -> Result<Option<Value>, Error> {
+    let mut pos = s.pos.borrow_mut();
+    if *pos >= s.items.len() {
+        Ok(None)
+    } else {
+        let value = s.items[*pos];
+        *pos += 1;
+        Ok(Some(Value::int(value)))
+    }
+}
+
+fn make_typed_seq(ctx: &mut Context, args: &[Value]) -> NativeResult {
+    let items = args[0].as_list()?;
+    let mut numbers = Vec::with_capacity(items.len());
+    for item in items {
+        numbers.push(item.as_int()?);
+    }
+    ctx.wrap_host(TypedSeq { items: numbers, pos: RefCell::new(0) })
 }
 
 // ---- async exports ---------------------------------------------------------
@@ -458,15 +545,37 @@ export_module! {
         "make_isolate" => arity::range(1, None) => make_isolate,
         "read_input" => arity::any() => read_input,
         "host_ref_counter" => arity::exact(1) => host_ref_counter,
+        "typed_add" => arity::exact(2) => typed_add(a, b),
+        "typed_call" => arity::exact(2) => typed_call,
+        "new_typed_counter" => arity::range(0, Some(1)) => new_typed_counter(start),
+        "make_typed_seq" => arity::exact(1) => make_typed_seq,
         "_hidden" => arity::exact(0) => hidden,
     },
     async_functions = {
         "async_double" => arity::exact(1) => async_double(x),
         "async_later" => arity::exact(1) => async_later,
         "async_invoke_later" => arity::exact(2) => async_invoke_later,
+        "typed_async_double" => arity::exact(1) => typed_async_double(x),
     },
     constants = {
         "VERSION" => version,
+        "TYPED_VERSION" => version_typed,
+    },
+    signatures = {
+        "typed_add" => sig([ty::INT, ty::INT], ty::INT),
+        "typed_call" => sig(
+            [
+                ty::function(vec![FnParam::required(ty::INT)], ty::INT),
+                ty::INT,
+            ],
+            ty::INT,
+        ),
+        "new_typed_counter" => sig([ty::INT], ty::host("typed_counter")),
+        "make_typed_seq" => sig([ty::list(ty::INT)], ty::host("typed_seq")),
+        "typed_async_double" => sig([ty::INT], ty::INT),
+    },
+    constant_types = {
+        "TYPED_VERSION" => ty::STRING,
     },
     host_types = [
         counter_type,
@@ -475,5 +584,7 @@ export_module! {
         tag_type,
         callback_holder_type,
         point_type,
+        typed_counter_type,
+        typed_seq_type,
     ],
 }

@@ -3,6 +3,7 @@
 use super::*;
 use crate::fast_hash::FastHashMap;
 use std::cell::Cell;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MethodKind {
@@ -103,6 +104,8 @@ pub(crate) struct ErasedMethod {
     pub(crate) name: String,
     pub(crate) arity: Arity,
     pub(crate) kind: MethodKind,
+    /// Optional checked static signature (SPEC 10.6); None is any.
+    pub(crate) sig: Option<NativeCallableSig>,
     /// Synchronous producer; `None` exactly when `kind` is `Async`.
     pub(crate) func: Option<ErasedMethodFn>,
     /// Async producer; `Some` exactly when `kind` is `Async`.
@@ -112,6 +115,7 @@ pub(crate) struct ErasedMethod {
 #[derive(Clone)]
 pub(crate) struct ErasedProperty {
     pub(crate) name: String,
+    pub(crate) ty: Option<NativeType>,
     pub(crate) func: ErasedPropertyFn,
 }
 
@@ -120,6 +124,7 @@ pub struct HostMethodInfo {
     pub name: String,
     pub arity: Arity,
     pub kind: MethodKind,
+    pub sig: Option<NativeCallableSig>,
 }
 
 #[derive(Clone)]
@@ -148,6 +153,7 @@ pub struct HostDescriptor {
     pub(crate) transfer_policy: TransferPolicy,
     pub(crate) transfer: Option<ErasedTransferFn>,
     pub(crate) restore: Option<ErasedRestoreFn>,
+    pub(crate) iterator_item: Option<NativeType>,
 }
 
 impl std::fmt::Debug for HostDescriptor {
@@ -180,6 +186,7 @@ impl HostDescriptor {
             name: m.name.clone(),
             arity: m.arity,
             kind: m.kind,
+            sig: m.sig.clone(),
         })
     }
     pub fn method_names(&self) -> Vec<String> {
@@ -187,6 +194,18 @@ impl HostDescriptor {
     }
     pub fn property_names(&self) -> Vec<String> {
         self.properties.iter().map(|p| p.name.clone()).collect()
+    }
+    pub fn property_type(&self, name: &str) -> Option<&NativeType> {
+        self.property_entry(name).and_then(|p| p.ty.as_ref())
+    }
+    pub fn property_types(&self) -> BTreeMap<String, NativeType> {
+        self.properties
+            .iter()
+            .filter_map(|p| p.ty.as_ref().map(|ty| (p.name.clone(), ty.clone())))
+            .collect()
+    }
+    pub fn iterator_item(&self) -> Option<&NativeType> {
+        self.iterator_item.as_ref()
     }
     /// Method classification by name (`Async` for async producers),
     /// or `None` when the descriptor declares no such method.
@@ -712,12 +731,13 @@ pub struct HostType<T> {
     name: String,
     module: Option<String>,
     display: Option<DisplayClosure<T>>,
-    methods: Vec<(String, Arity, MethodKind, MethodClosure<T>)>,
-    async_methods: Vec<(String, Arity, AsyncMethodClosure<T>)>,
-    properties: Vec<(String, PropertyClosure<T>)>,
+    methods: Vec<(String, Arity, MethodKind, Option<NativeCallableSig>, MethodClosure<T>)>,
+    async_methods: Vec<(String, Arity, Option<NativeCallableSig>, AsyncMethodClosure<T>)>,
+    properties: Vec<(String, Option<NativeType>, PropertyClosure<T>)>,
     eq: Option<EqClosure<T>>,
     hash: Option<HashClosure<T>>,
     step: Option<StepClosure<T>>,
+    iterator_item: Option<NativeType>,
     close: Option<CloseClosure<T>>,
     transfer_policy_field: TransferPolicy,
     transfer: Option<TransferClosure<T>>,
@@ -737,6 +757,7 @@ impl<T: 'static> HostType<T> {
             eq: None,
             hash: None,
             step: None,
+            iterator_item: None,
             close: None,
             transfer_policy_field: TransferPolicy::Local,
             transfer: None,
@@ -759,7 +780,22 @@ impl<T: 'static> HostType<T> {
     where
         F: Fn(&mut dyn HostContext, &T, &[Value]) -> NativeResult + Send + Sync + 'static,
     {
-        self.methods.push((name.into(), arity, kind, Arc::new(f)));
+        self.methods.push((name.into(), arity, kind, None, Arc::new(f)));
+        self
+    }
+    /// Declare a method with a checked static signature (SPEC 10.6).
+    pub fn method_typed<F>(
+        mut self,
+        name: impl Into<String>,
+        arity: Arity,
+        kind: MethodKind,
+        sig: NativeCallableSig,
+        f: F,
+    ) -> Self
+    where
+        F: Fn(&mut dyn HostContext, &T, &[Value]) -> NativeResult + Send + Sync + 'static,
+    {
+        self.methods.push((name.into(), arity, kind, Some(sig), Arc::new(f)));
         self
     }
     pub fn read_only_method<F>(self, name: impl Into<String>, arity: Arity, f: F) -> Self
@@ -768,11 +804,35 @@ impl<T: 'static> HostType<T> {
     {
         self.method(name, arity, MethodKind::ReadOnly, f)
     }
+    pub fn read_only_method_typed<F>(
+        self,
+        name: impl Into<String>,
+        arity: Arity,
+        sig: NativeCallableSig,
+        f: F,
+    ) -> Self
+    where
+        F: Fn(&mut dyn HostContext, &T, &[Value]) -> NativeResult + Send + Sync + 'static,
+    {
+        self.method_typed(name, arity, MethodKind::ReadOnly, sig, f)
+    }
     pub fn mutating_method<F>(self, name: impl Into<String>, arity: Arity, f: F) -> Self
     where
         F: Fn(&mut dyn HostContext, &T, &[Value]) -> NativeResult + Send + Sync + 'static,
     {
         self.method(name, arity, MethodKind::Mutating, f)
+    }
+    pub fn mutating_method_typed<F>(
+        self,
+        name: impl Into<String>,
+        arity: Arity,
+        sig: NativeCallableSig,
+        f: F,
+    ) -> Self
+    where
+        F: Fn(&mut dyn HostContext, &T, &[Value]) -> NativeResult + Send + Sync + 'static,
+    {
+        self.method_typed(name, arity, MethodKind::Mutating, sig, f)
     }
     pub fn async_method<F>(mut self, name: impl Into<String>, arity: Arity, f: F) -> Self
     where
@@ -781,14 +841,39 @@ impl<T: 'static> HostType<T> {
             + Sync
             + 'static,
     {
-        self.async_methods.push((name.into(), arity, Arc::new(f)));
+        self.async_methods.push((name.into(), arity, None, Arc::new(f)));
+        self
+    }
+    /// Declare an async method with a checked static signature (SPEC 10.6/10.7).
+    pub fn async_method_typed<F>(
+        mut self,
+        name: impl Into<String>,
+        arity: Arity,
+        sig: NativeCallableSig,
+        f: F,
+    ) -> Self
+    where
+        F: Fn(&mut dyn HostContext, &T, &[Value]) -> Result<AsyncNativeStart, HostError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.async_methods.push((name.into(), arity, Some(sig), Arc::new(f)));
         self
     }
     pub fn property<F>(mut self, name: impl Into<String>, f: F) -> Self
     where
         F: Fn(&mut dyn HostContext, &T) -> NativeResult + Send + Sync + 'static,
     {
-        self.properties.push((name.into(), Arc::new(f)));
+        self.properties.push((name.into(), None, Arc::new(f)));
+        self
+    }
+    /// Declare a typed property read (SPEC 10.3/10.6).
+    pub fn property_typed<F>(mut self, name: impl Into<String>, ty: NativeType, f: F) -> Self
+    where
+        F: Fn(&mut dyn HostContext, &T) -> NativeResult + Send + Sync + 'static,
+    {
+        self.properties.push((name.into(), Some(ty), Arc::new(f)));
         self
     }
     pub fn value_equality<F, G>(mut self, eq: F, hash: G) -> Self
@@ -824,6 +909,20 @@ impl<T: 'static> HostType<T> {
         F: Fn(&T) -> Result<Option<Value>, HostError> + Send + Sync + 'static,
     {
         self.step = Some(Arc::new(step));
+        self
+    }
+    /// Declare an iterator with a typed element (SPEC 10.3).
+    pub fn iterator_typed<F>(mut self, item: NativeType, step: F) -> Self
+    where
+        F: Fn(&T) -> Result<Option<Value>, HostError> + Send + Sync + 'static,
+    {
+        self.step = Some(Arc::new(step));
+        self.iterator_item = Some(item);
+        self
+    }
+    /// Attach the checked element type to an iterator declared via iterator().
+    pub fn with_iterator_item(mut self, item: NativeType) -> Self {
+        self.iterator_item = Some(item);
         self
     }
     pub fn close<F>(mut self, f: F) -> Self
@@ -865,13 +964,13 @@ impl<T: 'static> HostType<T> {
             return Err(HostError::host("host type name must not be empty"));
         }
         let mut seen: HashSet<&str> = HashSet::new();
-        let declared: Vec<(&String, &Arity)> = self
+        let declared: Vec<(&String, &Arity, &Option<NativeCallableSig>)> = self
             .methods
             .iter()
-            .map(|(name, arity, _, _)| (name, arity))
-            .chain(self.async_methods.iter().map(|(name, arity, _)| (name, arity)))
+            .map(|(name, arity, _, sig, _)| (name, arity, sig))
+            .chain(self.async_methods.iter().map(|(name, arity, sig, _)| (name, arity, sig)))
             .collect();
-        for (name, arity) in declared {
+        for (name, arity, sig) in declared {
             if !is_valid_export_name(name) {
                 return Err(HostError::host(format!(
                     "invalid method name '{}' in host type '{}'",
@@ -898,9 +997,17 @@ impl<T: 'static> HostType<T> {
                     e.message()
                 ))
             })?;
+            if let Some(sig) = sig {
+                sig.validate_for_arity(*arity).map_err(|msg| {
+                    HostError::host(format!(
+                        "invalid type signature for method '{}' in host type '{}': {}",
+                        name, self.name, msg
+                    ))
+                })?;
+            }
         }
         let mut seen_props: HashSet<&str> = HashSet::new();
-        for (name, _) in &self.properties {
+        for (name, ty, _) in &self.properties {
             if !is_valid_export_name(name) {
                 return Err(HostError::host(format!(
                     "invalid property name '{}' in host type '{}'",
@@ -913,6 +1020,28 @@ impl<T: 'static> HostType<T> {
                     self.name, name
                 )));
             }
+            if let Some(ty) = ty {
+                ty.validate().map_err(|msg| {
+                    HostError::host(format!(
+                        "invalid type for property '{}' in host type '{}': {}",
+                        name, self.name, msg
+                    ))
+                })?;
+            }
+        }
+        if let Some(item) = &self.iterator_item {
+            if self.step.is_none() {
+                return Err(HostError::host(format!(
+                    "host type '{}' declares an iterator item type without an iterator step hook",
+                    self.name
+                )));
+            }
+            item.validate().map_err(|msg| {
+                HostError::host(format!(
+                    "invalid iterator item type for host type '{}': {}",
+                    self.name, msg
+                ))
+            })?;
         }
         if self.eq.is_some() != self.hash.is_some() {
             return Err(HostError::host(format!(
@@ -951,10 +1080,11 @@ impl<T: 'static> HostType<T> {
         let mut methods: Vec<ErasedMethod> = self
             .methods
             .into_iter()
-            .map(|(name, arity, kind, f)| ErasedMethod {
+            .map(|(name, arity, kind, sig, f)| ErasedMethod {
                 name,
                 arity,
                 kind,
+                sig,
                 func: Some(Arc::new(
                     move |ctx: &mut dyn HostContext, state: &dyn Any, args: &[Value]| {
                         match state.downcast_ref::<T>() {
@@ -966,10 +1096,11 @@ impl<T: 'static> HostType<T> {
                 async_func: None,
             })
             .collect();
-        methods.extend(self.async_methods.into_iter().map(|(name, arity, f)| ErasedMethod {
+        methods.extend(self.async_methods.into_iter().map(|(name, arity, sig, f)| ErasedMethod {
             name,
             arity,
             kind: MethodKind::Async,
+            sig,
             func: None,
             async_func: Some(Arc::new(
                 move |ctx: &mut dyn HostContext, state: &dyn Any, args: &[Value]| {
@@ -983,8 +1114,9 @@ impl<T: 'static> HostType<T> {
         let properties: Vec<ErasedProperty> = self
             .properties
             .into_iter()
-            .map(|(name, f)| ErasedProperty {
+            .map(|(name, ty, f)| ErasedProperty {
                 name,
+                ty,
                 func: Arc::new(
                     move |ctx: &mut dyn HostContext, state: &dyn Any| match state.downcast_ref::<T>() {
                         Some(t) => f(ctx, t),
@@ -1060,6 +1192,7 @@ impl<T: 'static> HostType<T> {
             transfer_policy: self.transfer_policy_field,
             transfer,
             restore,
+            iterator_item: self.iterator_item,
         }))
     }
     pub fn wrap(self, value: T) -> Result<Value, HostError> {

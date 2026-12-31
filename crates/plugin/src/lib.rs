@@ -30,7 +30,13 @@
 //! export, in positional order (`add(a, b)` accepts `add(a = 1, b = 2)`); an
 //! export without them stays positional-only.
 //!
-//! The macro generates the single C ABI entry symbol lv_plugin_entry_v2
+//! Checked static types may be attached with `signatures = { "add" =>
+//! sig([ty::INT, ty::INT], ty::INT) }` for function/async exports and
+//! `constant_types = { "VERSION" => ty::STRING }` for constants. Host type
+//! methods/properties/iterators use the `*_typed` builder methods. Omitted
+//! declarations stay untyped (`any`).
+//!
+//! The macro generates the single C ABI entry symbol lv_plugin_entry_v3
 //! and per-export shims. Values are owned reference-counted handles; cloning
 //! retains, and returning transfers ownership to the host. Host types are
 //! built with HostType<T> and listed under host_types; their state lives in
@@ -43,6 +49,7 @@ mod error;
 mod exports;
 mod host_api;
 mod host_type;
+mod types;
 mod value;
 
 pub use levitas_abi as abi;
@@ -67,4 +74,5 @@ pub use context::*;
 pub use error::*;
 pub use exports::*;
 pub use host_type::*;
+pub use types::*;
 pub use value::*;

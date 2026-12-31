@@ -223,17 +223,35 @@ impl NativeFnVal {
 
 #[derive(Debug, Clone)]
 pub enum NativeExport {
-    Function { name: String, arity: Arity, params: Vec<String>, func: NativeFn },
+    Function {
+        name: String,
+        arity: Arity,
+        params: Vec<String>,
+        /// Optional checked signature (SPEC 10.6); None surfaces as any.
+        sig: Option<NativeCallableSig>,
+        func: NativeFn,
+    },
     /// Async native callable (SPEC 10.6): calling it returns an
     /// unstarted lazy task; `func` is its producer, invoked by the
     /// bridge at task start after arity validation.
-    AsyncFunction { name: String, arity: Arity, params: Vec<String>, func: AsyncNativeFn },
-    Constant { name: String, value: Value },
+    AsyncFunction {
+        name: String,
+        arity: Arity,
+        params: Vec<String>,
+        sig: Option<NativeCallableSig>,
+        func: AsyncNativeFn,
+    },
+    Constant {
+        name: String,
+        value: Value,
+        /// Optional checked value type (SPEC 10.6); None surfaces as any.
+        ty: Option<NativeType>,
+    },
 }
 
 impl NativeExport {
     pub fn function(name: impl Into<String>, arity: Arity, func: NativeFn) -> Self {
-        NativeExport::Function { name: name.into(), arity, params: Vec::new(), func }
+        NativeExport::Function { name: name.into(), arity, params: Vec::new(), sig: None, func }
     }
     /// Synchronous export declaring parameter names for keyword arguments
     /// (SPEC §6.3); `arity` must be bounded with its maximum equal to the
@@ -248,11 +266,43 @@ impl NativeExport {
             name: name.into(),
             arity,
             params: params.into_iter().map(Into::into).collect(),
+            sig: None,
+            func,
+        }
+    }
+    /// Synchronous export with a checked static signature (SPEC 10.6).
+    pub fn function_typed(
+        name: impl Into<String>,
+        arity: Arity,
+        sig: NativeCallableSig,
+        func: NativeFn,
+    ) -> Self {
+        NativeExport::Function {
+            name: name.into(),
+            arity,
+            params: Vec::new(),
+            sig: Some(sig),
+            func,
+        }
+    }
+    /// Typed synchronous export with declared keyword parameter names.
+    pub fn function_typed_with_params(
+        name: impl Into<String>,
+        arity: Arity,
+        params: impl IntoIterator<Item = impl Into<String>>,
+        sig: NativeCallableSig,
+        func: NativeFn,
+    ) -> Self {
+        NativeExport::Function {
+            name: name.into(),
+            arity,
+            params: params.into_iter().map(Into::into).collect(),
+            sig: Some(sig),
             func,
         }
     }
     pub fn async_function(name: impl Into<String>, arity: Arity, func: AsyncNativeFn) -> Self {
-        NativeExport::AsyncFunction { name: name.into(), arity, params: Vec::new(), func }
+        NativeExport::AsyncFunction { name: name.into(), arity, params: Vec::new(), sig: None, func }
     }
     /// Async export declaring parameter names for keyword arguments
     /// (SPEC §6.3).
@@ -266,11 +316,79 @@ impl NativeExport {
             name: name.into(),
             arity,
             params: params.into_iter().map(Into::into).collect(),
+            sig: None,
+            func,
+        }
+    }
+    /// Async export with a checked static signature (SPEC 10.6/10.7).
+    pub fn async_function_typed(
+        name: impl Into<String>,
+        arity: Arity,
+        sig: NativeCallableSig,
+        func: AsyncNativeFn,
+    ) -> Self {
+        NativeExport::AsyncFunction {
+            name: name.into(),
+            arity,
+            params: Vec::new(),
+            sig: Some(sig),
+            func,
+        }
+    }
+    /// Typed async export with declared keyword parameter names.
+    pub fn async_function_typed_with_params(
+        name: impl Into<String>,
+        arity: Arity,
+        params: impl IntoIterator<Item = impl Into<String>>,
+        sig: NativeCallableSig,
+        func: AsyncNativeFn,
+    ) -> Self {
+        NativeExport::AsyncFunction {
+            name: name.into(),
+            arity,
+            params: params.into_iter().map(Into::into).collect(),
+            sig: Some(sig),
             func,
         }
     }
     pub fn constant(name: impl Into<String>, value: Value) -> Self {
-        NativeExport::Constant { name: name.into(), value }
+        NativeExport::Constant { name: name.into(), value, ty: None }
+    }
+    /// Constant export with a checked value type (SPEC 10.6).
+    pub fn constant_typed(name: impl Into<String>, ty: NativeType, value: Value) -> Self {
+        NativeExport::Constant { name: name.into(), value, ty: Some(ty) }
+    }
+    /// Attach/replace a function export's checked signature.
+    pub fn with_signature(mut self, sig: NativeCallableSig) -> Self {
+        match &mut self {
+            NativeExport::Function { sig: slot, .. } | NativeExport::AsyncFunction { sig: slot, .. } => {
+                *slot = Some(sig);
+            }
+            NativeExport::Constant { .. } => {}
+        }
+        self
+    }
+    /// Attach/replace a constant export's checked value type.
+    pub fn with_type(mut self, ty: NativeType) -> Self {
+        if let NativeExport::Constant { ty: slot, .. } = &mut self {
+            *slot = Some(ty);
+        }
+        self
+    }
+    /// Optional checked signature for function exports.
+    pub fn signature(&self) -> Option<&NativeCallableSig> {
+        match self {
+            NativeExport::Function { sig, .. } => sig.as_ref(),
+            NativeExport::AsyncFunction { sig, .. } => sig.as_ref(),
+            NativeExport::Constant { .. } => None,
+        }
+    }
+    /// Optional checked value type for constant exports.
+    pub fn constant_type(&self) -> Option<&NativeType> {
+        match self {
+            NativeExport::Constant { ty, .. } => ty.as_ref(),
+            _ => None,
+        }
     }
     pub fn name(&self) -> &str {
         match self {
@@ -350,6 +468,16 @@ pub fn validate_exports(module_name: &str, exports: &[NativeExport]) -> Result<(
             arity.validate().map_err(|e| format!("invalid arity for export '{}' in native module '{}': {}", name, module_name, e.message()))?;
             validate_export_params(arity, export.params().unwrap_or(&[])).map_err(|msg| {
                 format!("invalid parameters for export '{}' in native module '{}': {}", name, module_name, msg)
+            })?;
+            if let Some(sig) = export.signature() {
+                sig.validate_for_arity(arity).map_err(|msg| {
+                    format!("invalid type signature for export '{}' in native module '{}': {}", name, module_name, msg)
+                })?;
+            }
+        }
+        if let Some(ty) = export.constant_type() {
+            ty.validate().map_err(|msg| {
+                format!("invalid type for constant export '{}' in native module '{}': {}", name, module_name, msg)
             })?;
         }
     }
@@ -436,8 +564,60 @@ impl NativeModule {
         Rc::make_mut(&mut self.inner).exports.push(export);
         self
     }
+    /// Declare a typed synchronous native function export (SPEC 10.6).
+    pub fn function_typed(
+        mut self,
+        name: impl Into<String>,
+        arity: Arity,
+        sig: NativeCallableSig,
+        func: NativeFn,
+    ) -> Self {
+        let export = NativeExport::function_typed(name, arity, sig, func);
+        Rc::make_mut(&mut self.inner).exports.push(export);
+        self
+    }
+    pub fn function_typed_with_params(
+        mut self,
+        name: impl Into<String>,
+        arity: Arity,
+        params: impl IntoIterator<Item = impl Into<String>>,
+        sig: NativeCallableSig,
+        func: NativeFn,
+    ) -> Self {
+        let export = NativeExport::function_typed_with_params(name, arity, params, sig, func);
+        Rc::make_mut(&mut self.inner).exports.push(export);
+        self
+    }
+    pub fn async_function_typed(
+        mut self,
+        name: impl Into<String>,
+        arity: Arity,
+        sig: NativeCallableSig,
+        func: AsyncNativeFn,
+    ) -> Self {
+        let export = NativeExport::async_function_typed(name, arity, sig, func);
+        Rc::make_mut(&mut self.inner).exports.push(export);
+        self
+    }
+    pub fn async_function_typed_with_params(
+        mut self,
+        name: impl Into<String>,
+        arity: Arity,
+        params: impl IntoIterator<Item = impl Into<String>>,
+        sig: NativeCallableSig,
+        func: AsyncNativeFn,
+    ) -> Self {
+        let export = NativeExport::async_function_typed_with_params(name, arity, params, sig, func);
+        Rc::make_mut(&mut self.inner).exports.push(export);
+        self
+    }
     pub fn constant(mut self, name: impl Into<String>, value: Value) -> Self {
         let export = NativeExport::constant(name, value);
+        Rc::make_mut(&mut self.inner).exports.push(export);
+        self
+    }
+    pub fn constant_typed(mut self, name: impl Into<String>, ty: NativeType, value: Value) -> Self {
+        let export = NativeExport::constant_typed(name, ty, value);
         Rc::make_mut(&mut self.inner).exports.push(export);
         self
     }

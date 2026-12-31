@@ -6,8 +6,8 @@ use crate::result::{
     CheckOptions, CheckResult, CheckedModule, ImportBindingInfo, ModuleKind,
 };
 use crate::ty::{
-    FuncType, HostMethodArity, HostMethodDecl, HostTypeDecl, ModuleInterface, ParamSig, Ty,
-    TypeExport, VariadicParam,
+    FuncType, HostKind, HostMethodArity, HostMethodDecl, HostTypeDecl, ModuleInterface, ParamSig,
+    Ty, TypeExport, VariadicParam,
 };
 use crate::world::World;
 use levitas_core::host::{Arity, MethodKind, NativeExport, NativeModule};
@@ -1978,23 +1978,6 @@ fn native_module_interface(world: &mut World, module: &NativeModule) -> ModuleIn
             return interface.clone();
         }
     }
-    let mut exports = BTreeMap::new();
-    for export in module.exports() {
-        let name = export.name();
-        if name.starts_with('_') {
-            continue;
-        }
-        let ty = match export {
-            NativeExport::Function { arity, params, .. } => Ty::function(
-                native_callable_signature(name, *arity, params, false),
-            ),
-            NativeExport::AsyncFunction { arity, params, .. } => Ty::function(
-                native_callable_signature(name, *arity, params, true),
-            ),
-            NativeExport::Constant { .. } => Ty::Any,
-        };
-        exports.insert(name.to_string(), ty);
-    }
     let mut types = BTreeMap::new();
     for descriptor in module.host_types() {
         let host_name = descriptor.name().to_string();
@@ -2017,25 +2000,38 @@ fn native_module_interface(world: &mut World, module: &NativeModule) -> ModuleIn
                     Arity::Range(min, max) => HostMethodArity::Range(min, max),
                     Arity::Any => HostMethodArity::Any,
                 };
+                let is_async = method.kind == MethodKind::Async;
+                let sig = method.sig.as_ref().and_then(|sig| {
+                    host_method_func_type(dotted, &method.name, arity.clone(), is_async, sig)
+                });
                 Some(HostMethodDecl {
                     name: method.name,
                     arity,
-                    is_async: method.kind == MethodKind::Async,
-                    sig: None,
+                    is_async,
+                    sig,
                 })
             })
             .collect();
         let properties = descriptor.property_names();
+        let property_types = properties
+            .iter()
+            .filter_map(|property| {
+                descriptor
+                    .property_type(property)
+                    .map(|ty| (property.clone(), native_type_to_ty(dotted, ty)))
+            })
+            .collect();
+        let iterator_item = descriptor
+            .iterator_item()
+            .map(|ty| native_type_to_ty(dotted, ty));
         world.register_host_type(HostTypeDecl {
             module: dotted.to_string(),
             name: host_name.clone(),
             methods,
-            property_types: properties
-                .iter()
-                .map(|property| (property.clone(), Ty::Any))
-                .collect(),
+            property_types,
             properties,
             is_iterator: descriptor.is_iterator(),
+            iterator_item,
             has_close: descriptor.has_close(),
         });
         types.insert(
@@ -2045,6 +2041,36 @@ fn native_module_interface(world: &mut World, module: &NativeModule) -> ModuleIn
                 name: host_name,
             },
         );
+    }
+    let mut exports = BTreeMap::new();
+    for export in module.exports() {
+        let name = export.name();
+        if name.starts_with('_') {
+            continue;
+        }
+        let ty = match export {
+            NativeExport::Function { arity, params, .. } => Ty::function(native_callable_signature(
+                dotted,
+                name,
+                *arity,
+                params,
+                false,
+                export.signature(),
+            )),
+            NativeExport::AsyncFunction { arity, params, .. } => Ty::function(native_callable_signature(
+                dotted,
+                name,
+                *arity,
+                params,
+                true,
+                export.signature(),
+            )),
+            NativeExport::Constant { .. } => export
+                .constant_type()
+                .map(|ty| native_type_to_ty(dotted, ty))
+                .unwrap_or(Ty::Any),
+        };
+        exports.insert(name.to_string(), ty);
     }
     let boundary_any = exports.is_empty()
         && types.is_empty()
@@ -2057,12 +2083,132 @@ fn native_module_interface(world: &mut World, module: &NativeModule) -> ModuleIn
     }
 }
 
+fn native_type_to_ty(module: &str, ty: &levitas_core::host::NativeType) -> Ty {
+    use levitas_core::host::NativeType;
+    match ty {
+        NativeType::None => Ty::None,
+        NativeType::Bool => Ty::Bool,
+        NativeType::Int => Ty::Int,
+        NativeType::Float => Ty::Float,
+        NativeType::String => Ty::String,
+        NativeType::Bytes => Ty::Bytes,
+        NativeType::Error => Ty::Error,
+        NativeType::Never => Ty::Never,
+        NativeType::Any => Ty::Any,
+        NativeType::List(inner) => Ty::list(native_type_to_ty(module, inner)),
+        NativeType::Map(key, value) => {
+            Ty::map(native_type_to_ty(module, key), native_type_to_ty(module, value))
+        }
+        NativeType::Task(inner) => Ty::task(native_type_to_ty(module, inner)),
+        NativeType::Channel(inner) => Ty::channel(native_type_to_ty(module, inner)),
+        NativeType::Cell(inner) => Ty::cell(native_type_to_ty(module, inner)),
+        NativeType::Iterator(inner) => Ty::iterator(native_type_to_ty(module, inner)),
+        NativeType::Optional(inner) => Ty::optional(native_type_to_ty(module, inner)),
+        NativeType::Host { module: host_module, name } => {
+            if let Some(host_module) = host_module {
+                Ty::Host(HostKind::Plugin {
+                    module: host_module.clone(),
+                    name: name.clone(),
+                })
+            } else if let Some(kind) = HostKind::from_name(name) {
+                Ty::Host(kind)
+            } else {
+                Ty::Host(HostKind::Plugin {
+                    module: module.to_string(),
+                    name: name.clone(),
+                })
+            }
+        }
+        NativeType::Function(ft) => Ty::function(native_function_type_to_func(module, ft)),
+    }
+}
+
+fn native_function_type_to_func(
+    module: &str,
+    ft: &levitas_core::host::NativeFunctionType,
+) -> FuncType {
+    FuncType {
+        params: ft
+            .params
+            .iter()
+            .map(|param| ParamSig {
+                name: param.name.clone(),
+                ty: native_type_to_ty(module, &param.ty),
+                optional: param.optional,
+            })
+            .collect(),
+        ret: native_type_to_ty(module, &ft.ret),
+        is_async: ft.is_async,
+        variadic: ft.variadic.as_ref().map(|variadic| VariadicParam {
+            name: variadic.name.clone(),
+            ty: native_type_to_ty(module, &variadic.ty),
+            min: variadic.min,
+        }),
+        allow_keywords: ft.allow_keywords,
+        name: None,
+    }
+}
+
+fn callable_sig_func_type(
+    module: &str,
+    name: &str,
+    arity: Arity,
+    param_names: &[String],
+    is_async: bool,
+    sig: &levitas_core::host::NativeCallableSig,
+) -> FuncType {
+    let min = match arity {
+        Arity::Exact(n) => n,
+        Arity::Range(min, _) => min,
+        Arity::Any => 0,
+    };
+    let mut func = FuncType {
+        params: Vec::new(),
+        ret: native_type_to_ty(module, &sig.ret),
+        is_async,
+        variadic: None,
+        allow_keywords: !param_names.is_empty(),
+        name: Some(name.to_string()),
+    };
+    match arity {
+        Arity::Range(_, None) | Arity::Any => {
+            let variadic_ty = sig
+                .variadic
+                .as_ref()
+                .map(|ty| native_type_to_ty(module, ty))
+                .unwrap_or(Ty::Any);
+            func.variadic = Some(VariadicParam {
+                name: None,
+                ty: variadic_ty,
+                min,
+            });
+        }
+        _ => {
+            for (index, ty) in sig.params.iter().enumerate() {
+                func.params.push(ParamSig {
+                    name: param_names.get(index).cloned(),
+                    ty: native_type_to_ty(module, ty),
+                    optional: index >= min,
+                });
+            }
+        }
+    }
+    func
+}
+
 fn native_callable_signature(
+    module: &str,
     name: &str,
     arity: Arity,
     params: &[String],
     is_async: bool,
+    sig: Option<&levitas_core::host::NativeCallableSig>,
 ) -> FuncType {
+    if let Some(sig) = sig {
+        if sig.validate_for_arity(arity).is_ok() {
+            return callable_sig_func_type(module, name, arity, params, is_async, sig);
+        }
+    }
     let min = match arity {
         Arity::Exact(n) => n,
         Arity::Range(min, _) => min,
@@ -2124,69 +2270,25 @@ fn native_callable_signature(
     }
 }
 
-fn plugin_export_signature(
-    info: &levitas_plugin_loader::PluginExportInfo,
-) -> FuncType {
-    let is_async = info.kind == PluginExportKind::AsyncFunction;
-    let mut params = Vec::new();
-    let mut variadic = None;
-    let min = match info.arity {
-        levitas_core::host::Arity::Exact(n) => n,
-        levitas_core::host::Arity::Range(min, _) => min,
-        levitas_core::host::Arity::Any => 0,
+fn host_method_func_type(
+    module: &str,
+    name: &str,
+    arity: HostMethodArity,
+    is_async: bool,
+    sig: &levitas_core::host::NativeCallableSig,
+) -> Option<FuncType> {
+    let core_arity = match &arity {
+        HostMethodArity::Exact(n) => Arity::Exact(*n),
+        HostMethodArity::Range(min, Some(max)) => Arity::Range(*min, Some(*max)),
+        HostMethodArity::Range(min, None) => Arity::Range(*min, None),
+        HostMethodArity::Any => Arity::Any,
     };
-    if !info.params.is_empty() {
-        for (index, name) in info.params.iter().enumerate() {
-            params.push(ParamSig {
-                name: Some(name.clone()),
-                ty: Ty::Any,
-                optional: index >= min,
-            });
-        }
-    } else {
-        match info.arity {
-            levitas_core::host::Arity::Exact(n) => {
-                for _ in 0..n {
-                    params.push(ParamSig {
-                        name: None,
-                        ty: Ty::Any,
-                        optional: false,
-                    });
-                }
-            }
-            levitas_core::host::Arity::Range(min, Some(max)) => {
-                for index in 0..max {
-                    params.push(ParamSig {
-                        name: None,
-                        ty: Ty::Any,
-                        optional: index >= min,
-                    });
-                }
-            }
-            levitas_core::host::Arity::Range(min, None) => {
-                variadic = Some(VariadicParam {
-                    name: None,
-                    ty: Ty::Any,
-                    min,
-                });
-            }
-            levitas_core::host::Arity::Any => {
-                variadic = Some(VariadicParam {
-                    name: None,
-                    ty: Ty::Any,
-                    min: 0,
-                });
-            }
-        }
+    if sig.validate_for_arity(core_arity).is_err() {
+        return None;
     }
-    FuncType {
-        params,
-        ret: Ty::Any,
-        is_async,
-        variadic,
-        allow_keywords: !info.params.is_empty(),
-        name: Some(info.name.clone()),
-    }
+    let mut func = callable_sig_func_type(module, name, core_arity, &[], is_async, sig);
+    func.allow_keywords = false;
+    Some(func)
 }
 
 fn plugin_module_interface(
@@ -2194,19 +2296,6 @@ fn plugin_module_interface(
     dotted: &str,
     plugin: &PluginModule,
 ) -> ModuleInterface {
-    let mut exports = std::collections::BTreeMap::new();
-    for info in plugin.exports() {
-        if info.name.starts_with('_') {
-            continue;
-        }
-        let ty = match info.kind {
-            PluginExportKind::Function | PluginExportKind::AsyncFunction => {
-                Ty::function(plugin_export_signature(&info))
-            }
-            PluginExportKind::Constant => Ty::Any,
-        };
-        exports.insert(info.name, ty);
-    }
     let mut types = std::collections::BTreeMap::new();
     for host in plugin.host_types() {
         if host.name.starts_with('_') {
@@ -2217,34 +2306,39 @@ fn plugin_module_interface(
             .iter()
             .map(|method| {
                 let arity = match method.arity {
-                    levitas_core::host::Arity::Exact(n) => {
-                        crate::ty::HostMethodArity::Exact(n)
-                    }
-                    levitas_core::host::Arity::Range(min, max) => {
-                        crate::ty::HostMethodArity::Range(min, max)
-                    }
-                    levitas_core::host::Arity::Any => crate::ty::HostMethodArity::Any,
+                    Arity::Exact(n) => crate::ty::HostMethodArity::Exact(n),
+                    Arity::Range(min, max) => crate::ty::HostMethodArity::Range(min, max),
+                    Arity::Any => crate::ty::HostMethodArity::Any,
                 };
+                let is_async = method.kind == levitas_plugin_loader::PluginHostMethodKind::Async;
+                let sig = method.sig.as_ref().and_then(|sig| {
+                    host_method_func_type(dotted, &method.name, arity.clone(), is_async, sig)
+                });
                 crate::ty::HostMethodDecl {
                     name: method.name.clone(),
                     arity,
-                    is_async: method.kind
-                        == levitas_plugin_loader::PluginHostMethodKind::Async,
-                    sig: None,
+                    is_async,
+                    sig,
                 }
             })
             .collect();
+        let property_types = host
+            .property_types
+            .iter()
+            .map(|(name, ty)| (name.clone(), native_type_to_ty(dotted, ty)))
+            .collect();
+        let iterator_item = host
+            .iterator_item
+            .as_ref()
+            .map(|ty| native_type_to_ty(dotted, ty));
         world.register_host_type(crate::ty::HostTypeDecl {
             module: dotted.to_string(),
             name: host.name.clone(),
             methods,
             properties: host.properties.clone(),
-            property_types: host
-                .properties
-                .iter()
-                .map(|p| (p.clone(), Ty::Any))
-                .collect(),
+            property_types,
             is_iterator: host.is_iterator,
+            iterator_item,
             has_close: host.has_close,
         });
         types.insert(
@@ -2254,6 +2348,31 @@ fn plugin_module_interface(
                 name: host.name,
             },
         );
+    }
+    let mut exports = std::collections::BTreeMap::new();
+    for info in plugin.exports() {
+        if info.name.starts_with('_') {
+            continue;
+        }
+        let ty = match info.kind {
+            PluginExportKind::Function | PluginExportKind::AsyncFunction => {
+                let is_async = info.kind == PluginExportKind::AsyncFunction;
+                Ty::function(native_callable_signature(
+                    dotted,
+                    &info.name,
+                    info.arity,
+                    &info.params,
+                    is_async,
+                    info.sig.as_ref(),
+                ))
+            }
+            PluginExportKind::Constant => info
+                .ty
+                .as_ref()
+                .map(|ty| native_type_to_ty(dotted, ty))
+                .unwrap_or(Ty::Any),
+        };
+        exports.insert(info.name, ty);
     }
     ModuleInterface {
         name: dotted.to_string(),

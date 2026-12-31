@@ -23,6 +23,7 @@ pub use host::{
     BoxedStdio, Callback, HostAsyncDriver, HostContext, HostDescriptor, HostError, HostMethodFn,
     HostMethodDispatch, HostMethodInfo, HostOp, HostOpContext, HostPropertyFn, HostRestoreFn, HostTransferFn, HostType,
     HostValue, HostWaker, LazyTimerDriver, MethodKind, NativeAsyncClosure, NativeClosure, NativeExport, NativeFnVal, NativeModule, NativeResult, Poll,
+    NativeCallableSig, NativeFunctionType, NativeParam, NativeType, NativeVariadic,
     ProcessStdio, ReadyHostOp, ScriptStdio, SharedHostHandle, TransferPolicy, WakeHandler,
 };
 pub use transfer::{

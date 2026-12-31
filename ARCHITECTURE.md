@@ -123,8 +123,9 @@ spans and `levitas-diagnostics` formatting. Its phases mirror SPEC §4.13 and
 2. **Interface construction.** Resolve type annotations and generic constraints
    (`Eq`, `Ord`, `Key`) into typed module interfaces in dependency-first
    order. Exported functions/records/enums/top-level variables carry explicit
-   contracts; private helpers may infer. Bundled/standard-library and typed
-   host/plugin declarations come from the compiler's signature catalog; untyped
+   contracts; private helpers may infer. Bundled/standard-library declarations
+   come from the compiler's signature catalog; typed native module and plugin
+   declarations supply checked metadata through their descriptors, and untyped
    plugin/host exports resolve to the boundary type `any`.
 3. **Body checking and inference.** Bidirectional checking with local type
    variables and unification: local annotations/inference, lambda parameter

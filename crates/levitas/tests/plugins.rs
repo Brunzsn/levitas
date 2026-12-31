@@ -763,3 +763,63 @@ fn embedder_plugin_search_precedence_missing_paths_and_no_probe() {
         "plugin checking must not create temporary mirror directories"
     );
 }
+
+#[test]
+fn embedder_plugin_typed_exports_and_host_types_are_checked() {
+    let project = TempProject::new("typedplugin");
+    install_fixture(&project, "lvtestplugin");
+    let out = CaptureWriter::default();
+    let mut interp = Interpreter::builder()
+        .project_root(&project.dir)
+        .plugin_search_dir("src")
+        .output(out.clone())
+        .build()
+        .expect("build interpreter");
+    interp
+        .run_source(
+            r#"
+import lvtestplugin
+async function main() -> none {
+    a = lvtestplugin.typed_add(2, 3)
+    print(a + 1)
+    print(lvtestplugin.TYPED_VERSION + "!")
+    c = lvtestplugin.new_typed_counter(5)
+    if c is lvtestplugin.typed_counter {
+        g = c.get() + c.value
+        x = c.add(2) + 1
+        l = await c.later()
+        print(g, x, l + 1)
+    }
+    s = lvtestplugin.make_typed_seq([1, 2, 3])
+    total = 0
+    for item in s {
+        total = total + item
+    }
+    print(total)
+    d = await lvtestplugin.typed_async_double(21)
+    print(d + 1)
+    f = function(x: int) -> int { return x * 2 }
+    print(lvtestplugin.typed_call(f, 21) + 1)
+}
+await main()
+"#,
+        )
+        .expect("run typed plugin script");
+    assert_eq!(out.text(), "6\n2.0!\n10 8 9\n6\n43\n43\n");
+
+    // Typed metadata rejects mismatches at the compile gate; untyped legacy
+    // exports keep the any boundary and still require narrowing.
+    let before = out.text();
+    let cases = [
+        "import lvtestplugin\nfunction main() -> none { lvtestplugin.typed_add(\"x\", 2) }\nmain()\n",
+        "import lvtestplugin\nfunction main() -> none { print(lvtestplugin.TYPED_VERSION + 1) }\nmain()\n",
+        "import lvtestplugin\nfunction main() -> none {\n    c = lvtestplugin.new_typed_counter(1)\n    c.add(\"x\")\n}\nmain()\n",
+        "import lvtestplugin\nfunction main() -> none { print(lvtestplugin.VERSION + \"!\") }\nmain()\n",
+        "import lvtestplugin\nfunction main() -> none {\n    f = function(x: string) -> int { return 0 }\n    lvtestplugin.typed_call(f, 1)\n}\nmain()\n",
+    ];
+    for source in cases {
+        let err = interp.run_source(source).expect_err("compile gate must reject");
+        assert_eq!(err.kind(), "compile", "{}", err.render());
+        assert_eq!(out.text(), before, "rejected compile must not execute");
+    }
+}

@@ -316,11 +316,10 @@ impl HostMethodArity {
 }
 
 /// One method signature of a plugin-declared or embedder-registered host
-/// type. The plugin ABI carries arity and async classification; host methods
-/// act through the shared handle (SPEC §7.1), so mutating host methods need no
-/// place-mutation distinction in the static type. Untyped plugin methods leave
-/// `sig` as `None` and cross the native boundary as `any`; trusted native and
-/// embedder signatures may supply checked parameter/return types here.
+/// type. Host methods act through the shared handle (SPEC §7.1), so mutating
+/// methods need no place-mutation distinction in the static type. Untyped
+/// declarations leave `sig` as `None` and cross the boundary as `any`; typed
+/// native/plugin/embedder declarations supply checked parameter/return types.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostMethodDecl {
     pub name: String,
@@ -342,6 +341,8 @@ pub struct HostTypeDecl {
     /// property listed in `properties` but absent here remains `any`.
     pub property_types: BTreeMap<String, Ty>,
     pub is_iterator: bool,
+    /// Checked iterator element type for iterator host types (None = any).
+    pub iterator_item: Option<Ty>,
     /// Protocol close hook is available (runtime `.close()` on this host type).
     pub has_close: bool,
 }

@@ -390,15 +390,13 @@ impl<'w> Checker<'w> {
             Ty::Bytes => Ty::Int,
             Ty::Iterator(e) => self.resolve(&e),
             Ty::Host(HostKind::Plugin { module, name }) => {
-                if self
-                    .world
-                    .host_type(&module, &name)
-                    .is_some_and(|decl| decl.is_iterator)
-                {
-                    Ty::Any
-                } else {
-                    self.error_at(site, format!("cannot iterate over host type '{}'", name));
-                    Ty::Never
+                let decl = self.world.host_type(&module, &name).cloned();
+                match decl {
+                    Some(decl) if decl.is_iterator => decl.iterator_item.unwrap_or(Ty::Any),
+                    _ => {
+                        self.error_at(site, format!("cannot iterate over host type '{}'", name));
+                        Ty::Never
+                    }
                 }
             }
             Ty::Var(_) => {

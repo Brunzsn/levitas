@@ -6,10 +6,10 @@ use crate::platform::Library;
 use levitas_abi::*;
 use levitas_core::host::{
     is_valid_export_name, Arity, HostContext, HostDescriptor, HostError, NativeAsyncClosure,
-    NativeClosure,
+    NativeCallableSig, NativeClosure, NativeFunctionType, NativeParam, NativeType, NativeVariadic,
 };
 use levitas_core::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -94,6 +94,10 @@ pub struct PluginExportInfo {
     pub kind: PluginExportKind,
     pub arity: Arity,
     pub params: Vec<String>,
+    /// Checked function signature for function/async exports; None = any.
+    pub sig: Option<NativeCallableSig>,
+    /// Checked value type for constant exports; None = any.
+    pub ty: Option<NativeType>,
 }
 
 /// Classification of a plugin host type method.
@@ -110,6 +114,8 @@ pub struct PluginHostMethodInfo {
     pub name: String,
     pub arity: Arity,
     pub kind: PluginHostMethodKind,
+    /// Checked method signature; None = any.
+    pub sig: Option<NativeCallableSig>,
 }
 
 /// Public metadata for one plugin-declared host type.
@@ -118,6 +124,10 @@ pub struct PluginHostTypeInfo {
     pub name: String,
     pub methods: Vec<PluginHostMethodInfo>,
     pub properties: Vec<String>,
+    /// Checked property value types (absent entries remain any).
+    pub property_types: BTreeMap<String, NativeType>,
+    /// Checked iterator element type; None = any.
+    pub iterator_item: Option<NativeType>,
     /// Protocol iterator step hook is available (`.next()`).
     pub is_iterator: bool,
     /// Protocol close hook is available (`.close()`).
@@ -135,6 +145,8 @@ pub(crate) struct PluginExportDef {
     pub(crate) name: String,
     pub(crate) arity: Arity,
     pub(crate) params: Vec<String>,
+    pub(crate) sig: Option<NativeCallableSig>,
+    pub(crate) ty: Option<NativeType>,
     pub(crate) kind: PluginExportImplKind,
 }
 
@@ -143,11 +155,13 @@ pub(crate) struct HostMethodDef {
     pub(crate) kind: u32,
     pub(crate) arity: Arity,
     pub(crate) op_id: u64,
+    pub(crate) sig: Option<NativeCallableSig>,
 }
 
 pub(crate) struct HostPropertyDef {
     pub(crate) name: String,
     pub(crate) op_id: u64,
+    pub(crate) ty: Option<NativeType>,
 }
 
 pub(crate) struct HostTypeDef {
@@ -165,6 +179,7 @@ pub(crate) struct HostTypeDef {
     pub(crate) close_op: u64,
     pub(crate) transfer_op: u64,
     pub(crate) restore_op: u64,
+    pub(crate) iterator_item: Option<NativeType>,
 }
 
 pub(crate) struct HostTypeRuntime {
@@ -326,6 +341,242 @@ fn read_export_params(
     Ok(params)
 }
 
+fn read_type_desc(
+    module_name: &str,
+    context: &str,
+    raw: *const LvTypeDesc,
+    depth: usize,
+) -> Result<NativeType, PluginLoadError> {
+    if depth > 64 {
+        return Err(PluginLoadError::new(
+            "host",
+            format!("native module '{}' {} type metadata is too deeply nested", module_name, context),
+        ));
+    }
+    if raw.is_null() {
+        return Err(PluginLoadError::new(
+            "host",
+            format!("native module '{}' {} has a null type descriptor", module_name, context),
+        ));
+    }
+    // SAFETY: trusted plugin descriptor memory validated recursively below.
+    let desc = unsafe { &*raw };
+    let child = |what: &str, ptr: *const LvTypeDesc| {
+        if ptr.is_null() {
+            return Err(PluginLoadError::new(
+                "host",
+                format!(
+                    "native module '{}' {} type '{}' is missing its {} type",
+                    module_name, context, desc.kind, what
+                ),
+            ));
+        }
+        read_type_desc(module_name, context, ptr, depth + 1)
+    };
+    let ty = match desc.kind {
+        LV_TYPE_NONE => NativeType::None,
+        LV_TYPE_BOOL => NativeType::Bool,
+        LV_TYPE_INT => NativeType::Int,
+        LV_TYPE_FLOAT => NativeType::Float,
+        LV_TYPE_STRING => NativeType::String,
+        LV_TYPE_BYTES => NativeType::Bytes,
+        LV_TYPE_ERROR => NativeType::Error,
+        LV_TYPE_NEVER => NativeType::Never,
+        LV_TYPE_ANY => NativeType::Any,
+        LV_TYPE_LIST => NativeType::list(child("element", desc.elem)?),
+        LV_TYPE_TASK => NativeType::task(child("element", desc.elem)?),
+        LV_TYPE_CHANNEL => NativeType::channel(child("element", desc.elem)?),
+        LV_TYPE_CELL => NativeType::cell(child("element", desc.elem)?),
+        LV_TYPE_ITERATOR => NativeType::iterator(child("element", desc.elem)?),
+        LV_TYPE_OPTIONAL => NativeType::optional(child("element", desc.elem)?),
+        LV_TYPE_MAP => NativeType::map(
+            child("key", desc.key)?,
+            child("value", desc.value)?,
+        ),
+        LV_TYPE_HOST => {
+            let name = descriptor_text(desc.name_ptr, desc.name_len).map_err(|_| {
+                PluginLoadError::new(
+                    "host",
+                    format!("native module '{}' {} has invalid host type name bytes", module_name, context),
+                )
+            })?;
+            if !is_valid_export_name(&name) {
+                return Err(PluginLoadError::new(
+                    "host",
+                    format!(
+                        "native module '{}' {} has invalid host type name '{}'",
+                        module_name, context, name
+                    ),
+                ));
+            }
+            NativeType::host(name)
+        }
+        LV_TYPE_FUNCTION => {
+            let unknown_flags =
+                desc.flags & !(LV_TYPE_FLAG_ASYNC | LV_TYPE_FLAG_ALLOW_KEYWORDS);
+            if unknown_flags != 0 {
+                return Err(PluginLoadError::new(
+                    "host",
+                    format!(
+                        "native module '{}' {} function type has unknown flags {}",
+                        module_name, context, unknown_flags
+                    ),
+                ));
+            }
+            let mut params = Vec::new();
+            if desc.params_len > 0 {
+                if desc.params.is_null() {
+                    return Err(PluginLoadError::new(
+                        "host",
+                        format!(
+                            "native module '{}' {} function type has a null parameter type table",
+                            module_name, context
+                        ),
+                    ));
+                }
+                if desc.required > desc.params_len {
+                    return Err(PluginLoadError::new(
+                        "host",
+                        format!(
+                            "native module '{}' {} function type requires {} of {} parameter types",
+                            module_name, context, desc.required, desc.params_len
+                        ),
+                    ));
+                }
+                // SAFETY: plugin-static array validated entry-by-entry.
+                let raw_params =
+                    unsafe { std::slice::from_raw_parts(desc.params, desc.params_len) };
+                params.reserve(raw_params.len());
+                for (index, param) in raw_params.iter().enumerate() {
+                    let ty = read_type_desc(
+                        module_name,
+                        context,
+                        param as *const LvTypeDesc,
+                        depth + 1,
+                    )?;
+                    params.push(NativeParam {
+                        name: None,
+                        ty,
+                        optional: index >= desc.required,
+                    });
+                }
+            } else if desc.required != 0 {
+                return Err(PluginLoadError::new(
+                    "host",
+                    format!(
+                        "native module '{}' {} function type requires parameters without types",
+                        module_name, context
+                    ),
+                ));
+            }
+            let variadic = if desc.variadic.is_null() {
+                None
+            } else {
+                let ty = read_type_desc(module_name, context, desc.variadic, depth + 1)?;
+                Some(NativeVariadic {
+                    name: None,
+                    ty,
+                    min: desc.variadic_min,
+                })
+            };
+            let ret = if desc.ret.is_null() {
+                return Err(PluginLoadError::new(
+                    "host",
+                    format!(
+                        "native module '{}' {} function type is missing its return type",
+                        module_name, context
+                    ),
+                ));
+            } else {
+                read_type_desc(module_name, context, desc.ret, depth + 1)?
+            };
+            NativeType::function(NativeFunctionType {
+                params,
+                ret,
+                is_async: desc.flags & LV_TYPE_FLAG_ASYNC != 0,
+                variadic,
+                allow_keywords: desc.flags & LV_TYPE_FLAG_ALLOW_KEYWORDS != 0,
+            })
+        }
+        other => {
+            return Err(PluginLoadError::new(
+                "host",
+                format!(
+                    "native module '{}' {} has unknown type descriptor kind {}",
+                    module_name, context, other
+                ),
+            ));
+        }
+    };
+    Ok(ty)
+}
+
+fn read_optional_value_type(
+    module_name: &str,
+    context: &str,
+    raw: *const LvTypeDesc,
+) -> Result<Option<NativeType>, PluginLoadError> {
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let ty = read_type_desc(module_name, context, raw, 0)?;
+    Ok(Some(ty))
+}
+
+fn callable_sig_from_function(
+    module_name: &str,
+    context: &str,
+    ft: &NativeFunctionType,
+) -> Result<NativeCallableSig, PluginLoadError> {
+    let invalid = |msg: &str| {
+        PluginLoadError::new(
+            "host",
+            format!("native module '{}' {} has invalid type signature: {}", module_name, context, msg),
+        )
+    };
+    if ft.variadic.is_some() && !ft.params.is_empty() {
+        return Err(invalid(
+            "cannot combine fixed parameter types with a variadic type",
+        ));
+    }
+    let sig = NativeCallableSig {
+        params: ft.params.iter().map(|p| p.ty.clone()).collect(),
+        variadic: ft.variadic.as_ref().map(|v| v.ty.clone()),
+        ret: ft.ret.clone(),
+    };
+    sig.validate().map_err(|msg| invalid(&msg))?;
+    Ok(sig)
+}
+
+fn read_callable_signature(
+    module_name: &str,
+    context: &str,
+    raw: *const LvTypeDesc,
+    arity: Arity,
+) -> Result<Option<NativeCallableSig>, PluginLoadError> {
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let ty = read_type_desc(module_name, context, raw, 0)?;
+    let NativeType::Function(ft) = ty else {
+        return Err(PluginLoadError::new(
+            "host",
+            format!(
+                "native module '{}' {} type signature must be a function type",
+                module_name, context
+            ),
+        ));
+    };
+    let sig = callable_sig_from_function(module_name, context, &ft)?;
+    sig.validate_for_arity(arity).map_err(|msg| {
+        PluginLoadError::new(
+            "host",
+            format!("native module '{}' {} has invalid type signature: {}", module_name, context, msg),
+        )
+    })?;
+    Ok(Some(sig))
+}
+
 fn read_host_type_def(
     module_name: &str,
     raw: &LvHostTypeDesc,
@@ -405,8 +656,16 @@ fn read_host_type_def(
                     ),
                 ));
             }
-            let arity = arity_from_abi(module_name, &format!("{}.{}", type_name, name), method.arity)?;
-            methods.push(HostMethodDef { name, kind: method.kind, arity, op_id: method.op_id });
+            let context = format!("{}.{}", type_name, name);
+            let arity = arity_from_abi(module_name, &context, method.arity)?;
+            let sig = read_callable_signature(module_name, &context, method.signature, arity)?;
+            methods.push(HostMethodDef {
+                name,
+                kind: method.kind,
+                arity,
+                op_id: method.op_id,
+                sig,
+            });
         }
     }
     let mut properties = Vec::new();
@@ -441,7 +700,9 @@ fn read_host_type_def(
                     ),
                 ));
             }
-            properties.push(HostPropertyDef { name, op_id: property.op_id });
+            let context = format!("{}.{} property", type_name, name);
+            let ty = read_optional_value_type(module_name, &context, property.ty)?;
+            properties.push(HostPropertyDef { name, op_id: property.op_id, ty });
         }
     }
     if raw.step_op != LV_OP_NONE && methods.iter().any(|m| m.name == "next") {
@@ -500,6 +761,11 @@ fn read_host_type_def(
         }
         _ => unreachable!("transfer policy was validated above"),
     }
+    let iterator_item = read_optional_value_type(
+        module_name,
+        &format!("{} iterator item", type_name),
+        raw.iterator_item,
+    )?;
     Ok(HostTypeDef {
         type_id: raw.type_id,
         name: type_name,
@@ -515,6 +781,7 @@ fn read_host_type_def(
         close_op: raw.close_op,
         transfer_op: raw.transfer_op,
         restore_op: raw.restore_op,
+        iterator_item,
     })
 }
 
@@ -697,10 +964,13 @@ impl PluginModule {
                         };
                         let arity = arity_from_abi(module_name, &export_name, export.arity)?;
                         let params = read_export_params(module_name, &export_name, arity, export)?;
+                        let sig = read_callable_signature(module_name, &export_name, export.ty, arity)?;
                         exports.push(PluginExportDef {
                             name: export_name,
                             arity,
                             params,
+                            sig,
+                            ty: None,
                             kind: PluginExportImplKind::Function(func),
                         });
                     }
@@ -716,10 +986,13 @@ impl PluginModule {
                         };
                         let arity = arity_from_abi(module_name, &export_name, export.arity)?;
                         let params = read_export_params(module_name, &export_name, arity, export)?;
+                        let sig = read_callable_signature(module_name, &export_name, export.ty, arity)?;
                         exports.push(PluginExportDef {
                             name: export_name,
                             arity,
                             params,
+                            sig,
+                            ty: None,
                             kind: PluginExportImplKind::AsyncFunction(func),
                         });
                     }
@@ -733,10 +1006,17 @@ impl PluginModule {
                                 ),
                             ));
                         };
+                        let ty = read_optional_value_type(
+                            module_name,
+                            &format!("constant export '{}'", export_name),
+                            export.ty,
+                        )?;
                         exports.push(PluginExportDef {
                             name: export_name,
                             arity: Arity::Any,
                             params: Vec::new(),
+                            sig: None,
+                            ty,
                             kind: PluginExportImplKind::Constant(maker),
                         });
                     }
@@ -843,6 +1123,8 @@ impl PluginModule {
                 },
                 arity: export.arity,
                 params: export.params.clone(),
+                sig: export.sig.clone(),
+                ty: export.ty.clone(),
             })
             .collect()
     }
@@ -875,6 +1157,7 @@ impl PluginModule {
                                             PluginHostMethodKind::Async
                                         }
                                     },
+                                    sig: info.sig,
                                 })
                             })
                             .collect();
@@ -882,6 +1165,8 @@ impl PluginModule {
                             name: template.name().to_string(),
                             methods,
                             properties: template.property_names(),
+                            property_types: template.property_types(),
+                            iterator_item: template.iterator_item().cloned(),
                             is_iterator: template.is_iterator(),
                             has_close: template.has_close(),
                         }
@@ -1013,6 +1298,7 @@ mod tests {
             close_op,
             transfer_op: LV_OP_NONE,
             restore_op: LV_OP_NONE,
+            iterator_item: std::ptr::null(),
         }
     }
 
@@ -1024,6 +1310,7 @@ mod tests {
             _reserved: 0,
             arity: LvArity::exact(0),
             op_id,
+            signature: std::ptr::null(),
         }
     }
 

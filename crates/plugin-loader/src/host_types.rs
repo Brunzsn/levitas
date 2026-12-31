@@ -67,31 +67,31 @@ pub(crate) fn build_host_type_template(
         let qualified = format!("{}.{}", def.name, method.name);
         match method.kind {
             LV_HOST_METHOD_READ_ONLY => {
-                builder = builder.read_only_method(
-                    method.name.clone(),
-                    method.arity,
-                    move |ctx, state, args| {
-                        dispatch_method(module, dispatch, type_id, op_id, &qualified, ctx, state, args)
-                    },
-                );
+                let f = move |ctx: &mut dyn HostContext, state: &PluginHostState, args: &[Value]| {
+                    dispatch_method(module, dispatch, type_id, op_id, &qualified, ctx, state, args)
+                };
+                builder = match &method.sig {
+                    Some(sig) => builder.read_only_method_typed(method.name.clone(), method.arity, sig.clone(), f),
+                    None => builder.read_only_method(method.name.clone(), method.arity, f),
+                };
             }
             LV_HOST_METHOD_MUTATING => {
-                builder = builder.mutating_method(
-                    method.name.clone(),
-                    method.arity,
-                    move |ctx, state, args| {
-                        dispatch_method(module, dispatch, type_id, op_id, &qualified, ctx, state, args)
-                    },
-                );
+                let f = move |ctx: &mut dyn HostContext, state: &PluginHostState, args: &[Value]| {
+                    dispatch_method(module, dispatch, type_id, op_id, &qualified, ctx, state, args)
+                };
+                builder = match &method.sig {
+                    Some(sig) => builder.mutating_method_typed(method.name.clone(), method.arity, sig.clone(), f),
+                    None => builder.mutating_method(method.name.clone(), method.arity, f),
+                };
             }
             LV_HOST_METHOD_ASYNC => {
-                builder = builder.async_method(
-                    method.name.clone(),
-                    method.arity,
-                    move |ctx, state, args| {
-                        dispatch_async_method(module, dispatch, type_id, op_id, &qualified, ctx, state, args)
-                    },
-                );
+                let f = move |ctx: &mut dyn HostContext, state: &PluginHostState, args: &[Value]| {
+                    dispatch_async_method(module, dispatch, type_id, op_id, &qualified, ctx, state, args)
+                };
+                builder = match &method.sig {
+                    Some(sig) => builder.async_method_typed(method.name.clone(), method.arity, sig.clone(), f),
+                    None => builder.async_method(method.name.clone(), method.arity, f),
+                };
             }
             other => {
                 return Err(HostError::host(format!(
@@ -106,9 +106,13 @@ pub(crate) fn build_host_type_template(
         let type_id = def.type_id;
         let op_id = property.op_id;
         let qualified = format!("{}.{}", def.name, property.name);
-        builder = builder.property(property.name.clone(), move |ctx, state| {
+        let f = move |ctx: &mut dyn HostContext, state: &PluginHostState| {
             dispatch_property(module, dispatch, type_id, op_id, &qualified, ctx, state)
-        });
+        };
+        builder = match &property.ty {
+            Some(ty) => builder.property_typed(property.name.clone(), ty.clone(), f),
+            None => builder.property(property.name.clone(), f),
+        };
     }
 
     if def.eq_op != LV_OP_NONE {
@@ -129,9 +133,18 @@ pub(crate) fn build_host_type_template(
     if def.step_op != LV_OP_NONE {
         let type_id = def.type_id;
         let op_id = def.step_op;
-        builder = builder.iterator(move |state: &PluginHostState| {
+        let f = move |state: &PluginHostState| {
             dispatch_step(module, dispatch, type_id, op_id, state)
-        });
+        };
+        builder = match &def.iterator_item {
+            Some(item) => builder.iterator_typed(item.clone(), f),
+            None => builder.iterator(f),
+        };
+    } else if def.iterator_item.is_some() {
+        return Err(HostError::host(format!(
+            "host type '{}' declares an iterator item type without an iterator step hook",
+            def.name
+        )));
     }
     if def.close_op != LV_OP_NONE {
         let type_id = def.type_id;

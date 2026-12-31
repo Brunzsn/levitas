@@ -45,6 +45,7 @@ mod conversions;
 mod descriptors;
 mod error;
 mod native;
+mod signature;
 mod stdio;
 mod timer;
 
@@ -54,6 +55,7 @@ pub use conversions::*;
 pub use descriptors::*;
 pub use error::*;
 pub use native::*;
+pub use signature::*;
 pub use stdio::*;
 pub use timer::*;
 

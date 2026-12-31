@@ -37,12 +37,13 @@ pub struct HostType<T> {
     pub(crate) name: String,
     pub(crate) policy: u32,
     pub(crate) display: Option<HostDisplayFn<T>>,
-    pub(crate) methods: Vec<(String, Arity, u32, HostMethodFn<T>)>,
-    pub(crate) async_methods: Vec<(String, Arity, AsyncHostMethodFn<T>)>,
-    pub(crate) properties: Vec<(String, HostPropertyFn<T>)>,
+    pub(crate) methods: Vec<(String, Arity, u32, Option<CallableSig>, HostMethodFn<T>)>,
+    pub(crate) async_methods: Vec<(String, Arity, Option<CallableSig>, AsyncHostMethodFn<T>)>,
+    pub(crate) properties: Vec<(String, Option<Type>, HostPropertyFn<T>)>,
     pub(crate) eq: Option<HostEqFn<T>>,
     pub(crate) hash: Option<HostHashFn<T>>,
     pub(crate) step: Option<HostStepFn<T>>,
+    pub(crate) iterator_item: Option<Type>,
     pub(crate) close: Option<HostCloseFn<T>>,
     pub(crate) transfer: Option<HostTransferFn<T>>,
     pub(crate) restore: Option<HostRestoreFn<T>>,
@@ -60,6 +61,7 @@ impl<T> HostType<T> {
             eq: None,
             hash: None,
             step: None,
+            iterator_item: None,
             close: None,
             transfer: None,
             restore: None,
@@ -70,23 +72,43 @@ impl<T> HostType<T> {
         self
     }
     pub fn read_only_method(mut self, name: impl Into<String>, arity: Arity, f: HostMethodFn<T>) -> Self {
-        self.methods.push((name.into(), arity, LV_HOST_METHOD_READ_ONLY, f));
+        self.methods.push((name.into(), arity, LV_HOST_METHOD_READ_ONLY, None, f));
+        self
+    }
+    pub fn read_only_method_typed(mut self, name: impl Into<String>, arity: Arity, sig: CallableSig, f: HostMethodFn<T>) -> Self {
+        self.methods.push((name.into(), arity, LV_HOST_METHOD_READ_ONLY, Some(sig), f));
         self
     }
     pub fn mutating_method(mut self, name: impl Into<String>, arity: Arity, f: HostMethodFn<T>) -> Self {
-        self.methods.push((name.into(), arity, LV_HOST_METHOD_MUTATING, f));
+        self.methods.push((name.into(), arity, LV_HOST_METHOD_MUTATING, None, f));
+        self
+    }
+    pub fn mutating_method_typed(mut self, name: impl Into<String>, arity: Arity, sig: CallableSig, f: HostMethodFn<T>) -> Self {
+        self.methods.push((name.into(), arity, LV_HOST_METHOD_MUTATING, Some(sig), f));
         self
     }
     pub fn method(mut self, name: impl Into<String>, arity: Arity, kind: u32, f: HostMethodFn<T>) -> Self {
-        self.methods.push((name.into(), arity, kind, f));
+        self.methods.push((name.into(), arity, kind, None, f));
+        self
+    }
+    pub fn method_typed(mut self, name: impl Into<String>, arity: Arity, kind: u32, sig: CallableSig, f: HostMethodFn<T>) -> Self {
+        self.methods.push((name.into(), arity, kind, Some(sig), f));
         self
     }
     pub fn async_method(mut self, name: impl Into<String>, arity: Arity, f: AsyncHostMethodFn<T>) -> Self {
-        self.async_methods.push((name.into(), arity, f));
+        self.async_methods.push((name.into(), arity, None, f));
+        self
+    }
+    pub fn async_method_typed(mut self, name: impl Into<String>, arity: Arity, sig: CallableSig, f: AsyncHostMethodFn<T>) -> Self {
+        self.async_methods.push((name.into(), arity, Some(sig), f));
         self
     }
     pub fn property(mut self, name: impl Into<String>, f: HostPropertyFn<T>) -> Self {
-        self.properties.push((name.into(), f));
+        self.properties.push((name.into(), None, f));
+        self
+    }
+    pub fn property_typed(mut self, name: impl Into<String>, ty: Type, f: HostPropertyFn<T>) -> Self {
+        self.properties.push((name.into(), Some(ty), f));
         self
     }
     pub fn value_equality(mut self, eq: HostEqFn<T>, hash: HostHashFn<T>) -> Self {
@@ -109,6 +131,15 @@ impl<T> HostType<T> {
     }
     pub fn iterator(mut self, step: HostStepFn<T>) -> Self {
         self.step = Some(step);
+        self
+    }
+    pub fn iterator_typed(mut self, item: Type, step: HostStepFn<T>) -> Self {
+        self.step = Some(step);
+        self.iterator_item = Some(item);
+        self
+    }
+    pub fn with_iterator_item(mut self, item: Type) -> Self {
+        self.iterator_item = Some(item);
         self
     }
     pub fn close(mut self, f: HostCloseFn<T>) -> Self {
@@ -533,6 +564,7 @@ pub fn __register_host_type<T: 'static>(ht: HostType<T>) -> LvHostTypeDesc {
         eq,
         hash,
         step,
+        iterator_item,
         close,
         transfer,
         restore,
@@ -545,11 +577,15 @@ pub fn __register_host_type<T: 'static>(ht: HostType<T>) -> LvHostTypeDesc {
     let mut next_op: u64 = 0;
     let mut methods = Vec::new();
     let mut methods_meta = Vec::new();
-    for (method_name, arity, method_kind, func) in raw_methods {
+    for (method_name, arity, method_kind, sig, func) in raw_methods {
         let op_id = next_op;
         next_op += 1;
         let name_len = method_name.len();
         let name_static: &'static [u8] = Box::leak(method_name.into_bytes().into_boxed_slice());
+        let signature = match sig {
+            Some(sig) => crate::types::encode_callable_ptr(&sig),
+            None => std::ptr::null(),
+        };
         methods_meta.push(LvHostMethodDesc {
             name_ptr: name_static.as_ptr(),
             name_len,
@@ -557,16 +593,21 @@ pub fn __register_host_type<T: 'static>(ht: HostType<T>) -> LvHostTypeDesc {
             _reserved: 0,
             arity,
             op_id,
+            signature,
         });
         methods.push(func);
     }
     let async_base = next_op;
     let mut async_methods = Vec::new();
-    for (method_name, arity, func) in raw_async_methods {
+    for (method_name, arity, sig, func) in raw_async_methods {
         let op_id = next_op;
         next_op += 1;
         let name_len = method_name.len();
         let name_static: &'static [u8] = Box::leak(method_name.into_bytes().into_boxed_slice());
+        let signature = match sig {
+            Some(sig) => crate::types::encode_callable_ptr(&sig),
+            None => std::ptr::null(),
+        };
         methods_meta.push(LvHostMethodDesc {
             name_ptr: name_static.as_ptr(),
             name_len,
@@ -574,21 +615,27 @@ pub fn __register_host_type<T: 'static>(ht: HostType<T>) -> LvHostTypeDesc {
             _reserved: 0,
             arity,
             op_id,
+            signature,
         });
         async_methods.push(func);
     }
     let property_base = next_op;
     let mut prop_dispatch = Vec::new();
     let mut prop_meta = Vec::new();
-    for (prop_name, func) in raw_properties {
+    for (prop_name, ty, func) in raw_properties {
         let op_id = next_op;
         next_op += 1;
         let name_len = prop_name.len();
         let name_static: &'static [u8] = Box::leak(prop_name.into_bytes().into_boxed_slice());
+        let ty_ptr = match ty {
+            Some(ty) => crate::types::encode_type_ptr(&ty),
+            None => std::ptr::null(),
+        };
         prop_meta.push(LvHostPropertyDesc {
             name_ptr: name_static.as_ptr(),
             name_len,
             op_id,
+            ty: ty_ptr,
         });
         prop_dispatch.push(func);
     }
@@ -648,6 +695,11 @@ pub fn __register_host_type<T: 'static>(ht: HostType<T>) -> LvHostTypeDesc {
         id
     };
 
+    let iterator_item = match iterator_item {
+        Some(item) => crate::types::encode_type_ptr(&item),
+        None => std::ptr::null(),
+    };
+
     LvHostTypeDesc {
         type_id,
         name_ptr,
@@ -667,6 +719,7 @@ pub fn __register_host_type<T: 'static>(ht: HostType<T>) -> LvHostTypeDesc {
         close_op,
         transfer_op,
         restore_op,
+        iterator_item,
     }
 }
 

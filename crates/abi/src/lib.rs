@@ -45,15 +45,18 @@
 //!   helpers) and keep owned `LvHandle` values in its isolate-thread state
 //!   across polls. Only `Send + Sync` wakers and converted external data may
 //!   cross threads; `cancel`/`drop` have no host context.
-//! - The ABI version is [`LV_ABI_VERSION`]. Host and plugin must agree on
+//! - Optional checked type metadata (LvTypeDesc) may be attached to
+//!   exports, host methods/properties, and host-type iterators. A null
+//!   pointer means the declaration is untyped and surfaces as any.
+//! - The ABI version is LV_ABI_VERSION. Host and plugin must agree on
 //!   the exact version; incompatible layouts/sizes are rejected at load time
 //!   before any script code runs.
 
 /// ABI layout/version number. Bumped on incompatible changes.
-pub const LV_ABI_VERSION: u32 = 2;
+pub const LV_ABI_VERSION: u32 = 3;
 
 /// NUL-terminated symbol name a dynamic plugin library exports.
-pub const LV_PLUGIN_ENTRY_SYMBOL: &[u8] = b"lv_plugin_entry_v2\0";
+pub const LV_PLUGIN_ENTRY_SYMBOL: &[u8] = b"lv_plugin_entry_v3\0";
 
 /// Status code returned by ABI entry points and host API helpers.
 pub type LvStatus = u32;
@@ -97,6 +100,84 @@ pub const LV_TAG_MODULE: u32 = 10;
 pub const LV_TAG_ERROR: u32 = 11;
 /// Any other value category (records, enums, cells, tasks, channels, ...).
 pub const LV_TAG_OTHER: u32 = 255;
+
+/// Type descriptor kinds for LvTypeDesc::kind.
+pub const LV_TYPE_NONE: u32 = 0;
+pub const LV_TYPE_BOOL: u32 = 1;
+pub const LV_TYPE_INT: u32 = 2;
+pub const LV_TYPE_FLOAT: u32 = 3;
+pub const LV_TYPE_STRING: u32 = 4;
+pub const LV_TYPE_BYTES: u32 = 5;
+pub const LV_TYPE_ERROR: u32 = 6;
+pub const LV_TYPE_NEVER: u32 = 7;
+pub const LV_TYPE_ANY: u32 = 8;
+pub const LV_TYPE_LIST: u32 = 9;
+pub const LV_TYPE_MAP: u32 = 10;
+pub const LV_TYPE_TASK: u32 = 11;
+pub const LV_TYPE_CHANNEL: u32 = 12;
+pub const LV_TYPE_CELL: u32 = 13;
+pub const LV_TYPE_ITERATOR: u32 = 14;
+pub const LV_TYPE_OPTIONAL: u32 = 15;
+pub const LV_TYPE_HOST: u32 = 16;
+pub const LV_TYPE_FUNCTION: u32 = 17;
+
+/// Function type flag: async callable (returns a lazy task).
+pub const LV_TYPE_FLAG_ASYNC: u32 = 1;
+/// Function type flag: accepts keyword arguments.
+pub const LV_TYPE_FLAG_ALLOW_KEYWORDS: u32 = 2;
+
+/// Optional static type descriptor (SPEC 10.3, 10.6, 10.8). Layout is shared
+/// by plugin descriptors passed into the host; nested types are referenced by
+/// pointer and must point to plugin-static/leaked descriptor memory that
+/// outlives the module descriptor.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LvTypeDesc {
+    /// One of LV_TYPE_*.
+    pub kind: u32,
+    /// LV_TYPE_FLAG_* bits (function types).
+    pub flags: u32,
+    /// Host type name for LV_TYPE_HOST (local to the declaring module).
+    pub name_ptr: *const u8,
+    pub name_len: usize,
+    /// Element type for list/task/channel/cell/iterator/optional.
+    pub elem: *const LvTypeDesc,
+    /// Key/value types for map.
+    pub key: *const LvTypeDesc,
+    pub value: *const LvTypeDesc,
+    /// Fixed parameter types for function types.
+    pub params: *const LvTypeDesc,
+    pub params_len: usize,
+    /// Number of leading required fixed parameters for function types.
+    pub required: usize,
+    /// Variadic element type for function types (may be null).
+    pub variadic: *const LvTypeDesc,
+    /// Variadic minimum count for function types.
+    pub variadic_min: usize,
+    /// Return type for function types.
+    pub ret: *const LvTypeDesc,
+}
+
+impl LvTypeDesc {
+    /// A primitive/leaf type descriptor with all pointer fields null.
+    pub const fn leaf(kind: u32) -> Self {
+        LvTypeDesc {
+            kind,
+            flags: 0,
+            name_ptr: core::ptr::null(),
+            name_len: 0,
+            elem: core::ptr::null(),
+            key: core::ptr::null(),
+            value: core::ptr::null(),
+            params: core::ptr::null(),
+            params_len: 0,
+            required: 0,
+            variadic: core::ptr::null(),
+            variadic_min: 0,
+            ret: core::ptr::null(),
+        }
+    }
+}
 
 /// Arity metadata for a plugin export. `kind` is one of the
 /// `LV_ARITY_*` constants; the host loader validates the metadata before use.
@@ -193,6 +274,10 @@ pub struct LvExportDesc {
     /// first required count (from the arity minimum) parameters are required.
     pub params_ptr: *const LvParamDesc,
     pub params_len: usize,
+    /// Optional static type: a function type (LV_TYPE_FUNCTION) for
+    /// function/async exports, or the constant's value type for constants.
+    /// Null means untyped (any).
+    pub ty: *const LvTypeDesc,
 }
 
 /// Static description of a plugin module returned by the entry symbol.
@@ -381,6 +466,8 @@ pub struct LvHostMethodDesc {
     pub _reserved: u32,
     pub arity: LvArity,
     pub op_id: u64,
+    /// Optional function type descriptor; null means untyped (any).
+    pub signature: *const LvTypeDesc,
 }
 
 #[repr(C)]
@@ -388,6 +475,8 @@ pub struct LvHostPropertyDesc {
     pub name_ptr: *const u8,
     pub name_len: usize,
     pub op_id: u64,
+    /// Optional property value type; null means untyped (any).
+    pub ty: *const LvTypeDesc,
 }
 
 /// Host type descriptor declared by a plugin module.
@@ -411,6 +500,9 @@ pub struct LvHostTypeDesc {
     pub close_op: u64,
     pub transfer_op: u64,
     pub restore_op: u64,
+    /// Optional iterator element type for host types with step_op; null
+    /// means untyped (any).
+    pub iterator_item: *const LvTypeDesc,
 }
 
 /// Versioned host API function table passed to the plugin entry point.

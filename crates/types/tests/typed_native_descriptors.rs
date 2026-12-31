@@ -1,0 +1,235 @@
+#![forbid(unsafe_code)]
+
+use levitas_core::host::{
+    Arity, AsyncNativeStart, HostContext, HostError, HostType, NativeCallableSig,
+    NativeFunctionType, NativeModule, NativeParam, NativeType, NativeResult,
+};
+use levitas_core::Value;
+use levitas_types::{check_source, CheckOptions};
+
+struct Counter(i64);
+struct Seq(Vec<i64>);
+
+fn counter_get(_ctx: &mut dyn HostContext, c: &Counter, _args: &[Value]) -> NativeResult {
+    Ok(Value::int(c.0))
+}
+fn counter_add(_ctx: &mut dyn HostContext, c: &Counter, args: &[Value]) -> NativeResult {
+    let delta = args[0].as_i64()?;
+    let value = c.0 + delta;
+    Ok(Value::int(value))
+}
+fn counter_prop(_ctx: &mut dyn HostContext, c: &Counter) -> NativeResult {
+    Ok(Value::int(c.0))
+}
+fn counter_later(
+    _ctx: &mut dyn HostContext,
+    c: &Counter,
+    _args: &[Value],
+) -> Result<AsyncNativeStart, HostError> {
+    Ok(AsyncNativeStart::ready(Value::int(c.0 + 1)))
+}
+fn counter_display(c: &Counter) -> String {
+    format!("counter({})", c.0)
+}
+fn seq_step(s: &Seq) -> Result<Option<Value>, HostError> {
+    Ok(s.0.first().copied().map(Value::int))
+}
+
+fn counter_descriptor() -> std::rc::Rc<levitas_core::HostDescriptor> {
+    HostType::<Counter>::new("counter")
+        .display(counter_display)
+        .read_only_method_typed(
+            "get",
+            Arity::exact(0),
+            NativeCallableSig::new([], NativeType::Int),
+            counter_get,
+        )
+        .mutating_method_typed(
+            "add",
+            Arity::exact(1),
+            NativeCallableSig::new([NativeType::Int], NativeType::Int),
+            counter_add,
+        )
+        .property_typed("value", NativeType::Int, counter_prop)
+        .async_method_typed(
+            "later",
+            Arity::exact(0),
+            NativeCallableSig::new([], NativeType::Int),
+            counter_later,
+        )
+        .build()
+        .expect("counter descriptor")
+}
+
+fn seq_descriptor() -> std::rc::Rc<levitas_core::HostDescriptor> {
+    HostType::<Seq>::new("seq")
+        .iterator_typed(NativeType::Int, seq_step)
+        .build()
+        .expect("seq descriptor")
+}
+
+fn add_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
+    Ok(Value::int(args[0].as_i64()? + args[1].as_i64()?))
+}
+fn raw_fn(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
+    Ok(Value::None)
+}
+fn apply_fn(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
+    Ok(Value::int(0))
+}
+fn make_counter(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
+    Ok(Value::float(0.0))
+}
+fn make_seq(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
+    Ok(Value::float(0.0))
+}
+fn async_double(_ctx: &mut dyn HostContext, _args: &[Value]) -> Result<AsyncNativeStart, HostError> {
+    Ok(AsyncNativeStart::ready(Value::int(0)))
+}
+
+fn typed_module() -> NativeModule {
+    let callback = NativeType::function(NativeFunctionType::positional(
+        vec![NativeParam::new(NativeType::Int)],
+        NativeType::Int,
+    ));
+    NativeModule::new("myapp.hosts")
+        .function_typed(
+            "add",
+            Arity::exact(2),
+            NativeCallableSig::new([NativeType::Int, NativeType::Int], NativeType::Int),
+            add_fn,
+        )
+        .function_typed(
+            "apply",
+            Arity::exact(2),
+            NativeCallableSig::new([callback, NativeType::Int], NativeType::Int),
+            apply_fn,
+        )
+        .function("raw", Arity::exact(0), raw_fn)
+        .async_function_typed(
+            "later",
+            Arity::exact(1),
+            NativeCallableSig::new([NativeType::Int], NativeType::Int),
+            async_double,
+        )
+        .function_typed(
+            "counter",
+            Arity::exact(0),
+            NativeCallableSig::new([], NativeType::host("counter")),
+            make_counter,
+        )
+        .function_typed(
+            "seq",
+            Arity::exact(0),
+            NativeCallableSig::new([], NativeType::host("seq")),
+            make_seq,
+        )
+        .constant("raw_answer", Value::int(1))
+        .constant_typed("answer", NativeType::Int, Value::int(42))
+        .host_type(counter_descriptor())
+        .host_type(seq_descriptor())
+}
+
+fn check_with_typed_module(source: &str) -> levitas_types::CheckResult {
+    check_source(
+        source,
+        &CheckOptions::new().native_module(typed_module()),
+    )
+}
+
+fn errors(result: &levitas_types::CheckResult) -> String {
+    result
+        .diagnostics
+        .iter()
+        .map(|d| d.message.clone())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn typed_native_exports_check_without_any_narrowing() {
+    let result = check_with_typed_module(
+        r#"
+import myapp.hosts
+async function main() -> none {
+    x = hosts.add(1, 2) + 3
+    c = hosts.counter()
+    if c is hosts.counter {
+        n = c.get() + c.value + c.add(1)
+        a = await c.later()
+        s = hosts.seq()
+        total = 0
+        for item in s {
+            total = total + item
+        }
+        d = await hosts.later(20) + 1
+        print(x, n, a, total, d, hosts.answer + 1)
+    }
+}
+await main()
+"#,
+    );
+    assert!(result.diagnostics.is_empty(), "{}", errors(&result));
+}
+
+#[test]
+fn typed_native_exports_reject_wrong_argument_types() {
+    let result = check_with_typed_module(
+        r#"
+import myapp.hosts
+function main() -> none {
+    a = hosts.add("x", 2)
+    c = hosts.counter()
+    b = c.add("x")
+    d = hosts.answer + "x"
+    e = hosts.apply("not a function", 1)
+}
+main()
+"#,
+    );
+    let text = errors(&result);
+    assert!(text.contains("add") || text.contains("expected"), "{}", text);
+    assert!(result.diagnostics.len() >= 3, "{}", text);
+}
+
+#[test]
+fn untyped_native_exports_still_surface_any() {
+    let result = check_with_typed_module(
+        r#"
+import myapp.hosts
+function main() -> none {
+    x = hosts.raw() + 1
+    y = hosts.raw_answer + 1
+}
+main()
+"#,
+    );
+    let text = errors(&result);
+    assert!(text.contains("any"), "{}", text);
+}
+
+#[test]
+fn typed_callback_parameters_are_checked() {
+    let ok = check_with_typed_module(
+        r#"
+import myapp.hosts
+function main() -> none {
+    f = function(x: int) -> int { return x + 1 }
+    print(hosts.apply(f, 41))
+}
+main()
+"#,
+    );
+    assert!(ok.diagnostics.is_empty(), "{}", errors(&ok));
+    let bad = check_with_typed_module(
+        r#"
+import myapp.hosts
+function main() -> none {
+    f = function(x: string) -> int { return 0 }
+    print(hosts.apply(f, 41))
+}
+main()
+"#,
+    );
+    assert!(!bad.diagnostics.is_empty(), "callback mismatch must be rejected");
+}

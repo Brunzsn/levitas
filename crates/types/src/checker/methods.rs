@@ -1127,7 +1127,8 @@ impl<'w> Checker<'w> {
                     if !self.check_method_arity(method, args, &[0], line) {
                         return Some(Ty::Never);
                     }
-                    return Some(self.prelude_record("IteratorStep", vec![Ty::Any]));
+                    let item = decl.iterator_item.clone().unwrap_or(Ty::Any);
+                    return Some(self.prelude_record("IteratorStep", vec![item]));
                 }
                 if method == "close" && decl.has_close {
                     if !self.check_method_arity(method, args, &[0], line) {
@@ -1151,15 +1152,19 @@ impl<'w> Checker<'w> {
                         }
                         return Some(Ty::Never);
                     }
-                    // Trusted native/embedder signatures may declare concrete
-                    // parameter and return types; untyped plugin ABI methods
-                    // stay `any` boundaries.
+                    // Trusted native/plugin signatures may declare concrete
+                    // parameter and return types; untyped ABI methods stay
+                    // `any` boundaries.
                     if let Some(sig) = &decl_method.sig {
-                        if !self.check_method_arity(method, args, &[sig.params.len()], line) {
-                            return Some(Ty::Never);
-                        }
-                        for (arg, param) in args.iter().zip(sig.params.iter()) {
-                            self.check_arg(arg, &param.ty);
+                        for (index, arg) in args.iter().enumerate() {
+                            let expected = if let Some(param) = sig.params.get(index) {
+                                param.ty.clone()
+                            } else if let Some(variadic) = &sig.variadic {
+                                variadic.ty.clone()
+                            } else {
+                                Ty::Any
+                            };
+                            self.check_arg(arg, &expected);
                         }
                         let ret = self.resolve(&sig.ret);
                         return Some(if decl_method.is_async || sig.is_async {

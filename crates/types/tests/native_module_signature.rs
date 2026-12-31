@@ -108,6 +108,7 @@ fn test_signature() -> NativeModuleSignature {
             ("ghost".to_string(), Ty::Int),
         ]),
         is_iterator: false,
+        iterator_item: None,
         has_close: false,
     })
 }

@@ -39,8 +39,8 @@ pub use levitas_core::error::IResult;
 pub use levitas_core::host::{
     ready_host_op, Arity, AsyncHostMethodFn, AsyncNativeFn, AsyncNativeStart, BoxedHostOp,
     BoxedStdio, Callback, HostAsyncDriver, HostContext, HostDescriptor, HostError, HostType, LazyTimerDriver,
-    HostValue, MethodKind, NativeExport, NativeModule, NativeResult, ProcessStdio, ReadyHostOp,
-    ScriptStdio,
+    HostValue, MethodKind, NativeCallableSig, NativeExport, NativeFunctionType, NativeModule,
+    NativeParam, NativeResult, NativeType, NativeVariadic, ProcessStdio, ReadyHostOp, ScriptStdio,
 };
 /// Async poll result (SPEC 10.6); also exported as `Poll`.
 pub use levitas_core::host::Poll;

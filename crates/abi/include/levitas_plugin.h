@@ -1,4 +1,4 @@
-/* Levitas dynamic native plugin C ABI, version 2 (SPEC 10.8).
+/* Levitas dynamic native plugin C ABI, version 3 (SPEC 10.8).
  *
  * Mirrors crates/abi/src/lib.rs. Host and plugin must agree on
  * LV_ABI_VERSION and struct sizes; incompatible tables are rejected at load
@@ -14,8 +14,8 @@
 extern "C" {
 #endif
 
-#define LV_ABI_VERSION 2u
-#define LV_PLUGIN_ENTRY_SYMBOL "lv_plugin_entry_v2"
+#define LV_ABI_VERSION 3u
+#define LV_PLUGIN_ENTRY_SYMBOL "lv_plugin_entry_v3"
 
 typedef uint32_t LvStatus;
 #define LV_OK 0u
@@ -44,6 +44,45 @@ typedef void *LvWaker;
 #define LV_TAG_MODULE 10u
 #define LV_TAG_ERROR 11u
 #define LV_TAG_OTHER 255u
+
+#define LV_TYPE_NONE 0u
+#define LV_TYPE_BOOL 1u
+#define LV_TYPE_INT 2u
+#define LV_TYPE_FLOAT 3u
+#define LV_TYPE_STRING 4u
+#define LV_TYPE_BYTES 5u
+#define LV_TYPE_ERROR 6u
+#define LV_TYPE_NEVER 7u
+#define LV_TYPE_ANY 8u
+#define LV_TYPE_LIST 9u
+#define LV_TYPE_MAP 10u
+#define LV_TYPE_TASK 11u
+#define LV_TYPE_CHANNEL 12u
+#define LV_TYPE_CELL 13u
+#define LV_TYPE_ITERATOR 14u
+#define LV_TYPE_OPTIONAL 15u
+#define LV_TYPE_HOST 16u
+#define LV_TYPE_FUNCTION 17u
+
+#define LV_TYPE_FLAG_ASYNC 1u
+#define LV_TYPE_FLAG_ALLOW_KEYWORDS 2u
+
+typedef struct LvTypeDesc LvTypeDesc;
+struct LvTypeDesc {
+    uint32_t kind;
+    uint32_t flags;
+    const uint8_t *name_ptr;
+    size_t name_len;
+    const LvTypeDesc *elem;
+    const LvTypeDesc *key;
+    const LvTypeDesc *value;
+    const LvTypeDesc *params;
+    size_t params_len;
+    size_t required;
+    const LvTypeDesc *variadic;
+    size_t variadic_min;
+    const LvTypeDesc *ret;
+};
 
 #define LV_ARITY_EXACT 0u
 #define LV_ARITY_RANGE 1u
@@ -177,6 +216,7 @@ typedef struct LvExportDesc {
     LvConstFn make_constant;    /* LV_EXPORT_CONSTANT */
     const LvParamDesc *params_ptr; /* declared parameter names, positional order */
     size_t params_len;          /* 0 = positional-only */
+    const LvTypeDesc *ty;       /* optional static type; NULL = untyped any */
 } LvExportDesc;
 
 typedef struct LvHostMethodDesc {
@@ -186,12 +226,14 @@ typedef struct LvHostMethodDesc {
     uint32_t _reserved;
     LvArity arity;
     uint64_t op_id;
+    const LvTypeDesc *signature; /* optional function type; NULL = any */
 } LvHostMethodDesc;
 
 typedef struct LvHostPropertyDesc {
     const uint8_t *name_ptr;
     size_t name_len;
     uint64_t op_id;
+    const LvTypeDesc *ty; /* optional property type; NULL = any */
 } LvHostPropertyDesc;
 
 typedef struct LvHostTypeDesc {
@@ -213,6 +255,7 @@ typedef struct LvHostTypeDesc {
     uint64_t close_op;
     uint64_t transfer_op;
     uint64_t restore_op;
+    const LvTypeDesc *iterator_item; /* optional iterator item type; NULL = any */
 } LvHostTypeDesc;
 
 typedef struct LvModuleDesc {
@@ -311,7 +354,7 @@ struct LvHostApi {
 
 /* Every plugin library exports this entry point:
  *
- *   LvStatus lv_plugin_entry_v2(const LvHostApi *host, LvModuleDesc *out);
+ *   LvStatus lv_plugin_entry_v3(const LvHostApi *host, LvModuleDesc *out);
  *
  * The plugin checks host->abi_version == LV_ABI_VERSION and
  * host->size >= sizeof(LvHostApi), stores host for later calls, and fills
