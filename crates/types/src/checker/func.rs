@@ -1,13 +1,12 @@
 use super::interface::PendingFn;
 use super::{
-    CaptureFrame, Checker, FlowState, FunctionState, LocalInfo, Site,
+    Checker, FlowState, FunctionState, LocalInfo, Site,
 };
 use crate::bindings::{collect_expr_var_refs, collect_function_locals, collect_stmt_var_refs};
-use crate::solve::{UnifyError, VarOrigin};
 use crate::ty::{
-    Constraints, FuncType, GenericFnInfo, ParamSig, TypeParamDef, Ty,
+    Constraints, FuncType, GenericFnInfo, ParamSig, Ty,
 };
-use levitas_syntax::ast::{Expr, Param, Stmt, Type as AstType, TypeParam};
+use levitas_syntax::ast::{Param, Stmt, Type as AstType, TypeParam};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -24,7 +23,6 @@ impl<'w> Checker<'w> {
                         ty: p.param_tys[idx].clone(),
                         annotated: p.params[idx].ty.is_some(),
                         line: p.params[idx].line,
-                        is_param: true,
                     },
                 );
             } else if name == p.name {
@@ -34,7 +32,6 @@ impl<'w> Checker<'w> {
                         ty: p.function_ty.clone(),
                         annotated: true,
                         line: p.line,
-                        is_param: true,
                     },
                 );
             } else {
@@ -49,7 +46,7 @@ impl<'w> Checker<'w> {
                 );
                 local_map.insert(
                     name,
-                    LocalInfo { ty: var, annotated: false, line: p.line, is_param: false },
+                    LocalInfo { ty: var, annotated: false, line: p.line },
                 );
             }
         }
@@ -71,7 +68,6 @@ impl<'w> Checker<'w> {
                 Ty::Var(id) => Some(id),
                 _ => None,
             },
-            is_async: p.is_async,
             locals: local_map,
             captures: Vec::new(),
             flow: FlowState::new(),
@@ -80,8 +76,6 @@ impl<'w> Checker<'w> {
             loop_breaks: Vec::new(),
             completion_frames: Vec::new(),
             allow_await: p.is_async,
-            signature_annotated: p.all_params_annotated && p.ret_annotated,
-            generic_params: p.type_param_map.clone(),
         };
         let self_assigned = |state: &mut FunctionState| {
             state.flow.assigned.insert(p.name.clone());
@@ -266,7 +260,6 @@ impl<'w> Checker<'w> {
                         ty: param_tys[idx].clone(),
                         annotated: params[idx].ty.is_some(),
                         line: params[idx].line,
-                        is_param: true,
                     },
                 );
             } else if name == Some(local.as_str()) {
@@ -276,7 +269,6 @@ impl<'w> Checker<'w> {
                         ty: function_ty.clone(),
                         annotated: true,
                         line,
-                        is_param: true,
                     },
                 );
             } else {
@@ -292,7 +284,7 @@ impl<'w> Checker<'w> {
                 );
                 local_map.insert(
                     local,
-                    LocalInfo { ty: var, annotated: false, line, is_param: false },
+                    LocalInfo { ty: var, annotated: false, line },
                 );
             }
         }
@@ -306,7 +298,6 @@ impl<'w> Checker<'w> {
                 Ty::Var(id) => Some(id),
                 _ => None,
             },
-            is_async,
             locals: local_map,
             captures: capture_frames,
             flow: FlowState::new(),
@@ -315,8 +306,6 @@ impl<'w> Checker<'w> {
             loop_breaks: Vec::new(),
             completion_frames: Vec::new(),
             allow_await: is_async,
-            signature_annotated: all_annotated && ret_annotated,
-            generic_params: type_param_map.clone(),
         };
         for (i, prm) in params.iter().enumerate() {
             if let Some(expr) = &prm.default {
@@ -425,10 +414,6 @@ impl<'w> Checker<'w> {
                 }
             }
         }
-    }
-
-    fn check_assign_silent(&mut self, actual: &Ty, expected: &Ty) -> bool {
-        crate::solve::assign(actual, expected, &mut self.solver, self.world).is_ok()
     }
 
     fn function_end_line(&self) -> Option<usize> {

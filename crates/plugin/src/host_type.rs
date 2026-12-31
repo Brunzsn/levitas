@@ -140,7 +140,7 @@ impl<T: Send + Sync> HostType<T> {
     }
 }
 
-trait ErasedHostType: Send + Sync {
+pub(crate) trait ErasedHostType: Send + Sync {
     fn dispatch(
         &self,
         ctx: *mut LvContext,

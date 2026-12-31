@@ -1,15 +1,13 @@
 use crate::diag::TypeDiagnostic;
-use crate::result::ModuleKind;
 use crate::solve::{assign, deref, deref_deep, join_types, unify, Solver, UnifyError, VarOrigin};
 use crate::ty::{
-    Constraints, FuncType, GenericFnInfo, ModuleInterface, OverloadFn, SpecialFn, TypeExport,
+    Constraints, FuncType, ModuleInterface, TypeExport,
     TypeParamDef, Ty,
 };
-use crate::world::{subst, subst_ty, World};
-use levitas_diagnostics::{Span, Severity};
+use crate::world::{subst, World};
+use levitas_diagnostics::Span;
 use levitas_syntax::ast::{Stmt, Type as AstType};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::rc::Rc;
 
 pub mod call;
@@ -24,12 +22,11 @@ pub mod types;
 #[derive(Debug, Clone)]
 pub(crate) struct LineMap {
     line_starts: Vec<usize>,
-    source_len: usize,
 }
 
 impl LineMap {
     pub fn empty() -> Self {
-        LineMap { line_starts: vec![0], source_len: 0 }
+        LineMap { line_starts: vec![0] }
     }
 
     pub fn new(source: &str) -> Self {
@@ -39,19 +36,7 @@ impl LineMap {
                 line_starts.push(i + 1);
             }
         }
-        LineMap { line_starts, source_len: source.len() }
-    }
-
-    pub fn line_col(&self, offset: usize) -> (usize, usize) {
-        let offset = offset.min(self.source_len);
-        let line_idx = match self.line_starts.binary_search(&offset) {
-            Ok(i) => i,
-            Err(i) => i.saturating_sub(1),
-        };
-        let start = self.line_starts[line_idx];
-        // Column counts bytes conservatively when the source text is absent;
-        // spans only come from parsed source where offsets align on tokens.
-        (line_idx + 1, offset.saturating_sub(start) + 1)
+        LineMap { line_starts }
     }
 
     pub fn line_col_with_source(&self, source: &str, offset: usize) -> (usize, usize) {
@@ -126,7 +111,6 @@ pub(crate) struct GlobalBinding {
     pub namespace_display: Option<String>,
     pub namespace_boundary: bool,
     pub annotated: bool,
-    pub line: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -134,7 +118,6 @@ pub(crate) struct NamespaceImport {
     pub dep_graph_id: usize,
     pub namespace_id: u32,
     pub display: String,
-    pub boundary: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -142,7 +125,6 @@ pub(crate) struct LocalInfo {
     pub ty: Ty,
     pub annotated: bool,
     pub line: usize,
-    pub is_param: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -196,7 +178,6 @@ pub(crate) struct FunctionState {
     pub return_ty: Ty,
     pub return_inferred: bool,
     pub return_var_id: Option<u32>,
-    pub is_async: bool,
     pub locals: HashMap<String, LocalInfo>,
     pub captures: Vec<CaptureFrame>,
     pub flow: FlowState,
@@ -205,44 +186,17 @@ pub(crate) struct FunctionState {
     pub loop_breaks: Vec<Vec<FlowState>>,
     pub completion_frames: Vec<CompletionFrame>,
     pub allow_await: bool,
-    pub signature_annotated: bool,
-    pub generic_params: HashMap<String, Ty>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LookupKind {
-    Local,
-    Capture,
-    GlobalOwn,
-    GlobalImport,
-    NamespaceImport,
-    Builtin,
-}
-
-impl LookupKind {
-    pub fn is_read_only(self) -> bool {
-        matches!(self, LookupKind::Capture | LookupKind::GlobalImport | LookupKind::NamespaceImport)
-    }
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedValue {
     pub ty: Ty,
-    pub kind: LookupKind,
-    pub name: String,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) enum VarLookup {
     Value(ResolvedValue),
-    TypeName {
-        export: TypeExport,
-        via_namespace: Option<String>,
-    },
-    TypePathHead {
-        /// `Var(Color)` where Color names an enum/record type.
-        export: TypeExport,
-    },
+    TypeName { export: TypeExport },
     NotFound,
 }
 
@@ -264,7 +218,6 @@ pub(crate) struct ModuleCtx {
     pub type_scopes: Vec<HashMap<String, Ty>>,
     pub type_param_scopes: Vec<HashMap<String, TypeParamDef>>,
     pub interface: ModuleInterface,
-    pub module_kind: ModuleKind,
 }
 
 impl ModuleCtx {
@@ -286,7 +239,6 @@ impl ModuleCtx {
             type_scopes: Vec::new(),
             type_param_scopes: Vec::new(),
             interface: ModuleInterface::default(),
-            module_kind: ModuleKind::Source,
         }
     }
 }
@@ -340,7 +292,6 @@ impl<'w> Checker<'w> {
                 type_scopes: Vec::new(),
                 type_param_scopes: Vec::new(),
                 interface: ModuleInterface::default(),
-                module_kind: ModuleKind::Source,
             },
             funcs: Vec::new(),
             top_flow: FlowState::new(),
@@ -356,7 +307,7 @@ impl<'w> Checker<'w> {
         }
     }
 
-    pub fn set_module(&mut self, input: ModuleInput, kind: ModuleKind) {
+    pub fn set_module(&mut self, input: ModuleInput) {
         self.module = ModuleCtx {
             id: input.id,
             namespace_id: input.namespace_id,
@@ -374,7 +325,6 @@ impl<'w> Checker<'w> {
             type_scopes: Vec::new(),
             type_param_scopes: Vec::new(),
             interface: ModuleInterface::default(),
-            module_kind: kind,
         };
         self.funcs.clear();
         self.top_flow = FlowState::new();
@@ -404,26 +354,11 @@ impl<'w> Checker<'w> {
         Site { line, col, span: Some(ty.span) }
     }
 
-    pub fn site_offset(&self, offset: usize) -> (usize, usize) {
-        self.module.line_map.line_col_with_source(&self.module.source, offset)
-    }
-
-    pub fn push_diag(&mut self, diag: TypeDiagnostic) {
-        self.diagnostics.push(diag);
-    }
-
     pub fn error_at(&mut self, site: Site, message: impl Into<String>) {
         let path = self.path_string();
         self.diagnostics.push(TypeDiagnostic::error(
             path, site.line, site.col, site.span, message,
         ));
-    }
-
-    pub fn error_at_with_note(&mut self, site: Site, message: impl Into<String>, note: impl Into<String>) {
-        let path = self.path_string();
-        let mut diag = TypeDiagnostic::error(path, site.line, site.col, site.span, message);
-        diag.notes.push(note.into());
-        self.diagnostics.push(diag);
     }
 
     pub fn warning_at(&mut self, site: Site, message: impl Into<String>) {
@@ -530,10 +465,6 @@ impl<'w> Checker<'w> {
         }
     }
 
-    pub fn try_unify(&mut self, actual: &Ty, expected: &Ty) -> bool {
-        unify(actual, expected, &mut self.solver, self.world).is_ok()
-    }
-
     pub fn try_assign(&mut self, actual: &Ty, expected: &Ty) -> bool {
         assign(actual, expected, &mut self.solver, self.world).is_ok()
     }
@@ -556,10 +487,6 @@ impl<'w> Checker<'w> {
                 false
             }
         }
-    }
-
-    pub fn satisfy_constraint(&mut self, ty: &Ty, constraint: Constraints, site: Site) -> bool {
-        self.check_constraints_at(ty, constraint, site)
     }
 
     pub fn effective_ty(&self, name: &str, base: &Ty) -> Ty {
@@ -663,20 +590,6 @@ impl<'w> Checker<'w> {
         let mut frames = vec![CaptureFrame { bindings }];
         frames.extend(parent.captures.clone());
         frames
-    }
-
-    pub fn current_function(&mut self) -> Option<&mut FunctionState> {
-        self.funcs.last_mut()
-    }
-
-    pub fn current_function_ref(&self) -> Option<&FunctionState> {
-        self.funcs.last()
-    }
-
-    pub fn current_return_context(&self) -> Option<(Ty, bool)> {
-        self.funcs
-            .last()
-            .map(|f| (f.return_ty.clone(), f.is_async))
     }
 
     pub fn in_function(&self) -> bool {
@@ -1069,10 +982,6 @@ impl<'w> Checker<'w> {
         (sig, args)
     }
 
-    pub fn resolve_ty(&self, ty: &Ty) -> Ty {
-        deref(&self.solver, ty)
-    }
-
     /// Convert generic/overload values when assigned/compared against an
     /// expected concrete function type. Returns Ok(true) when handled, Ok(false)
     /// when the argument is not generic/overload.
@@ -1226,12 +1135,5 @@ impl<'w> Checker<'w> {
             }
             _ => Ok(false),
         }
-    }
-
-    pub fn coerce_to_expected(&mut self, actual: Ty, expected: Option<&Ty>, site: Site) -> Ty {
-        if let Some(exp) = expected {
-            self.require_assign(&actual, exp, site);
-        }
-        self.resolve(&actual)
     }
 }

@@ -1,9 +1,9 @@
 use super::pattern::BindingOrigin;
-use super::{Checker, FlowState, GlobalBinding, GlobalKind, LookupKind, Site};
+use super::{Checker, FlowState, GlobalBinding, GlobalKind, Site};
 use crate::diag::TypeDiagnostic;
-use crate::ty::{HostKind, Ty, TypeExport};
+use crate::ty::{HostKind, Ty};
 use levitas_syntax::ast::{
-    AssignOp, Expr, ExprKind, FormattedPart, MatchBody, Stmt, StmtKind,
+    AssignOp, Expr, ExprKind, Stmt, StmtKind,
 };
 
 #[derive(Debug, Clone)]
@@ -15,14 +15,14 @@ enum PlaceSeg {
 #[derive(Debug, Clone)]
 enum RootKind {
     Local { name: String, simple: bool },
-    Capture { name: String },
+    Capture,
     GlobalOwn { name: String, simple: bool },
-    Import { name: String },
-    Namespace { name: String, display: String },
-    Builtin { name: String },
+    Import,
+    Namespace,
+    Builtin,
     NewGlobal { name: String },
-    TypeName { name: String },
-    Undefined { name: String },
+    TypeName,
+    Undefined,
 }
 
 #[derive(Debug, Clone)]
@@ -256,7 +256,6 @@ impl<'w> Checker<'w> {
                                 ty: fty,
                                 annotated: false,
                                 line: stmt.line,
-                                is_param: false,
                             },
                         );
                     }
@@ -484,7 +483,6 @@ impl<'w> Checker<'w> {
                                 ty: ann.clone(),
                                 annotated: true,
                                 line,
-                                is_param: false,
                             },
                         );
                     }
@@ -527,7 +525,6 @@ impl<'w> Checker<'w> {
                         namespace_display: None,
                         namespace_boundary: false,
                         annotated: true,
-                        line,
                     },
                 );
             }
@@ -567,18 +564,16 @@ impl<'w> Checker<'w> {
         let info = self.resolve_place(target, is_set, line);
         match op {
             AssignOp::Set => {
-                let mut rhs_never = false;
-                if let Some(place_ty) = &info.ty {
-                    if matches!(self.resolve(place_ty), Ty::Never) {
-                        let vty = self.check_expr(value, None);
-                        rhs_never = matches!(self.resolve(&vty), Ty::Never);
+                let rhs_never = if let Some(place_ty) = &info.ty {
+                    let vty = if matches!(self.resolve(place_ty), Ty::Never) {
+                        self.check_expr(value, None)
                     } else {
-                        let vty = self.check_expr(value, Some(place_ty));
-                        rhs_never = matches!(self.resolve(&vty), Ty::Never);
-                    }
+                        self.check_expr(value, Some(place_ty))
+                    };
+                    matches!(self.resolve(&vty), Ty::Never)
                 } else {
                     let vty = self.check_expr(value, None);
-                    rhs_never = matches!(self.resolve(&vty), Ty::Never);
+                    let rhs_never = matches!(self.resolve(&vty), Ty::Never);
                     if let RootKind::NewGlobal { name } = &info.root {
                         if !name.starts_with('_') {
                             self.error_at(
@@ -601,7 +596,6 @@ impl<'w> Checker<'w> {
                                     namespace_display: None,
                                     namespace_boundary: false,
                                     annotated: false,
-                                    line,
                                 },
                             );
                         }
@@ -609,7 +603,8 @@ impl<'w> Checker<'w> {
                             self.flow_mark_assigned(&name);
                         }
                     }
-                }
+                    rhs_never
+                };
                 if rhs_never {
                     self.mark_flow_unreachable();
                 } else if !info.readonly_error {
@@ -677,7 +672,7 @@ impl<'w> Checker<'w> {
             } else {
                 self.error_at(site, "invalid assignment target");
             }
-            return PlaceInfo { ty: None, root: RootKind::Undefined { name: String::new() }, readonly_error: true };
+            return PlaceInfo { ty: None, root: RootKind::Undefined, readonly_error: true };
         };
         let simple = segs.is_empty();
         let in_func = self.in_function();
@@ -731,7 +726,7 @@ impl<'w> Checker<'w> {
                 readonly_error = true;
             }
         } else if let Some((cty, available)) = capture_entry {
-            root_kind = RootKind::Capture { name: root_name.clone() };
+            root_kind = RootKind::Capture;
             root_ty = Some(self.resolve(&cty));
             if !available {
                 self.error_at(
@@ -759,7 +754,7 @@ impl<'w> Checker<'w> {
                     root_ty = Some(ty);
                 }
                 GlobalKind::ImportValue | GlobalKind::ImportType => {
-                    root_kind = RootKind::Import { name: root_name.clone() };
+                    root_kind = RootKind::Import;
                     root_ty = Some(self.resolve(&binding.ty));
                     if simple {
                         self.error_at(site, format!("cannot assign to imported binding '{}'", root_name));
@@ -773,7 +768,7 @@ impl<'w> Checker<'w> {
                 }
                 GlobalKind::ImportNamespace => {
                     let display = binding.namespace_display.clone().unwrap_or_default();
-                    root_kind = RootKind::Namespace { name: root_name.clone(), display: display.clone() };
+                    root_kind = RootKind::Namespace;
                     root_ty = Some(Ty::Module {
                         id: binding.namespace_id.unwrap_or(0),
                         name: display.clone(),
@@ -799,7 +794,7 @@ impl<'w> Checker<'w> {
                     readonly_error = true;
                 }
                 GlobalKind::TypeName => {
-                    root_kind = RootKind::TypeName { name: root_name.clone() };
+                    root_kind = RootKind::TypeName;
                     root_ty = None;
                     self.error_at(site, format!("cannot assign to type name '{}'", root_name));
                     readonly_error = true;
@@ -809,12 +804,12 @@ impl<'w> Checker<'w> {
             || self.module.imported_types.contains_key(&root_name)
             || self.world.prelude_type(&root_name).is_some()
         {
-            root_kind = RootKind::TypeName { name: root_name.clone() };
+            root_kind = RootKind::TypeName;
             root_ty = None;
             self.error_at(site, format!("cannot assign to type name '{}'", root_name));
             readonly_error = true;
         } else if self.world.catalog.builtins.contains_key(&root_name) {
-            root_kind = RootKind::Builtin { name: root_name.clone() };
+            root_kind = RootKind::Builtin;
             root_ty = None;
             self.error_at(site, format!("undefined name '{}'", root_name));
             readonly_error = true;
@@ -822,7 +817,7 @@ impl<'w> Checker<'w> {
             root_kind = RootKind::NewGlobal { name: root_name.clone() };
             root_ty = None;
         } else {
-            root_kind = RootKind::Undefined { name: root_name.clone() };
+            root_kind = RootKind::Undefined;
             root_ty = None;
             self.error_at(site, format!("undefined name '{}'", root_name));
             readonly_error = true;

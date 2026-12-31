@@ -8,7 +8,6 @@ use levitas_core::host::{
     NativeResult, Poll, TransferPolicy,
 };
 use levitas_core::{Number, Value};
-use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::ptr::null_mut;

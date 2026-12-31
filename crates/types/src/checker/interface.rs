@@ -1,6 +1,5 @@
 use super::{Checker, GlobalKind, ImportDeclSpec, ModuleInput, Site};
 use crate::bindings::{collect_bindings, collect_expr_var_refs, collect_function_locals, collect_stmt_var_refs};
-use crate::result::ModuleKind;
 use crate::solve::{assign, Solver, UnifyError};
 use crate::ty::{
     Constraints, EnumDecl, FieldDef, FuncType, GenericFnInfo, ModuleInterface, ParamSig,
@@ -8,7 +7,7 @@ use crate::ty::{
 };
 use crate::world::subst;
 use levitas_syntax::ast::{
-    EnumVariantDecl, Expr, ExprKind, FnTypeParam, FormattedPart, MatchBody, Param, Stmt, StmtKind,
+    EnumVariantDecl, Expr, ExprKind, FormattedPart, MatchBody, Param, Stmt, StmtKind,
     TypeParam, TypedField,
 };
 use std::collections::{HashMap, HashSet};
@@ -61,7 +60,7 @@ impl<'w> Checker<'w> {
     pub fn check_source_module(&mut self, input: ModuleInput) -> ModuleCheckOutput {
         let stmts = input.stmts.clone();
         let imports = input.imports.clone();
-        self.set_module(input, ModuleKind::Source);
+        self.set_module(input);
         self.register_import_bindings(&imports);
         self.module.own_names = collect_bindings(&stmts);
         let mut pending_types: Vec<PendingTypeDecl> = Vec::new();
@@ -540,7 +539,6 @@ impl<'w> Checker<'w> {
                 namespace_display: None,
                 namespace_boundary: false,
                 annotated: true,
-                line,
             },
         );
         pending.push(decl);
@@ -886,7 +884,6 @@ impl<'w> Checker<'w> {
                 namespace_display: None,
                 namespace_boundary: false,
                 annotated: true,
-                line,
             },
         );
     }
@@ -1038,7 +1035,6 @@ impl<'w> Checker<'w> {
                 namespace_display: None,
                 namespace_boundary: false,
                 annotated: all_params_annotated && ret_annotated,
-                line,
             },
         );
         self.module.predeclared_functions.insert(name.to_string());

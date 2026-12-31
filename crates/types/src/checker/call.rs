@@ -1,8 +1,8 @@
-use super::{Checker, GlobalKind, LookupKind, Site};
+use super::{Checker, GlobalKind, Site};
 use crate::diag::TypeDiagnostic;
 use crate::solve::{assign, Solver, UnifyError, VarOrigin};
 use crate::ty::{
-    BuiltinKind, Constraints, FuncType, GenericFnInfo, OverloadCandidate, OverloadFn, ParamSig,
+    BuiltinKind, FuncType, GenericFnInfo, OverloadCandidate, OverloadFn,
     SpecialFn, Ty,
 };
 use levitas_syntax::ast::{CallArg, Expr, ExprKind};
@@ -32,7 +32,7 @@ impl<'w> Checker<'w> {
         line: usize,
         expected: Option<&Ty>,
     ) -> Ty {
-        let site = Site::line(line);
+        let _site = Site::line(line);
         if let ExprKind::Get(base, method) = &callee.kind {
             let recv_ty_raw = self.check_expr(base, None);
             let recv = self.resolve(&recv_ty_raw);

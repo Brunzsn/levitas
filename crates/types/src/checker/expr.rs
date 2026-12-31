@@ -1,19 +1,18 @@
 use super::pattern::PatternSummary;
 use super::{
-    Checker, FlowState, GlobalKind, ImportDeclSpec, LookupKind, Site, VarLookup,
+    Checker, FlowState, GlobalKind, Site, VarLookup,
 };
 use crate::diag::TypeDiagnostic;
 use crate::solve::{UnifyError};
 use crate::ty::{
-    BuiltinKind, Constraints, FuncType, HostKind, ParamSig, Ty, TypeExport,
+    Constraints, HostKind, Ty, TypeExport,
 };
 use levitas_core::ops::{BinaryOp, UnaryOp};
 use levitas_core::Number;
 use levitas_syntax::ast::{
     Expr, ExprKind, FormattedPart, MatchArm, MatchBody, Pattern as AstPattern,
 };
-use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::collections::HashSet;
 
 #[derive(Debug, Clone)]
 pub(crate) enum ConstructTarget {
@@ -26,7 +25,6 @@ pub(crate) struct ArmCheck {
     pub summary: PatternSummary,
     pub guarded: bool,
     pub arm_line: usize,
-    pub arm_ty: Ty,
 }
 
 impl<'w> Checker<'w> {
@@ -79,7 +77,7 @@ impl<'w> Checker<'w> {
             ExprKind::Paren(inner) => self.check_expr_inner(inner, expected),
             ExprKind::Var(name) => match self.resolve_var(name, site) {
                 VarLookup::Value(v) => v.ty,
-                VarLookup::TypeName { export, .. } | VarLookup::TypePathHead { export } => {
+                VarLookup::TypeName { export } => {
                     let display = match export {
                         TypeExport::Record(_, n)
                         | TypeExport::Enum(_, n)
@@ -155,16 +153,12 @@ impl<'w> Checker<'w> {
                     );
                     return VarLookup::Value(super::ResolvedValue {
                         ty: Ty::Never,
-                        kind: LookupKind::Local,
-                        name: name.to_string(),
                     });
                 }
                 let base = info.ty.clone();
                 let ty = self.effective_ty(name, &base);
                 return VarLookup::Value(super::ResolvedValue {
                     ty,
-                    kind: LookupKind::Local,
-                    name: name.to_string(),
                 });
             }
             for frame in &func.captures {
@@ -176,16 +170,12 @@ impl<'w> Checker<'w> {
                         );
                         return VarLookup::Value(super::ResolvedValue {
                             ty: Ty::Never,
-                            kind: LookupKind::Capture,
-                            name: name.to_string(),
                         });
                     }
                     let base = self.resolve(&binding.ty);
                     let ty = self.effective_ty(name, &base);
                     return VarLookup::Value(super::ResolvedValue {
                         ty,
-                        kind: LookupKind::Capture,
-                        name: name.to_string(),
                     });
                 }
             }
@@ -196,16 +186,12 @@ impl<'w> Checker<'w> {
                     let ty = self.effective_ty(name, &binding.ty);
                     return VarLookup::Value(super::ResolvedValue {
                         ty,
-                        kind: LookupKind::GlobalOwn,
-                        name: name.to_string(),
                     });
                 }
                 GlobalKind::ImportValue => {
                     let ty = self.effective_ty(name, &binding.ty);
                     return VarLookup::Value(super::ResolvedValue {
                         ty,
-                        kind: LookupKind::GlobalImport,
-                        name: name.to_string(),
                     });
                 }
                 GlobalKind::ImportNamespace => {
@@ -217,18 +203,16 @@ impl<'w> Checker<'w> {
                             name: display,
                             boundary: binding.namespace_boundary,
                         },
-                        kind: LookupKind::NamespaceImport,
-                        name: name.to_string(),
                     });
                 }
                 GlobalKind::TypeName => {
                     if let Some(export) = binding.type_export.clone() {
-                        return VarLookup::TypeName { export, via_namespace: None };
+                        return VarLookup::TypeName { export };
                     }
                 }
                 GlobalKind::ImportType => {
                     if let Some(export) = binding.type_export.clone() {
-                        return VarLookup::TypeName { export, via_namespace: None };
+                        return VarLookup::TypeName { export };
                     }
                 }
             }
@@ -236,8 +220,6 @@ impl<'w> Checker<'w> {
         if let Some(ty) = self.world.catalog.builtins.get(name).cloned() {
             return VarLookup::Value(super::ResolvedValue {
                 ty,
-                kind: LookupKind::Builtin,
-                name: name.to_string(),
             });
         }
         VarLookup::NotFound
@@ -858,25 +840,6 @@ impl<'w> Checker<'w> {
                 }
             }
             _ => Ty::Never,
-        }
-    }
-
-    fn bind_numeric_same(&mut self, l: &Ty, r: &Ty, site: Site) -> bool {
-        match (l, r) {
-            (Ty::Var(_), Ty::Var(_)) => {
-                let _ = self.require_unify(l, r, site);
-                true
-            }
-            (Ty::Var(_), Ty::Int) | (Ty::Var(_), Ty::Float) => {
-                self.require_assign(r, l, site);
-                true
-            }
-            (Ty::Int, Ty::Var(_)) | (Ty::Float, Ty::Var(_)) => {
-                self.require_assign(l, r, site);
-                true
-            }
-            (Ty::Int | Ty::Float, Ty::Int | Ty::Float) => true,
-            _ => false,
         }
     }
 
@@ -1508,7 +1471,7 @@ impl<'w> Checker<'w> {
                         let decl = self.world.record(id).cloned()?;
                         Some(ConstructTarget::Record(id, name, decl))
                     }
-                    TypeExport::Enum(id, name) => {
+                    TypeExport::Enum(_id, name) => {
                         self.error_at(site, format!("enum '{}' requires a variant name in construction", name));
                         None
                     }
@@ -1825,7 +1788,7 @@ impl<'w> Checker<'w> {
             }
             let arm_type_resolved = self.resolve(&arm_ty);
             results.push(arm_type_resolved);
-            arm_checks.push(ArmCheck { summary, guarded, arm_line, arm_ty });
+            arm_checks.push(ArmCheck { summary, guarded, arm_line });
             arm_exits.push(exit_flow);
         }
         self.check_match_exhaustiveness(&s, &arm_checks, site);

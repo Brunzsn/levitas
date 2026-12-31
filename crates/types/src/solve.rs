@@ -1,5 +1,5 @@
-use crate::ty::{Constraints, FuncType, HostKind, Ty};
-use crate::world::{concrete_satisfies, subst_ty, World};
+use crate::ty::{Constraints, FuncType, Ty};
+use crate::world::World;
 use levitas_diagnostics::Span;
 use std::collections::HashSet;
 

@@ -704,7 +704,7 @@ pub fn build_catalog(world: &mut World) -> Catalog {
             fields: vec![exit_code, signal, success, timed_out],
         });
         let pr_ty = Ty::Record(pr_id, "ProcessResult".into(), Vec::new());
-        let ps_ty = Ty::Record(ps_id, "ProcessStatus".into(), Vec::new());
+        let _ps_ty = Ty::Record(ps_id, "ProcessStatus".into(), Vec::new());
         let opts_ty = Ty::map(Ty::String, Ty::Any);
         let run_cands = vec![
             candidate(

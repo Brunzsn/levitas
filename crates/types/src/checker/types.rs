@@ -1,10 +1,9 @@
 use super::{Checker, GlobalBinding, GlobalKind, ImportSpecKind, NamespaceImport, Site};
 use crate::solve::UnifyError;
 use crate::ty::{
-    Constraints, FuncType, ParamSig, Ty, TypeExport, TypeParamDef,
+    Constraints, FuncType, ParamSig, Ty, TypeExport,
 };
 use levitas_syntax::ast::{FnTypeParam, Type as AstType, TypeKind};
-use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TypeMode {
@@ -322,7 +321,6 @@ impl<'w> Checker<'w> {
                         dep_graph_id: decl.dep_graph_id,
                         namespace_id: decl.dep_namespace_id,
                         display: decl.dep_display.clone(),
-                        boundary,
                     };
                     self.module.namespaces.insert(binding.clone(), ns.clone());
                     self.module.globals.insert(
@@ -339,7 +337,6 @@ impl<'w> Checker<'w> {
                             namespace_display: Some(ns.display.clone()),
                             namespace_boundary: boundary,
                             annotated: true,
-                            line: decl.line,
                         },
                     );
                 }
@@ -357,7 +354,6 @@ impl<'w> Checker<'w> {
                                     namespace_display: None,
                                     namespace_boundary: false,
                                     annotated: true,
-                                    line: decl.line,
                                 },
                             );
                         } else if let Some(export) = interface.types.get(export_name).cloned() {
@@ -373,7 +369,6 @@ impl<'w> Checker<'w> {
                                     namespace_display: None,
                                     namespace_boundary: false,
                                     annotated: true,
-                                    line: decl.line,
                                 },
                             );
                         } else if interface.boundary_any {
@@ -390,7 +385,6 @@ impl<'w> Checker<'w> {
                                     namespace_display: None,
                                     namespace_boundary: false,
                                     annotated: true,
-                                    line: decl.line,
                                 },
                             );
                         } else if export_name.starts_with('_') {
@@ -414,12 +408,4 @@ impl<'w> Checker<'w> {
     }
 }
 
-pub(crate) fn map_type_param_names(
-    defs: &[TypeParamDef],
-) -> HashMap<String, TypeParamDef> {
-    let mut map = HashMap::new();
-    for d in defs {
-        map.insert(d.name.clone(), d.clone());
-    }
-    map
-}
+

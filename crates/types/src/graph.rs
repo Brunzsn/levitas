@@ -12,7 +12,6 @@ use crate::ty::{
 use crate::world::World;
 use levitas_core::host::{Arity, MethodKind, NativeExport, NativeModule};
 use levitas_plugin_loader::{library_filename, PluginExportKind, PluginModule};
-use levitas_diagnostics::Span;
 use levitas_syntax::ast::{Expr, ExprKind, FormattedPart, MatchBody, Stmt, StmtKind};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -28,15 +27,6 @@ struct ParsedImport {
     dotted: String,
     line: usize,
     kind: ParsedImportKind,
-}
-
-impl ParsedImport {
-    fn bindings(&self) -> Vec<String> {
-        match &self.kind {
-            ParsedImportKind::Namespace { binding } => vec![binding.clone()],
-            ParsedImportKind::From { items } => items.iter().map(|(_, b)| b.clone()).collect(),
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -126,10 +116,6 @@ impl Loader {
 
     fn error(&mut self, path: Option<String>, line: usize, col: usize, message: impl Into<String>) {
         self.diagnostics.push(TypeDiagnostic::error(path, line, col, None, message));
-    }
-
-    fn error_span(&mut self, path: Option<String>, line: usize, col: usize, span: Span, message: impl Into<String>) {
-        self.diagnostics.push(TypeDiagnostic::error(path, line, col, Some(span), message));
     }
 
     fn push_module(&mut self, data: ModuleData) -> usize {

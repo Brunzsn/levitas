@@ -1,10 +1,9 @@
 use super::{Checker, FlowState, Site};
-use crate::solve::UnifyError;
 use crate::ty::{
     Constraints, HostKind, Ty, TypeExport,
 };
 use levitas_core::Number;
-use levitas_syntax::ast::{Pattern, Type as AstType};
+use levitas_syntax::ast::Pattern;
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -237,7 +236,6 @@ impl<'w> Checker<'w> {
                         ty: t,
                         annotated: false,
                         line: site.line,
-                        is_param: false,
                     },
                 );
             }
@@ -292,7 +290,6 @@ impl<'w> Checker<'w> {
                     namespace_display: None,
                     namespace_boundary: false,
                     annotated: true,
-                    line: site.line,
                 },
             );
         } else {
@@ -322,7 +319,6 @@ impl<'w> Checker<'w> {
                     namespace_display: None,
                     namespace_boundary: false,
                     annotated: false,
-                    line: site.line,
                 },
             );
         }
@@ -555,7 +551,7 @@ impl<'w> Checker<'w> {
                     Ty::Any | Ty::Never => {
                         self.fresh_enum_args(&decl.type_params, site, &enum_name)
                     }
-                    Ty::Enum(id, _, _) => {
+                    Ty::Enum(_id, _, _) => {
                         self.error_at(
                             site,
                             format!(
