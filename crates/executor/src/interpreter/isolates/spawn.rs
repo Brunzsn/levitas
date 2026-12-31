@@ -98,106 +98,26 @@ impl Interpreter {
         }
     }
 
-    /// Existing record/enum type allocations in this isolate's module
-    /// environments, keyed nominally, so values created in a child
-    /// from a copied declaration rebind to the parent's own type
-    /// identity (records/enums compare by allocation identity).
-    pub(crate) fn parent_type_registry(
-        &self,
-    ) -> (HashMap<RecordTypeKey, Rc<RecordTypeVal>>, HashMap<EnumTypeKey, Rc<EnumTypeVal>>) {
-        // Hash-indexed by declaration identity (RecordTypeKey/EnumTypeKey
-        // include the stable declaration ID). Distinct same-shape declarations
-        // have distinct keys and are preserved; aliases of the same Rc share a
-        // key and rebind to that one destination identity.
-        let mut records: HashMap<RecordTypeKey, Rc<RecordTypeVal>> = HashMap::new();
-        let mut enums: HashMap<EnumTypeKey, Rc<EnumTypeVal>> = HashMap::new();
-        fn visit(
-            value: &Value,
-            records: &mut HashMap<RecordTypeKey, Rc<RecordTypeVal>>,
-            enums: &mut HashMap<EnumTypeKey, Rc<EnumTypeVal>>,
-        ) {
-            match value {
-                Value::RecordType(t) => {
-                    records
-                        .entry(RecordTypeKey::from_type(t))
-                        .or_insert_with(|| t.clone());
-                }
-                Value::EnumType(t) => {
-                    enums
-                        .entry(EnumTypeKey::from_type(t))
-                        .or_insert_with(|| t.clone());
-                }
-                Value::List(items) => {
-                    for item in items.iter() {
-                        visit(item, records, enums);
-                    }
-                }
-                Value::Map(map) => {
-                    for (k, v) in map.pairs().iter() {
-                        visit(k, records, enums);
-                        visit(v, records, enums);
-                    }
-                }
-                Value::Record(rec) => {
-                    for field in &rec.fields {
-                        visit(field, records, enums);
-                    }
-                }
-                Value::EnumValue(ev) => {
-                    for (_, field) in ev.iter_fields() {
-                        visit(field, records, enums);
-                    }
-                }
-                _ => {}
-            }
-        }
-        for env in &self.loader.modules {
-            for slot in env.global_slots.iter().flatten() {
-                visit(slot, &mut records, &mut enums);
-            }
-            for value in env.export_values() {
-                visit(value, &mut records, &mut enums);
-            }
-            for value in env.import_values() {
-                visit(value, &mut records, &mut enums);
-            }
-        }
+    /// Register the record/enum declarations embedded as bytecode constants
+    /// in this interpreter's compiled protos so transferred values resolve to
+    /// the same descriptor Rc the protos use. This is only needed for a
+    /// destination interpreter whose proto table was copied from another
+    /// interpreter; the compiling interpreter already canonicalized these
+    /// constants into its registry as each proto was committed.
+    pub(crate) fn seed_nominal_types_from_protos(&mut self) {
+        let mut registry = self.nominal_types.borrow_mut();
         for proto in &self.vm_core_protos {
             for constant in &proto.constants {
-                visit(constant, &mut records, &mut enums);
+                match constant {
+                    Value::RecordType(typ) => {
+                        let _ = registry.canonical_or_insert_record(typ.clone());
+                    }
+                    Value::EnumType(typ) => {
+                        let _ = registry.canonical_or_insert_enum(typ.clone());
+                    }
+                    _ => {}
+                }
             }
-        }
-        // Compiler-known prelude/catalog record declarations may not appear in
-        // module globals, but transferred values still need this isolate's
-        // canonical declaration by stable identity.
-        for name in ["Pair", "IteratorStep", "RecvResult"] {
-            if let Some(typ) = levitas_core::value::prelude_record_type(name) {
-                records
-                    .entry(RecordTypeKey::from_type(&typ))
-                    .or_insert(typ);
-            }
-        }
-        for name in ["ProcessResult", "ProcessStatus"] {
-            if let Some(typ) = levitas_core::value::catalog_record_type(name) {
-                records
-                    .entry(RecordTypeKey::from_type(&typ))
-                    .or_insert(typ);
-            }
-        }
-        (records, enums)
-    }
-
-    /// Seed the interpreter's persistent nominal registry from all currently
-    /// known modules/protos (existing registry entries win, so a fallback
-    /// declaration materialized earlier stays canonical).
-    pub(crate) fn sync_nominal_types(&self) {
-        let (records, enums) = self.parent_type_registry();
-        let mut registry = self.nominal_types.borrow_mut();
-        for (key, typ) in records {
-            registry.seed_record(key, typ);
-        }
-        for (key, typ) in enums {
-            registry.seed_enum(key, typ);
         }
     }
 
@@ -210,7 +130,6 @@ impl Interpreter {
             reverse_modules.get(&identity.module_id).copied()
         });
         let native_exports = self.snapshot_native_exports(snapshot)?;
-        self.sync_nominal_types();
         let resolver = ReturnResolver {
             dest_interpreter_id: self.id,
             reverse_modules: reverse_modules.clone(),

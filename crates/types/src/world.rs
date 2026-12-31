@@ -3,7 +3,17 @@ use crate::ty::{
     Constraints, EnumDecl, FieldDef, HostTypeDecl, ModuleInterface, RecordDecl, TypeExport,
     TypeParamDef, Ty, VariantDef,
 };
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+thread_local! {
+    /// Seeded prelude + builtin catalog template. Building the full builtin
+    /// signature catalog allocates a large generic/overload table on every
+    /// check; cloning this compact template (with the catalog shared by Rc)
+    /// gives each check its own nominal/module allocation space cheaply.
+    static WORLD_TEMPLATE: RefCell<Option<World>> = const { RefCell::new(None) };
+}
 
 /// Shared type registry for one compile-gate run: nominal records/enums,
 /// module namespace interfaces, generic-parameter allocation, and the native
@@ -18,12 +28,27 @@ pub struct World {
     pub next_param_id: u32,
     pub next_fn_id: u32,
     pub next_module_id: u32,
-    pub catalog: Catalog,
+    pub catalog: Rc<Catalog>,
 }
 
 impl World {
     pub fn new() -> Self {
-        let mut world = World {
+        WORLD_TEMPLATE.with(|template| {
+            let mut slot = template.borrow_mut();
+            if let Some(world) = slot.as_ref() {
+                return world.clone();
+            }
+            let mut world = World::empty();
+            world.init_prelude();
+            let catalog = build_catalog(&mut world);
+            world.catalog = Rc::new(catalog);
+            *slot = Some(world.clone());
+            world
+        })
+    }
+
+    fn empty() -> Self {
+        World {
             records: Vec::new(),
             enums: Vec::new(),
             prelude: HashMap::new(),
@@ -32,11 +57,8 @@ impl World {
             next_param_id: 0,
             next_fn_id: 0,
             next_module_id: 0,
-            catalog: Catalog::empty(),
-        };
-        world.init_prelude();
-        world.catalog = build_catalog(&mut world);
-        world
+            catalog: Rc::new(Catalog::empty()),
+        }
     }
 
     fn init_prelude(&mut self) {

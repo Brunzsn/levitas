@@ -861,9 +861,13 @@ impl Interpreter {
         name: &str,
         source: &str,
         root: &Path,
-        _stmts: &[Stmt],
+        stmts: &[Stmt],
     ) -> CheckResult {
-        self.run_check_source_raw(name, source, root)
+        let options = self.check_options(root);
+        let mut result =
+            levitas_types::check_source_parsed(source, stmts.to_vec(), &options);
+        rename_source_diagnostics(&mut result, name);
+        result
     }
 
     fn run_check_source_raw(&self, name: &str, source: &str, root: &Path) -> CheckResult {

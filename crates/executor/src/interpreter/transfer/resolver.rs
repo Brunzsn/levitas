@@ -3,7 +3,51 @@
 
 use super::*;
 use levitas_core::transfer::{EnumTypeKey, RecordTypeKey};
-use levitas_core::value::{EnumTypeVal, RecordTypeVal};
+use levitas_core::value::{catalog_record_type, prelude_record_type, EnumTypeVal, RecordTypeVal};
+
+fn record_schema_matches(fields: &[String], expected: &[&str]) -> bool {
+    fields.len() == expected.len()
+        && fields
+            .iter()
+            .zip(expected.iter())
+            .all(|(actual, expected)| actual == expected)
+}
+
+/// Compiler-known records created at runtime (enumerate Pair, channel
+/// RecvResult, process results) are not always present as bytecode constants.
+/// Resolve their stable declaration ids to the shared canonical descriptor
+/// without inserting a per-interpreter registry entry or scanning every
+/// module/proto on each materialization.
+fn known_record_type(key: &RecordTypeKey) -> Option<Rc<RecordTypeVal>> {
+    let schema = match key.decl_id.as_str() {
+        "prelude:Pair" => ("Pair", &["first", "second"][..]),
+        "prelude:IteratorStep" | "prelude:RecvResult" => {
+            let name = if key.decl_id == "prelude:IteratorStep" {
+                "IteratorStep"
+            } else {
+                "RecvResult"
+            };
+            (name, &["done", "value"][..])
+        }
+        "std.process:ProcessResult" => (
+            "ProcessResult",
+            &["exit_code", "signal", "success", "timed_out", "stdout", "stderr"][..],
+        ),
+        "std.process:ProcessStatus" => (
+            "ProcessStatus",
+            &["exit_code", "signal", "success", "timed_out"][..],
+        ),
+        _ => return None,
+    };
+    if key.name != schema.0 || !record_schema_matches(&key.fields, schema.1) {
+        return None;
+    }
+    if key.decl_id == "std.process:ProcessResult" || key.decl_id == "std.process:ProcessStatus" {
+        catalog_record_type(schema.0)
+    } else {
+        prelude_record_type(schema.0)
+    }
+}
 
 /// Persistent per-interpreter nominal declaration registry. Every transfer
 /// resolver for one isolate shares this registry so an unseen transferred
@@ -78,6 +122,9 @@ impl NominalTypeRegistry {
         if let Some(existing) = self.records.get(key) {
             return existing.clone();
         }
+        if let Some(known) = known_record_type(key) {
+            return known;
+        }
         let typ = key.to_type();
         self.insert_record(key.clone(), typ.clone());
         typ
@@ -116,17 +163,6 @@ impl NominalTypeRegistry {
         typ
     }
 
-    pub(crate) fn seed_record(&mut self, key: RecordTypeKey, typ: Rc<RecordTypeVal>) {
-        if !self.records.contains_key(&key) {
-            self.insert_record(key, typ);
-        }
-    }
-
-    pub(crate) fn seed_enum(&mut self, key: EnumTypeKey, typ: Rc<EnumTypeVal>) {
-        if !self.enums.contains_key(&key) {
-            self.insert_enum(key, typ);
-        }
-    }
 }
 
 /// Construct a destination-bound VmFunctionVal from a snapshot identity.
@@ -243,7 +279,9 @@ pub(crate) struct ChannelTransferResolver {
     /// received handle is identical to the destination's own binding.
     pub(crate) env_bound: HashMap<(usize, String, usize), Value>,
     pub(crate) native_exports: HashMap<String, HashMap<String, Value>>,
-    pub(crate) nominal_types: Rc<RefCell<NominalTypeRegistry>>,
+    /// `None` for snapshot-building resolvers (channel send), which only
+    /// produce symbolic type keys and never materialize destination types.
+    pub(crate) nominal_types: Option<Rc<RefCell<NominalTypeRegistry>>>,
 }
 
 impl ChannelTransferResolver {
@@ -253,18 +291,24 @@ impl ChannelTransferResolver {
             identity_modules: HashMap::new(),
             env_bound: HashMap::new(),
             native_exports: HashMap::new(),
-            nominal_types: Rc::new(RefCell::new(NominalTypeRegistry::default())),
+            nominal_types: None,
         }
     }
 }
 
 impl TransferResolver for ChannelTransferResolver {
     fn resolve_record_type(&self, key: &RecordTypeKey) -> Result<Rc<RecordTypeVal>, HostError> {
-        Ok(self.nominal_types.borrow_mut().resolve_record(key))
+        match &self.nominal_types {
+            Some(types) => Ok(types.borrow_mut().resolve_record(key)),
+            None => Ok(key.to_type()),
+        }
     }
 
     fn resolve_enum_type(&self, key: &EnumTypeKey) -> Result<Rc<EnumTypeVal>, HostError> {
-        Ok(self.nominal_types.borrow_mut().resolve_enum(key))
+        match &self.nominal_types {
+            Some(types) => Ok(types.borrow_mut().resolve_enum(key)),
+            None => Ok(key.to_type()),
+        }
     }
 
     fn resolve_named_module_function(

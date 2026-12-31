@@ -11,7 +11,7 @@ pub enum BinaryOp {
     And, Or,
 }
 
-use crate::error::{err_kind, IResult};
+use crate::error::{err_kind, err_kind_fmt, IResult};
 use crate::number::{numbers_cmp, Number};
 use crate::value::{validate_map_key, StrVal, Value};
 use std::cmp::Ordering;
@@ -579,7 +579,11 @@ pub fn resolve_index(key: &Value, len: usize, line: usize) -> IResult<usize> {
 pub fn to_i64(value: &Value, line: usize, what: &str) -> IResult<i64> {
     match value {
         Value::Number(Number::Int(i)) => Ok(*i),
-        other => Err(err_kind(line, "type", format!("{} must be an integer, got {}", what, other.type_name()))),
+        other => Err(err_kind_fmt(
+            line,
+            "type",
+            format_args!("{} must be an integer, got {}", what, other.type_name()),
+        )),
     }
 }
 
@@ -677,11 +681,19 @@ pub fn compare_values(a: &Value, b: &Value, line: usize) -> IResult<Ordering> {
             (Number::Int(_), Number::Int(_)) | (Number::Float(_), Number::Float(_)) => {
                 numbers_cmp(*x, *y).ok_or_else(|| err_kind(line, "value", "cannot compare NaN"))
             }
-            _ => Err(err_kind(line, "type", format!("cannot compare {} and {}", a.type_name(), b.type_name()))),
+            _ => Err(err_kind_fmt(
+                line,
+                "type",
+                format_args!("cannot compare {} and {}", a.type_name(), b.type_name()),
+            )),
         },
         (Value::Str(x), Value::Str(y)) => Ok(x.cmp(y)),
         (Value::Bytes(x), Value::Bytes(y)) => Ok(x.cmp(y)),
-        _ => Err(err_kind(line, "type", format!("cannot compare {} and {}", a.type_name(), b.type_name()))),
+        _ => Err(err_kind_fmt(
+            line,
+            "type",
+            format_args!("cannot compare {} and {}", a.type_name(), b.type_name()),
+        )),
     }
 }
 
@@ -845,7 +857,11 @@ fn mixed_numeric_error(op: BinaryOp, l: &Value, r: &Value, line: usize) -> crate
         BinaryOp::Pow => "exponentiate",
         _ => "combine",
     };
-    err_kind(line, "type", format!("cannot {} {} and {}", verb, l.type_name(), r.type_name()))
+    err_kind_fmt(
+        line,
+        "type",
+        format_args!("cannot {} {} and {}", verb, l.type_name(), r.type_name()),
+    )
 }
 
 fn add_numbers(a: Number, b: Number, line: usize) -> IResult<Value> {
@@ -887,12 +903,26 @@ fn div_numbers(a: Number, b: Number, line: usize) -> IResult<Value> {
     }
 }
 
-/// `**` always produces a float (f64 powf) for both int/int and float/float;
+/// `**` always produces a float (f64 power) for both int/int and float/float;
 /// there is no integer exact-power result or overflow path (SPEC 5.2).
+/// Non-negative integer exponents use exponentiation by squaring, and the
+/// common `x ** 2.0` case uses one rounded multiply; both produce the same
+/// f64 result without the general libm powf cost.
 fn pow_numbers(a: Number, b: Number, _line: usize) -> IResult<Value> {
     match (a, b) {
-        (Number::Int(x), Number::Int(y)) => Ok(Value::float((x as f64).powf(y as f64))),
-        (Number::Float(x), Number::Float(y)) => Ok(Value::float(x.powf(y))),
+        (Number::Int(x), Number::Int(y)) => {
+            let base = x as f64;
+            let result = if (0..=i32::MAX as i64).contains(&y) {
+                base.powi(y as i32)
+            } else {
+                base.powf(y as f64)
+            };
+            Ok(Value::float(result))
+        }
+        (Number::Float(x), Number::Float(y)) => {
+            let result = if y == 2.0 { x * x } else { x.powf(y) };
+            Ok(Value::float(result))
+        }
         _ => unreachable!("same-type numeric pair checked by caller"),
     }
 }

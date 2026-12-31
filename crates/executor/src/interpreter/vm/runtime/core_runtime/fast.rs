@@ -9,7 +9,8 @@
 use super::*;
 use crate::interpreter::vm::bytecode::core::{
     sign_extend_16, sign_extend_24, word_a, word_b, word_c, word_opcode, CoreForDesc,
-    CoreMethodReceiver, CorePlaceSegment, CoreSlotRef, CoreValue, COMPACT_CONST_FLAG,
+    CoreMethodReceiver, CorePattern, CorePlaceSegment, CoreSlotRef, CoreValue,
+    COMPACT_CONST_FLAG,
 };
 use crate::interpreter::vm::bytecode::core_isa::CoreOp;
 use levitas_core::ops::MethodId;
@@ -68,7 +69,14 @@ pub(in crate::interpreter) fn fast_binary_value(
                         }
                     }
                     // `**` always produces a float (SPEC 5.2), even int/int.
-                    CoreOp::Pow => Some(Value::float((a as f64).powf(b as f64))),
+                    CoreOp::Pow => {
+                        let base = a as f64;
+                        Some(Value::float(if (0..=i32::MAX as i64).contains(&b) {
+                            base.powi(b as i32)
+                        } else {
+                            base.powf(b as f64)
+                        }))
+                    }
                     CoreOp::BitAnd => Some(Value::int(a & b)),
                     CoreOp::BitOr => Some(Value::int(a | b)),
                     CoreOp::BitXor => Some(Value::int(a ^ b)),
@@ -110,7 +118,7 @@ pub(in crate::interpreter) fn fast_binary_value(
                             Some(Value::float(a % b))
                         }
                     }
-                    CoreOp::Pow => Some(Value::float(a.powf(b))),
+                    CoreOp::Pow => Some(Value::float(if b == 2.0 { a * a } else { a.powf(b) })),
                     CoreOp::Lt | CoreOp::LtEq | CoreOp::Gt | CoreOp::GtEq => {
                         let ord = a.partial_cmp(&b)?;
                         Some(Value::Bool(match op {
@@ -178,6 +186,45 @@ fn fast_index_i64(len: usize, i: i64) -> Option<usize> {
         None
     } else {
         Some(idx as usize)
+    }
+}
+
+/// Direct results for pure unary conversion builtins whose common argument
+/// types need no string parsing or fallible conversion. Unsupported types
+/// return None so the generic path formats the exact conversion error.
+#[inline(always)]
+fn fast_pure_builtin_unary(id: levitas_stdlib::BuiltinId, value: &Value) -> Option<Value> {
+    use levitas_stdlib::BuiltinId;
+    match id {
+        BuiltinId::Boolean => Some(Value::Bool(value.truthy())),
+        BuiltinId::Float => match value {
+            Value::Number(n) => Some(Value::float(n.as_f64())),
+            Value::Bool(b) => Some(Value::float(if *b { 1.0 } else { 0.0 })),
+            _ => None,
+        },
+        BuiltinId::Integer => match value {
+            Value::Number(Number::Int(i)) => Some(Value::int(*i)),
+            Value::Number(Number::Float(f)) => {
+                if !f.is_finite() {
+                    return None;
+                }
+                let t = f.trunc();
+                if t >= -9223372036854775808.0 && t < 9223372036854775808.0 {
+                    Some(Value::int(t as i64))
+                } else {
+                    None
+                }
+            }
+            Value::Bool(b) => Some(Value::int(i64::from(*b))),
+            _ => None,
+        },
+        BuiltinId::Type => Some(value.type_name_value()),
+        BuiltinId::Abs => match value {
+            Value::Number(Number::Int(i)) => i.checked_abs().map(Value::int),
+            Value::Number(Number::Float(f)) => Some(Value::float(f.abs())),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -627,6 +674,26 @@ pub(in crate::interpreter) fn try_core_fast_step(
             };
             let out = value.truthy();
             regs[a] = Some(Value::Bool(out));
+            *ip = next;
+            true
+        }
+        CoreOp::TestPattern => {
+            let Some(CorePattern::TypeTest(type_desc)) = proto.patterns.get(a as usize) else {
+                return false;
+            };
+            let Some(value) = regs.get(b as usize).and_then(|slot| slot.as_ref()) else {
+                return false;
+            };
+            let Some(matched) =
+                Interpreter::core_fast_type_test_matches(proto, type_desc, value)
+            else {
+                return false;
+            };
+            let c_idx = c as usize;
+            if c_idx >= regs.len() {
+                return false;
+            }
+            regs[c_idx] = Some(Value::Bool(matched));
             *ip = next;
             true
         }
@@ -1792,6 +1859,54 @@ pub(in crate::interpreter) fn try_core_fast_step(
                         Some(Value::None)
                     } else {
                         Some(Value::int(len))
+                    };
+                    *ip = next;
+                    return true;
+                }
+                if desc.args.len() == 1
+                    && matches!(
+                        builtin_id,
+                        levitas_stdlib::BuiltinId::Boolean
+                            | levitas_stdlib::BuiltinId::Float
+                            | levitas_stdlib::BuiltinId::Integer
+                            | levitas_stdlib::BuiltinId::Type
+                            | levitas_stdlib::BuiltinId::Abs
+                    )
+                {
+                    let a_idx = a as usize;
+                    if a_idx >= regs.len() {
+                        return false;
+                    }
+                    let arg_source = desc.args[0];
+                    let result = {
+                        let value = match arg_source {
+                            CoreValue::Const(idx) => match proto.constants.get(idx as usize) {
+                                Some(value) => value,
+                                None => return false,
+                            },
+                            CoreValue::Register(reg) => {
+                                let reg = reg as usize;
+                                match regs.get(reg).and_then(|v| v.as_ref()) {
+                                    Some(value) => value,
+                                    None => return false,
+                                }
+                            }
+                        };
+                        fast_pure_builtin_unary(builtin_id, value)
+                    };
+                    let Some(result) = result else {
+                        return false;
+                    };
+                    if let CoreValue::Register(reg) = arg_source {
+                        let reg = reg as usize;
+                        if reg >= proto.local_count as usize {
+                            core_release_temp_slot(&mut regs[reg]);
+                        }
+                    }
+                    regs[a_idx] = if desc.discard {
+                        Some(Value::None)
+                    } else {
+                        Some(result)
                     };
                     *ip = next;
                     return true;

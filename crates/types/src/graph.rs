@@ -860,6 +860,33 @@ pub fn check_source(source: &str, options: &CheckOptions) -> CheckResult {
             return loader.build_result(Vec::new());
         }
     };
+    check_source_module(loader, source, stmts)
+}
+
+/// Check a source string whose statements were already parsed by the caller.
+/// The checker still clones the parsed AST into its checked module record;
+/// callers that already have a syntax diagnostic use this to avoid parsing
+/// the same source twice.
+pub fn check_source_parsed(
+    source: &str,
+    stmts: Vec<Stmt>,
+    options: &CheckOptions,
+) -> CheckResult {
+    let root = options
+        .root
+        .as_ref()
+        .map(|p| absolutize(p))
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let mut loader = Loader::new(root, options.clone());
+    loader.entry_ids = Vec::new();
+    check_source_module(loader, source, stmts)
+}
+
+fn check_source_module(
+    mut loader: Loader,
+    source: &str,
+    stmts: Vec<Stmt>,
+) -> CheckResult {
     let namespace_id = loader.world.alloc_module_id();
     let id = loader.push_module(ModuleData {
         id: 0,

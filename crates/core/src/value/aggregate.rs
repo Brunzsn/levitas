@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::fast_hash::{FastHashMap, FastHasher};
+use std::cell::OnceCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_ANON_TYPE_ID: AtomicU64 = AtomicU64::new(1);
@@ -46,6 +47,10 @@ pub struct RecordTypeVal {
     // Empty for small records (linear scan in field_position);
     // populated with the fast-hash index only above the linear limit.
     pub(super) field_positions: FastHashMap<String, usize>,
+    /// Lazily cached `type()` string value; dynamic type names are immutable
+    /// per declaration, so repeated type() calls clone this shared value
+    /// instead of allocating a fresh string each time.
+    type_name_value: OnceCell<Value>,
 }
 
 impl Clone for RecordTypeVal {
@@ -72,7 +77,13 @@ impl RecordTypeVal {
         } else {
             first_positions(&fields, |field| field.as_str())
         };
-        Self { decl_id: decl_id.into(), name: name.into(), fields, field_positions }
+        Self {
+            decl_id: decl_id.into(),
+            name: name.into(),
+            fields,
+            field_positions,
+            type_name_value: OnceCell::new(),
+        }
     }
 
     pub fn decl_id(&self) -> &str {
@@ -85,6 +96,12 @@ impl RecordTypeVal {
 
     pub fn fields(&self) -> &[String] {
         &self.fields
+    }
+
+    pub(super) fn cached_type_name_value(&self) -> Value {
+        self.type_name_value
+            .get_or_init(|| Value::str(&self.name))
+            .clone()
     }
 
     /// Declaration-order index of name, if declared. Small
@@ -107,29 +124,94 @@ pub struct RecordVal {
     pub fields: Vec<Value>,
 }
 
-/// Text storage for an error kind or message: either an owned
-/// `String` (formatted messages, dynamic host kinds) or a shared
-/// `Rc<StrVal>` when the text already exists as a string value or an
-/// interned kind, so throwing a string reuses its payload and
-/// attribute reads can clone the same `Rc` instead of re-allocating.
+const ERROR_TEXT_INLINE_CAP: usize = 48;
+
+/// Text storage for an error kind or message: short owned text is stored
+/// inline (no heap allocation), longer text is an owned `String`, and shared
+/// text is an `Rc<StrVal>` when it already exists as a string value or an
+/// interned kind, so throwing a string reuses its payload.
 #[derive(Clone)]
 pub enum ErrorText {
     Owned(String),
     Shared(Rc<StrVal>),
+    Inline { len: u8, bytes: [u8; ERROR_TEXT_INLINE_CAP] },
 }
 
 impl ErrorText {
+    pub fn from_str(text: &str) -> Self {
+        if text.len() <= ERROR_TEXT_INLINE_CAP {
+            let mut bytes = [0u8; ERROR_TEXT_INLINE_CAP];
+            bytes[..text.len()].copy_from_slice(text.as_bytes());
+            ErrorText::Inline { len: text.len() as u8, bytes }
+        } else {
+            ErrorText::Owned(text.to_owned())
+        }
+    }
+    pub fn from_string(text: String) -> Self {
+        if text.len() <= ERROR_TEXT_INLINE_CAP {
+            Self::from_str(&text)
+        } else {
+            ErrorText::Owned(text)
+        }
+    }
     pub fn as_str(&self) -> &str {
         match self {
             ErrorText::Owned(text) => text.as_str(),
             ErrorText::Shared(text) => text.as_str(),
+            ErrorText::Inline { len, bytes } => {
+                std::str::from_utf8(&bytes[..*len as usize]).expect("inline error text is UTF-8")
+            }
         }
     }
     pub fn into_string(self) -> String {
         match self {
             ErrorText::Owned(text) => text,
             ErrorText::Shared(text) => text.as_str().to_owned(),
+            ErrorText::Inline { len, bytes } => String::from_utf8(bytes[..len as usize].to_vec())
+                .expect("inline error text is UTF-8"),
         }
+    }
+}
+
+struct ErrorTextBuilder {
+    bytes: [u8; ERROR_TEXT_INLINE_CAP],
+    len: usize,
+    overflow: Option<String>,
+}
+
+impl fmt::Write for ErrorTextBuilder {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        if let Some(overflow) = &mut self.overflow {
+            overflow.push_str(text);
+            return Ok(());
+        }
+        if self.len + text.len() <= ERROR_TEXT_INLINE_CAP {
+            self.bytes[self.len..self.len + text.len()].copy_from_slice(text.as_bytes());
+            self.len += text.len();
+        } else {
+            let mut overflow = String::with_capacity(self.len + text.len());
+            overflow.push_str(
+                std::str::from_utf8(&self.bytes[..self.len]).expect("inline error text is UTF-8"),
+            );
+            overflow.push_str(text);
+            self.overflow = Some(overflow);
+        }
+        Ok(())
+    }
+}
+
+/// Format an error message directly into inline storage, allocating a
+/// `String` only when the message exceeds the inline capacity.
+pub fn error_text_from_fmt(args: fmt::Arguments<'_>) -> ErrorText {
+    let mut builder = ErrorTextBuilder {
+        bytes: [0u8; ERROR_TEXT_INLINE_CAP],
+        len: 0,
+        overflow: None,
+    };
+    let _ = fmt::Write::write_fmt(&mut builder, args);
+    match builder.overflow {
+        Some(text) => ErrorText::Owned(text),
+        None => ErrorText::Inline { len: builder.len as u8, bytes: builder.bytes },
     }
 }
 
@@ -162,28 +244,40 @@ pub struct ErrorVal {
     pub message: ErrorText,
     kind_value: RefCell<Option<Value>>,
     message_value: RefCell<Option<Value>>,
+    /// Source line attached when this payload is carried by a RuntimeError.
+    /// Language-visible error values have line 0; equality ignores the line.
+    pub(crate) line: usize,
 }
 
 impl ErrorVal {
     pub fn new(kind: impl Into<String>, message: impl Into<String>) -> Self {
         let kind = kind.into();
         let kind_text = error_kind_text(&kind);
-        Self::from_text(kind_text, ErrorText::Owned(message.into()))
+        Self::from_text(kind_text, ErrorText::from_string(message.into()))
     }
 
     pub fn from_text(kind: ErrorText, message: ErrorText) -> Self {
+        Self::from_text_at_line(kind, message, 0)
+    }
+
+    pub fn from_text_at_line(kind: ErrorText, message: ErrorText, line: usize) -> Self {
         Self {
             kind,
             message,
             kind_value: RefCell::new(None),
             message_value: RefCell::new(None),
+            line,
         }
+    }
+
+    pub(crate) fn line(&self) -> usize {
+        self.line
     }
 
     pub fn kind_value(&self) -> Value {
         match &self.kind {
             ErrorText::Shared(text) => Value::Str(text.clone()),
-            ErrorText::Owned(_) => {
+            ErrorText::Owned(_) | ErrorText::Inline { .. } => {
                 if let Some(value) = self.kind_value.borrow().as_ref() {
                     return value.clone();
                 }
@@ -197,7 +291,7 @@ impl ErrorVal {
     pub fn message_value(&self) -> Value {
         match &self.message {
             ErrorText::Shared(text) => Value::Str(text.clone()),
-            ErrorText::Owned(_) => {
+            ErrorText::Owned(_) | ErrorText::Inline { .. } => {
                 if let Some(value) = self.message_value.borrow().as_ref() {
                     return value.clone();
                 }
@@ -215,7 +309,7 @@ impl ErrorVal {
 
 impl Clone for ErrorVal {
     fn clone(&self) -> Self {
-        Self::from_text(self.kind.clone(), self.message.clone())
+        Self::from_text_at_line(self.kind.clone(), self.message.clone(), self.line)
     }
 }
 
@@ -302,6 +396,8 @@ pub struct EnumTypeVal {
     /// if all callers drop the value the slot expires and the next
     /// access rebuilds it.
     pub(super) nullary_values: RefCell<Vec<Option<Weak<EnumVal>>>>,
+    /// Lazily cached `type()` string value for this declaration.
+    type_name_value: OnceCell<Value>,
 }
 
 impl Clone for EnumTypeVal {
@@ -335,11 +431,18 @@ impl EnumTypeVal {
             variants,
             variant_positions,
             nullary_values,
+            type_name_value: OnceCell::new(),
         }
     }
 
     pub fn decl_id(&self) -> &str {
         &self.decl_id
+    }
+
+    pub(super) fn cached_type_name_value(&self) -> Value {
+        self.type_name_value
+            .get_or_init(|| Value::str(&self.name))
+            .clone()
     }
 
     /// Nullary variant value, shared through the weak cache while a
@@ -744,34 +847,39 @@ thread_local! {
     /// Per-thread direct cache for the three compiler-known prelude record
     /// declarations so repeated `enumerate`/`items()`/`Pair` construction
     /// does not rebuild schema strings or cache keys on every value.
-    static PRELUDE_RECORD_TYPES: RefCell<Vec<(&'static str, Rc<RecordTypeVal>)>> =
-        RefCell::new(Vec::new());
+    static PAIR_RECORD_TYPE: OnceCell<Rc<RecordTypeVal>> = const { OnceCell::new() };
+    static ITERATOR_STEP_RECORD_TYPE: OnceCell<Rc<RecordTypeVal>> = const { OnceCell::new() };
+    static RECV_RESULT_RECORD_TYPE: OnceCell<Rc<RecordTypeVal>> = const { OnceCell::new() };
+}
+
+fn build_prelude_record_type(
+    id: &str,
+    name: &str,
+    fields: &[&str],
+) -> Rc<RecordTypeVal> {
+    let fields: Vec<String> = fields.iter().map(|f| (*f).to_string()).collect();
+    canonical_record_type_with_id(id, name, &fields)
 }
 
 /// Return the canonical shared declaration for a compiler-known prelude
 /// record, creating it once per thread on first use.
 pub fn prelude_record_type(name: &str) -> Option<Rc<RecordTypeVal>> {
     let (id, fields) = prelude_record_schema(name)?;
-    let key: &'static str = match name {
-        "Pair" => "Pair",
-        "IteratorStep" => "IteratorStep",
-        "RecvResult" => "RecvResult",
-        _ => return None,
-    };
-    PRELUDE_RECORD_TYPES.with(|cache| {
-        let hit = cache
-            .borrow()
-            .iter()
-            .find(|(cached_name, _)| *cached_name == key)
-            .map(|(_, existing)| existing.clone());
-        if let Some(existing) = hit {
-            return Some(existing);
-        }
-        let fields: Vec<String> = fields.iter().map(|f| (*f).to_string()).collect();
-        let typ = canonical_record_type_with_id(id, key, &fields);
-        cache.borrow_mut().push((key, typ.clone()));
-        Some(typ)
-    })
+    match name {
+        "Pair" => Some(PAIR_RECORD_TYPE.with(|cell| {
+            cell.get_or_init(|| build_prelude_record_type(id, "Pair", fields))
+                .clone()
+        })),
+        "IteratorStep" => Some(ITERATOR_STEP_RECORD_TYPE.with(|cell| {
+            cell.get_or_init(|| build_prelude_record_type(id, "IteratorStep", fields))
+                .clone()
+        })),
+        "RecvResult" => Some(RECV_RESULT_RECORD_TYPE.with(|cell| {
+            cell.get_or_init(|| build_prelude_record_type(id, "RecvResult", fields))
+                .clone()
+        })),
+        _ => None,
+    }
 }
 
 /// Construct a value of a compiler-known prelude record with fields in

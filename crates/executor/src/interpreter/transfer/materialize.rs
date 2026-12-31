@@ -72,7 +72,7 @@ impl PreparedModuleTransfer {
         }
 
         let dest_interpreter_id = dest.id;
-        dest.sync_nominal_types();
+        dest.seed_nominal_types_from_protos();
         let nominal_types = dest.nominal_types.clone();
         let values = {
             let resolver = DestResolver {

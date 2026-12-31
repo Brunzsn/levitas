@@ -955,6 +955,81 @@ impl Interpreter {
         Ok(Rc::ptr_eq(&decl, expected))
     }
 
+/// Pure type-test fast path for descriptors that need no interpreter state
+/// (no nominal path resolution or async-function classification). Returns
+/// `None` when the generic matcher must run.
+pub(in crate::interpreter) fn core_fast_type_test_matches(
+    proto: &CoreProto,
+    desc: &CoreTypeTestDesc,
+    value: &Value,
+) -> Option<bool> {
+    match desc {
+        CoreTypeTestDesc::Any => Some(true),
+        CoreTypeTestDesc::Never => Some(false),
+        CoreTypeTestDesc::None => Some(matches!(value, Value::None)),
+        CoreTypeTestDesc::Bool => Some(matches!(value, Value::Bool(_))),
+        CoreTypeTestDesc::Int => Some(matches!(value, Value::Number(Number::Int(_)))),
+        CoreTypeTestDesc::Float => Some(matches!(value, Value::Number(Number::Float(_)))),
+        CoreTypeTestDesc::String => Some(matches!(value, Value::Str(_))),
+        CoreTypeTestDesc::Bytes => Some(matches!(value, Value::Bytes(_))),
+        CoreTypeTestDesc::Error => Some(matches!(value, Value::Error(_))),
+        CoreTypeTestDesc::Function { is_async } => match value {
+            Value::VmFunction(_) => None,
+            Value::NativeFunction(nf) => Some(nf.is_async() == *is_async),
+            Value::Builtin(_) | Value::BuiltinRef(_) => Some(!*is_async),
+            _ => Some(false),
+        },
+        CoreTypeTestDesc::List(inner) => Some(match value {
+            Value::List(items) => {
+                for item in items.iter() {
+                    if !Self::core_fast_type_test_matches(proto, inner, item)? {
+                        return Some(false);
+                    }
+                }
+                true
+            }
+            _ => false,
+        }),
+        CoreTypeTestDesc::Map(k_desc, v_desc) => Some(match value {
+            Value::Map(pairs) => {
+                for (key, val) in pairs.iter() {
+                    if !Self::core_fast_type_test_matches(proto, k_desc, key)? {
+                        return Some(false);
+                    }
+                    if !Self::core_fast_type_test_matches(proto, v_desc, val)? {
+                        return Some(false);
+                    }
+                }
+                true
+            }
+            _ => false,
+        }),
+        CoreTypeTestDesc::Task(_) => Some(matches!(value, Value::Task(_))),
+        CoreTypeTestDesc::Channel(_) => Some(matches!(value, Value::Channel(_))),
+        CoreTypeTestDesc::Cell(_) => Some(matches!(value, Value::Cell(_))),
+        CoreTypeTestDesc::Iterator(_) => Some(match value {
+            Value::Host(host) => host.descriptor().is_iterator(),
+            _ => false,
+        }),
+        CoreTypeTestDesc::Optional(inner) => match value {
+            Value::None => Some(true),
+            other => Self::core_fast_type_test_matches(proto, inner, other),
+        },
+        CoreTypeTestDesc::Host(name_idx) => {
+            let expected = proto
+                .names
+                .get(*name_idx as usize)
+                .map(|s| s.as_str())
+                .unwrap_or("");
+            Some(match value {
+                Value::Host(host) => host.type_name() == expected,
+                _ => false,
+            })
+        }
+        CoreTypeTestDesc::Nominal { .. } => None,
+    }
+}
+
     pub(in crate::interpreter) fn core_type_test_matches(
         &mut self,
         fi: usize,
@@ -1326,6 +1401,19 @@ impl Interpreter {
         reg: u32,
         line: usize,
     ) -> IResult<bool> {
+        if let CorePattern::TypeTest(type_desc) = desc {
+            let fast = self
+                .vm_frames
+                .get(fi)
+                .and_then(|frame| frame.registers.get(reg as usize))
+                .and_then(|slot| slot.as_ref())
+                .and_then(|value| Self::core_fast_type_test_matches(proto, type_desc, value));
+            if let Some(matched) = fast {
+                return Ok(matched);
+            }
+            let value = self.core_reg_get_line0(fi, reg)?;
+            return self.core_type_test_matches(fi, proto, type_desc, &value, line);
+        }
         let value = self.core_reg_get_line0(fi, reg)?;
         if !self.core_pattern_matches(fi, proto, desc, &value, line)? {
             return Ok(false);

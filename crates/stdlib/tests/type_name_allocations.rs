@@ -3,12 +3,11 @@
 //! measures this file's calls.
 //!
 //! Static `type(v)` results come from interned labels: after warm-up they
-//! allocate nothing (each is an `Rc<StrVal>` clone, a refcount bump). A
-//! dynamic record/enum name is built with `Value::str`, allocating the
-//! result's `Rc<StrVal>` payload box; these short names ("Point", "Color")
-//! fit inline (1 allocation per call), while names over 16 bytes would also
-//! allocate a heap String buffer. This binary contains exactly one test, so
-//! no sibling test can allocate between the counter snapshots.
+//! allocate nothing (each is an `Rc<StrVal>` clone, a refcount bump).
+//! Dynamic record/enum names are cached per live declaration descriptor
+//! (bounded by declaration lifetime), so after the first call they also
+//! allocate nothing. This binary contains exactly one test, so no sibling
+//! test can allocate between the counter snapshots.
 
 mod common;
 
@@ -120,10 +119,9 @@ fn type_builtin_allocations_static_interned_dynamic_result_only() {
     });
     assert_eq!(delta.events(), (0, 0), "static type() allocated after warmup");
 
-    // type() on dynamic record/enum names: exactly the result's 1
-    // allocation per call (the inline Rc<StrVal> payload box for these
-    // short names), with no temporary type-name String and no caching of
-    // unbounded names. 1000 iterations x 2 dynamic values x 1 = 2000.
+    // type() on dynamic record/enum names after per-declaration warm-up:
+    // the cached string value is cloned by refcount, so repeated calls
+    // allocate nothing and no temporary type-name String is built.
     let (delta, ()) = GLOBAL.measure(|| {
         for _ in 0..1000 {
             for (value, _) in &dynamic_values {
@@ -133,7 +131,7 @@ fn type_builtin_allocations_static_interned_dynamic_result_only() {
     });
     assert_eq!(
         delta.events(),
-        (2000, 0),
-        "dynamic type() must allocate only the result (1 per call)"
+        (0, 0),
+        "dynamic type() must reuse the declaration's cached result"
     );
 }

@@ -459,9 +459,13 @@ impl Value {
     /// the Rc<StrVal> box (1) while longer names allocate a heap String
     /// copy plus the box (2), with no temporary type-name String.
     pub fn type_name_value(&self) -> Value {
-        match self.type_name_parts() {
-            TypeName::Static(label) => interned_static_type_name(label),
-            TypeName::Dynamic(name) => Value::str(name),
+        match self {
+            Value::EnumValue(v) => v.enum_type().cached_type_name_value(),
+            Value::Record(rec) => rec.typ.cached_type_name_value(),
+            _ => match self.type_name_parts() {
+                TypeName::Static(label) => interned_static_type_name(label),
+                TypeName::Dynamic(name) => Value::str(name),
+            },
         }
     }
 

@@ -595,12 +595,11 @@ impl Interpreter {
             }
         });
         let native_exports = self.snapshot_native_exports(snapshot)?;
-        self.sync_nominal_types();
         Ok(ChannelTransferResolver {
             dest_interpreter_id: self.id,
             identity_modules,
             native_exports,
-            nominal_types: self.nominal_types.clone(),
+            nominal_types: Some(self.nominal_types.clone()),
             env_bound,
         })
     }
