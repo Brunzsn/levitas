@@ -1,6 +1,6 @@
 import bench.host as h
-function inc(x: int) -> int {
-  return x + 1
+function inc(n: int) -> int {
+  return n + 1
 }
 function run() -> int {
   s = 0

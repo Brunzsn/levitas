@@ -13,28 +13,32 @@ benchmark sources are being migrated to the statically typed language, split
 ## Checking fixtures with the 0.2.0 static checker
 
 All checked-in `.lv` scripts under `fixtures/` and `lang-bench/` are valid
-statically typed Levitas. `bench.host` is part of the checker catalog with
-typed exports and the nominal `counter` host type (`get()`, `add(int)`,
-`inc()`, property `value`), so `lang_host` scripts check without a special
-root.
+statically typed Levitas. The bench-only `bench.host` native signature
+(typed `add`, `apply`, `fail`, `counter`, `seq` exports plus the nominal
+`counter` host type with `get()`/`add(int)`/`inc()` and property `value`)
+lives in `crates/bench/src/host.rs` and is registered through
+`CheckOptions::native_module` by the benchmark-side `check_fixtures` harness.
+It is deliberately not part of the compiler catalog, so ordinary `lv` runs do
+not accept `bench.host` imports.
 
 The dynamic `lvtestplugin` fixture is staged in the documented checker root
 `target/lv-check-root/src/` before checking `lang_plugin` scripts:
 
 ```powershell
-cargo build -p levitas-cli -p levitas-plugin-fixture
+cargo build -p levitas-bench --bin check_fixtures -p levitas-plugin-fixture
 python crates/bench/scripts/check_fixtures.py
 ```
 
 `check_fixtures.py` copies the built plugin library from `target/debug/`
-into `target/lv-check-root/src/`, then runs `target/debug/lv check` over every
-fixture script, using `--root target/lv-check-root` for `lang_plugin`,
-`--root crates/bench/fixtures/project` for project/module/isolate fixtures,
-and the repository root for standalone scripts. The equivalent manual plugin
-command is:
+into `target/lv-check-root/src/`, then runs `target/debug/check_fixtures`
+with `--plugin-root target/lv-check-root`. The harness checks every fixture
+script with `--root target/lv-check-root` for `lang_plugin`, the fixture
+project root for project/module/isolate fixtures, and the repository root for
+standalone scripts, registering the bench host native signature on every
+`CheckOptions`. The equivalent manual command is:
 
 ```powershell
-target\debug\lv.exe check --root target\lv-check-root crates\bench\fixtures\scripts\lang_plugin
+target\debug\check_fixtures.exe --plugin-root target\lv-check-root
 ```
 
 ```

@@ -1381,11 +1381,8 @@ impl<'w> Checker<'w> {
                     self.error_at(site, format!("{} has no property '{}'", name, field));
                     return Ty::Never;
                 };
-                if let Some(ty) = decl.property_types.get(field) {
-                    return ty.clone();
-                }
                 if decl.properties.iter().any(|p| p == field) {
-                    Ty::Any
+                    decl.property_types.get(field).cloned().unwrap_or(Ty::Any)
                 } else {
                     self.error_at(site, format!("{} has no property '{}'", name, field));
                     Ty::Never
