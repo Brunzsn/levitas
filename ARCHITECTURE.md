@@ -61,7 +61,7 @@ to this architecture; see "Static type-checking front end" below and SPEC §14.4
         ┌───────────────────────┐  ┌────────────────────────────┐
         │ levitas-core          │  │ levitas-analysis           │
         │ values · COW · ops    │  │ bindings / pattern facts   │
-        │ int/float · errors    │  │ shared with types + runtime│
+        │ int/float · errors    │  │ shared with IR + runtime   │
         │ channels/transfers    │  └────────────────────────────┘
         │ host/native contract  │
         └───────────┬───────────┘
@@ -380,9 +380,11 @@ runtime adaptation state, if added later, is per isolate.
   consume its checked output/interfaces rather than reimplementing rules.
 - `levitas-analysis` depends on `levitas-syntax` and owns shared naming/binding
   facts and binding collection (`collect_bindings`,
-  `collect_function_locals`, `collect_block_bindings`, `analyze`). The type
-  checker, executor's IR pipeline, runtime loader, and disassembler share its
-  binding collection.
+  `collect_function_locals`, `collect_block_bindings`, `analyze`). The IR,
+  LIR, and bytecode compiler pipeline (`levitas-ir`, `levitas-lir`,
+  `levitas-bytecode`), the executor's runtime loader and disassembler
+  (`levitas-executor`), and the benchmark harness consume its binding
+  collection.
 - `levitas-ir` and downstream compiler/runtime crates depend on
   `levitas-types` where they expose compile/run entry points so the compile
   gate cannot be bypassed; `levitas-ir` itself still consumes only the checked
