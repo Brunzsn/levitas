@@ -1,5 +1,5 @@
-function run() {
-  fact = function f(n) {
+function run() -> int {
+  fact = function f(n: int) -> int {
     if n <= 1 { return 1 }
     return n * f(n - 1)
   }

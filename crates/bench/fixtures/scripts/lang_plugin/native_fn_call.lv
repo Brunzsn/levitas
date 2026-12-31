@@ -1,8 +1,11 @@
 import lvtestplugin as p
-function run() {
+function run() -> int {
   s = 0
   for i in range(5000) {
-    s = p.add(s, i)
+    r = p.add(s, i)
+    if r is int {
+      s = r
+    }
   }
   return s
 }

@@ -1,11 +1,14 @@
 import bench.host as h
-function inc(x) {
+function inc(x: int) -> int {
   return x + 1
 }
-function run() {
+function run() -> int {
   s = 0
   for i in range(3000) {
-    s = h.apply(inc, s)
+    r = h.apply(inc, s)
+    if r is int {
+      s = r
+    }
   }
   return s
 }

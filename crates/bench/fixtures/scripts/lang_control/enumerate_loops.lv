@@ -1,6 +1,6 @@
-function run() {
+function run() -> int {
   xs = range(32)
-  items = []
+  items: list<list<int>> = []
   for i in range(8) {
     items.append([i, i * 2])
   }

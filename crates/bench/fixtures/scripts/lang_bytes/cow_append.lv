@@ -1,4 +1,4 @@
-function run() {
+function run() -> int {
   base = b"abcdefgh"
   s = 0
   for i in range(1000) {

@@ -1,4 +1,4 @@
-function run() {
+function run() -> int {
   keys = ["a", "b", "c", "d", "e", "f", "g", "h"]
   counts = {}
   for key in keys {

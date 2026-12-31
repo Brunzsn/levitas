@@ -1,9 +1,12 @@
 from lvtestplugin import add
-f = add
-function run() {
+_f = add
+function run() -> int {
   s = 0
   for i in range(5000) {
-    s = f(s, i)
+    r = _f(s, i)
+    if r is int {
+      s = r
+    }
   }
   return s
 }

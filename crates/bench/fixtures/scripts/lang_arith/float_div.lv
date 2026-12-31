@@ -1,4 +1,4 @@
-function run() {
+function run() -> float {
   x = 12345.5
   s = 0.0
   for i in range(20000) {

@@ -1,4 +1,4 @@
-function run() {
+function run() -> int {
   b = b"abcd" * 50
   s = 0
   for i in range(200) {

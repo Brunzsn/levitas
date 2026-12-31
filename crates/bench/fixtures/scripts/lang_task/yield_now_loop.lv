@@ -1,5 +1,5 @@
 from std.task import yield_now
-async function main() {
+async function main() -> int {
   s = 0
   for i in range(500) {
     await yield_now()

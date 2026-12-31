@@ -1,4 +1,4 @@
-function run() {
+function run() -> int {
   row = range(16)
   grid = [row, row, row, row]
   for i in range(500) {

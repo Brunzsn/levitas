@@ -1,4 +1,4 @@
-function run() {
+function run() -> int {
   b = b"abcdefgh"
   for i in range(5000) {
     b[i % 8] = i % 256

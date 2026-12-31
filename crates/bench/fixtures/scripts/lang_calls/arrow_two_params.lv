@@ -1,5 +1,5 @@
-function run() {
-  add = (a, b) => a + b
+function run() -> int {
+  add = (a: int, b: int) => a + b
   s = 0
   for i in range(10000) {
     s = add(s, i)

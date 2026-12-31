@@ -1,10 +1,13 @@
 import bench.host as h
-function run() {
-  k = 2
-  f = x => x + k
+function run() -> int {
   s = 0
+  k = 2
+  f = (x: int) => x + k
   for i in range(2000) {
-    s = h.apply(f, s)
+    r = h.apply(f, s)
+    if r is int {
+      s = r
+    }
   }
   return s
 }

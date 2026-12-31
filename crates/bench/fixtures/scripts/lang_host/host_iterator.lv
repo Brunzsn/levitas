@@ -1,8 +1,11 @@
 import bench.host as h
-function run() {
+function run() -> int {
   s = 0
-  for x in h.seq(5000) {
-    s += x
+  raw = h.seq(5000)
+  if raw is iterator<int> {
+    for x in raw {
+      s += x
+    }
   }
   return s
 }

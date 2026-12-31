@@ -1,4 +1,4 @@
-function run() {
+function run() -> int {
   base = {}
   for i in range(64) {
     base[i] = i

@@ -1,8 +1,9 @@
-record Point { x, y }
-function run() {
+record Point { x: int, y: int }
+function run() -> int {
+  p = Point { x: 0, y: 0 }
   s = 0
   for i in range(10000) {
-    if Point == Point.copy() { s += 1 }
+    if type(p) == type(p.copy()) { s += 1 }
   }
   return s
 }

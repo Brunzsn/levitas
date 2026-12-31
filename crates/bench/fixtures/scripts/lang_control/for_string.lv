@@ -1,4 +1,4 @@
-function run() {
+function run() -> int {
   text = "abcdefghijklmnopqrstuvwxyz"
   s = 0
   for r in range(200) {

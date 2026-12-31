@@ -1,6 +1,6 @@
 import std.env as env
 
-function run() {
+function run() -> int {
   s = 0
   for i in range(100) {
     s += length(env.vars())

@@ -1,7 +1,7 @@
-function bad(x) {
-  return x + "a"
+function bad(x: int) -> int {
+  return integer("not-a-number") + x
 }
-function run() {
+function run() -> int {
   s = 0
   for i in range(500) {
     try {

@@ -1,6 +1,6 @@
-function run_once() {
+function run_once() -> string {
   n = 1000
-  adj = []
+  adj: list<list<list<int>>> = []
   for i in range(n) {
     adj.append([])
   }
@@ -15,12 +15,12 @@ function run_once() {
   total = 0
   for s_idx in range(6) {
     source = (s_idx * 173 + 11) % n
-    dist = []
+    dist: list<int> = []
     for i in range(n) {
       dist.append(INF)
     }
     dist[source] = 0
-    heap = [[0, source]]
+    heap: list<list<int>> = [[0, source]]
     while length(heap) > 0 {
       top = heap[0]
       last = heap.pop()
@@ -84,14 +84,19 @@ function run_once() {
   return f"{total}"
 }
 
-function bench(run_once) {
+record BenchResult {
+  result: string,
+  median: float,
+}
+
+function bench(run_once: () -> string) -> BenchResult {
   run_once()
   run_once()
   run_once()
-  times = []
+  times: list<float> = []
   started = now()
   count = 0
-  result = none
+  result = ""
   while true {
     t0 = now()
     result = run_once()
@@ -111,13 +116,13 @@ function bench(run_once) {
   } else {
     (times[mid - 1] + times[mid]) / 2.0
   }
-  return [result, median]
+  return BenchResult { result: result, median: median }
 }
 
 if "--warm" in args() {
-  [result, warm_ms] = bench(run_once)
-  print(result)
-  print(f"warm_ms {warm_ms}")
+  warm: BenchResult = bench(run_once)
+  print(warm.result)
+  print(f"warm_ms {warm.median}")
 } else {
   print(run_once())
 }

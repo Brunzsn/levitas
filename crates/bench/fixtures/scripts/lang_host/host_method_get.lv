@@ -1,9 +1,12 @@
 import bench.host as h
-c = h.counter(0)
-function run() {
+_c = h.counter(0)
+function run() -> int {
   s = 0
   for i in range(10000) {
-    s += c.get()
+    r = _c.get()
+    if r is int {
+      s += r
+    }
   }
   return s
 }

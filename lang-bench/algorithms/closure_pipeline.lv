@@ -1,21 +1,21 @@
-function make_adder(k) {
-  return function(x) { return x + k }
+function make_adder(k: int) -> (x: int) -> int {
+  return (x: int) => x + k
 }
 
-function make_multiplier(k) {
-  return function(x) { return x * k }
+function make_multiplier(k: int) -> (x: int) -> int {
+  return (x: int) => x * k
 }
 
-function map_values(values, f) {
-  out = []
+function map_values(values: list<int>, f: (x: int) -> int) -> list<int> {
+  out: list<int> = []
   for v in values {
     out.append(f(v))
   }
   return out
 }
 
-function filter_values(values, pred) {
-  out = []
+function filter_values(values: list<int>, pred: (x: int) -> bool) -> list<int> {
+  out: list<int> = []
   for v in values {
     if pred(v) {
       out.append(v)
@@ -24,7 +24,7 @@ function filter_values(values, pred) {
   return out
 }
 
-function fold_values(values, f, init) {
+function fold_values(values: list<int>, f: (acc: int, x: int) -> int, init: int) -> int {
   acc = init
   for v in values {
     acc = f(acc, v)
@@ -32,9 +32,9 @@ function fold_values(values, f, init) {
   return acc
 }
 
-function run_once() {
+function run_once() -> string {
   n = 12000
-  values = []
+  values: list<int> = []
   seed = 2468
   for i in range(n) {
     seed = (seed * 48271) % 1000003
@@ -42,22 +42,27 @@ function run_once() {
   }
   add7 = make_adder(7)
   mul3 = make_multiplier(3)
-  mapped = map_values(values, function(x) { return add7(x) })
-  filtered = filter_values(mapped, function(x) { return x % 5 != 0 })
-  doubled = map_values(filtered, function(x) { return mul3(x) })
-  total = fold_values(doubled, function(acc, x) { return (acc + x) % 1000000007 }, 0)
-  checksum = fold_values(doubled, function(acc, x) { return (acc * 31 + x) % 1000000007 }, 0)
+  mapped = map_values(values, (x: int) => add7(x))
+  filtered = filter_values(mapped, (x: int) => x % 5 != 0)
+  doubled = map_values(filtered, (x: int) => mul3(x))
+  total = fold_values(doubled, (acc: int, x: int) => (acc + x) % 1000000007, 0)
+  checksum = fold_values(doubled, (acc: int, x: int) => (acc * 31 + x) % 1000000007, 0)
   return f"{length(values)} {length(doubled)} {total} {checksum}"
 }
 
-function bench(run_once) {
+record BenchResult {
+  result: string,
+  median: float,
+}
+
+function bench(run_once: () -> string) -> BenchResult {
   run_once()
   run_once()
   run_once()
-  times = []
+  times: list<float> = []
   started = now()
   count = 0
-  result = none
+  result = ""
   while true {
     t0 = now()
     result = run_once()
@@ -77,13 +82,13 @@ function bench(run_once) {
   } else {
     (times[mid - 1] + times[mid]) / 2.0
   }
-  return [result, median]
+  return BenchResult { result: result, median: median }
 }
 
 if "--warm" in args() {
-  [result, warm_ms] = bench(run_once)
-  print(result)
-  print(f"warm_ms {warm_ms}")
+  warm: BenchResult = bench(run_once)
+  print(warm.result)
+  print(f"warm_ms {warm.median}")
 } else {
   print(run_once())
 }

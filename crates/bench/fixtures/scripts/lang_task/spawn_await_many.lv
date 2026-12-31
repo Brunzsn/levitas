@@ -1,11 +1,11 @@
 from std.task import spawn
-async function work(x) {
+async function work(x: int) -> int {
   return x * 2
 }
-async function main() {
+async function main() -> int {
   s = 0
   for round in range(10) {
-    tasks = []
+    tasks: list<task<int>> = []
     for i in range(8) {
       t = work(i)
       spawn(t)

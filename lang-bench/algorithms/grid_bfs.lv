@@ -1,8 +1,8 @@
-function shortest_path(grid, start, target) {
+function shortest_path(grid: list<string>, start: list<int>, target: list<int>) -> int {
   rows = length(grid)
   cols = length(grid[0])
 
-  visited = []
+  visited: list<list<bool>> = []
   for r in range(rows) {
     visited_row = []
     for c in range(cols) {
@@ -10,9 +10,9 @@ function shortest_path(grid, start, target) {
     }
     visited.append(visited_row)
   }
-  queue = [[start[0], start[1], 0]]
+  queue: list<list<int>> = [[start[0], start[1], 0]]
   visited[start[0]][start[1]] = true
-  directions = [[1, 0], [-1, 0], [0, 1], [0, -1]]
+  directions: list<list<int>> = [[1, 0], [-1, 0], [0, 1], [0, -1]]
 
   while length(queue) > 0 {
     current = queue.pop(0)
@@ -41,9 +41,9 @@ function shortest_path(grid, start, target) {
   return -1
 }
 
-function run_once() {
+function run_once() -> string {
   size = 36
-  grid = []
+  grid: list<string> = []
   for r in range(size) {
     row = ""
     for c in range(size) {
@@ -66,14 +66,19 @@ function run_once() {
   return f"{total}"
 }
 
-function bench(run_once) {
+record BenchResult {
+  result: string,
+  median: float,
+}
+
+function bench(run_once: () -> string) -> BenchResult {
   run_once()
   run_once()
   run_once()
-  times = []
+  times: list<float> = []
   started = now()
   count = 0
-  result = none
+  result = ""
   while true {
     t0 = now()
     result = run_once()
@@ -93,13 +98,13 @@ function bench(run_once) {
   } else {
     (times[mid - 1] + times[mid]) / 2.0
   }
-  return [result, median]
+  return BenchResult { result: result, median: median }
 }
 
 if "--warm" in args() {
-  [result, warm_ms] = bench(run_once)
-  print(result)
-  print(f"warm_ms {warm_ms}")
+  warm: BenchResult = bench(run_once)
+  print(warm.result)
+  print(f"warm_ms {warm.median}")
 } else {
   print(run_once())
 }

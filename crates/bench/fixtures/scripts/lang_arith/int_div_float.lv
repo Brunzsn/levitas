@@ -1,4 +1,4 @@
-function run() {
+function run() -> float {
   x = 12345
   y = 7
   s = 0.0

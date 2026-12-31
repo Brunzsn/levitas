@@ -1,8 +1,8 @@
-function f() {
-  x = y
-  y = 1
+function f() -> none {
+  m: map<string, int> = {}
+  x = m["missing"]
 }
-function run() {
+function run() -> int {
   s = 0
   for i in range(1000) {
     try {
