@@ -3,28 +3,46 @@
 use super::*;
 use levitas_core::value::RecordTypeVal;
 
+thread_local! {
+    static PROCESS_RESULT_TYPE: std::cell::OnceCell<Rc<RecordTypeVal>> =
+        const { std::cell::OnceCell::new() };
+    static PROCESS_STATUS_TYPE: std::cell::OnceCell<Rc<RecordTypeVal>> =
+        const { std::cell::OnceCell::new() };
+}
+
 pub(crate) fn process_result_type() -> Rc<RecordTypeVal> {
-    let fields: Vec<String> = ["exit_code", "signal", "success", "timed_out", "stdout", "stderr"]
-        .iter()
-        .map(|name| (*name).to_string())
-        .collect();
-    levitas_core::value::canonical_record_type_with_id(
-        "std.process:ProcessResult",
-        "ProcessResult",
-        &fields,
-    )
+    PROCESS_RESULT_TYPE.with(|cell| {
+        cell.get_or_init(|| {
+            let fields: Vec<String> =
+                ["exit_code", "signal", "success", "timed_out", "stdout", "stderr"]
+                    .iter()
+                    .map(|name| (*name).to_string())
+                    .collect();
+            levitas_core::value::canonical_record_type_with_id(
+                "std.process:ProcessResult",
+                "ProcessResult",
+                &fields,
+            )
+        })
+        .clone()
+    })
 }
 
 pub(crate) fn process_status_type() -> Rc<RecordTypeVal> {
-    let fields: Vec<String> = ["exit_code", "signal", "success", "timed_out"]
-        .iter()
-        .map(|name| (*name).to_string())
-        .collect();
-    levitas_core::value::canonical_record_type_with_id(
-        "std.process:ProcessStatus",
-        "ProcessStatus",
-        &fields,
-    )
+    PROCESS_STATUS_TYPE.with(|cell| {
+        cell.get_or_init(|| {
+            let fields: Vec<String> = ["exit_code", "signal", "success", "timed_out"]
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect();
+            levitas_core::value::canonical_record_type_with_id(
+                "std.process:ProcessStatus",
+                "ProcessStatus",
+                &fields,
+            )
+        })
+        .clone()
+    })
 }
 
 #[derive(Clone)]

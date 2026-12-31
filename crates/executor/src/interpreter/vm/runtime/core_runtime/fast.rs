@@ -8,11 +8,13 @@
 
 use super::*;
 use crate::interpreter::vm::bytecode::core::{
-    sign_extend_16, sign_extend_24, word_a, word_b, word_c, word_opcode, CoreForDesc,
-    CoreMethodReceiver, CorePlaceSegment, CoreSlotRef, CoreValue, COMPACT_CONST_FLAG,
+    sign_extend_16, sign_extend_24, word_a, word_b, word_c, word_opcode, CoreCallDesc,
+    CoreConstructDesc, CoreConstructHead, CoreForDesc, CoreMethodReceiver, CorePattern,
+    CorePlaceSegment, CoreSlotRef, CoreTypeTestDesc, CoreValue, COMPACT_CONST_FLAG,
 };
 use crate::interpreter::vm::bytecode::core_isa::CoreOp;
 use levitas_core::ops::MethodId;
+use levitas_core::value::RecordVal;
 use levitas_core::Number;
 
 /// Direct numeric/comparison fast path mirroring the success cases of
@@ -68,7 +70,19 @@ pub(in crate::interpreter) fn fast_binary_value(
                         }
                     }
                     // `**` always produces a float (SPEC 5.2), even int/int.
-                    CoreOp::Pow => Some(Value::float((a as f64).powf(b as f64))),
+                    CoreOp::Pow => {
+                        if (0..=3).contains(&b) && a.unsigned_abs() <= 100_000 {
+                            let base = a as f64;
+                            Some(Value::float(match b {
+                                0 => 1.0,
+                                1 => base,
+                                2 => base * base,
+                                _ => base * base * base,
+                            }))
+                        } else {
+                            Some(Value::float((a as f64).powf(b as f64)))
+                        }
+                    }
                     CoreOp::BitAnd => Some(Value::int(a & b)),
                     CoreOp::BitOr => Some(Value::int(a | b)),
                     CoreOp::BitXor => Some(Value::int(a ^ b)),
@@ -110,7 +124,17 @@ pub(in crate::interpreter) fn fast_binary_value(
                             Some(Value::float(a % b))
                         }
                     }
-                    CoreOp::Pow => Some(Value::float(a.powf(b))),
+                    CoreOp::Pow => Some(Value::float(if b == 0.0 {
+                        1.0
+                    } else if b == 1.0 {
+                        a
+                    } else if b == 2.0 && a.fract() == 0.0 && a.abs() <= 100_000.0 {
+                        a * a
+                    } else if b == 3.0 && a.fract() == 0.0 && a.abs() <= 100_000.0 {
+                        a * a * a
+                    } else {
+                        a.powf(b)
+                    })),
                     CoreOp::Lt | CoreOp::LtEq | CoreOp::Gt | CoreOp::GtEq => {
                         let ord = a.partial_cmp(&b)?;
                         Some(Value::Bool(match op {
@@ -359,6 +383,152 @@ fn fast_for_next_step(
             }
         }
         _ => None,
+    }
+}
+
+#[inline(always)]
+fn fast_finish_call(
+    proto: &CoreProto,
+    regs: &mut [Option<Value>],
+    desc: &CoreCallDesc,
+    a_idx: usize,
+    result: Value,
+    ip: &mut usize,
+    next: usize,
+) -> bool {
+    if a_idx >= regs.len() {
+        return false;
+    }
+    for source in &desc.args {
+        if let CoreValue::Register(reg) = *source {
+            let reg = reg as usize;
+            if reg >= proto.local_count as usize && reg < regs.len() {
+                core_release_temp_slot(&mut regs[reg]);
+            }
+        }
+    }
+    regs[a_idx] = if desc.discard {
+        Some(Value::None)
+    } else {
+        Some(result)
+    };
+    *ip = next;
+    true
+}
+
+#[inline(always)]
+fn fast_single_arg_builtin(
+    name: &str,
+    proto: &CoreProto,
+    regs: &[Option<Value>],
+    source: CoreValue,
+) -> Option<Value> {
+    let arg = fast_operand_ref(regs, proto, source)?;
+    match name {
+        "float" => match arg {
+            Value::Number(Number::Int(i)) => Some(Value::float(*i as f64)),
+            Value::Number(Number::Float(f)) => Some(Value::float(*f)),
+            Value::Bool(b) => Some(Value::float(f64::from(*b as u8))),
+            _ => None,
+        },
+        "integer" => match arg {
+            Value::Number(Number::Int(i)) => Some(Value::int(*i)),
+            Value::Number(Number::Float(f)) => {
+                let t = f.trunc();
+                if f.is_finite()
+                    && t >= -9223372036854775808.0
+                    && t < 9223372036854775808.0
+                {
+                    Some(Value::int(t as i64))
+                } else {
+                    None
+                }
+            }
+            Value::Bool(b) => Some(Value::int(i64::from(*b))),
+            _ => None,
+        },
+        "boolean" => Some(Value::Bool(arg.truthy())),
+        "type" => Some(arg.type_name_value()),
+        "length" => fast_length(arg).map(Value::int),
+        "string" => match arg {
+            Value::Str(_) => Some(arg.clone()),
+            _ => None,
+        },
+        "bytes" => match arg {
+            Value::Bytes(_) => Some(arg.clone()),
+            _ => None,
+        },
+        "abs" => match arg {
+            Value::Number(Number::Int(i)) => i.checked_abs().map(Value::int),
+            Value::Number(Number::Float(f)) => Some(Value::float(f.abs())),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Non-fallible subset of runtime type tests: returns `None` when the
+/// descriptor needs nominal/type-registry resolution or function metadata
+/// and must go through the generic pattern path.
+fn fast_type_test(
+    proto: &CoreProto,
+    desc: &CoreTypeTestDesc,
+    value: &Value,
+) -> Option<bool> {
+    match desc {
+        CoreTypeTestDesc::Any => Some(true),
+        CoreTypeTestDesc::Never => Some(false),
+        CoreTypeTestDesc::None => Some(matches!(value, Value::None)),
+        CoreTypeTestDesc::Bool => Some(matches!(value, Value::Bool(_))),
+        CoreTypeTestDesc::Int => Some(matches!(value, Value::Number(Number::Int(_)))),
+        CoreTypeTestDesc::Float => Some(matches!(value, Value::Number(Number::Float(_)))),
+        CoreTypeTestDesc::String => Some(matches!(value, Value::Str(_))),
+        CoreTypeTestDesc::Bytes => Some(matches!(value, Value::Bytes(_))),
+        CoreTypeTestDesc::Error => Some(matches!(value, Value::Error(_))),
+        CoreTypeTestDesc::List(inner) => match value {
+            Value::List(items) => {
+                for item in items.iter() {
+                    if !fast_type_test(proto, inner, item)? {
+                        return Some(false);
+                    }
+                }
+                Some(true)
+            }
+            _ => Some(false),
+        },
+        CoreTypeTestDesc::Map(key_desc, value_desc) => match value {
+            Value::Map(pairs) => {
+                for (key, val) in pairs.iter() {
+                    if !fast_type_test(proto, key_desc, key)? {
+                        return Some(false);
+                    }
+                    if !fast_type_test(proto, value_desc, val)? {
+                        return Some(false);
+                    }
+                }
+                Some(true)
+            }
+            _ => Some(false),
+        },
+        CoreTypeTestDesc::Task(_) => Some(matches!(value, Value::Task(_))),
+        CoreTypeTestDesc::Channel(_) => Some(matches!(value, Value::Channel(_))),
+        CoreTypeTestDesc::Cell(_) => Some(matches!(value, Value::Cell(_))),
+        CoreTypeTestDesc::Iterator(_) => Some(match value {
+            Value::Host(host) => host.descriptor().is_iterator(),
+            _ => false,
+        }),
+        CoreTypeTestDesc::Optional(inner) => match value {
+            Value::None => Some(true),
+            other => fast_type_test(proto, inner, other),
+        },
+        CoreTypeTestDesc::Host(name_idx) => {
+            let name = proto.names.get(*name_idx as usize)?.as_str();
+            Some(match value {
+                Value::Host(host) => host.type_name() == name,
+                _ => false,
+            })
+        }
+        CoreTypeTestDesc::Function { .. } | CoreTypeTestDesc::Nominal { .. } => None,
     }
 }
 
@@ -804,6 +974,177 @@ pub(in crate::interpreter) fn try_core_fast_step(
                 return false;
             };
             *ip = next_ip;
+            true
+        }
+        CoreOp::MakeList => {
+            let Some(desc) = proto.list_descs.get(b as usize) else {
+                return false;
+            };
+            let a_idx = a as usize;
+            if a_idx >= regs.len() {
+                return false;
+            }
+            for item in &desc.items {
+                let exists = match *item {
+                    CoreValue::Const(idx) => proto.constants.get(idx as usize).is_some(),
+                    CoreValue::Register(reg) => regs
+                        .get(reg as usize)
+                        .and_then(|v| v.as_ref())
+                        .is_some(),
+                };
+                if !exists {
+                    return false;
+                }
+            }
+            for (idx, item) in desc.items.iter().enumerate() {
+                if let CoreValue::Register(reg) = *item {
+                    let reg = reg as usize;
+                    if reg >= proto.local_count as usize
+                        && !regs
+                            .get(reg)
+                            .and_then(|v| v.as_ref())
+                            .is_some_and(core_scalar_value)
+                        && desc.items[..idx]
+                            .iter()
+                            .any(|prev| matches!(prev, CoreValue::Register(p) if *p as usize == reg))
+                    {
+                        return false;
+                    }
+                }
+            }
+            let mut items = Vec::with_capacity(desc.items.len());
+            for item in &desc.items {
+                let Some(value) = fast_take_operand(proto, regs, *item) else {
+                    return false;
+                };
+                items.push(value);
+            }
+            regs[a_idx] = Some(Value::list(items));
+            *ip = next;
+            true
+        }
+        CoreOp::TestPattern => {
+            let Some(desc) = proto.patterns.get(a as usize) else {
+                return false;
+            };
+            let b_idx = b as usize;
+            let c_idx = c as usize;
+            if b_idx >= regs.len() || c_idx >= regs.len() {
+                return false;
+            }
+            let Some(value) = regs[b_idx].as_ref() else {
+                return false;
+            };
+            let matched = match desc {
+                CorePattern::Wildcard => true,
+                CorePattern::Literal(idx) => {
+                    let Some(literal) = proto.constants.get(*idx as usize) else {
+                        return false;
+                    };
+                    literal == value
+                }
+                CorePattern::TypeTest(test) => {
+                    let Some(matched) = fast_type_test(proto, test, value) else {
+                        return false;
+                    };
+                    matched
+                }
+                _ => return false,
+            };
+            regs[c_idx] = Some(Value::Bool(matched));
+            // Fuse an immediately following JUMP_IF_FALSE on the test result
+            // (the common `if x is T` shape) into this dispatch step.
+            if let Some(&next_word) = proto.code.get(next) {
+                if word_opcode(next_word) == CoreOp::JumpIfFalse.opcode()
+                    && word_a(next_word) == c
+                {
+                    let delta = sign_extend_16(next_word >> 16);
+                    let target = next as i64 + delta as i64;
+                    if target >= 0 && target as usize <= proto.code.len() {
+                        *ip = if matched {
+                            next + 1
+                        } else {
+                            target as usize
+                        };
+                        return true;
+                    }
+                }
+            }
+            *ip = next;
+            true
+        }
+        CoreOp::Construct => {
+            let Some(desc) = proto.constructs.get(b as usize) else {
+                return false;
+            };
+            let CoreConstructDesc::Construct {
+                head: CoreConstructHead::Value(CoreValue::Const(head_idx)),
+                fields,
+            } = desc
+            else {
+                return false;
+            };
+            let Some(Value::RecordType(record_type)) = proto.constants.get(*head_idx as usize)
+            else {
+                return false;
+            };
+            let declared = record_type.fields();
+            if declared.len() != fields.len()
+                || fields.len() != fields.iter().zip(declared.iter()).filter(|((name_idx, _), decl)| {
+                    proto
+                        .names
+                        .get(*name_idx as usize)
+                        .is_some_and(|name| name == *decl)
+                }).count()
+                || declared.iter().enumerate().any(|(idx, name)| declared[..idx].contains(name))
+            {
+                return false;
+            }
+            let a_idx = a as usize;
+            if a_idx >= regs.len() {
+                return false;
+            }
+            for (_, source) in fields {
+                let exists = match *source {
+                    CoreValue::Const(idx) => proto.constants.get(idx as usize).is_some(),
+                    CoreValue::Register(reg) => regs
+                        .get(reg as usize)
+                        .and_then(|v| v.as_ref())
+                        .is_some(),
+                };
+                if !exists {
+                    return false;
+                }
+            }
+            for (idx, (_, source)) in fields.iter().enumerate() {
+                if let CoreValue::Register(reg) = *source {
+                    let reg = reg as usize;
+                    if reg >= proto.local_count as usize
+                        && !regs
+                            .get(reg)
+                            .and_then(|v| v.as_ref())
+                            .is_some_and(core_scalar_value)
+                        && fields[..idx].iter().any(|(_, prev)| {
+                            matches!(prev, CoreValue::Register(p) if *p as usize == reg)
+                        })
+                    {
+                        return false;
+                    }
+                }
+            }
+            let record_type = record_type.clone();
+            let mut values = Vec::with_capacity(declared.len());
+            for (_, source) in fields {
+                let Some(value) = fast_take_operand(proto, regs, *source) else {
+                    return false;
+                };
+                values.push(value);
+            }
+            regs[a_idx] = Some(Value::Record(Rc::new(RecordVal {
+                typ: record_type,
+                fields: values,
+            })));
+            *ip = next;
             true
         }
         CoreOp::GetIndex => {
@@ -1754,6 +2095,17 @@ pub(in crate::interpreter) fn try_core_fast_step(
             if let Some(callee_name) = static_builtin_name {
                 if !desc.kwargs.is_empty() {
                     return false;
+                }
+                if desc.args.len() == 1 {
+                    let a_idx = a as usize;
+                    if a_idx >= regs.len() {
+                        return false;
+                    }
+                    if let Some(result) =
+                        fast_single_arg_builtin(callee_name, proto, regs, desc.args[0])
+                    {
+                        return fast_finish_call(proto, regs, desc, a_idx, result, ip, next);
+                    }
                 }
                 let Some(builtin_id) = levitas_stdlib::BuiltinId::from_name(callee_name) else {
                     return false;

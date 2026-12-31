@@ -300,7 +300,7 @@ pub fn bundled_module_names() -> Vec<String> {
 /// sandboxing: by default no bundled modules are enabled, so with no
 /// modules enabled or registered only builtins exist.
 pub struct InterpreterBuilder {
-    bundled_registry: Vec<NativeModule>,
+    bundled_registry: Option<Vec<NativeModule>>,
     bundled: BundledModules,
     native_modules: Vec<NativeModule>,
     script_args: Vec<String>,
@@ -325,7 +325,7 @@ impl Default for InterpreterBuilder {
 impl InterpreterBuilder {
     pub fn new() -> Self {
         InterpreterBuilder {
-            bundled_registry: bundled_modules(),
+            bundled_registry: None,
             bundled: BundledModules::None,
             native_modules: Vec::new(),
             script_args: Vec::new(),
@@ -382,7 +382,9 @@ impl InterpreterBuilder {
     /// through `native_module`, which rejects the reserved `std` name.
     /// Selection by name/`All` then applies to the added descriptor.
     pub fn register_bundled_module(mut self, module: NativeModule) -> Self {
-        self.bundled_registry.push(module);
+        self.bundled_registry
+            .get_or_insert_with(bundled_modules)
+            .push(module);
         self
     }
 
@@ -585,37 +587,41 @@ impl InterpreterBuilder {
 
         let enabled_modules: Vec<NativeModule> = match &self.bundled {
             BundledModules::None => Vec::new(),
-            BundledModules::All => self.bundled_registry.clone(),
+            BundledModules::All => self.bundled_registry.unwrap_or_else(bundled_modules),
             BundledModules::Subset(names) => {
-                let available: Vec<&str> = self.bundled_registry.iter().map(|m| m.name()).collect();
-                let mut enabled: Vec<&str> = Vec::new();
-                let mut modules = Vec::new();
-                for name in names {
-                    if enabled.contains(&name.as_str()) {
-                        continue;
+                if names.is_empty() {
+                    Vec::new()
+                } else {
+                    let registry = self.bundled_registry.unwrap_or_else(bundled_modules);
+                    let available: Vec<&str> = registry.iter().map(|m| m.name()).collect();
+                    let mut enabled: Vec<&str> = Vec::new();
+                    let mut modules = Vec::new();
+                    for name in names {
+                        if enabled.contains(&name.as_str()) {
+                            continue;
+                        }
+                        let Some(module) = registry
+                            .iter()
+                            .find(|m| m.name() == name.as_str())
+                            .cloned()
+                        else {
+                            return Err(BuildError {
+                                message: format!(
+                                    "unknown bundled module '{}' (available: {})",
+                                    name,
+                                    if available.is_empty() {
+                                        "none".to_string()
+                                    } else {
+                                        available.join(", ")
+                                    }
+                                ),
+                            });
+                        };
+                        enabled.push(name.as_str());
+                        modules.push(module);
                     }
-                    let Some(module) = self
-                        .bundled_registry
-                        .iter()
-                        .find(|m| m.name() == name.as_str())
-                        .cloned()
-                    else {
-                        return Err(BuildError {
-                            message: format!(
-                                "unknown bundled module '{}' (available: {})",
-                                name,
-                                if available.is_empty() {
-                                    "none".to_string()
-                                } else {
-                                    available.join(", ")
-                                }
-                            ),
-                        });
-                    };
-                    enabled.push(name.as_str());
-                    modules.push(module);
+                    modules
                 }
-                modules
             }
         };
         let mut all_native_modules = enabled_modules.clone();
@@ -737,9 +743,11 @@ impl Interpreter {
     /// Like `run_source`, naming the source `name` in diagnostics.
     pub fn run_source_named(&mut self, name: &str, source: &str) -> Result<(), ErrorReport> {
         let stmts = parse_with_report(source, name)?;
-        let root = self.inner.project_root().to_path_buf();
-        let result = self.gate_source(name, source, &root, &stmts);
-        reject_compile_result(result)?;
+        if !stmts.is_empty() {
+            let root = self.inner.project_root().to_path_buf();
+            let result = self.gate_source(name, source, &root, &stmts);
+            reject_compile_result(result)?;
+        }
         // Every run executes as a fresh entry module in the
         // project-root environment, regardless of whether the source
         // contains imports: entry globals from a previous run do not
@@ -765,9 +773,11 @@ impl Interpreter {
             diagnostics: Vec::new(),
         })?;
         let stmts = parse_with_report(&source, &display)?;
-        let root = self.root_for_entry_file(path, &stmts);
-        let result = self.gate_file(path, &root, &stmts);
-        reject_compile_result(result)?;
+        if !stmts.is_empty() {
+            let root = self.root_for_entry_file(path, &stmts);
+            let result = self.gate_file(path, &root, &stmts);
+            reject_compile_result(result)?;
+        }
         // Always the entry-module path: the entry file's directory is
         // the project-root fallback for import-free files (no manifest
         // probes, SPEC 9.2), and the result is remembered so follow-up

@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::fast_hash::{FastHashMap, FastHasher};
+use std::cell::OnceCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_ANON_TYPE_ID: AtomicU64 = AtomicU64::new(1);
@@ -46,6 +47,8 @@ pub struct RecordTypeVal {
     // Empty for small records (linear scan in field_position);
     // populated with the fast-hash index only above the linear limit.
     pub(super) field_positions: FastHashMap<String, usize>,
+    /// Cached `type(record)` string value for this declaration.
+    pub(super) type_name_value: OnceCell<Value>,
 }
 
 impl Clone for RecordTypeVal {
@@ -72,7 +75,13 @@ impl RecordTypeVal {
         } else {
             first_positions(&fields, |field| field.as_str())
         };
-        Self { decl_id: decl_id.into(), name: name.into(), fields, field_positions }
+        Self {
+            decl_id: decl_id.into(),
+            name: name.into(),
+            fields,
+            field_positions,
+            type_name_value: OnceCell::new(),
+        }
     }
 
     pub fn decl_id(&self) -> &str {
@@ -81,6 +90,14 @@ impl RecordTypeVal {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Cached `type()` result for values of this declaration: the first call
+    /// builds the shared `Value::Str`, later calls clone its `Rc` payload.
+    pub fn type_name_value(&self) -> Value {
+        self.type_name_value
+            .get_or_init(|| Value::str(&self.name))
+            .clone()
     }
 
     pub fn fields(&self) -> &[String] {
@@ -116,6 +133,7 @@ pub struct RecordVal {
 pub enum ErrorText {
     Owned(String),
     Shared(Rc<StrVal>),
+    Static(&'static str),
 }
 
 impl ErrorText {
@@ -123,12 +141,14 @@ impl ErrorText {
         match self {
             ErrorText::Owned(text) => text.as_str(),
             ErrorText::Shared(text) => text.as_str(),
+            ErrorText::Static(text) => text,
         }
     }
     pub fn into_string(self) -> String {
         match self {
             ErrorText::Owned(text) => text,
             ErrorText::Shared(text) => text.as_str().to_owned(),
+            ErrorText::Static(text) => text.to_owned(),
         }
     }
 }
@@ -183,7 +203,7 @@ impl ErrorVal {
     pub fn kind_value(&self) -> Value {
         match &self.kind {
             ErrorText::Shared(text) => Value::Str(text.clone()),
-            ErrorText::Owned(_) => {
+            ErrorText::Owned(_) | ErrorText::Static(_) => {
                 if let Some(value) = self.kind_value.borrow().as_ref() {
                     return value.clone();
                 }
@@ -197,7 +217,7 @@ impl ErrorVal {
     pub fn message_value(&self) -> Value {
         match &self.message {
             ErrorText::Shared(text) => Value::Str(text.clone()),
-            ErrorText::Owned(_) => {
+            ErrorText::Owned(_) | ErrorText::Static(_) => {
                 if let Some(value) = self.message_value.borrow().as_ref() {
                     return value.clone();
                 }
@@ -295,6 +315,8 @@ pub struct EnumTypeVal {
     pub(super) name: String,
     pub(super) variants: Vec<EnumVariantVal>,
     pub(super) variant_positions: FastHashMap<String, usize>,
+    /// Cached `type(enum)` string value for this declaration.
+    pub(super) type_name_value: OnceCell<Value>,
     /// Weak cache of nullary variant values: nullary variants are
     /// immutable pure values, so repeated access (`Color.Red`) can
     /// share one `Rc<EnumVal>` while any live value exists. Weak
@@ -334,12 +356,21 @@ impl EnumTypeVal {
             name: name.into(),
             variants,
             variant_positions,
+            type_name_value: OnceCell::new(),
             nullary_values,
         }
     }
 
     pub fn decl_id(&self) -> &str {
         &self.decl_id
+    }
+
+    /// Cached `type()` result for values of this declaration: the first call
+    /// builds the shared `Value::Str`, later calls clone its `Rc` payload.
+    pub fn type_name_value(&self) -> Value {
+        self.type_name_value
+            .get_or_init(|| Value::str(&self.name))
+            .clone()
     }
 
     /// Nullary variant value, shared through the weak cache while a
@@ -673,19 +704,6 @@ fn prelude_record_schema(name: &str) -> Option<(&'static str, &'static [&'static
     })
 }
 
-fn catalog_record_schema(name: &str) -> Option<(&'static str, &'static [&'static str])> {
-    Some(match name {
-        "ProcessResult" => (
-            "std.process:ProcessResult",
-            &["exit_code", "signal", "success", "timed_out", "stdout", "stderr"],
-        ),
-        "ProcessStatus" => (
-            "std.process:ProcessStatus",
-            &["exit_code", "signal", "success", "timed_out"],
-        ),
-        _ => return None,
-    })
-}
 
 thread_local! {
     /// Canonical compiler-known record/enum declarations shared by every
@@ -742,36 +760,53 @@ pub fn canonical_enum_type_with_id(
 
 thread_local! {
     /// Per-thread direct cache for the three compiler-known prelude record
-    /// declarations so repeated `enumerate`/`items()`/`Pair` construction
-    /// does not rebuild schema strings or cache keys on every value.
-    static PRELUDE_RECORD_TYPES: RefCell<Vec<(&'static str, Rc<RecordTypeVal>)>> =
-        RefCell::new(Vec::new());
+    /// declarations so repeated `enumerate`/`items()`/channel construction
+    /// resolves the declaration with a single `OnceCell` check.
+    static PAIR_RECORD_TYPE: OnceCell<Rc<RecordTypeVal>> = const { OnceCell::new() };
+    static ITERATOR_STEP_RECORD_TYPE: OnceCell<Rc<RecordTypeVal>> = const { OnceCell::new() };
+    static RECV_RESULT_RECORD_TYPE: OnceCell<Rc<RecordTypeVal>> = const { OnceCell::new() };
+}
+
+fn prelude_record_type_slot(
+    slot: &'static std::thread::LocalKey<OnceCell<Rc<RecordTypeVal>>>,
+    id: &'static str,
+    name: &'static str,
+    fields: &'static [&'static str],
+) -> Rc<RecordTypeVal> {
+    slot.with(|cell| {
+        cell.get_or_init(|| {
+            let fields: Vec<String> = fields.iter().map(|f| (*f).to_string()).collect();
+            canonical_record_type_with_id(id, name, &fields)
+        })
+        .clone()
+    })
 }
 
 /// Return the canonical shared declaration for a compiler-known prelude
 /// record, creating it once per thread on first use.
 pub fn prelude_record_type(name: &str) -> Option<Rc<RecordTypeVal>> {
     let (id, fields) = prelude_record_schema(name)?;
-    let key: &'static str = match name {
-        "Pair" => "Pair",
-        "IteratorStep" => "IteratorStep",
-        "RecvResult" => "RecvResult",
-        _ => return None,
-    };
-    PRELUDE_RECORD_TYPES.with(|cache| {
-        let hit = cache
-            .borrow()
-            .iter()
-            .find(|(cached_name, _)| *cached_name == key)
-            .map(|(_, existing)| existing.clone());
-        if let Some(existing) = hit {
-            return Some(existing);
-        }
-        let fields: Vec<String> = fields.iter().map(|f| (*f).to_string()).collect();
-        let typ = canonical_record_type_with_id(id, key, &fields);
-        cache.borrow_mut().push((key, typ.clone()));
-        Some(typ)
-    })
+    match name {
+        "Pair" => Some(prelude_record_type_slot(
+            &PAIR_RECORD_TYPE,
+            id,
+            "Pair",
+            fields,
+        )),
+        "IteratorStep" => Some(prelude_record_type_slot(
+            &ITERATOR_STEP_RECORD_TYPE,
+            id,
+            "IteratorStep",
+            fields,
+        )),
+        "RecvResult" => Some(prelude_record_type_slot(
+            &RECV_RESULT_RECORD_TYPE,
+            id,
+            "RecvResult",
+            fields,
+        )),
+        _ => None,
+    }
 }
 
 /// Construct a value of a compiler-known prelude record with fields in
@@ -783,22 +818,63 @@ pub fn prelude_record_value(name: &str, fields: Vec<Value>) -> Value {
 
 /// Canonical `Pair<A, B> { first, second }` record (SPEC 4.1, 7.4, 8).
 pub fn pair_record(first: Value, second: Value) -> Value {
-    prelude_record_value("Pair", vec![first, second])
+    let typ = prelude_record_type_slot(
+        &PAIR_RECORD_TYPE,
+        "prelude:Pair",
+        "Pair",
+        &["first", "second"],
+    );
+    Value::Record(Rc::new(RecordVal { typ, fields: vec![first, second] }))
 }
 
 /// Canonical `IteratorStep<T> { done, value }` record (SPEC 4.1, 10.3).
 pub fn iterator_step_record(done: bool, value: Value) -> Value {
-    prelude_record_value("IteratorStep", vec![Value::Bool(done), value])
+    let typ = prelude_record_type_slot(
+        &ITERATOR_STEP_RECORD_TYPE,
+        "prelude:IteratorStep",
+        "IteratorStep",
+        &["done", "value"],
+    );
+    Value::Record(Rc::new(RecordVal {
+        typ,
+        fields: vec![Value::Bool(done), value],
+    }))
 }
 
 /// Canonical `RecvResult<T> { done, value }` record (SPEC 4.1, 10.5, 10.7).
 pub fn recv_result_record(done: bool, value: Value) -> Value {
-    prelude_record_value("RecvResult", vec![Value::Bool(done), value])
+    let typ = prelude_record_type_slot(
+        &RECV_RESULT_RECORD_TYPE,
+        "prelude:RecvResult",
+        "RecvResult",
+        &["done", "value"],
+    );
+    Value::Record(Rc::new(RecordVal {
+        typ,
+        fields: vec![Value::Bool(done), value],
+    }))
+}
+
+thread_local! {
+    static PROCESS_RESULT_RECORD_TYPE: OnceCell<Rc<RecordTypeVal>> = const { OnceCell::new() };
+    static PROCESS_STATUS_RECORD_TYPE: OnceCell<Rc<RecordTypeVal>> = const { OnceCell::new() };
 }
 
 /// Return the canonical declaration for a bundled catalog record type.
 pub fn catalog_record_type(name: &str) -> Option<Rc<RecordTypeVal>> {
-    let (id, fields) = catalog_record_schema(name)?;
-    let fields: Vec<String> = fields.iter().map(|f| (*f).to_string()).collect();
-    Some(canonical_record_type_with_id(id, name, &fields))
+    match name {
+        "ProcessResult" => Some(prelude_record_type_slot(
+            &PROCESS_RESULT_RECORD_TYPE,
+            "std.process:ProcessResult",
+            "ProcessResult",
+            &["exit_code", "signal", "success", "timed_out", "stdout", "stderr"],
+        )),
+        "ProcessStatus" => Some(prelude_record_type_slot(
+            &PROCESS_STATUS_RECORD_TYPE,
+            "std.process:ProcessStatus",
+            "ProcessStatus",
+            &["exit_code", "signal", "success", "timed_out"],
+        )),
+        _ => None,
+    }
 }

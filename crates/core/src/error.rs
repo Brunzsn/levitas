@@ -22,7 +22,7 @@ pub struct RuntimeError {
 
 #[derive(Clone)]
 struct RuntimeErrorInner {
-    error: Rc<ErrorVal>,
+    error: ErrorVal,
     line: usize,
 }
 
@@ -30,7 +30,7 @@ impl RuntimeError {
     fn from_text(line: usize, kind: ErrorText, message: ErrorText) -> Self {
         RuntimeError {
             inner: Box::new(RuntimeErrorInner {
-                error: Rc::new(ErrorVal::from_text(kind, message)),
+                error: ErrorVal::from_text(kind, message),
                 line,
             }),
         }
@@ -42,6 +42,12 @@ impl RuntimeError {
 
     fn with_kind_str(line: usize, kind: &str, msg: impl Into<String>) -> Self {
         Self::from_kind_message(line, kind, ErrorText::Owned(msg.into()))
+    }
+
+    /// Construct a runtime error whose message is a static string, avoiding
+    /// the message String allocation on hot fixed-diagnostic error paths.
+    pub fn with_kind_static(line: usize, kind: &str, msg: &'static str) -> Self {
+        Self::from_kind_message(line, kind, ErrorText::Static(msg))
     }
 
     pub fn new(line: usize, msg: impl Into<String>) -> Self {
@@ -80,29 +86,20 @@ impl RuntimeError {
     pub fn into_parts(self) -> (String, String, usize) {
         let inner = *self.inner;
         let line = inner.line;
-        match Rc::try_unwrap(inner.error) {
-            Ok(error) => {
-                let (kind, msg) = error.into_parts();
-                (kind, msg, line)
-            }
-            Err(error) => (
-                error.kind.as_str().to_owned(),
-                error.message.as_str().to_owned(),
-                line,
-            ),
-        }
+        let (kind, msg) = inner.error.into_parts();
+        (kind, msg, line)
     }
 
     /// The first-class error value carried by this failure (kind + message).
     pub fn to_value(&self) -> Value {
-        Value::Error(self.inner.error.clone())
+        Value::Error(Rc::new(self.inner.error.clone()))
     }
 
     /// Raise a first-class error value at the given line, unchanged (kind + message).
     pub fn from_value(value: &Value, line: usize) -> Option<RuntimeError> {
         match value {
             Value::Error(payload) => Some(RuntimeError {
-                inner: Box::new(RuntimeErrorInner { error: payload.clone(), line }),
+                inner: Box::new(RuntimeErrorInner { error: (**payload).clone(), line }),
             }),
             _ => None,
         }
@@ -136,6 +133,10 @@ pub type IResult<T> = Result<T, RuntimeError>;
 
 pub fn err_kind(line: usize, kind: &str, msg: impl Into<String>) -> RuntimeError {
     RuntimeError::with_kind_str(line, kind, msg)
+}
+
+pub fn err_kind_static(line: usize, kind: &str, msg: &'static str) -> RuntimeError {
+    RuntimeError::with_kind_static(line, kind, msg)
 }
 
 #[cfg(test)]

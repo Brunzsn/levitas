@@ -11,7 +11,7 @@ pub enum BinaryOp {
     And, Or,
 }
 
-use crate::error::{err_kind, IResult};
+use crate::error::{err_kind, err_kind_static, IResult};
 use crate::number::{numbers_cmp, Number};
 use crate::value::{validate_map_key, StrVal, Value};
 use std::cmp::Ordering;
@@ -677,7 +677,15 @@ pub fn compare_values(a: &Value, b: &Value, line: usize) -> IResult<Ordering> {
             (Number::Int(_), Number::Int(_)) | (Number::Float(_), Number::Float(_)) => {
                 numbers_cmp(*x, *y).ok_or_else(|| err_kind(line, "value", "cannot compare NaN"))
             }
-            _ => Err(err_kind(line, "type", format!("cannot compare {} and {}", a.type_name(), b.type_name()))),
+            _ => Err(err_kind_static(
+                line,
+                "type",
+                match (x, y) {
+                    (Number::Int(_), Number::Float(_)) => "cannot compare int and float",
+                    (Number::Float(_), Number::Int(_)) => "cannot compare float and int",
+                    _ => "cannot compare numbers",
+                },
+            )),
         },
         (Value::Str(x), Value::Str(y)) => Ok(x.cmp(y)),
         (Value::Bytes(x), Value::Bytes(y)) => Ok(x.cmp(y)),
@@ -760,7 +768,7 @@ pub fn apply_binary(op: BinaryOp, l: &Value, r: &Value, line: usize) -> IResult<
         BinaryOp::Add => match (l, r) {
             (Value::Number(a), Value::Number(b)) => {
                 if !same_numeric_kind(*a, *b) {
-                    return Err(mixed_numeric_error(op, l, r, line));
+                    return Err(mixed_numeric_error(op, *a, *b, line));
                 }
                 add_numbers(*a, *b, line)
             }
@@ -791,7 +799,7 @@ pub fn apply_binary(op: BinaryOp, l: &Value, r: &Value, line: usize) -> IResult<
         BinaryOp::Mul => {
             if let (Value::Number(a), Value::Number(b)) = (l, r) {
                 if !same_numeric_kind(*a, *b) {
-                    return Err(mixed_numeric_error(op, l, r, line));
+                    return Err(mixed_numeric_error(op, *a, *b, line));
                 }
                 return mul_numbers(*a, *b, line);
             }
@@ -805,7 +813,7 @@ pub fn apply_binary(op: BinaryOp, l: &Value, r: &Value, line: usize) -> IResult<
             let x = expect_number(l, line, "left operand")?;
             let y = expect_number(r, line, "right operand")?;
             if !same_numeric_kind(x, y) {
-                return Err(mixed_numeric_error(op, l, r, line));
+                return Err(mixed_numeric_error(op, x, y, line));
             }
             numeric_binary(op, x, y, line)
         }
@@ -835,17 +843,23 @@ fn same_numeric_kind(a: Number, b: Number) -> bool {
     matches!((a, b), (Number::Int(_), Number::Int(_)) | (Number::Float(_), Number::Float(_)))
 }
 
-fn mixed_numeric_error(op: BinaryOp, l: &Value, r: &Value, line: usize) -> crate::error::RuntimeError {
-    let verb = match op {
-        BinaryOp::Add => "add",
-        BinaryOp::Sub => "subtract",
-        BinaryOp::Mul => "multiply",
-        BinaryOp::Div => "divide",
-        BinaryOp::Rem => "take remainder of",
-        BinaryOp::Pow => "exponentiate",
-        _ => "combine",
+fn mixed_numeric_error(op: BinaryOp, a: Number, b: Number, line: usize) -> crate::error::RuntimeError {
+    let message = match (op, a, b) {
+        (BinaryOp::Add, Number::Int(_), Number::Float(_)) => "cannot add int and float",
+        (BinaryOp::Add, Number::Float(_), Number::Int(_)) => "cannot add float and int",
+        (BinaryOp::Sub, Number::Int(_), Number::Float(_)) => "cannot subtract int and float",
+        (BinaryOp::Sub, Number::Float(_), Number::Int(_)) => "cannot subtract float and int",
+        (BinaryOp::Mul, Number::Int(_), Number::Float(_)) => "cannot multiply int and float",
+        (BinaryOp::Mul, Number::Float(_), Number::Int(_)) => "cannot multiply float and int",
+        (BinaryOp::Div, Number::Int(_), Number::Float(_)) => "cannot divide int and float",
+        (BinaryOp::Div, Number::Float(_), Number::Int(_)) => "cannot divide float and int",
+        (BinaryOp::Rem, Number::Int(_), Number::Float(_)) => "cannot take remainder of int and float",
+        (BinaryOp::Rem, Number::Float(_), Number::Int(_)) => "cannot take remainder of float and int",
+        (BinaryOp::Pow, Number::Int(_), Number::Float(_)) => "cannot exponentiate int and float",
+        (BinaryOp::Pow, Number::Float(_), Number::Int(_)) => "cannot exponentiate float and int",
+        _ => "cannot combine mixed numeric types",
     };
-    err_kind(line, "type", format!("cannot {} {} and {}", verb, l.type_name(), r.type_name()))
+    err_kind_static(line, "type", message)
 }
 
 fn add_numbers(a: Number, b: Number, line: usize) -> IResult<Value> {
@@ -891,8 +905,34 @@ fn div_numbers(a: Number, b: Number, line: usize) -> IResult<Value> {
 /// there is no integer exact-power result or overflow path (SPEC 5.2).
 fn pow_numbers(a: Number, b: Number, _line: usize) -> IResult<Value> {
     match (a, b) {
-        (Number::Int(x), Number::Int(y)) => Ok(Value::float((x as f64).powf(y as f64))),
-        (Number::Float(x), Number::Float(y)) => Ok(Value::float(x.powf(y))),
+        (Number::Int(x), Number::Int(y)) => {
+            if (0..=3).contains(&y) && x.unsigned_abs() <= 100_000 {
+                let base = x as f64;
+                let value = match y {
+                    0 => 1.0,
+                    1 => base,
+                    2 => base * base,
+                    _ => base * base * base,
+                };
+                Ok(Value::float(value))
+            } else {
+                Ok(Value::float((x as f64).powf(y as f64)))
+            }
+        }
+        (Number::Float(x), Number::Float(y)) => {
+            let value = if y == 0.0 {
+                1.0
+            } else if y == 1.0 {
+                x
+            } else if y == 2.0 && x.fract() == 0.0 && x.abs() <= 100_000.0 {
+                x * x
+            } else if y == 3.0 && x.fract() == 0.0 && x.abs() <= 100_000.0 {
+                x * x * x
+            } else {
+                x.powf(y)
+            };
+            Ok(Value::float(value))
+        }
         _ => unreachable!("same-type numeric pair checked by caller"),
     }
 }

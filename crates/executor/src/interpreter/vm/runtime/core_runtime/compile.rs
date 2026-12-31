@@ -30,14 +30,14 @@ impl Interpreter {
         &self,
         module_id: usize,
     ) -> crate::interpreter::loader::ModuleInitCheckpoint {
-        let generation_identity = self.loader.modules[module_id].identity.to_string();
+        let generation_identity = self.loader.modules[module_id].identity.clone();
         let had_generation = self
             .module_compile_generations
-            .contains_key(&generation_identity);
-        let generation_before = *self
+            .contains_key(generation_identity.as_ref());
+        let generation_before = self
             .module_compile_generations
-            .get(&generation_identity)
-            .unwrap_or(&0);
+            .get(generation_identity.as_ref())
+            .unwrap_or(0);
         let nominal_start = self.nominal_types.borrow().version();
         crate::interpreter::loader::ModuleInitCheckpoint {
             proto_base: 0,
@@ -261,13 +261,13 @@ impl Interpreter {
             .borrow_mut()
             .release_range(checkpoint.nominal_start, checkpoint.nominal_end);
         if checkpoint.had_generation {
-            self.module_compile_generations.insert(
+            self.module_compile_generations.set(
                 checkpoint.generation_identity.clone(),
                 checkpoint.generation_before,
             );
         } else {
             self.module_compile_generations
-                .remove(&checkpoint.generation_identity);
+                .remove(checkpoint.generation_identity.as_ref());
         }
         self.next_dynamic_compile_serial = checkpoint.next_dynamic_compile_serial;
         if let Some(env) = self.loader.modules.get_mut(module_id) {
@@ -277,6 +277,45 @@ impl Interpreter {
 
     /// Compile one source unit through the layered IR pipeline into immutable
     /// core protos and append them to the interpreter's core proto table.
+    fn canonicalize_compiled_protos(
+        &mut self,
+        compiled: &mut [Rc<crate::interpreter::vm::CoreProto>],
+    ) {
+        if !compiled.iter().any(|proto| {
+            proto
+                .constants
+                .iter()
+                .any(|value| matches!(value, Value::RecordType(_) | Value::EnumType(_)))
+        }) {
+            return;
+        }
+        let mut registry = self.nominal_types.borrow_mut();
+        for proto in compiled {
+            if !proto
+                .constants
+                .iter()
+                .any(|value| matches!(value, Value::RecordType(_) | Value::EnumType(_)))
+            {
+                continue;
+            }
+            let mut next = (**proto).clone();
+            for constant in &mut next.constants {
+                match constant {
+                    Value::RecordType(typ) => {
+                        *constant =
+                            Value::RecordType(registry.canonical_or_insert_record(typ.clone()));
+                    }
+                    Value::EnumType(typ) => {
+                        *constant =
+                            Value::EnumType(registry.canonical_or_insert_enum(typ.clone()));
+                    }
+                    _ => {}
+                }
+            }
+            *proto = Rc::new(next);
+        }
+    }
+
     pub(in crate::interpreter) fn vm_compile_unit(
         &mut self,
         stmts: &[Stmt],
@@ -296,22 +335,14 @@ impl Interpreter {
                 }
             }
         }
-        let base_identity = self.loader.modules[module_id].identity.to_string();
-        let generation = {
-            let slot = self
-                .module_compile_generations
-                .entry(base_identity.clone())
-                .or_insert(0);
-            let current = *slot;
-            *slot += 1;
-            current
-        };
+        let base_identity = self.loader.modules[module_id].identity.clone();
+        let generation = self.module_compile_generations.next_generation(&base_identity);
         // First compilation of a non-dynamic file module keeps its stable
         // module-identity declaration IDs (so independent isolates loading
         // the same file agree). Dynamic REPL chunks and recompilations of an
         // entry/root module get a fresh compile-unit scope.
         let module_identity = if !dynamic && generation == 0 {
-            base_identity
+            base_identity.to_string()
         } else {
             let serial = self.next_dynamic_compile_serial;
             self.next_dynamic_compile_serial += 1;
@@ -362,71 +393,53 @@ impl Interpreter {
             flow_line_zero,
             repl_result,
         };
-        self.normalize_free_proto_ranges();
-        let mut free: Vec<(usize, usize)> = self
-            .free_proto_ranges
-            .iter()
-            .filter(|range| !range.is_empty())
-            .map(|range| (range.end - range.start, range.start))
-            .collect();
-        free.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        let mut candidate_bases: Vec<usize> = free.into_iter().map(|(_, start)| start).collect();
         let tail_base = self.vm_core_protos.len();
-        candidate_bases.push(tail_base);
-        let mut chosen: Option<(usize, Vec<Rc<crate::interpreter::vm::CoreProto>>, usize)> = None;
-        for base in candidate_bases {
-            let capacity = if base == tail_base {
-                None
-            } else {
-                self.free_proto_ranges
-                    .iter()
-                    .find(|range| range.start == base)
-                    .map(|range| range.end - range.start)
-            };
-            if capacity == Some(0) {
-                continue;
-            }
-            let (mut compiled, root_id) = crate::interpreter::vm::ir::compile::compile_program_at(
-                stmts, &ctx, options, base,
+        let (base, mut compiled, root_id) = if self.free_proto_ranges.is_empty() {
+            let (compiled, root_id) = crate::interpreter::vm::ir::compile::compile_program_at(
+                stmts, &ctx, options, tail_base,
             )?;
-            if let Some(capacity) = capacity {
-                if compiled.len() > capacity {
+            (tail_base, compiled, root_id)
+        } else {
+            self.normalize_free_proto_ranges();
+            let mut free: Vec<(usize, usize)> = self
+                .free_proto_ranges
+                .iter()
+                .filter(|range| !range.is_empty())
+                .map(|range| (range.end - range.start, range.start))
+                .collect();
+            free.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            let mut candidate_bases: Vec<usize> =
+                free.into_iter().map(|(_, start)| start).collect();
+            candidate_bases.push(tail_base);
+            let mut chosen: Option<(usize, Vec<Rc<crate::interpreter::vm::CoreProto>>, usize)> =
+                None;
+            for base in candidate_bases {
+                let capacity = if base == tail_base {
+                    None
+                } else {
+                    self.free_proto_ranges
+                        .iter()
+                        .find(|range| range.start == base)
+                        .map(|range| range.end - range.start)
+                };
+                if capacity == Some(0) {
                     continue;
                 }
-            }
-            {
-                let mut registry = self.nominal_types.borrow_mut();
-                for proto in &mut compiled {
-                    if !proto
-                        .constants
-                        .iter()
-                        .any(|value| matches!(value, Value::RecordType(_) | Value::EnumType(_)))
-                    {
+                let (compiled, root_id) =
+                    crate::interpreter::vm::ir::compile::compile_program_at(
+                        stmts, &ctx, options, base,
+                    )?;
+                if let Some(capacity) = capacity {
+                    if compiled.len() > capacity {
                         continue;
                     }
-                    let mut next = (**proto).clone();
-                    for constant in &mut next.constants {
-                        match constant {
-                            Value::RecordType(typ) => {
-                                *constant = Value::RecordType(
-                                    registry.canonical_or_insert_record(typ.clone()),
-                                );
-                            }
-                            Value::EnumType(typ) => {
-                                *constant = Value::EnumType(
-                                    registry.canonical_or_insert_enum(typ.clone()),
-                                );
-                            }
-                            _ => {}
-                        }
-                    }
-                    *proto = Rc::new(next);
                 }
+                chosen = Some((base, compiled, root_id));
+                break;
             }
-            chosen = Some((base, compiled, root_id));
-            break;
-        }
-        let (base, compiled, root_id) = chosen.expect("tail proto base always has room");
+            chosen.expect("tail proto base always has room")
+        };
+        self.canonicalize_compiled_protos(&mut compiled);
         let proto_len = compiled.len();
         self.commit_compiled_proto_range(base, compiled);
         Ok((root_id, base, proto_len))

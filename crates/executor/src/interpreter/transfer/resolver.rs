@@ -78,7 +78,22 @@ impl NominalTypeRegistry {
         if let Some(existing) = self.records.get(key) {
             return existing.clone();
         }
-        let typ = key.to_type();
+        // Compiler-known prelude/catalog declarations use the same canonical
+        // thread-local allocation as compiled constants, so a lazy fallback
+        // keeps nominal identity without eagerly seeding unused types into
+        // every fresh isolate.
+        let typ = if key.decl_id.starts_with("prelude:")
+            || key.decl_id == "std.process:ProcessResult"
+            || key.decl_id == "std.process:ProcessStatus"
+        {
+            levitas_core::value::canonical_record_type_with_id(
+                &key.decl_id,
+                &key.name,
+                &key.fields,
+            )
+        } else {
+            key.to_type()
+        };
         self.insert_record(key.clone(), typ.clone());
         typ
     }
@@ -243,7 +258,7 @@ pub(crate) struct ChannelTransferResolver {
     /// received handle is identical to the destination's own binding.
     pub(crate) env_bound: HashMap<(usize, String, usize), Value>,
     pub(crate) native_exports: HashMap<String, HashMap<String, Value>>,
-    pub(crate) nominal_types: Rc<RefCell<NominalTypeRegistry>>,
+    pub(crate) nominal_types: Option<Rc<RefCell<NominalTypeRegistry>>>,
 }
 
 impl ChannelTransferResolver {
@@ -253,18 +268,24 @@ impl ChannelTransferResolver {
             identity_modules: HashMap::new(),
             env_bound: HashMap::new(),
             native_exports: HashMap::new(),
-            nominal_types: Rc::new(RefCell::new(NominalTypeRegistry::default())),
+            nominal_types: None,
         }
     }
 }
 
 impl TransferResolver for ChannelTransferResolver {
     fn resolve_record_type(&self, key: &RecordTypeKey) -> Result<Rc<RecordTypeVal>, HostError> {
-        Ok(self.nominal_types.borrow_mut().resolve_record(key))
+        match &self.nominal_types {
+            Some(registry) => Ok(registry.borrow_mut().resolve_record(key)),
+            None => Ok(key.to_type()),
+        }
     }
 
     fn resolve_enum_type(&self, key: &EnumTypeKey) -> Result<Rc<EnumTypeVal>, HostError> {
-        Ok(self.nominal_types.borrow_mut().resolve_enum(key))
+        match &self.nominal_types {
+            Some(registry) => Ok(registry.borrow_mut().resolve_enum(key)),
+            None => Ok(key.to_type()),
+        }
     }
 
     fn resolve_named_module_function(

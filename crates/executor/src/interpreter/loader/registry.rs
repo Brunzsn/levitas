@@ -4,6 +4,98 @@ use levitas_core::fast_hash::FastHashMap;
 use levitas_core::value::Value;
 use std::rc::Rc;
 
+/// Inline-small map of per-module compile generations: most interpreters only
+/// ever touch one or two module identities, so avoid a heap table until the
+/// inline capacity is exceeded.
+#[derive(Debug)]
+pub(in crate::interpreter) struct CompileGenerations {
+    inline: [Option<(Rc<str>, u64)>; 4],
+    overflow: Vec<(Rc<str>, u64)>,
+}
+
+impl Default for CompileGenerations {
+    fn default() -> Self {
+        Self {
+            inline: [None, None, None, None],
+            overflow: Vec::new(),
+        }
+    }
+}
+
+impl CompileGenerations {
+    pub(in crate::interpreter) fn get(&self, key: &str) -> Option<u64> {
+        for (existing, value) in self.inline.iter().flatten() {
+            if existing.as_ref() == key {
+                return Some(*value);
+            }
+        }
+        self.overflow
+            .iter()
+            .find(|(existing, _)| existing.as_ref() == key)
+            .map(|(_, value)| *value)
+    }
+
+    pub(in crate::interpreter) fn contains_key(&self, key: &str) -> bool {
+        self.get(key).is_some()
+    }
+
+    /// Return the current generation for `key` and increment it.
+    pub(in crate::interpreter) fn next_generation(&mut self, key: &Rc<str>) -> u64 {
+        for (existing, value) in self.inline.iter_mut().flatten() {
+            if existing.as_ref() == key.as_ref() {
+                let current = *value;
+                *value += 1;
+                return current;
+            }
+        }
+        for (existing, value) in self.overflow.iter_mut() {
+            if existing.as_ref() == key.as_ref() {
+                let current = *value;
+                *value += 1;
+                return current;
+            }
+        }
+        if let Some(slot) = self.inline.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some((key.clone(), 1));
+            return 0;
+        }
+        self.overflow.push((key.clone(), 1));
+        0
+    }
+
+    pub(in crate::interpreter) fn set(&mut self, key: Rc<str>, value: u64) {
+        for (existing, slot) in self.inline.iter_mut().flatten() {
+            if existing.as_ref() == key.as_ref() {
+                *slot = value;
+                return;
+            }
+        }
+        for (existing, slot) in self.overflow.iter_mut() {
+            if existing.as_ref() == key.as_ref() {
+                *slot = value;
+                return;
+            }
+        }
+        if let Some(slot) = self.inline.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some((key, value));
+        } else {
+            self.overflow.push((key, value));
+        }
+    }
+
+    pub(in crate::interpreter) fn remove(&mut self, key: &str) {
+        if let Some(slot) = self
+            .inline
+            .iter_mut()
+            .find(|slot| slot.as_ref().is_some_and(|(existing, _)| existing.as_ref() == key))
+        {
+            *slot = None;
+            return;
+        }
+        self.overflow.retain(|(existing, _)| existing.as_ref() != key);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(in crate::interpreter) struct ModuleInitCheckpoint {
     /// Allocated proto-table range [proto_base, proto_base + proto_len).
@@ -14,7 +106,7 @@ pub(in crate::interpreter) struct ModuleInitCheckpoint {
     /// created by this compile unit.
     pub nominal_start: u64,
     pub nominal_end: u64,
-    pub generation_identity: String,
+    pub generation_identity: Rc<str>,
     pub had_generation: bool,
     pub generation_before: u64,
     pub next_dynamic_compile_serial: u64,
