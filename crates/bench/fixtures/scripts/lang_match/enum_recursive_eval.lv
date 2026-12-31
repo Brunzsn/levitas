@@ -1,18 +1,18 @@
-enum Expr { Num { value }, Add { left, right }, Neg { operand } }
-function eval_expr(e) {
+enum Expr { Num { value: int }, Add { left: Expr, right: Expr }, Neg { operand: Expr } }
+function eval_expr(e: Expr) -> int {
   return match e {
     Expr.Num { value } => value
     Expr.Add { left, right } => eval_expr(left) + eval_expr(right)
     Expr.Neg { operand } => -eval_expr(operand)
   }
 }
-function build(n) {
+function build(n: int) -> Expr {
   return Expr.Add {
     left: Expr.Num { value: n },
     right: Expr.Neg { operand: Expr.Num { value: n } }
   }
 }
-function run() {
+function run() -> int {
   tree = build(5)
   s = 0
   for i in range(5000) {

@@ -11,7 +11,8 @@ pub use bindings::{
 ///
 /// The model starts with the names bound at module scope and the references
 /// that are definitely undefined; future binding/def-use/slot facts extend
-/// here so lint rules and the bytecode compiler share one source of truth.
+/// here so static analysis passes and the bytecode compiler share one source
+/// of truth.
 #[derive(Debug, Clone, Default)]
 pub struct Analysis {
     pub top_level_bindings: HashSet<String>,

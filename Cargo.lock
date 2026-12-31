@@ -297,6 +297,7 @@ dependencies = [
  "levitas-plugin-test-support",
  "levitas-stdlib",
  "levitas-syntax",
+ "levitas-types",
  "stats_alloc",
 ]
 
@@ -373,7 +374,6 @@ dependencies = [
 name = "levitas-lint"
 version = "0.1.0"
 dependencies = [
- "levitas-analysis",
  "levitas-core",
  "levitas-diagnostics",
  "levitas-stdlib",

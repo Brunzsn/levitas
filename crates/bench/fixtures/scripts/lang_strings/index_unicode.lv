@@ -1,4 +1,4 @@
-function run() {
+function run() -> string {
   s = "aé中😀z"
   c = ""
   for i in range(5000) {

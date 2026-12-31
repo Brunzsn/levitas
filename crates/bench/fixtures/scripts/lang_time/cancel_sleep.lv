@@ -1,6 +1,6 @@
 from std.task import cancel, spawn, yield_now
 from std.time import sleep
-async function main() {
+async function main() -> int {
   caught = 0
   for i in range(20) {
     t = sleep(1000)

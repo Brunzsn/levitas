@@ -1,13 +1,13 @@
 from std.channel import channel
 from std.task import spawn
-async function produce(ch, n) {
+async function produce(ch: channel<int>, n: int) -> none {
   for i in range(n) {
     await ch.send(i)
   }
   ch.close()
 }
-async function main() {
-  ch = channel(1)
+async function main() -> int {
+  ch: channel<int> = channel(1)
   p = produce(ch, 200)
   spawn(p)
   s = 0
@@ -16,7 +16,10 @@ async function main() {
     if pair.done {
       break
     }
-    s += pair.value
+    v = pair.value
+    if v != none {
+      s += v
+    }
   }
   await p
   return s

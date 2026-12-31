@@ -1,9 +1,9 @@
 from std.channel import channel
 from std.task import yield_now
-async function main() {
+async function main() -> int {
   s = 0
   for round in range(100) {
-    ch = channel(4)
+    ch: channel<int> = channel(4)
     for i in range(4) {
       await ch.send(i)
     }

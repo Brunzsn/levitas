@@ -815,5 +815,6 @@ pub fn build_catalog(world: &mut World) -> Catalog {
         );
     }
 
+
     catalog
 }

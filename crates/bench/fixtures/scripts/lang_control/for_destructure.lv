@@ -1,5 +1,5 @@
-function run() {
-  pairs = []
+function run() -> int {
+  pairs: list<list<int>> = []
   for i in range(32) {
     pairs.append([i, i * 2])
   }

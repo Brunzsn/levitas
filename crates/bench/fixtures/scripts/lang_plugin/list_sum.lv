@@ -1,9 +1,12 @@
 import lvtestplugin as p
-xs = [1, 2, 3, 4]
-function run() {
+xs: list<int> = [1, 2, 3, 4]
+function run() -> int {
   s = 0
   for i in range(5000) {
-    s += p.sum_list(xs)
+    r = p.sum_list(xs)
+    if r is int {
+      s += r
+    }
   }
   return s
 }

@@ -1,4 +1,4 @@
-function run() {
+function run() -> int {
   b = b""
   for i in range(2000) {
     b.push(i % 256)

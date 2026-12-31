@@ -1,6 +1,6 @@
 from std.cell import cell
-function run() {
-  c = cell(0)
+function run() -> int {
+  c: cell<int> = cell(0)
   for i in range(5000) {
     c.set(c.get() + 1)
   }

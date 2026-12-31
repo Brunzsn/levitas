@@ -1,6 +1,6 @@
 import std.env as env
 
-function run() {
+function run() -> int {
   key = "LEVITAS_BENCH_ENV_ROUNDTRIP"
   s = 0
   for i in range(2000) {

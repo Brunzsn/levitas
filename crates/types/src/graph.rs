@@ -72,6 +72,7 @@ struct Loader {
     by_canonical: HashMap<String, usize>,
     native_cache: HashMap<String, usize>,
     native_interfaces: Option<HashMap<String, ModuleInterface>>,
+    signature_interfaces: HashMap<String, ModuleInterface>,
     plugin_cache: HashMap<String, usize>,
     stack: Vec<StackFrame>,
     order: Vec<usize>,
@@ -93,6 +94,13 @@ impl Loader {
             }
             map
         });
+        let mut signature_interfaces = HashMap::new();
+        for signature in &options.native_signatures {
+            for host_type in &signature.host_types {
+                world.register_host_type(host_type.clone());
+            }
+            signature_interfaces.insert(signature.name.clone(), signature.interface.clone());
+        }
         Loader {
             world,
             options,
@@ -101,6 +109,7 @@ impl Loader {
             by_canonical: HashMap::new(),
             native_cache: HashMap::new(),
             native_interfaces,
+            signature_interfaces,
             plugin_cache: HashMap::new(),
             stack: Vec::new(),
             order: Vec::new(),
@@ -368,11 +377,27 @@ impl Loader {
     ) -> Option<(usize, u32, String)> {
         let segments: Vec<&str> = dotted.split('.').collect();
         let mapped_display = mapped_module_path(&self.root, &segments).display().to_string();
-        let native_interface = match &self.native_interfaces {
-            Some(map) => {
-                if let Some(interface) = map.get(dotted) {
-                    Some(interface.clone())
-                } else if segments.first() == Some(&"std") {
+        let configured = self
+            .native_interfaces
+            .as_ref()
+            .and_then(|map| map.get(dotted).cloned())
+            .or_else(|| self.signature_interfaces.get(dotted).cloned());
+        let native_interface = if let Some(interface) = configured {
+            Some(interface)
+        } else if segments.first() == Some(&"std") {
+            if self.native_interfaces.is_some() {
+                self.error(
+                    importer_path,
+                    importer_line,
+                    1,
+                    format!("module '{}' not found (expected {})", dotted, mapped_display),
+                );
+                self.load_failed = true;
+                return None;
+            }
+            match self.world.catalog.modules.get(dotted).cloned() {
+                Some(interface) => Some(interface),
+                None => {
                     self.error(
                         importer_path,
                         importer_line,
@@ -381,28 +406,10 @@ impl Loader {
                     );
                     self.load_failed = true;
                     return None;
-                } else {
-                    None
                 }
             }
-            None => {
-                if segments.first() == Some(&"std") {
-                    let found = self.world.catalog.modules.get(dotted).cloned();
-                    if found.is_none() {
-                        self.error(
-                            importer_path,
-                            importer_line,
-                            1,
-                            format!("module '{}' not found (expected {})", dotted, mapped_display),
-                        );
-                        self.load_failed = true;
-                        return None;
-                    }
-                    found
-                } else {
-                    None
-                }
-            }
+        } else {
+            None
         };
         if let Some(interface) = native_interface {
             let key = format!("native:{}", dotted);
@@ -432,6 +439,16 @@ impl Loader {
             self.native_cache.insert(key, id);
             self.order.push(id);
             return Some((id, namespace_id, dotted.to_string()));
+        }
+        if segments.first() == Some(&"std") {
+            self.error(
+                importer_path,
+                importer_line,
+                1,
+                format!("module '{}' not found", dotted),
+            );
+            self.load_failed = true;
+            return None;
         }
         let mapped = mapped_module_path(&self.root, &segments);
         let mapped_display = mapped.display().to_string();
@@ -1093,14 +1110,20 @@ fn native_module_interface(world: &mut World, module: &NativeModule) -> ModuleIn
                     name: method.name,
                     arity,
                     is_async: method.kind == MethodKind::Async,
+                    sig: None,
                 })
             })
             .collect();
+        let properties = descriptor.property_names();
         world.register_host_type(HostTypeDecl {
             module: dotted.to_string(),
             name: host_name.clone(),
             methods,
-            properties: descriptor.property_names(),
+            property_types: properties
+                .iter()
+                .map(|property| (property.clone(), Ty::Any))
+                .collect(),
+            properties,
             is_iterator: descriptor.is_iterator(),
             has_close: descriptor.has_close(),
         });
@@ -1296,6 +1319,7 @@ fn plugin_module_interface(
                     arity,
                     is_async: method.kind
                         == levitas_plugin_loader::PluginHostMethodKind::Async,
+                    sig: None,
                 }
             })
             .collect();
@@ -1304,6 +1328,11 @@ fn plugin_module_interface(
             name: host.name.clone(),
             methods,
             properties: host.properties.clone(),
+            property_types: host
+                .properties
+                .iter()
+                .map(|p| (p.clone(), Ty::Any))
+                .collect(),
             is_iterator: host.is_iterator,
             has_close: host.has_close,
         });

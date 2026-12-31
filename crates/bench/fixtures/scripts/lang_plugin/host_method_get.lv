@@ -1,9 +1,19 @@
 import lvtestplugin as p
-c = p.new_counter(0)
-function run() {
+function init_counter() -> p.counter {
+  raw = p.new_counter(0)
+  if raw is p.counter {
+    return raw
+  }
+  throw "expected counter"
+}
+c: p.counter = init_counter()
+function run() -> int {
   s = 0
   for i in range(10000) {
-    s += c.get()
+    r = c.get()
+    if r is int {
+      s += r
+    }
   }
   return s
 }

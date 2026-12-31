@@ -1,5 +1,5 @@
 from std.time import unix_ms
-function run() {
+function run() -> int {
   s = 0
   for i in range(5000) {
     s += unix_ms()

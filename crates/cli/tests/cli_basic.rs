@@ -3,6 +3,8 @@
 mod common;
 
 use common::{run_cli, run_cli_in, stderr, stdout, TempProject};
+use levitas_plugin_loader::library_filename;
+use levitas_plugin_test_support::fixture_library;
 
 #[test]
 fn cli_help_and_version_flags_and_words() {
@@ -78,24 +80,126 @@ fn cli_lint_reports_diagnostics_and_deny_warnings() {
     assert_eq!(stdout(&out), "");
     assert_eq!(stderr(&out), "");
 
-    let warned = project.write("warned.lv", "if 1 == 1 {\n}\n");
+    let warned = project.write(
+        "warned.lv",
+        "x = 1.5\nif x == 1.5 {\n}\nfunction print() {\n}\n",
+    );
     let out = run_cli(&["lint", warned.to_str().expect("path")], None);
     assert!(out.status.success(), "stderr={}", stderr(&out));
     assert_eq!(stdout(&out), "");
+    let err = stderr(&out);
+    assert!(err.contains("warning[empty-block]: empty if branch"), "{err}");
     assert!(
-        stderr(&out).contains("warning[empty-block]: empty if branch"),
-        "{}",
-        stderr(&out)
+        err.contains("warning[empty-block]: function 'print' has an empty body"),
+        "{err}"
     );
+    assert!(err.contains("warning[float-equality]:"), "{err}");
+    assert!(err.contains("warning[shadowed-builtin]:"), "{err}");
+    assert!(!err.contains("error["), "{err}");
 
     let out = run_cli(&["lint", "--deny-warnings", warned.to_str().expect("path")], None);
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains("warning[empty-block]: empty if branch"), "{}", stderr(&out));
 
-    let broken = project.write("broken.lv", "x = nope\n");
+    let broken = project.write("broken.lv", "function {\n");
     let out = run_cli(&["lint", broken.to_str().expect("path")], None);
     assert_eq!(out.status.code(), Some(1));
-    assert!(stderr(&out).contains("undefined variable 'nope'"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("error[syntax]:"), "{}", stderr(&out));
+}
+
+#[test]
+fn cli_lint_defers_type_readonly_and_exhaustiveness_errors_to_check() {
+    let project = TempProject::new("lint_defer");
+    let cases = [
+        ("undefined.lv", "x = missing\n"),
+        ("type.lv", "x: int = \"nope\"\n"),
+        (
+            "readonly.lv",
+            "function f() -> none { s = \"abc\"\n s[0] = \"x\" }\n",
+        ),
+        (
+            "exhaustive.lv",
+            "function f(b: bool) -> int { return match b { true => 1 } }\n",
+        ),
+        (
+            "readonly_capture.lv",
+            "function outer() -> none { xs = [1]\n function inner() -> none { xs.append(2) } }\n",
+        ),
+        ("control.lv", "return 1\n"),
+    ];
+    for (name, source) in cases {
+        let file = project.write(name, source);
+        let path = file.to_str().expect("path");
+        let out = run_cli(&["lint", path], None);
+        assert!(out.status.success(), "lint {name} stderr={}", stderr(&out));
+        assert_eq!(stdout(&out), "", "lint {name}");
+        let err = stderr(&out);
+        assert!(!err.contains("error["), "lint {name} reported compile error: {err}");
+        assert!(!err.contains("undefined variable"), "lint {name}: {err}");
+        assert!(err.contains("lv check"), "lint {name} should note lv check: {err}");
+
+        let check = run_cli(&["check", path], None);
+        assert_eq!(
+            check.status.code(),
+            Some(1),
+            "check {name} stdout={} stderr={}",
+            stdout(&check),
+            stderr(&check)
+        );
+    }
+}
+
+#[test]
+fn cli_lint_keeps_style_findings_on_type_error_files_without_claiming_type_verification() {
+    let project = TempProject::new("lint_style_type");
+    let file = project.write("mixed.lv", "x: int = \"nope\"\nif true {\n}\n");
+    let path = file.to_str().expect("path");
+    let out = run_cli(&["lint", path], None);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("warning[empty-block]: empty if branch"), "{err}");
+    assert!(!err.contains("error["), "{err}");
+    assert!(err.contains("run 'lv check' for full type verification"), "{err}");
+
+    let out = run_cli(&["lint", "--deny-warnings", path], None);
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
+fn cli_lint_does_not_execute_code_or_load_dynamic_plugins() {
+    let project = TempProject::new("lint_no_exec");
+    project.write("levitas.toml", "");
+    let module = project.write("side.lv", "print(\"module-body-ran\")\n");
+    assert!(module.exists());
+    // Install a valid dynamic plugin in src/. If lint ever enabled dynamic
+    // plugin loading, the type checker would resolve this import cleanly and
+    // the unresolved-plugin note below would disappear.
+    let plugin_dest = project.dir.join("src").join(library_filename("lvtestplugin"));
+    std::fs::create_dir_all(plugin_dest.parent().expect("src parent")).expect("create src");
+    std::fs::copy(
+        fixture_library().expect("build lvtestplugin fixture"),
+        &plugin_dest,
+    )
+    .expect("copy fixture plugin");
+    let main = project.write("main.lv", "import side\nimport lvtestplugin\nprint(1)\n");
+    let out = run_cli(
+        &[
+            "lint",
+            "--root",
+            project.dir.to_str().expect("root"),
+            main.to_str().expect("path"),
+        ],
+        None,
+    );
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(stdout(&out), "");
+    let err = stderr(&out);
+    assert!(!err.contains("module-body-ran"), "{err}");
+    assert!(!err.contains("error["), "{err}");
+    assert!(
+        err.contains("run 'lv check' for full type verification"),
+        "lint must keep dynamic plugins disabled: {err}"
+    );
 }
 
 #[test]

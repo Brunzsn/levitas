@@ -1,5 +1,5 @@
 from util import triple
 
-function combined(x) {
+function combined(x: int) -> int {
   return triple(x) + 1
 }

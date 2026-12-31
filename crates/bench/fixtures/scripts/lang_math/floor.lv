@@ -1,5 +1,5 @@
 from std.math import floor
-function run() {
+function run() -> int {
   s = 0
   for i in range(10000) {
     s += floor(float(i) + 0.5)

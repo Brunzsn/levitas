@@ -1,6 +1,6 @@
-function run_once() {
+function run_once() -> string {
   n = 2500
-  adj = []
+  adj: list<list<int>> = []
   for i in range(n) {
     adj.append([])
   }
@@ -35,14 +35,19 @@ function run_once() {
   return f"{components} {checksum}"
 }
 
-function bench(run_once) {
+record BenchResult {
+  result: string,
+  median: float,
+}
+
+function bench(run_once: () -> string) -> BenchResult {
   run_once()
   run_once()
   run_once()
-  times = []
+  times: list<float> = []
   started = now()
   count = 0
-  result = none
+  result = ""
   while true {
     t0 = now()
     result = run_once()
@@ -62,13 +67,13 @@ function bench(run_once) {
   } else {
     (times[mid - 1] + times[mid]) / 2.0
   }
-  return [result, median]
+  return BenchResult { result: result, median: median }
 }
 
 if "--warm" in args() {
-  [result, warm_ms] = bench(run_once)
-  print(result)
-  print(f"warm_ms {warm_ms}")
+  warm: BenchResult = bench(run_once)
+  print(warm.result)
+  print(f"warm_ms {warm.median}")
 } else {
   print(run_once())
 }

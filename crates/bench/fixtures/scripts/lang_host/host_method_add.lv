@@ -1,6 +1,6 @@
 import bench.host as h
-c = h.counter(0)
-function run() {
+c: h.counter = h.counter(0)
+function run() -> int {
   s = 0
   for i in range(5000) {
     s += c.add(1)

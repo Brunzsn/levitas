@@ -1,5 +1,5 @@
-//! Binding collection shared by the static analysis passes, lint, and the
-//! runtime's function-frame setup (SPEC 6.4): function-wide locals are every
+//! Binding collection shared by the static analysis passes and the runtime's
+//! function-frame setup (SPEC 6.4): function-wide locals are every
 //! name bound by parameters, the function's own name, and assignments,
 //! destructuring / loop / catch / match-pattern bindings anywhere in the body
 //! (not descending into nested function bodies).

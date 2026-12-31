@@ -1,4 +1,4 @@
-function run() {
+function run() -> int {
   a = 1
   b = 100000
   c = 2.0

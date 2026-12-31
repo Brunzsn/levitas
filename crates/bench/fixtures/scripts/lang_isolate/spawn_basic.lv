@@ -1,8 +1,8 @@
 from std.isolate import spawn
-function add(a, b) {
+function add(a: int, b: int) -> int {
   return a + b
 }
-async function main() {
+async function main() -> int {
   s = 0
   for i in range(6) {
     s += await spawn(add, i, 1)

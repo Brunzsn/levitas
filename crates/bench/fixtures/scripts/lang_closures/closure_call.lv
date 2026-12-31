@@ -1,7 +1,7 @@
-function make(k) {
-  return x => x + k
+function make(k: int) -> (x: int) -> int {
+  return (x: int) => x + k
 }
-function run() {
+function run() -> int {
   f = make(3)
   s = 0
   for i in range(10000) {

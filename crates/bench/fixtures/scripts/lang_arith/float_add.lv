@@ -1,4 +1,4 @@
-function run() {
+function run() -> float {
   s = 0.5
   for i in range(20000) {
     s = s + 1.25

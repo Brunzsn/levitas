@@ -1,12 +1,12 @@
 from std.cell import cell
-function make_counter() {
-  c = cell(0)
-  return function() {
+function make_counter() -> () -> int {
+  c: cell<int> = cell(0)
+  return function() -> int {
     c.set(c.get() + 1)
     return c.get()
   }
 }
-function run() {
+function run() -> int {
   inc = make_counter()
   s = 0
   for i in range(3000) {

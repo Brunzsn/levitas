@@ -3,21 +3,38 @@ from std.json import parse
 from std.math import floor
 
 record Config {
-  name,
-  workers,
-  retries,
+  name: string,
+  workers: int,
+  retries: int,
 }
 
-function parse_config(text) {
+function parse_config(text: string) -> Config {
   data = parse(text)
+  name = ""
+  workers = 1
+  retries = 0
+  if data is map<string, any> {
+    raw_name = data["name"]
+    raw_workers = data["workers"]
+    raw_retries = data["retries"]
+    if raw_name is string {
+      name = raw_name
+    }
+    if raw_workers is int {
+      workers = max(1, raw_workers)
+    }
+    if raw_retries is int {
+      retries = max(0, raw_retries)
+    }
+  }
   return Config {
-    name: data["name"],
-    workers: max(1, integer(data["workers"])),
-    retries: max(0, integer(data["retries"])),
+    name: name,
+    workers: workers,
+    retries: retries,
   }
 }
 
-function checksum(values) {
+function checksum(values: list<int>) -> int {
   total = 0
   for entry in enumerate(values) {
     index = entry.first
@@ -27,10 +44,10 @@ function checksum(values) {
   return total
 }
 
-function main() {
+function main() -> none {
   config = parse_config('{"name": "levitas", "workers": 4, "retries": 3}')
   words = config.name.split()
-  weights = []
+  weights: list<int> = []
   for n in [4, 9, 16] {
     weights.append(floor(n / 2))
   }

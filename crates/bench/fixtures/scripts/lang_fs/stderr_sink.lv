@@ -1,5 +1,5 @@
 import std.fs as fs
-function run() {
+function run() -> int {
   for i in range(1000) {
     fs.stderr("bench", i)
   }

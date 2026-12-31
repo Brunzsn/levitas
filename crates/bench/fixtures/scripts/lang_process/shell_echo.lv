@@ -1,6 +1,6 @@
 import std.process as process
 
-function run() {
+function run() -> int {
   s = 0
   for i in range(3) {
     r = process.shell("echo bench")

@@ -61,11 +61,13 @@ to this architecture; see "Static type-checking front end" below and SPEC §14.4
         ┌───────────────────────┐  ┌────────────────────────────┐
         │ levitas-core          │  │ levitas-analysis           │
         │ values · COW · ops    │  │ bindings / pattern facts   │
-        │ int/float · errors    │  │ shared with types + lint   │
-        │ channels/transfers    │  └─────────────┬──────────────┘
-        │ host/native contract  │                │
-        └───────────┬───────────┘                │
-                    │ runtime values             ▼
+        │ int/float · errors    │  │ shared with IR + runtime   │
+        │ channels/transfers    │  └────────────────────────────┘
+        │ host/native contract  │
+        └───────────┬───────────┘
+                    │ runtime values
+                    │
+                    │
                     │                ┌────────────────────────────┐
                     │                │ levitas-lint               │
                     │                │ parse_tool + syntax/style  │
@@ -378,19 +380,22 @@ runtime adaptation state, if added later, is per isolate.
   consume its checked output/interfaces rather than reimplementing rules.
 - `levitas-analysis` depends on `levitas-syntax` and owns shared naming/binding
   facts and binding collection (`collect_bindings`,
-  `collect_function_locals`, `collect_block_bindings`, `analyze`). The type
-  checker, executor's IR pipeline, runtime loader, and disassembler share its
-  binding collection; lint uses its analysis facts.
+  `collect_function_locals`, `collect_block_bindings`, `analyze`). The IR,
+  LIR, and bytecode compiler pipeline (`levitas-ir`, `levitas-lir`,
+  `levitas-bytecode`), the executor's runtime loader and disassembler
+  (`levitas-executor`), and the benchmark harness consume its binding
+  collection.
 - `levitas-ir` and downstream compiler/runtime crates depend on
   `levitas-types` where they expose compile/run entry points so the compile
   gate cannot be bypassed; `levitas-ir` itself still consumes only the checked
   AST and performs no type inference.
 - `levitas-fmt` depends on syntax + diagnostics only and must not depend on
   analysis, lint, or executor.
-- `levitas-lint` depends on syntax + analysis + diagnostics + core
-  (+ stdlib for builtin names). It uses tool-mode parsing so comment/trivia
-  data is available for future directives, and builds diagnostics against
-  source spans.
+- `levitas-lint` depends on syntax + diagnostics + core (+ stdlib for
+  builtin names). It does not depend on `levitas-analysis` or
+  `levitas-types`: it uses tool-mode parsing so comment/trivia data is
+  available for future directives, builds diagnostics against source spans,
+  and owns syntax/style findings only (not type errors).
 - `levitas-ir` depends on core, syntax, analysis, and stdlib (for static
   builtin facts). It owns the shared IR model, HIR lowering/normalization, and
   the block-parameter SSA CFG builder, verifier, and optimization passes.

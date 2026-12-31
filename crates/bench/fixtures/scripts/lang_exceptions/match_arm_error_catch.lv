@@ -1,0 +1,17 @@
+// Static matches are exhaustive, so there is no runtime no-match path.
+// The wildcard arm raises a runtime conversion error that the caller catches.
+function run() -> int {
+  s = 0
+  for i in range(1000) {
+    try {
+      r = match 99 {
+        1 => 1
+        _ => integer("match-arm-error")
+      }
+    } catch e {
+      s += 1
+    }
+  }
+  return s
+}
+run()

@@ -592,7 +592,7 @@ fn cmd_lint(rest: &[String]) -> i32 {
         Ok(parsed) => parsed,
         Err(code) => return code,
     };
-    let root = resolve_root(parsed.root);
+    let root = resolve_root(parsed.root.clone());
     let files = match gather_files(&parsed.paths, &root, false) {
         Ok(files) => files,
         Err(e) => {
@@ -601,9 +601,10 @@ fn cmd_lint(rest: &[String]) -> i32 {
         }
     };
     let mut failed = false;
-    for file in files {
+    let mut syntax_ok_files = Vec::new();
+    for file in &files {
         let display = file.display().to_string();
-        let source = match std::fs::read_to_string(&file) {
+        let source = match std::fs::read_to_string(file) {
             Ok(source) => source,
             Err(e) => {
                 eprintln!("error: cannot read '{}': {}", display, e);
@@ -613,6 +614,12 @@ fn cmd_lint(rest: &[String]) -> i32 {
         };
         let source_map = SourceMap::new(&source);
         let diagnostics = levitas_lint::lint_source(&source);
+        let has_syntax_error = diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.severity == Severity::Error);
+        if !has_syntax_error {
+            syntax_ok_files.push(file.clone());
+        }
         for diagnostic in &diagnostics {
             eprintln!("{}", diagnostic.render(&display, &source_map));
             if diagnostic.severity == Severity::Error
@@ -620,6 +627,22 @@ fn cmd_lint(rest: &[String]) -> i32 {
             {
                 failed = true;
             }
+        }
+    }
+    // Lint only owns syntax and style/quality findings. When the underlying
+    // program has compile-gate errors, point the user at `lv check` instead
+    // of claiming full verification here. Dynamic plugins stay disabled so
+    // lint never loads them.
+    if !syntax_ok_files.is_empty() {
+        let mut options = levitas_types::CheckOptions::new().dynamic_plugins(false);
+        if let Some(root) = parsed.root.clone() {
+            options = options.root(root);
+        }
+        let checked = levitas_types::check_files(&syntax_ok_files, &options);
+        if checked.has_errors() {
+            eprintln!(
+                "note: lint checks syntax and style only; run 'lv check' for full type verification"
+            );
         }
     }
     if failed { 1 } else { 0 }

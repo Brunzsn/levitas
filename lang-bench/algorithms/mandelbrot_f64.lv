@@ -1,4 +1,4 @@
-function run_once() {
+function run_once() -> string {
   width = 100
   height = 75
   max_iter = 100
@@ -34,14 +34,14 @@ function run_once() {
   return f"{count} {checksum}"
 }
 
-function bench(run_once) {
+function bench(run_once: () -> string) -> Pair<string, float> {
   run_once()
   run_once()
   run_once()
-  times = []
+  times: list<float> = []
   started = now()
   count = 0
-  result = none
+  result: string = ""
   while true {
     t0 = now()
     result = run_once()
@@ -61,13 +61,13 @@ function bench(run_once) {
   } else {
     (times[mid - 1] + times[mid]) / 2.0
   }
-  return [result, median]
+  return Pair { first: result, second: median }
 }
 
 if "--warm" in args() {
-  [result, warm_ms] = bench(run_once)
-  print(result)
-  print(f"warm_ms {warm_ms}")
+  outcome: Pair<string, float> = bench(run_once)
+  print(outcome.first)
+  print(f"warm_ms {outcome.second}")
 } else {
   print(run_once())
 }

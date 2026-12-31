@@ -1,4 +1,4 @@
-function run() {
+function run() -> int {
   base = range(64)
   xs = []
   for i in range(100) {

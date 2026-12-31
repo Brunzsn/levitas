@@ -1,4 +1,4 @@
-function run() {
+function run() -> int {
   a = 1.5
   s = 0
   for i in range(20000) {

@@ -1,10 +1,10 @@
-factor = 3
-items = [1, 2, 3, 4]
+factor: int = 3
+items: list<int> = [1, 2, 3, 4]
 
-function triple(x) {
+function triple(x: int) -> int {
   return x * factor
 }
 
-function make_adder(k) {
-  return x => x + k
+function make_adder(k: int) -> (x: int) -> int {
+  return (x: int) => x + k
 }

@@ -1,0 +1,17 @@
+// The callee raises a runtime conversion error (not a dynamic type error);
+// the caller catches the error from the call while preserving the loop.
+function bad(x: int) -> int {
+  return integer("not-a-number") + x
+}
+function run() -> int {
+  s = 0
+  for i in range(500) {
+    try {
+      s += bad(i)
+    } catch e {
+      s += 1
+    }
+  }
+  return s
+}
+run()

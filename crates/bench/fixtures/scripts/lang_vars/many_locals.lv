@@ -1,4 +1,4 @@
-function run() {
+function run() -> int {
   a0 = 0
   a1 = 1
   a2 = 2
