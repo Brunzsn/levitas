@@ -50,13 +50,14 @@ impl Interpreter {
                         };
                         let loaded = &progress.loaded[loaded_pos];
                         let checkpoint = self.module_init_checkpoint(module_id);
-                        let proto_id = match self.vm_compile_unit(&loaded.stmts, module_id, repl_result, dynamic, flow_line_zero) {
-                            Ok(id) => id,
+                        let (proto_id, proto_base, proto_len) = match self.vm_compile_unit(&loaded.stmts, module_id, repl_result, dynamic, flow_line_zero) {
+                            Ok(range) => range,
                             Err(err) => {
                                 self.rollback_module_compile(module_id, &checkpoint);
                                 return SliceResult::Failed(err);
                             }
                         };
+                        let checkpoint = self.finish_module_init_checkpoint(checkpoint, proto_base, proto_len);
                         let frame = match self.vm_root_core_frame(proto_id, module_id) {
                             Ok(frame) => frame,
                             Err(err) => {

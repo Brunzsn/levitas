@@ -14,8 +14,12 @@ use levitas_core::value::{EnumTypeVal, RecordTypeVal};
 pub(crate) struct NominalTypeRegistry {
     records: HashMap<RecordTypeKey, Rc<RecordTypeVal>>,
     enums: HashMap<EnumTypeKey, Rc<EnumTypeVal>>,
-    record_order: Vec<RecordTypeKey>,
-    enum_order: Vec<EnumTypeKey>,
+    /// Insertion-version -> key for live record declarations. Versions are
+    /// monotone and let a failed throwaway compile unit release exactly the
+    /// entries it added, even after later units have allocated their own.
+    record_versions: std::collections::BTreeMap<u64, RecordTypeKey>,
+    enum_versions: std::collections::BTreeMap<u64, EnumTypeKey>,
+    next_version: u64,
 }
 
 impl NominalTypeRegistry {
@@ -23,21 +27,51 @@ impl NominalTypeRegistry {
         self.records.len() + self.enums.len()
     }
 
-    pub(crate) fn checkpoint(&self) -> (usize, usize) {
-        (self.record_order.len(), self.enum_order.len())
+    /// Current insertion watermark. Anything added after this watermark
+    /// belongs to the compile unit whose checkpoint was taken here.
+    pub(crate) fn version(&self) -> u64 {
+        self.next_version
     }
 
-    pub(crate) fn rollback(&mut self, checkpoint: (usize, usize)) {
-        while self.record_order.len() > checkpoint.0 {
-            if let Some(key) = self.record_order.pop() {
-                self.records.remove(&key);
-            }
+    /// Remove every registry entry inserted with a version in
+    /// [`start`, `end`). Used when a failed or quarantined compile unit's
+    /// protos and environment are discarded.
+    pub(crate) fn release_range(&mut self, start: u64, end: u64) {
+        if start >= end {
+            return;
         }
-        while self.enum_order.len() > checkpoint.1 {
-            if let Some(key) = self.enum_order.pop() {
-                self.enums.remove(&key);
-            }
+        let records: Vec<(u64, RecordTypeKey)> = self
+            .record_versions
+            .range(start..end)
+            .map(|(version, key)| (*version, key.clone()))
+            .collect();
+        for (version, key) in records {
+            self.records.remove(&key);
+            self.record_versions.remove(&version);
         }
+        let enums: Vec<(u64, EnumTypeKey)> = self
+            .enum_versions
+            .range(start..end)
+            .map(|(version, key)| (*version, key.clone()))
+            .collect();
+        for (version, key) in enums {
+            self.enums.remove(&key);
+            self.enum_versions.remove(&version);
+        }
+    }
+
+    fn insert_record(&mut self, key: RecordTypeKey, typ: Rc<RecordTypeVal>) {
+        let version = self.next_version;
+        self.next_version += 1;
+        self.records.insert(key.clone(), typ);
+        self.record_versions.insert(version, key);
+    }
+
+    fn insert_enum(&mut self, key: EnumTypeKey, typ: Rc<EnumTypeVal>) {
+        let version = self.next_version;
+        self.next_version += 1;
+        self.enums.insert(key.clone(), typ);
+        self.enum_versions.insert(version, key);
     }
 
     pub(crate) fn resolve_record(&mut self, key: &RecordTypeKey) -> Rc<RecordTypeVal> {
@@ -45,8 +79,7 @@ impl NominalTypeRegistry {
             return existing.clone();
         }
         let typ = key.to_type();
-        self.records.insert(key.clone(), typ.clone());
-        self.record_order.push(key.clone());
+        self.insert_record(key.clone(), typ.clone());
         typ
     }
 
@@ -55,8 +88,7 @@ impl NominalTypeRegistry {
             return existing.clone();
         }
         let typ = key.to_type();
-        self.enums.insert(key.clone(), typ.clone());
-        self.enum_order.push(key.clone());
+        self.insert_enum(key.clone(), typ.clone());
         typ
     }
 
@@ -68,8 +100,7 @@ impl NominalTypeRegistry {
         if let Some(existing) = self.records.get(&key) {
             return existing.clone();
         }
-        self.records.insert(key.clone(), typ.clone());
-        self.record_order.push(key);
+        self.insert_record(key, typ.clone());
         typ
     }
 
@@ -81,22 +112,19 @@ impl NominalTypeRegistry {
         if let Some(existing) = self.enums.get(&key) {
             return existing.clone();
         }
-        self.enums.insert(key.clone(), typ.clone());
-        self.enum_order.push(key);
+        self.insert_enum(key, typ.clone());
         typ
     }
 
     pub(crate) fn seed_record(&mut self, key: RecordTypeKey, typ: Rc<RecordTypeVal>) {
         if !self.records.contains_key(&key) {
-            self.record_order.push(key.clone());
-            self.records.insert(key, typ);
+            self.insert_record(key, typ);
         }
     }
 
     pub(crate) fn seed_enum(&mut self, key: EnumTypeKey, typ: Rc<EnumTypeVal>) {
         if !self.enums.contains_key(&key) {
-            self.enum_order.push(key.clone());
-            self.enums.insert(key, typ);
+            self.insert_enum(key, typ);
         }
     }
 }

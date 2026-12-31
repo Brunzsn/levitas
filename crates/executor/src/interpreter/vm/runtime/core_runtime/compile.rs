@@ -19,10 +19,12 @@ impl Interpreter {
             .module_compile_generations
             .get(&generation_identity)
             .unwrap_or(&0);
-        let nominal_checkpoint = self.nominal_types.borrow().checkpoint();
+        let nominal_start = self.nominal_types.borrow().version();
         crate::interpreter::loader::ModuleInitCheckpoint {
-            proto_start: self.vm_core_protos.len(),
-            nominal_checkpoint,
+            proto_base: 0,
+            proto_len: 0,
+            nominal_start,
+            nominal_end: nominal_start,
             generation_identity,
             had_generation,
             generation_before,
@@ -30,30 +32,193 @@ impl Interpreter {
         }
     }
 
+    pub(in crate::interpreter) fn finish_module_init_checkpoint(
+        &self,
+        mut checkpoint: crate::interpreter::loader::ModuleInitCheckpoint,
+        proto_base: usize,
+        proto_len: usize,
+    ) -> crate::interpreter::loader::ModuleInitCheckpoint {
+        checkpoint.proto_base = proto_base;
+        checkpoint.proto_len = proto_len;
+        checkpoint.nominal_end = self.nominal_types.borrow().version();
+        checkpoint
+    }
+
+    fn clear_proto_cache_range(&mut self, base: usize, len: usize) {
+        let end = base.saturating_add(len);
+        if base < self.core_leaf_inline.len() {
+            let end = end.min(self.core_leaf_inline.len());
+            for entry in &mut self.core_leaf_inline[base..end] {
+                *entry = 0;
+            }
+        }
+        if base < self.core_closure_names.len() {
+            let end = end.min(self.core_closure_names.len());
+            for entry in &mut self.core_closure_names[base..end] {
+                *entry = None;
+            }
+        }
+    }
+
+    fn merge_free_proto_ranges(&mut self) {
+        if self.free_proto_ranges.len() <= 1 {
+            return;
+        }
+        self.free_proto_ranges.sort_unstable_by_key(|range| range.start);
+        let mut merged: Vec<std::ops::Range<usize>> =
+            Vec::with_capacity(self.free_proto_ranges.len());
+        for range in self.free_proto_ranges.drain(..) {
+            if range.is_empty() {
+                continue;
+            }
+            if let Some(last) = merged.last_mut() {
+                if range.start <= last.end {
+                    if range.end > last.end {
+                        last.end = range.end;
+                    }
+                    continue;
+                }
+            }
+            merged.push(range);
+        }
+        self.free_proto_ranges = merged;
+    }
+
+    fn consume_free_proto_range(&mut self, base: usize, len: usize) {
+        let Some(index) = self
+            .free_proto_ranges
+            .iter()
+            .position(|range| range.start == base && range.end - range.start >= len)
+        else {
+            return;
+        };
+        let range_len = self.free_proto_ranges[index].end - base;
+        if range_len == len {
+            self.free_proto_ranges.remove(index);
+        } else {
+            self.free_proto_ranges[index].start += len;
+        }
+    }
+
+    fn commit_compiled_proto_range(&mut self, base: usize, compiled: Vec<Rc<crate::interpreter::vm::CoreProto>>) {
+        let len = compiled.len();
+        if len == 0 {
+            return;
+        }
+        if base < self.vm_core_protos.len() {
+            self.consume_free_proto_range(base, len);
+            for (slot, proto) in self.vm_core_protos[base..base + len]
+                .iter_mut()
+                .zip(compiled)
+            {
+                *slot = proto;
+            }
+            self.clear_proto_cache_range(base, len);
+        } else {
+            debug_assert_eq!(base, self.vm_core_protos.len());
+            self.vm_core_protos.extend(compiled);
+        }
+        self.active_proto_count += len;
+        self.shared_program_cache = None;
+    }
+
+    fn release_proto_range(&mut self, base: usize, len: usize, keep_tail_free: bool) {
+        if len == 0 {
+            return;
+        }
+        let end = base.saturating_add(len);
+        debug_assert!(end <= self.vm_core_protos.len());
+        let end = end.min(self.vm_core_protos.len());
+        let placeholder = Rc::new(crate::interpreter::vm::CoreProto::default());
+        for slot in &mut self.vm_core_protos[base..end] {
+            *slot = placeholder.clone();
+        }
+        self.clear_proto_cache_range(base, end - base);
+        self.active_proto_count = self.active_proto_count.saturating_sub(end - base);
+        self.free_proto_ranges.push(base..end);
+        self.merge_free_proto_ranges();
+        if !keep_tail_free {
+            while let Some(last) = self.free_proto_ranges.last() {
+                if last.end == self.vm_core_protos.len() {
+                    let start = last.start;
+                    self.free_proto_ranges.pop();
+                    self.vm_core_protos.truncate(start);
+                    if self.core_leaf_inline.len() > start {
+                        self.core_leaf_inline.truncate(start);
+                    }
+                    if self.core_closure_names.len() > start {
+                        self.core_closure_names.truncate(start);
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        self.shared_program_cache = None;
+    }
+
+    /// Release the compiled protos and nominal declarations owned by a
+    /// discarded compile unit. Tail free space is trimmed only when allowed;
+    /// while another quarantine remains alive the high-water table length is
+    /// kept stable so repeated escaping retries plateau instead of oscillating.
+    /// Reserve one reusable proto range matching the largest live
+    /// quarantine when no existing free range fits, keeping the table's
+    /// high-water length stable from the first escaping failure onward.
+    pub(in crate::interpreter) fn ensure_quarantine_proto_headroom(&mut self) {
+        if self.proto_slot_reuse_disabled.get() || self.quarantined_modules.is_empty() {
+            return;
+        }
+        let needed = self
+            .quarantined_modules
+            .values()
+            .map(|checkpoint| checkpoint.proto_len)
+            .max()
+            .unwrap_or(0);
+        if needed == 0
+            || self
+                .free_proto_ranges
+                .iter()
+                .any(|range| range.end - range.start >= needed)
+        {
+            return;
+        }
+        let start = self.vm_core_protos.len();
+        let placeholder = Rc::new(crate::interpreter::vm::CoreProto::default());
+        self.vm_core_protos
+            .resize_with(start + needed, || placeholder.clone());
+        self.free_proto_ranges.push(start..start + needed);
+        self.merge_free_proto_ranges();
+        self.shared_program_cache = None;
+    }
+
+    pub(in crate::interpreter) fn release_quarantined_compile_state(
+        &mut self,
+        checkpoint: &crate::interpreter::loader::ModuleInitCheckpoint,
+        keep_tail_free: bool,
+    ) {
+        if checkpoint.proto_len > 0 {
+            self.release_proto_range(
+                checkpoint.proto_base,
+                checkpoint.proto_len,
+                keep_tail_free,
+            );
+        }
+        self.nominal_types
+            .borrow_mut()
+            .release_range(checkpoint.nominal_start, checkpoint.nominal_end);
+    }
+
     pub(in crate::interpreter) fn rollback_module_compile(
         &mut self,
         module_id: usize,
         checkpoint: &crate::interpreter::loader::ModuleInitCheckpoint,
     ) {
-        if self.vm_core_protos.len() > checkpoint.proto_start {
-            self.vm_core_protos.truncate(checkpoint.proto_start);
-            if self.core_leaf_inline.len() > checkpoint.proto_start {
-                self.core_leaf_inline.truncate(checkpoint.proto_start);
-            }
-            if self.core_closure_names.len() > checkpoint.proto_start {
-                self.core_closure_names.truncate(checkpoint.proto_start);
-            }
-            if self
-                .shared_program_cache
-                .as_ref()
-                .is_some_and(|cache| cache.core_len > checkpoint.proto_start)
-            {
-                self.shared_program_cache = None;
-            }
+        if checkpoint.proto_len > 0 {
+            self.release_proto_range(checkpoint.proto_base, checkpoint.proto_len, false);
         }
         self.nominal_types
             .borrow_mut()
-            .rollback(checkpoint.nominal_checkpoint);
+            .release_range(checkpoint.nominal_start, checkpoint.nominal_end);
         if checkpoint.had_generation {
             self.module_compile_generations.insert(
                 checkpoint.generation_identity.clone(),
@@ -78,7 +243,7 @@ impl Interpreter {
         repl_result: bool,
         dynamic: bool,
         flow_line_zero: bool,
-    ) -> IResult<usize> {
+    ) -> IResult<(usize, usize, usize)> {
         let bindings = collect_bindings(stmts);
         {
             let env = &mut self.loader.modules[module_id];
@@ -156,41 +321,76 @@ impl Interpreter {
             flow_line_zero,
             repl_result,
         };
-        let proto_base = self.vm_core_protos.len();
-        let (mut compiled, root_id) = crate::interpreter::vm::ir::compile::compile_program_at(
-            stmts, &ctx, options, proto_base,
-        )?;
-        {
-            let mut registry = self.nominal_types.borrow_mut();
-            for proto in &mut compiled {
-                if !proto
-                    .constants
+        let mut candidate_bases: Vec<usize> = Vec::new();
+        if !self.proto_slot_reuse_disabled.get() {
+            let mut free: Vec<(usize, usize)> = self
+                .free_proto_ranges
+                .iter()
+                .filter(|range| !range.is_empty())
+                .map(|range| (range.end - range.start, range.start))
+                .collect();
+            free.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            candidate_bases.extend(free.into_iter().map(|(_, start)| start));
+        }
+        let tail_base = self.vm_core_protos.len();
+        candidate_bases.push(tail_base);
+        let mut chosen: Option<(usize, Vec<Rc<crate::interpreter::vm::CoreProto>>, usize)> = None;
+        for base in candidate_bases {
+            let capacity = if base == tail_base {
+                None
+            } else {
+                self.free_proto_ranges
                     .iter()
-                    .any(|value| matches!(value, Value::RecordType(_) | Value::EnumType(_)))
-                {
+                    .find(|range| range.start == base)
+                    .map(|range| range.end - range.start)
+            };
+            if capacity == Some(0) {
+                continue;
+            }
+            let (mut compiled, root_id) = crate::interpreter::vm::ir::compile::compile_program_at(
+                stmts, &ctx, options, base,
+            )?;
+            if let Some(capacity) = capacity {
+                if compiled.len() > capacity {
                     continue;
                 }
-                let mut next = (**proto).clone();
-                for constant in &mut next.constants {
-                    match constant {
-                        Value::RecordType(typ) => {
-                            *constant = Value::RecordType(
-                                registry.canonical_or_insert_record(typ.clone()),
-                            );
-                        }
-                        Value::EnumType(typ) => {
-                            *constant = Value::EnumType(
-                                registry.canonical_or_insert_enum(typ.clone()),
-                            );
-                        }
-                        _ => {}
-                    }
-                }
-                *proto = Rc::new(next);
             }
+            {
+                let mut registry = self.nominal_types.borrow_mut();
+                for proto in &mut compiled {
+                    if !proto
+                        .constants
+                        .iter()
+                        .any(|value| matches!(value, Value::RecordType(_) | Value::EnumType(_)))
+                    {
+                        continue;
+                    }
+                    let mut next = (**proto).clone();
+                    for constant in &mut next.constants {
+                        match constant {
+                            Value::RecordType(typ) => {
+                                *constant = Value::RecordType(
+                                    registry.canonical_or_insert_record(typ.clone()),
+                                );
+                            }
+                            Value::EnumType(typ) => {
+                                *constant = Value::EnumType(
+                                    registry.canonical_or_insert_enum(typ.clone()),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                    *proto = Rc::new(next);
+                }
+            }
+            chosen = Some((base, compiled, root_id));
+            break;
         }
-        self.vm_core_protos.extend(compiled);
-        Ok(root_id)
+        let (base, compiled, root_id) = chosen.expect("tail proto base always has room");
+        let proto_len = compiled.len();
+        self.commit_compiled_proto_range(base, compiled);
+        Ok((root_id, base, proto_len))
     }
 
     pub(in crate::interpreter) fn vm_run_core_inner(
@@ -219,6 +419,7 @@ impl Interpreter {
         let loaded_ids: Vec<usize> = loaded.iter().map(|m| m.id).collect();
         match self.vm_drive_module_init(loaded, steps) {
             Ok(value) => {
+                self.reclaim_unreachable_quarantined_modules();
                 if has_trailing_expr {
                     Ok(Some(value))
                 } else {

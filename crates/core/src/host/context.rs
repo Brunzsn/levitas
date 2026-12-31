@@ -178,7 +178,7 @@ fn callback_scope_dead() -> HostError {
     HostError::host("callback scope is no longer alive")
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Callback {
     /// Thread-local scope token registered on the origin thread; no
     /// local Rc/RefCell reference lives in the Callback itself.
@@ -186,6 +186,48 @@ pub struct Callback {
     interpreter_id: u64,
     id: u64,
     origin_thread: std::thread::ThreadId,
+    /// Number of live clones of this callback token. When the last clone
+    /// drops on the origin thread, the script callee is removed from the
+    /// thread-local callback scope so host state overwriting a callback
+    /// does not pin the script value forever.
+    owners: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Clone for Callback {
+    fn clone(&self) -> Self {
+        self.owners.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Callback {
+            scope_token: self.scope_token,
+            interpreter_id: self.interpreter_id,
+            id: self.id,
+            origin_thread: self.origin_thread,
+            owners: self.owners.clone(),
+        }
+    }
+}
+
+impl Drop for Callback {
+    fn drop(&mut self) {
+        if self.owners.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) != 1 {
+            return;
+        }
+        if std::thread::current().id() != self.origin_thread {
+            return;
+        }
+        let scope_token = self.scope_token;
+        let id = self.id;
+        let _ = CALLBACK_SCOPES.try_with(|cell| {
+            let weak = match cell.try_borrow() {
+                Ok(map) => map.get(&scope_token).cloned(),
+                Err(_) => None,
+            };
+            if let Some(scope) = weak.and_then(|weak| weak.upgrade()) {
+                if let Ok(mut map) = scope.try_borrow_mut() {
+                    map.remove(&id);
+                }
+            }
+        });
+    }
 }
 
 impl Callback {
@@ -196,6 +238,7 @@ impl Callback {
             interpreter_id,
             id,
             origin_thread: std::thread::current().id(),
+            owners: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1)),
         }
     }
     #[doc(hidden)]
@@ -205,6 +248,7 @@ impl Callback {
             interpreter_id,
             id,
             origin_thread,
+            owners: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1)),
         }
     }
     pub fn interpreter_id(&self) -> u64 { self.interpreter_id }

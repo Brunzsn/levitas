@@ -251,6 +251,126 @@ fn failed_import_with_channel_escaped_closure_keeps_original_module_env() {
 }
 
 #[test]
+fn failed_import_with_escaped_task_keeps_original_module_env() {
+    let dir = std::env::temp_dir().join(format!(
+        "levitas-executor-module-task-escape-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp project");
+    std::fs::write(
+        dir.join("b.lv"),
+        "from std.cell import cell\nasync function seed() -> int { return 0 }\ntstore: cell<task<int>> = cell(seed())\n",
+    )
+    .expect("write b");
+    std::fs::write(
+        dir.join("a.lv"),
+        "import b\n_offset: int = 10\nasync function _w() -> int { return _offset }\nb.tstore.set(_w())\nthrow \"a-boom\"\n",
+    )
+    .expect("write a");
+    std::fs::write(dir.join("c.lv"), "value: int = 1\n").expect("write c");
+    let mut interp = Interpreter::new();
+    interp.register_bundled_modules().expect("bundled modules");
+    interp.set_project_root(dir.clone());
+    let run = |interp: &mut Interpreter, src: &str| {
+        let tokens = lexer::lex(src).expect("lex");
+        let stmts = parser::parse(tokens).expect("parse");
+        interp.run_repl(&stmts)
+    };
+    run(&mut interp, "import b\n").expect("import b");
+    assert!(run(&mut interp, "import a\n").is_err());
+    run(&mut interp, "import c\n").expect("import c");
+    let value = run(&mut interp, "await b.tstore.get()\n")
+        .expect("await escaped task")
+        .expect("trailing value");
+    assert_eq!(
+        value,
+        Value::int(10),
+        "escaped task must run with a's original globals rather than c's env"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn repeated_escaping_retries_reclaim_old_quarantine_and_avoid_false_positive() {
+    let dir = std::env::temp_dir().join(format!(
+        "levitas-executor-module-escape-reclaim-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp project");
+    std::fs::write(
+        dir.join("b.lv"),
+        "from std.cell import cell\nstore: cell<(x: int) -> int> = cell((x: int) => x)\n",
+    )
+    .expect("write b");
+    std::fs::write(
+        dir.join("a.lv"),
+        "import b\n_offset: int = 10\nrecord EscRec { value }\nfunction _f(x: int) -> int { return x + _offset }\nb.store.set(_f)\nthrow \"a-boom\"\n",
+    )
+    .expect("write a");
+    let mut interp = Interpreter::new();
+    interp.register_bundled_modules().expect("bundled modules");
+    interp.set_project_root(dir.clone());
+    let run = |interp: &mut Interpreter, src: &str| {
+        let tokens = lexer::lex(src).expect("lex");
+        let stmts = parser::parse(tokens).expect("parse");
+        interp.run_repl(&stmts)
+    };
+    run(&mut interp, "import b\n").expect("import b");
+    let mut samples = Vec::new();
+    for _ in 0..6 {
+        assert!(run(&mut interp, "import a\n").is_err());
+        samples.push((
+            interp.core_proto_count(),
+            interp.nominal_type_count(),
+            interp.module_env_count(),
+            interp.quarantined_modules.len(),
+            interp.vm_core_protos.len(),
+        ));
+        assert_eq!(
+            interp.quarantined_modules.len(),
+            1,
+            "only the latest escaped incarnation stays quarantined"
+        );
+    }
+    // Active protos, the raw proto table, nominal declarations, module
+    // slots, and quarantine count all stay constant from the first escaping
+    // retry once the old escaped closure is reclaimed on each overwrite.
+    assert!(
+        samples.iter().all(|sample| *sample == samples[0]),
+        "escaping retries must keep all retained state bounded: {:?}",
+        samples
+    );
+
+    // A retry that does not escape must not quarantine its new env merely
+    // because the old quarantined closure keeps the same canonical identity.
+    std::fs::write(dir.join("a.lv"), "import b\nthrow \"a-no-escape\"\n").expect("rewrite a");
+    assert!(run(&mut interp, "import a\n").is_err());
+    assert_eq!(
+        interp.quarantined_modules.len(),
+        1,
+        "no-escape retry must not create a second quarantine"
+    );
+    assert_eq!(interp.core_proto_count(), samples[0].0);
+    assert_eq!(interp.nominal_type_count(), samples[0].1);
+    let value = run(&mut interp, "b.store.get()(5)\n")
+        .expect("call old escaped closure")
+        .expect("trailing value");
+    assert_eq!(value, Value::int(15));
+
+    // Overwriting the shared cell makes the old escaped incarnation
+    // unreachable; a successful REPL execution reclaims its env/protos/nominal.
+    run(&mut interp, "b.store.set((x: int) => x)\n").expect("overwrite escaped closure");
+    assert!(
+        interp.quarantined_modules.is_empty(),
+        "unreachable escaped incarnation must be reclaimed"
+    );
+    assert_eq!(interp.nominal_type_count(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn nursery_sweep_reclaims_new_cycle_under_large_retained_heap() {
     let mut interp = Interpreter::new();
     interp.register_bundled_modules().expect("bundled modules");
@@ -582,6 +702,7 @@ fn clear_task_runtime_cancels_drops_and_unregisters_pending_host_op_once() {
         waker: waker.clone(),
         generation: 7,
         line: 0,
+        captured_values: Vec::new(),
     });
 
     clear_task_runtime(&runtime, &driver);

@@ -361,6 +361,7 @@ impl Interpreter {
         }
         let steps = self.module_init_steps(&mut loaded, 0);
         let result = self.vm_drive_module_init(loaded, steps).map(|_| ());
+        self.reclaim_unreachable_quarantined_modules();
         self.collect_scoped_cycles();
         result
     }
@@ -399,7 +400,10 @@ impl Interpreter {
         // and abandoned cycles whether it succeeded or failed.
         self.collect_scoped_cycles();
         match result {
-            Ok(id) => Ok(self.namespace_value(id)),
+            Ok(id) => {
+                self.reclaim_unreachable_quarantined_modules();
+                Ok(self.namespace_value(id))
+            }
             Err(e) => {
                 if loaded_ids.is_empty() {
                     loaded_ids = loaded.iter().map(|m| m.id).collect();

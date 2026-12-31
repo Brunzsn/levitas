@@ -279,6 +279,10 @@ impl Interpreter {
         callable: &Value,
         args: &[Value],
     ) -> Result<PreparedModuleTransfer, HostError> {
+        // A transfer can hand this compiled program to another interpreter
+        // whose values may later return. Keep proto slots immutable once
+        // sharing starts; free-range reuse is a local optimization only.
+        self.proto_slot_reuse_disabled.set(true);
         match callable {
             Value::VmFunction(_) | Value::NativeFunction(_) | Value::Builtin(_) | Value::BuiltinRef(_) => {}
             other => {
@@ -451,8 +455,12 @@ impl Interpreter {
     /// for an in-process destination. Idempotent when the same program is
     /// already installed.
     pub fn share_compiled_program_from(&mut self, source: &Interpreter) -> Result<(), HostError> {
+        source.proto_slot_reuse_disabled.set(true);
+        self.proto_slot_reuse_disabled.set(true);
         if self.vm_core_protos.is_empty() {
             self.vm_core_protos = source.vm_core_protos.clone();
+            self.active_proto_count = source.active_proto_count;
+            self.shared_program_cache = None;
             return Ok(());
         }
         let same_core = self.vm_core_protos.len() == source.vm_core_protos.len()

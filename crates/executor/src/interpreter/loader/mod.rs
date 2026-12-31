@@ -337,17 +337,38 @@ impl ModuleLoader {
             let Some(env) = self.modules.get(id) else {
                 continue;
             };
-            // Executed or checkpointed modules may have escaped closures bound
-            // to this module id; keep their environment quarantined instead of
-            // overwriting the slot.
-            if env.body_started || env.init_checkpoint.is_some() {
+            // Executed, checkpointed, or quarantined modules may have escaped
+            // values bound to this module id; keep their environment alive
+            // instead of overwriting the slot.
+            if env.quarantined || env.body_started || env.init_checkpoint.is_some() {
                 continue;
             }
-            self.modules[id] = ModuleEnv::new(String::new(), Rc::from(""));
-            if !self.free_module_slots.contains(&id) {
-                self.free_module_slots.push(id);
-            }
+            self.release_module_env_slot(id);
         }
+    }
+
+    /// Keep one tombstoned slot ready for the next retry while any
+    /// quarantined incarnation is alive, so repeated escaping retries do not
+    /// grow the module table from the first failure onward.
+    pub(in crate::interpreter) fn ensure_free_module_env_slot(&mut self) {
+        if !self.free_module_slots.is_empty() {
+            return;
+        }
+        let id = self.modules.len();
+        self.modules.push(ModuleEnv::new(String::new(), Rc::from("")));
+        self.free_module_slots.push(id);
+    }
+
+    /// Tombstone one non-root environment slot and return it to the free
+    /// list. Used after all values referencing it have been verified
+    /// unreachable (failed non-escaping init or an unreferenced quarantine).
+    pub(in crate::interpreter) fn release_module_env_slot(&mut self, id: usize) {
+        if id == 0 || id >= self.modules.len() || self.free_module_slots.contains(&id) {
+            return;
+        }
+        self.modules[id] = ModuleEnv::new(String::new(), Rc::from(""));
+        self.module_cache.retain(|_, target| *target != id);
+        self.free_module_slots.push(id);
     }
 }
 

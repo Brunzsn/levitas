@@ -536,3 +536,28 @@ exit
     assert!(stderr.contains("undefined name 'make'"), "stderr={stderr}");
     assert_eq!(stderr.matches("nominal").count(), 0, "stderr={stderr}");
 }
+
+#[test]
+fn failed_import_escaped_task_keeps_original_runtime_environment() {
+    let project = TempProject::new("task_escape");
+    project.write(
+        "b.lv",
+        "from std.cell import cell\nasync function seed() -> int { return 0 }\ntstore: cell<task<int>> = cell(seed())\n",
+    );
+    project.write(
+        "a.lv",
+        "import b\n_offset: int = 10\nasync function _w() -> int { return _offset }\nb.tstore.set(_w())\nthrow \"a-boom\"\n",
+    );
+    project.write("c.lv", "value: int = 1\n");
+    let input = "\
+import b
+import a
+import c
+await b.tstore.get()
+exit
+";
+    let (code, stdout, stderr) = run_repl(Some(&project.dir), true, input);
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert!(stdout.contains("10\n"), "stdout={stdout} stderr={stderr}");
+    assert!(stderr.contains("a-boom"), "stderr={stderr}");
+}

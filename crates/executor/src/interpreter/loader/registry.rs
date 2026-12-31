@@ -6,8 +6,14 @@ use std::rc::Rc;
 
 #[derive(Debug, Clone)]
 pub(in crate::interpreter) struct ModuleInitCheckpoint {
-    pub proto_start: usize,
-    pub nominal_checkpoint: (usize, usize),
+    /// Allocated proto-table range [proto_base, proto_base + proto_len).
+    /// proto_len is zero until the compile unit has been committed.
+    pub proto_base: usize,
+    pub proto_len: usize,
+    /// Nominal-registry insertion versions [nominal_start, nominal_end)
+    /// created by this compile unit.
+    pub nominal_start: u64,
+    pub nominal_end: u64,
     pub generation_identity: String,
     pub had_generation: bool,
     pub generation_before: u64,
@@ -64,6 +70,10 @@ pub(in crate::interpreter) struct ModuleEnv {
     /// Compile-side state to roll back if this module fails before any
     /// escaped values exist.
     pub(in crate::interpreter) init_checkpoint: Option<ModuleInitCheckpoint>,
+    /// True while this environment is retained only because a failed
+    /// incarnation's values escaped into live state. Its checkpoint lives in
+    /// the interpreter's quarantine registry until the slot is reclaimed.
+    pub(in crate::interpreter) quarantined: bool,
 }
 
 impl ModuleEnv {
@@ -84,6 +94,7 @@ impl ModuleEnv {
             initialized: false,
             body_started: false,
             init_checkpoint: None,
+            quarantined: false,
         }
     }
 

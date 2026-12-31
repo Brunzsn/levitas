@@ -23,6 +23,9 @@ pub(crate) struct PendingHostOp {
     pub waker: HostWaker,
     pub generation: u64,
     pub line: usize,
+    /// Evaluated receiver/args retained for failed-module escape scans. The
+    /// opaque host operation may keep script values alive until it completes.
+    pub captured_values: Vec<Value>,
 }
 
 impl Interpreter {
@@ -95,6 +98,15 @@ impl Interpreter {
             HostOpStart::Native { line, .. } => *line,
             HostOpStart::HostMethod { line, .. } => *line,
         };
+        let captured_values = match &start {
+            HostOpStart::Native { args, .. } => args.clone(),
+            HostOpStart::HostMethod { receiver, args, .. } => {
+                let mut values = Vec::with_capacity(args.len() + 1);
+                values.push(receiver.clone());
+                values.extend(args.iter().cloned());
+                values
+            }
+        };
         self.apply_external_cancel();
         if Self::vm_runtime_unmasked_pending(runtime) {
             return SliceResult::Failed(Self::vm_cancelled_error(line));
@@ -143,7 +155,13 @@ impl Interpreter {
                     queue.push(key, generation);
                     external_queue.notify_all();
                 });
-                let pending = PendingHostOp { op, waker, generation, line };
+                let pending = PendingHostOp {
+                    op,
+                    waker,
+                    generation,
+                    line,
+                    captured_values,
+                };
                 runtime.borrow_mut().host_op = Some(pending);
                 self.vm_poll_host_op(runtime)
             }

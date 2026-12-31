@@ -252,7 +252,12 @@ impl Interpreter {
         // already-cancelled owner inherits it at attachment.
         self.apply_external_cancel();
         let shared_program: SharedProgramCache = match &self.shared_program_cache {
-            Some(cached) if cached.core_len == self.vm_core_protos.len() => cached.clone(),
+            Some(cached)
+                if cached.core_len == self.vm_core_protos.len()
+                    && cached.active_proto_count == self.active_proto_count =>
+            {
+                cached.clone()
+            }
             _ => {
                 let core = Arc::new(
                     self.vm_core_protos
@@ -262,6 +267,7 @@ impl Interpreter {
                 );
                 let built = SharedProgramCache {
                     core_len: self.vm_core_protos.len(),
+                    active_proto_count: self.active_proto_count,
                     core,
                 };
                 self.shared_program_cache = Some(built.clone());
