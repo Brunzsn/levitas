@@ -341,14 +341,12 @@ async function main() -> none {
     seq = lvtestplugin.make_seq([1, 2, 3])
     vals: list<int> = []
     if seq is lvtestplugin.seq {
-        if seq is iterator<any> {
-            for item in seq {
-                if item is int { vals.append(item) }
-            }
-            print(vals)
-            seq.close()
-            try { seq.next() } catch e { print(e.kind + "|" + e.message) }
+        for item in seq {
+            if item is int { vals.append(item) }
         }
+        print(vals)
+        seq.close()
+        try { seq.next() } catch e { print(e.kind + "|" + e.message) }
     }
     s = lvtestplugin.make_shared_counter(10)
     if s is lvtestplugin.shared_counter {
@@ -611,6 +609,21 @@ fn embedder_custom_plugin_dirs_work_for_run_source_file_load_module_and_check() 
 
     let checked = interp.check_file(&main);
     assert!(!checked.has_errors(), "{:?}", checked.diagnostics);
+    let compiled = interp
+        .compile_file(&main)
+        .expect("compile_file with plugin import");
+    assert!(
+        compiled
+            .compiled_modules()
+            .iter()
+            .any(|m| m.dotted == "main" && !m.protos.is_empty()),
+        "{:?}",
+        compiled
+            .compiled_modules()
+            .iter()
+            .map(|m| &m.dotted)
+            .collect::<Vec<_>>()
+    );
     interp.run_file(&main).expect("run_file custom plugin dir");
     assert_eq!(out.text(), "42\n");
 

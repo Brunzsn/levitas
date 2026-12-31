@@ -444,6 +444,24 @@ fn read_host_type_def(
             properties.push(HostPropertyDef { name, op_id: property.op_id });
         }
     }
+    if raw.step_op != LV_OP_NONE && methods.iter().any(|m| m.name == "next") {
+        return Err(PluginLoadError::new(
+            "host",
+            format!(
+                "native module '{}' host type '{}' declares method 'next' which collides with its iterator hook",
+                module_name, type_name
+            ),
+        ));
+    }
+    if raw.close_op != LV_OP_NONE && methods.iter().any(|m| m.name == "close") {
+        return Err(PluginLoadError::new(
+            "host",
+            format!(
+                "native module '{}' host type '{}' declares method 'close' which collides with its close hook",
+                module_name, type_name
+            ),
+        ));
+    }
     let has_eq = raw.eq_op != LV_OP_NONE;
     let has_hash = raw.hash_op != LV_OP_NONE;
     if has_eq != has_hash {

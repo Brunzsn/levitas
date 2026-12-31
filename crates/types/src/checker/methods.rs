@@ -1118,6 +1118,23 @@ impl<'w> Checker<'w> {
             },
             HostKind::Plugin { module, name } => {
                 let decl = self.world.host_type(&module, &name).cloned()?;
+                // Runtime synchronous dispatch checks protocol hooks before
+                // declared methods (core HostValue::dispatch_sync_method), so
+                // the checker mirrors that order. NativeModule/plugin metadata
+                // validation also rejects declared close/next methods that
+                // collide with the corresponding protocol hooks.
+                if method == "next" && decl.is_iterator {
+                    if !self.check_method_arity(method, args, &[0], line) {
+                        return Some(Ty::Never);
+                    }
+                    return Some(self.prelude_record("IteratorStep", vec![Ty::Any]));
+                }
+                if method == "close" && decl.has_close {
+                    if !self.check_method_arity(method, args, &[0], line) {
+                        return Some(Ty::Never);
+                    }
+                    return Some(Ty::None);
+                }
                 if let Some(decl_method) = decl.methods.into_iter().find(|m| m.name == method) {
                     if !decl_method.arity.allows(args.len()) {
                         self.error_at(
@@ -1145,21 +1162,6 @@ impl<'w> Checker<'w> {
                     } else {
                         Ty::Any
                     });
-                }
-                // Protocol iterator/close operations are available when the
-                // descriptor metadata advertises them (matching runtime host
-                // dispatch). Declared methods above take precedence.
-                if method == "next" && decl.is_iterator {
-                    if !self.check_method_arity(method, args, &[0], line) {
-                        return Some(Ty::Never);
-                    }
-                    return Some(self.prelude_record("IteratorStep", vec![Ty::Any]));
-                }
-                if method == "close" && decl.has_close {
-                    if !self.check_method_arity(method, args, &[0], line) {
-                        return Some(Ty::Never);
-                    }
-                    return Some(Ty::None);
                 }
                 None
             }

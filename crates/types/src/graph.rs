@@ -1108,7 +1108,6 @@ fn native_module_interface(world: &mut World, module: &NativeModule) -> ModuleIn
     }
     let boundary_any = exports.is_empty()
         && types.is_empty()
-        && module.exports().is_empty()
         && module.host_types().is_empty()
         && module.init_hook().is_some();
     ModuleInterface {

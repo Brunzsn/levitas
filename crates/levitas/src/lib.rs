@@ -46,6 +46,7 @@ pub use levitas_core::host::{
 pub use levitas_core::host::Poll;
 pub use levitas_core::host::{HostOp, HostOpContext, HostWaker, WakeHandler};
 pub use levitas_executor::{DedicatedThreadIsolateSpawner, IsolateJoinHandle, IsolateSpawner};
+use std::rc::Rc;
 use std::sync::Arc;
 pub use levitas_core::Number;
 
@@ -963,12 +964,37 @@ impl Interpreter {
 }
 
 
-/// A source/file program verified through the compile gate and full
-/// front-end/bytecode compilation (SPEC §10.6). Retains the checked module
-/// graph and interfaces produced by the compile gate.
+/// One compiled source module retained by [`CompiledProgram`].
+#[derive(Debug, Clone)]
+pub struct CompiledModule {
+    /// Checked module identity (dotted module name or `main`).
+    pub dotted: String,
+    /// Real source path when the module came from a file.
+    pub path: Option<PathBuf>,
+    /// Cumulative core-proto id base used for this module's compilation.
+    pub proto_base: usize,
+    /// Immutable encoded core protos for this module (root proto last).
+    pub protos: Vec<Rc<levitas_executor::vm::CoreProto>>,
+    /// Global core-proto id of this module's root prototype.
+    pub root_id: usize,
+}
+
+impl CompiledModule {
+    /// The root prototype for this module.
+    pub fn root_proto(&self) -> Option<&levitas_executor::vm::CoreProto> {
+        let index = self.root_id.checked_sub(self.proto_base)?;
+        self.protos.get(index).map(|p| p.as_ref())
+    }
+}
+
+/// A source/file program verified through the compile gate and fully compiled
+/// through HIR/SSA/LIR/CoreProto verification (SPEC §10.6). Retains the
+/// checked module graph and the verified bytecode artifacts produced for every
+/// source module in dependency graph order.
 #[derive(Debug, Clone)]
 pub struct CompiledProgram {
     result: CheckResult,
+    compiled_modules: Vec<CompiledModule>,
 }
 
 impl CompiledProgram {
@@ -979,6 +1005,21 @@ impl CompiledProgram {
 
     pub fn modules(&self) -> &[CheckedModule] {
         &self.result.modules
+    }
+
+    /// Compiled source-module artifacts in graph compilation order.
+    pub fn compiled_modules(&self) -> &[CompiledModule] {
+        &self.compiled_modules
+    }
+
+    /// Look up one compiled source module by checked module name.
+    pub fn compiled_module(&self, dotted: &str) -> Option<&CompiledModule> {
+        self.compiled_modules.iter().find(|m| m.dotted == dotted)
+    }
+
+    /// Total number of retained core prototypes across all compiled modules.
+    pub fn total_proto_count(&self) -> usize {
+        self.compiled_modules.iter().map(|m| m.protos.len()).sum()
     }
 
     pub fn into_check_result(self) -> CheckResult {
@@ -1019,6 +1060,8 @@ fn verify_compiled_program(result: CheckResult) -> Result<CompiledProgram, Error
     if !errors.is_empty() {
         return Err(ErrorReport::from_compile_diagnostics(errors));
     }
+    let mut compiled_modules = Vec::new();
+    let mut proto_base = 0usize;
     for module in &result.modules {
         if module.kind != ModuleKind::Source {
             continue;
@@ -1068,25 +1111,44 @@ fn verify_compiled_program(result: CheckResult) -> Result<CompiledProgram, Error
             mutable_globals: false,
         };
         let options = levitas_executor::vm::RootOptions::default();
-        if let Err(error) =
-            levitas_executor::vm::ir::compile::compile_program_at(&module.stmts, &ctx, options, 0)
-        {
-            let display = module
-                .path
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "<source>".to_string());
-            let diagnostic = TypeDiagnostic::error(
-                Some(display),
-                1,
-                1,
-                None,
-                format!("internal compile error: {}", error.msg()),
-            );
-            return Err(ErrorReport::from_compile_diagnostics(vec![diagnostic]));
+        match levitas_executor::vm::ir::compile::compile_program_at(
+            &module.stmts,
+            &ctx,
+            options,
+            proto_base,
+        ) {
+            Ok((protos, root_id)) => {
+                proto_base += protos.len();
+                compiled_modules.push(CompiledModule {
+                    dotted: module.dotted.clone(),
+                    path: module.path.clone(),
+                    proto_base: proto_base - protos.len(),
+                    protos,
+                    root_id,
+                });
+            }
+            Err(error) => {
+                let display = module
+                    .path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "<source>".to_string());
+                let line = error.line().max(1);
+                let diagnostic = TypeDiagnostic::error(
+                    Some(display),
+                    line,
+                    1,
+                    None,
+                    format!("internal compile error: {}", error.msg()),
+                );
+                return Err(ErrorReport::from_compile_diagnostics(vec![diagnostic]));
+            }
         }
     }
-    Ok(CompiledProgram { result })
+    Ok(CompiledProgram {
+        result,
+        compiled_modules,
+    })
 }
 
 fn reject_compile_result(result: CheckResult) -> Result<(), ErrorReport> {
@@ -1191,5 +1253,28 @@ mod tests {
         assert_eq!(runtime.render(), "Error: line 2: division by zero");
         let line_zero = ErrorReport::new("value", "'return' outside a function", 0, 0, None);
         assert_eq!(line_zero.render(), "Error: 'return' outside a function");
+    }
+
+    #[test]
+    fn compile_pipeline_failure_reports_internal_diagnostic_without_execution() {
+        let mut result = levitas_types::check_source(
+            "function f() -> none { print(1) }\n",
+            &levitas_types::CheckOptions::new(),
+        );
+        assert!(!result.has_errors());
+        result.modules[0].stmts = levitas_syntax::parse_source(
+            "function f(x: int) -> bool { return x is UnknownType }\n",
+        )
+        .expect("parse");
+        result.modules[0].path = Some(PathBuf::from("pipeline_bad.lv"));
+        let err = verify_compiled_program(result).expect_err("pipeline must fail");
+        assert_eq!(err.kind(), "compile");
+        let rendered = err.render();
+        assert!(rendered.contains("pipeline_bad.lv: 1:1: error:"), "{rendered}");
+        assert!(rendered.contains("internal compile error"), "{rendered}");
+        assert!(
+            rendered.contains("UnknownType") || rendered.contains("type-test") || rendered.contains("lower"),
+            "{rendered}"
+        );
     }
 }

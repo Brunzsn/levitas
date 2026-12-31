@@ -79,7 +79,6 @@ fn counter_add(_ctx: &mut dyn HostContext, c: &Counter, args: &[Value]) -> Nativ
 }
 fn counter_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
     HostType::<Counter>::new("counter_value")
-        .module_name("myapp.hosts")
         .read_only_method("get", Arity::exact(0), counter_get)
         .mutating_method("inc", Arity::exact(0), counter_inc)
         .mutating_method("add", Arity::exact(1), counter_add)
@@ -105,10 +104,7 @@ fn seq_step(s: &Seq) -> Result<Option<Value>, HostError> {
     }
 }
 fn seq_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
-    HostType::<Seq>::new("seq_value")
-        .module_name("myapp.hosts")
-        .iterator(seq_step)
-        .build()
+    HostType::<Seq>::new("seq_value").iterator(seq_step).build()
 }
 fn make_seq(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
     seq_descriptor()?.wrap(Seq {
@@ -117,13 +113,33 @@ fn make_seq(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
     })
 }
 
+struct Closable {
+    closed: Cell<bool>,
+}
+fn closable_close(c: &Closable) -> Result<(), HostError> {
+    c.closed.set(true);
+    Ok(())
+}
+fn closable_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
+    HostType::<Closable>::new("closable_value")
+        .close(closable_close)
+        .build()
+}
+fn make_closable(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
+    closable_descriptor()?.wrap(Closable {
+        closed: Cell::new(false),
+    })
+}
+
 fn hosts_module() -> NativeModule {
     NativeModule::new("myapp.hosts")
         .function("counter", Arity::exact(1), make_counter)
         .function("seq", Arity::exact(1), make_seq)
         .function("apply", Arity::exact(2), apply_fn)
+        .function("closable", Arity::exact(0), make_closable)
         .host_type(counter_descriptor().expect("counter handle descriptor"))
         .host_type(seq_descriptor().expect("seq handle descriptor"))
+        .host_type(closable_descriptor().expect("closable handle descriptor"))
 }
 
 // ---- callback capture ----------------------------------------------------
@@ -403,9 +419,7 @@ fn bundled_registry_is_lazy_until_imported() {
         INIT_CALLS.fetch_add(1, Ordering::SeqCst);
         Ok(vec![levitas::NativeExport::constant("v", Value::int(9))])
     }
-    let module = NativeModule::new("std.lazyfake")
-        .constant("v", Value::int(9))
-        .init(lazy_init);
+    let module = NativeModule::new("std.lazyfake").init(lazy_init);
     let (builder, out) = captured();
     let mut interp = builder
         .register_bundled_module(module)
@@ -422,6 +436,40 @@ fn bundled_registry_is_lazy_until_imported() {
         .expect("import");
     assert_eq!(out.text(), "9\n");
     assert_eq!(INIT_CALLS.load(Ordering::SeqCst), 1, "init once on first import");
+    // From-import narrowing also works against the untyped init-hook boundary.
+    interp
+        .run_source(
+            "from std.lazyfake import v\nfunction main() -> none {\n    if v is int { print(v) }\n}\nmain()\n",
+        )
+        .expect("from import");
+    assert_eq!(out.text(), "9\n9\n");
+}
+
+#[test]
+fn init_hook_only_and_private_static_export_modules_are_boundary_any() {
+    fn init_only(_ctx: &mut dyn HostContext) -> Result<Vec<levitas::NativeExport>, HostError> {
+        Ok(vec![levitas::NativeExport::constant("value", Value::int(9))])
+    }
+    fn init_private(_ctx: &mut dyn HostContext) -> Result<Vec<levitas::NativeExport>, HostError> {
+        Ok(vec![levitas::NativeExport::constant("value", Value::int(11))])
+    }
+    let init_only_module = NativeModule::new("std.lazyonly").init(init_only);
+    let private_module = NativeModule::new("std.lazypriv")
+        .constant("_hidden", Value::int(0))
+        .init(init_private);
+    let (builder, out) = captured();
+    let mut interp = builder
+        .register_bundled_module(init_only_module)
+        .register_bundled_module(private_module)
+        .enable_all_bundled_modules()
+        .build()
+        .expect("build");
+    interp
+        .run_source(
+            "import std.lazyonly\nfrom std.lazyonly import value as v1\nfrom std.lazypriv import value as v2\nfunction main() -> none {\n    a = lazyonly.value\n    if a is int { print(a) }\n    if v1 is int { print(v1) }\n    if v2 is int { print(v2) }\n}\nmain()\n",
+        )
+        .expect("init-hook-only boundary imports");
+    assert_eq!(out.text(), "9\n9\n11\n");
 }
 
 // ---- native module registration -------------------------------------------
@@ -1683,6 +1731,9 @@ fn compile_apis_return_verified_program_handle() {
         .expect("compile valid source");
     assert_eq!(program.modules().len(), 1);
     assert!(!program.check_result().has_errors());
+    assert_eq!(program.compiled_modules().len(), 1);
+    assert!(!program.compiled_modules()[0].protos.is_empty());
+    assert!(program.total_proto_count() >= 1);
     assert_eq!(out.text(), "", "compile is verification only");
     let bad = interp
         .compile_source("function f() -> int { return \"no\" }\n")
@@ -1718,5 +1769,163 @@ fn compile_gate_checks_current_sources_stricter_than_runtime_cache() {
             .is_some_and(|p| p.ends_with("util.lv")),
         "{:?}",
         ns2.path()
+    );
+}
+
+#[test]
+fn native_host_protocol_metadata_and_normalized_module_identity() {
+    let module = hosts_module();
+    assert!(
+        module
+            .host_types()
+            .iter()
+            .all(|d| d.module() == Some("myapp.hosts")),
+        "host types without module_name adopt the containing NativeModule identity"
+    );
+    let (builder, out) = captured();
+    let mut interp = builder.native_module(module).build().expect("build");
+    interp
+        .run_source(
+            r#"import myapp.hosts
+function main() -> none {
+    c = hosts.counter(2)
+    if c is hosts.counter_value {
+        g = c.get()
+        if g is int { print(g) }
+    }
+    s = hosts.seq(1)
+    if s is hosts.seq_value {
+        n = s.next()
+        print(n)
+    }
+    cl = hosts.closable()
+    if cl is hosts.closable_value {
+        print(type(cl))
+        cl.close()
+    }
+}
+main()
+"#,
+        )
+        .expect("normalized host identities and protocol hooks work");
+    assert_eq!(out.text(), "2\nIteratorStep { done: false, value: 0 }\nhost\n");
+
+    let close_rejected = interp.check_source(
+        r#"import myapp.hosts
+function main() -> none {
+    s = hosts.seq(1)
+    if s is hosts.seq_value { s.close() }
+}
+main()
+"#,
+    );
+    assert!(close_rejected.has_errors());
+    assert!(
+        close_rejected
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("close") && d.message.contains("no method")),
+        "{:?}",
+        close_rejected.diagnostics
+    );
+
+    let next_rejected = interp.check_source(
+        r#"import myapp.hosts
+function main() -> none {
+    c = hosts.closable()
+    if c is hosts.closable_value { c.next() }
+}
+main()
+"#,
+    );
+    assert!(next_rejected.has_errors());
+    assert!(
+        next_rejected
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("next") && d.message.contains("no method")),
+        "{:?}",
+        next_rejected.diagnostics
+    );
+}
+
+#[test]
+fn native_module_validation_rejects_host_type_collisions_and_protocol_method_collisions() {
+    let colliding = NativeModule::new("myapp.collision")
+        .function("dup_value", Arity::exact(0), make_closable)
+        .host_type(
+            HostType::<Closable>::new("dup_value")
+                .close(closable_close)
+                .build()
+                .expect("descriptor"),
+        );
+    let err = colliding.build().expect_err("value/type collision must fail");
+    assert!(err.contains("same name as a value export"), "{err}");
+
+    let mismatched = HostType::<Closable>::new("mismatched_value")
+        .module_name("other.module")
+        .close(closable_close)
+        .build()
+        .expect("descriptor");
+    let module = NativeModule::new("myapp.mismatch").host_type(mismatched);
+    let err = module.build().expect_err("mismatched defining module must fail");
+    assert!(
+        err.contains("defining module") && err.contains("other.module"),
+        "{err}"
+    );
+
+    let next_collision = HostType::<Counter>::new("iter_next")
+        .iterator(|_c: &Counter| Ok(None))
+        .read_only_method("next", Arity::exact(0), counter_get)
+        .build()
+        .expect("descriptor");
+    let module = NativeModule::new("myapp.next_collision").host_type(next_collision);
+    let err = module.build().expect_err("next protocol collision must fail");
+    assert!(err.contains("method 'next'") && err.contains("iterator hook"), "{err}");
+
+    let close_collision = HostType::<Counter>::new("closable_close")
+        .close(|_c: &Counter| Ok(()))
+        .read_only_method("close", Arity::exact(0), counter_get)
+        .build()
+        .expect("descriptor");
+    let module = NativeModule::new("myapp.close_collision").host_type(close_collision);
+    let err = module.build().expect_err("close protocol collision must fail");
+    assert!(err.contains("method 'close'") && err.contains("close hook"), "{err}");
+}
+
+#[test]
+fn compile_file_retains_compiled_artifacts_for_multi_module_native_graph() {
+    let project = TempProject::new("compile-artifacts");
+    project.write("util.lv", "value: int = 41\n");
+    project.write(
+        "main.lv",
+        "import util\nimport myapp.calc\nfunction main() -> none {\n    r = calc.add(util.value, 1)\n    if r is int { print(r) }\n}\nmain()\n",
+    );
+    let (builder, out) = captured();
+    let interp = builder
+        .project_root(&project.dir)
+        .native_module(calc_module())
+        .build()
+        .expect("build");
+    let program = interp
+        .compile_file(project.path("main.lv"))
+        .expect("compile_file multi-module project");
+    assert_eq!(out.text(), "", "compile is verification only");
+    let main = program.compiled_module("main").expect("main artifact");
+    let util = program.compiled_module("util").expect("util artifact");
+    for artifact in [main, util] {
+        assert!(!artifact.protos.is_empty());
+        assert!(artifact.root_proto().is_some());
+        assert_eq!(artifact.root_id, artifact.proto_base + artifact.protos.len() - 1);
+    }
+    assert!(program.total_proto_count() >= 2);
+    assert!(
+        program
+            .check_result()
+            .modules
+            .iter()
+            .any(|m| m.dotted == "myapp.calc" && m.kind == levitas::ModuleKind::Native),
+        "{:?}",
+        program.check_result().modules.iter().map(|m| (&m.dotted, m.kind)).collect::<Vec<_>>()
     );
 }
