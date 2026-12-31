@@ -5,7 +5,7 @@ specification (`SPEC.md`). The spec defines language behavior and compatibility
 contracts; this document defines crate boundaries and data flow so runtime and
 tooling share one front end without adding startup cost to scripts.
 
-The 0.2.0 design has a single checked compiler and execution path:
+Levitas has a single checked compiler and execution path:
 
 ```text
 source text (.lv)
@@ -23,8 +23,7 @@ and REPL inputs all typecheck the reachable module graph before any module body
 executes (SPEC §4.13, §9.5, §12). Types are erased before HIR/bytecode; the
 runtime keeps exact `int` and `float` representations and only the dynamic
 checks that remain observable (overflow, bounds, missing keys, NaN, `any`
-narrowing, host boundaries). The 0.1.0 tree in this repository is mid-migration
-to this architecture; see "Static type-checking front end" below and SPEC §14.4.
+narrowing, host boundaries). See "Static type-checking front end" below.
 
 ## Layers
 
@@ -301,7 +300,7 @@ runtime adaptation state, if added later, is per isolate.
      table; core protos are mirrored through `SharedCoreProto` snapshots for
      isolate program sharing and transfer, where `PreparedModuleTransfer`
      records/checks the shared core program length.
-5. **Runtime adaptation and future tiers (optional, not part of 0.1.0).**
+5. **Runtime adaptation and future tiers (optional, not part of 0.2.0).**
    - If profiling shows a need, per-isolate quickening/inline caches can be
      added on top of the immutable core bytecode; they never become new
      semantic opcodes or mutate shared protos.
@@ -414,7 +413,9 @@ runtime adaptation state, if added later, is per isolate.
   `vm::ir`/`vm::bytecode` re-export facades preserve the non-contractual
   compile/disassembly surface used by benchmarks, tests, and the CLI.
   `levitas-repl`, `levitas-test`, and the public `levitas` embedding crate
-  use syntax directly; tooling crates are only invoked by the CLI subcommands.
+  depend on `levitas-types` for the compile gate (the repl/test crates gate
+  each input/test file; the embedding facade gates all public execution entry
+  points); tooling crates are only invoked by the CLI subcommands.
 - `levitas-abi` has no dependencies. `levitas-plugin` depends on
   `levitas-abi`; `levitas-plugin-loader` depends on `levitas-abi` and
   `levitas-core`.
@@ -428,11 +429,9 @@ The crate boundaries, the layered IR/core-ISA pipeline, and the core runtime
 are in place as the only compiler/execution path. Deliberately left for
 incremental feature work inside these boundaries:
 
-- implementation of the 0.2.0 static typing pivot: `levitas-types` crate,
-  type annotations/generics/typed patterns in the syntax AST/parser, the
-  compile gate in `lv check`/`lv build`/`lv run`/REPL/test and embedding APIs,
-  split `int`/`float` runtime semantics, typed stdlib/host signature catalog,
-  and corpus migration (SPEC §14.4);
+- remaining 0.2.0 library/tooling gaps: `std.test`, `std.random`, and
+  `std.regex` modules, the full canonical formatter layout/comment rules, and
+  lint rule configuration/registry completion (SPEC §14.4);
 - lossless CST/Doc-IR formatter over the existing trivia/token spans and type
   annotation syntax;
 - parser error recovery and multiple syntax diagnostics;

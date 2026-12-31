@@ -2,14 +2,9 @@
 
 Version: **0.2.0** (`lv 0.2.0`)
 
-Status: **Living specification.** This document is the design source of truth
-for Levitas and is kept ahead of the reference implementation: design decisions
-are recorded here first, then implemented accordingly. Version 0.2.0 is the
-static-typing pivot: the normative language in §§2–11 is strictly statically
-typed and has a mandatory compile/check gate before execution. The 0.1.0
-implementation currently in the tree still implements the previous dynamic
-semantics while the migration described in §14.4 proceeds; where this document
-and the current interpreter disagree, this specification is authoritative.
+Status: **Current specification.** Levitas is a strictly statically typed
+language with a mandatory parse/typecheck compile gate before execution. Types
+are erased before bytecode runs.
 
 Levitas is a general-purpose, statically typed scripting language implemented
 in Rust. It is designed to be **welcoming to people coming from high-level
@@ -22,10 +17,9 @@ modules can be backed by Rust code.
 
 ### How to read this document
 
-The specification is organized by topic. Every section from §2 through §13 is
-**normative design** for Levitas, whether or not the reference interpreter
-already implements it; there is no separate "core" versus "future" part.
-Current implementation status is tracked separately in §14.4.
+The specification is organized by topic. Sections §2 through §13 are
+**normative** for Levitas. Language status, policy, and remaining gaps are in
+§§14–15.
 
 | Part | Sections | Meaning |
 |---|---|---|
@@ -36,10 +30,7 @@ Current implementation status is tracked separately in §14.4.
 
 Terms used throughout:
 
-- **Specified / normative** — part of the Levitas design in this document,
-  regardless of whether the current interpreter implements it yet.
-- **Implementation status** — what the reference interpreter actually
-  implements and where it lags the specification; tracked in §14.4.
+- **Normative** — required behavior specified in this document.
 - **Compile gate** — the mandatory parse + whole-module-graph typecheck that
   must succeed before any module body executes. `lv check`, `lv run`,
   `lv build`, `lv test`, and the REPL all use it.
@@ -47,11 +38,6 @@ Terms used throughout:
 - **Non-goal** — deliberately rejected for the core language (§14.3).
 - **Reference detail** — an implementation behavior recorded for completeness;
   not a compatibility guarantee (for example, exact diagnostic wording).
-
-This specification is kept **ahead of the implementation**: design decisions are
-recorded here first and the interpreter follows. Where this document and the
-current interpreter disagree, the specification is authoritative and the
-interpreter is to be updated (§14.4).
 
 ---
 
@@ -366,16 +352,12 @@ to meet first. Each is a consequence of the principles above, not an accident:
   declaration and only between operands of the same static type (§4.10,
   §4.11). Cells, host values, tasks, channels, and modules compare by identity.
 
-### 1.5 Specification and implementation status
+### 1.5 Implementation status
 
-This document specifies the full 0.2.0 static-typing design; the reference
-implementation in the tree is mid-migration from the 0.1.0 dynamic semantics.
-The normative language requires the compile gate everywhere; the current
-interpreter does not yet run the type checker, uses the unified `number` type,
-and uses dynamic truthiness/pattern checks. Section §14.4 tracks the migration
-and remaining standard-library/tooling gaps. Where this specification and the
-current interpreter disagree, the specification is authoritative and the
-interpreter is to be updated.
+Levitas 0.2.0 provides the whole-graph compile gate, type syntax and checker,
+split `int`/`float` runtime semantics, typed stdlib/host catalog, and gate
+integration across `lv check`/`lv build`/`lv run`/`lv test`/REPL and the
+public embedding API. Remaining library/tooling gaps are listed in §14.4.
 
 ---
 
@@ -5420,9 +5402,9 @@ lv version                             same as --version
   clean, 1 on errors. It is the fast verification command for editors and CI.
 - **`lv build`** runs the full front end and compiler: the compile gate plus
   HIR normalization, SSA construction/optimization, LIR lowering, and core
-  bytecode encoding/verification (§13.4). In this pivot release it writes no
-  on-disk artifact yet; success means the whole reachable graph typechecked
-  and compiled to verified bytecode. Exit 0 when clean, 1 on errors.
+  bytecode encoding/verification (§13.4). It writes no on-disk artifact;
+  success means the whole reachable graph typechecked and compiled to verified
+  bytecode. Exit 0 when clean, 1 on errors.
 - **Diagnostics** are printed to stderr as `PATH:LINE:COL: error: MESSAGE`
   (or `warning: MESSAGE` for lint warnings), with optional notes/labels.
   Exit codes are: `0` clean; `1` errors (compile/type/load/runtime errors,
@@ -5801,10 +5783,9 @@ contract (see §15.4). Any implementation must satisfy these requirements:
 
 ## 14. Language Status, Non-Goals, and Implementation Status
 
-All design sections (§§2–13) are normative; there is no core-versus-future
-split. This section records the stable commitments, candidates still under
-consideration, deliberate non-goals, and the current implementation status and
-migration gaps of the reference tree.
+All design sections (§§2–13) are normative. This section records the stable
+commitments, candidates still under consideration, deliberate non-goals, and
+the current implementation status and remaining gaps.
 
 ### 14.1 Stable core commitments
 
@@ -5865,8 +5846,8 @@ The following are not expected to change as Levitas grows:
   compile gate stays lean and is measured with startup (§12, §13).
 - Deterministic execution whose observable static and runtime semantics
   conform to this specification, independent of internal execution strategy.
-- Concurrency architecture (settled and retained from the runtime baseline,
-  validated by the conformance and leak-regression suites of §13.5): isolates
+- Concurrency architecture (settled and validated by the conformance and
+  leak-regression suites of §13.5): isolates
   with private heaps execute in parallel, each isolate runs a cooperative
   single-threaded FIFO executor, async calls are lazy and typed as `task<T>`,
   tasks are structured under owners with persistent cooperative cancellation
@@ -5977,78 +5958,65 @@ requires an explicit spec revision; they are not merely unimplemented:
   cancellation but never schedule another task. CPU-bound work uses isolates or
   explicit `await std.task.yield_now()` (§6.7).
 
-### 14.4 Current implementation status and 0.2.0 migration
+### 14.4 Implementation status
 
-Version 0.2.0 of this specification is the static-typing pivot. The reference
-tree currently in this repository is the 0.1.0 dynamic implementation; the
-normative static semantics of §§2–11 are ahead of it, and the compile gate,
-type checker, split-number runtime semantics, typed standard-library signature
-catalog, and migrated corpus are the active implementation gaps. Where the
-tree and this specification disagree, this specification is authoritative.
+Levitas 0.2.0 provides:
 
-**Retained implementation baseline (0.1.0 runtime features being preserved):**
-newline-aware parsing, function-wide locals and by-value captures, COW value
-semantics and places, NaN-key rejection, bytes, formatted strings, `elif`,
-defaults and keyword arguments, nominal records/enums and pattern matching,
-catchable errors with `try`/`catch`/`finally`/`throw`, modules and imports with
-project-root resolution, host values and native modules (including dynamically
-loaded plugins through the versioned C ABI, §10.8), the embedding API, the
-scoped cycle collector for `std.cell`/`task`/`channel` shared-handle cycles,
-the concurrency runtime of §§6.7 and 10.7 (async/await syntax, per-isolate FIFO
-task executors and structured scope closing, persistent cooperative
-cancellation and shielding, nested `std.task.scope`/`std.task.shield` tasks,
-bounded channels with atomic multi-wait registration, isolates with transfer
-snapshots and reachable module-environment transfer, the channel-graph cycle
-collector, the async host-operation ABI, and `std.time.sleep`), and the
-bundled `std.cell`, `std.math`, `std.json`, `std.task`, `std.channel`,
-`std.isolate`, `std.time`, `std.fs`, `std.env`, and `std.process` modules. The
-execution engine satisfies the layered optimization and stable-core
-requirements of §13.4; compiled program code is immutable and shared across
-isolates.
+- **Static type system and compile gate:** `levitas-types` supports type
+  annotations, generics with `Eq`/`Ord`/`Key` constraints, `T?` and `any`
+  narrowing, bidirectional inference and constraint solving, exhaustive
+  matching, definite assignment, read-only mutation rules, typed module
+  interfaces, prelude records, and a builtin/method/stdlib/native-module/host
+  signature catalog. It checks the whole reachable module graph before
+  execution.
+- **Split `int`/`float` runtime:** `int` and `float` are distinct runtime types
+  (`type(1) == "int"`, `type(1.0) == "float"`); arithmetic and comparison
+  require matching types with no implicit mixing; `/` and `**` produce `float`;
+  int-only sites reject floats; numeric map keys and equality are separated by
+  type; `Pair`/`RecvResult`/`IteratorStep` records are returned where specified.
+- **Gate integration:** `lv check`, `lv build` (typecheck plus full IR/bytecode
+  compile and verification; no on-disk artifact), `lv run`, `lv test`, the typed
+  persistent REPL, and the public `levitas` embedding facade
+  (`run_source`/`run_file`/`load_module` plus check/compile APIs) enforce the
+  compile gate before any module body executes. Native modules, enabled
+  bundled-module subsets, and ordered dynamic-plugin search dirs resolve into
+  typed interfaces; untyped native/plugin exports remain `any` boundaries
+  requiring narrowing. `lv lint` is syntax/style-only; `lv fmt` formats code
+  and type syntax without typechecking.
+- **Corpus:** all 391 checked-in `.lv` fixture/benchmark scripts typecheck via
+  the bench checker harness; Rust tests on gated public paths use typed source
+  and compile-rejection tests. Internal `levitas-executor` tests cover runtime
+  semantics through the low-level engine APIs.
+- **Runtime features:** newline-aware parsing, function-wide locals and
+  by-value captures, COW value semantics and places, NaN-key rejection, bytes,
+  formatted strings, `elif`, defaults and keyword arguments, nominal
+  records/enums and pattern matching, catchable errors with
+  `try`/`catch`/`finally`/`throw`, modules and imports with project-root
+  resolution, host values and native modules (including dynamically loaded
+  plugins through the versioned C ABI, §10.8), the embedding API, the scoped
+  cycle collector for shared-handle cycles, and the concurrency runtime of
+  §§6.7 and 10.7 (async/await, per-isolate FIFO executors, structured scope
+  closing, cancellation/shielding, nested `std.task.scope`/`shield`, bounded
+  channels with atomic multi-wait, isolates with transfer snapshots and
+  reachable module-environment transfer, channel-graph collector, async host
+  operations, and `std.time.sleep`). The execution engine satisfies the
+  layered optimization and stable-core requirements of §13.4; compiled program
+  code is immutable and shared across isolates.
 
-**0.2.0 migration gaps (not yet implemented in the tree):**
-
-- **Static type system and compile gate:** no `levitas-types`/checker crate,
-  type syntax in AST/parser, inference/constraint solver, exhaustiveness
-  checker, `any` narrowing, or whole-graph typechecking yet; `lv run` currently
-  executes the dynamic semantics without a compile gate.
-- **Split `int`/`float` semantics:** the runtime still uses the unified
-  `number` type (`type(1) == "number"`, mixed numeric arithmetic/equality,
-  runtime float-to-integer coercion); all operator, conversion, builtin,
-  stdlib, formatting, and diagnostic updates required by §§4–10 remain.
-- **Typed stdlib/host catalog:** builtins, methods, and bundled/native module
-  signatures, host nominal types, typed plugin declarations, and `any` boundary
-  marking are not yet wired into a compiler signature catalog.
-- **Collection/API updates:** homogeneous containers require replacing
-  heterogeneous pairs (`enumerate`/`map.items()`/channel receive results) with
-  typed `Pair`/`Record`/`Result` step shapes as specified in §§7, 8, 10.5–10.7;
-  optional-return APIs (`map.get`, `std.env.get`, `std.process.which`, etc.)
-  are not yet marked `T?`.
-- **CLI/embedding:** `lv check`/`lv build` commands, typecheck-gated `lv run`/
-  `test`/REPL, typed embedding check/compile APIs, typed formatter/lint
-  updates, and compile-fail diagnostics are not yet implemented; `lv lint`
-  still contains checks that move to the type checker.
-- **Corpus migration:** the 391 `.lv` fixtures and 1,351 Rust tests still use
-  dynamic/type-error runtime expectations and mixed-number semantics; they
-  need annotation updates, compile-fail conversion, and split-number rewrites
-  as described in §1.5 and §12.
-- **Pre-existing 0.1.0 library/tooling gaps still apply:** `std.test` and the
-  remaining planned bundled modules (`std.random`, `std.regex`) are not yet
-  implemented; formatter canonical layout/comment placement and the full lint
-  rule registry remain to be built.
+**Remaining library/tooling gaps:** `std.test` and the planned
+`std.random`/`std.regex` modules are not implemented; the formatter's full
+canonical layout/comment placement and the lint rule registry/configuration
+remain to be built; on-disk serialization of `lv build` artifacts is deferred
+(§14.2, §15.4).
 
 ---
-
 ## 15. Compatibility and Change Policy
 
 ### 15.1 Versioning
 
-- The specification is kept ahead of the implementation; the version number
-  tracks the language design/release line, while this document is the design
-  target for the next implementation work. Version 0.2.0 is a deliberate
-  breaking pivot from the 0.1.0 dynamically typed design to strict static
-  typing, split `int`/`float`, and a mandatory compile gate; the migration
-  status is tracked in §14.4.
+- The version number tracks the language design/release line. Version 0.2.0
+  is a breaking release with strict static typing, split `int`/`float`, and a
+  mandatory compile gate; remaining library/tooling gaps are tracked in §14.4.
 - Pre-1.0 releases may add features and revise behavior, but each change is
   reflected in this document and noted in the changelog. Patch releases fix
   bugs and diagnostics without intentional semantic change. 1.0 is expected to

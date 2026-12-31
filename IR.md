@@ -5,7 +5,7 @@ representation and its lowering to the bytecode VM. It is subordinate to
 `SPEC.md` (language behavior and conformance requirements) and expands on the
 VM pipeline in `ARCHITECTURE.md`.
 
-Status: 0.2.0 design target (implementation migration tracked in SPEC §14.4).
+Status: current implementation design.
 The compiler and runtime use this layered path as their only path:
 checked AST (static type gate in `levitas-types`, types erased) -> HIR -> HIR
 normalization -> block-parameter SSA CFG -> verifier-gated SSA optimization ->
@@ -83,7 +83,7 @@ exhaustiveness/definite assignment/read-only mutation, and validates `any`
 narrowing. Type annotations and inferred types are erased before HIR; HIR/SSA/
 LIR/bytecode contain no type metadata and do not perform type inference.
 
-The pivot's split `int`/`float` semantics are represented by the existing
+The split `int`/`float` semantics are represented by the existing
 runtime numeric value tags (`Int` vs `Float`) and updated operator/constant
 semantics, not by IR type annotations: static checking guarantees source
 operators receive same-type operands, while remaining runtime checks
@@ -727,7 +727,7 @@ diagnostic dumps are non-contractual.
 
 ## Implementation status and validation
 
-The IR/core-ISA migration is complete: the legacy specialized compiler,
+The IR/core-ISA implementation is complete: the legacy specialized compiler,
 legacy opcode set, fusion/deferred-source metadata tables, legacy proto
 format, and legacy runtime dispatch/fast-path are removed. Behavior coverage
 lives in the executor's integration and allocation tests, which now exercise
