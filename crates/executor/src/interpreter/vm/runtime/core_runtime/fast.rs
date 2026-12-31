@@ -1249,6 +1249,38 @@ pub(in crate::interpreter) fn try_core_fast_step(
                 return false;
             }
             match desc.method_id {
+                MethodId::Copy => {
+                    if !desc.args.is_empty() {
+                        return false;
+                    }
+                    let result = match &desc.receiver {
+                        CoreMethodReceiver::Place(place) => {
+                            if !place.segments.is_empty() {
+                                return false;
+                            }
+                            let CoreSlotRef::Local(local) = place.root else {
+                                return false;
+                            };
+                            let Some(Some(value)) = regs.get(local as usize) else {
+                                return false;
+                            };
+                            value.clone()
+                        }
+                        CoreMethodReceiver::Value(source) => {
+                            let Some(value) = fast_take_operand(proto, regs, *source) else {
+                                return false;
+                            };
+                            value
+                        }
+                    };
+                    regs[a_idx] = if desc.discard {
+                        Some(Value::None)
+                    } else {
+                        Some(result)
+                    };
+                    *ip = next;
+                    true
+                }
                 MethodId::Get => {
                     if !matches!(desc.args.len(), 1 | 2) {
                         return false;

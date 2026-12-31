@@ -12,7 +12,7 @@ pub enum BinaryOp {
 }
 
 use crate::error::{err_kind, err_kind_static, IResult};
-use crate::number::{numbers_cmp, Number};
+use crate::number::Number;
 use crate::value::{validate_map_key, StrVal, Value};
 use std::cmp::Ordering;
 
@@ -472,7 +472,7 @@ fn slice_str(sval: &StrVal, start: Option<&Value>, stop: Option<&Value>, step: i
 /// Python-style slicing for lists and strings: [start:stop:step], all parts optional.
 pub fn index_slice(base: &Value, start: Option<&Value>, stop: Option<&Value>, step: Option<&Value>, line: usize) -> IResult<Value> {
     let step: i64 = match step { Some(v) => to_i64(v, line, "slice step")?, None => 1 };
-    if step == 0 { return Err(err_kind(line, "value", "slice step cannot be zero")); }
+    if step == 0 { return Err(err_kind_static(line, "value", "slice step cannot be zero")); }
 
     if let Value::Str(s) = base {
         return slice_str(s, start, stop, step, line);
@@ -588,7 +588,7 @@ pub fn to_i64(value: &Value, line: usize, what: &str) -> IResult<i64> {
 pub fn to_byte(value: &Value, line: usize) -> IResult<u8> {
     let n = to_i64(value, line, "byte")?;
     if !(0..=255).contains(&n) {
-        return Err(err_kind(line, "value", "byte value must be in 0..255"));
+        return Err(err_kind_static(line, "value", "byte value must be in 0..255"));
     }
     Ok(n as u8)
 }
@@ -674,8 +674,9 @@ pub fn expect_number(value: &Value, line: usize, what: &str) -> IResult<Number> 
 pub fn compare_values(a: &Value, b: &Value, line: usize) -> IResult<Ordering> {
     match (a, b) {
         (Value::Number(x), Value::Number(y)) => match (x, y) {
-            (Number::Int(_), Number::Int(_)) | (Number::Float(_), Number::Float(_)) => {
-                numbers_cmp(*x, *y).ok_or_else(|| err_kind(line, "value", "cannot compare NaN"))
+            (Number::Int(x), Number::Int(y)) => Ok(x.cmp(y)),
+            (Number::Float(x), Number::Float(y)) => {
+                x.partial_cmp(y).ok_or_else(|| err_kind_static(line, "value", "cannot compare NaN"))
             }
             _ => Err(err_kind_static(
                 line,
@@ -694,7 +695,7 @@ pub fn compare_values(a: &Value, b: &Value, line: usize) -> IResult<Ordering> {
 }
 
 fn integer_overflow(line: usize) -> crate::error::RuntimeError {
-    err_kind(line, "value", "integer overflow")
+    err_kind_static(line, "value", "integer overflow")
 }
 
 pub fn apply_unary(op: UnaryOp, v: &Value, line: usize) -> IResult<Value> {
@@ -708,7 +709,7 @@ pub fn apply_unary(op: UnaryOp, v: &Value, line: usize) -> IResult<Value> {
         // 'await' is a VM suspension (SPEC 6.7), never a plain unary
         // operation: the compiler emits OP_AWAIT, handled by the task
         // scheduler. Reaching this arm is an internal error.
-        UnaryOp::Await => Err(err_kind(line, "value", "internal error: 'await' outside the async VM")), 
+        UnaryOp::Await => Err(err_kind_static(line, "value", "internal error: 'await' outside the async VM")),
     }
 }
 
@@ -716,7 +717,7 @@ pub fn repeat(value: &Value, count: i64, line: usize) -> IResult<Value> {
     if count <= 0 {
         return Ok(match value { Value::Str(_) => Value::str(""), Value::Bytes(_) => Value::bytes(vec![]), _ => Value::list(vec![]) });
     }
-    if count > 1_000_000 { return Err(err_kind(line, "value", "repeat count is too large")); }
+    if count > 1_000_000 { return Err(err_kind_static(line, "value", "repeat count is too large")); }
     Ok(match value {
         Value::Str(s) => Value::str_owned(s.repeat(count as usize)),
         Value::Bytes(data) => {
@@ -829,7 +830,7 @@ pub fn apply_binary(op: BinaryOp, l: &Value, r: &Value, line: usize) -> IResult<
         BinaryOp::Shl | BinaryOp::Shr => {
             let x = to_i64(l, line, "bitwise operand")?;
             let n = to_i64(r, line, "bitwise operand")?;
-            if !(0..64).contains(&n) { return Err(err_kind(line, "value", "shift count out of range")); }
+            if !(0..64).contains(&n) { return Err(err_kind_static(line, "value", "shift count out of range")); }
             let n = n as u32;
             Ok(Value::int(if op == BinaryOp::Shl { x.wrapping_shl(n) } else { x.wrapping_shr(n) }))
         }
@@ -890,11 +891,11 @@ fn mul_numbers(a: Number, b: Number, line: usize) -> IResult<Value> {
 fn div_numbers(a: Number, b: Number, line: usize) -> IResult<Value> {
     match (a, b) {
         (Number::Int(x), Number::Int(y)) => {
-            if y == 0 { return Err(err_kind(line, "zero_division", "division by zero")); }
+            if y == 0 { return Err(err_kind_static(line, "zero_division", "division by zero")); }
             Ok(Value::float(x as f64 / y as f64))
         }
         (Number::Float(x), Number::Float(y)) => {
-            if y == 0.0 { return Err(err_kind(line, "zero_division", "division by zero")); }
+            if y == 0.0 { return Err(err_kind_static(line, "zero_division", "division by zero")); }
             Ok(Value::float(x / y))
         }
         _ => unreachable!("same-type numeric pair checked by caller"),
@@ -943,11 +944,11 @@ fn numeric_binary(op: BinaryOp, a: Number, b: Number, line: usize) -> IResult<Va
         BinaryOp::Div => div_numbers(a, b, line),
         BinaryOp::Rem => match (a, b) {
             (Number::Int(x), Number::Int(y)) => {
-                if y == 0 { return Err(err_kind(line, "zero_division", "division by zero (in '%')")); }
+                if y == 0 { return Err(err_kind_static(line, "zero_division", "division by zero (in '%')")); }
                 if x == i64::MIN && y == -1 { Ok(Value::int(0)) } else { Ok(Value::int(x % y)) }
             }
             (Number::Float(x), Number::Float(y)) => {
-                if y == 0.0 { return Err(err_kind(line, "zero_division", "division by zero (in '%')")); }
+                if y == 0.0 { return Err(err_kind_static(line, "zero_division", "division by zero (in '%')")); }
                 Ok(Value::float(x % y))
             }
             _ => unreachable!("same-type numeric pair checked by caller"),
