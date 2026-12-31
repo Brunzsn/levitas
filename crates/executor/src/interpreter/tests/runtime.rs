@@ -501,6 +501,137 @@ fn shared_program_floor_keeps_post_floor_escapes_reclaimable() {
 }
 
 #[test]
+fn frozen_shared_prefix_quarantine_stays_immutable_and_post_floor_retries_reclaim() {
+    let dir = std::env::temp_dir().join(format!(
+        "levitas-executor-module-frozen-quarantine-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp project");
+    std::fs::write(
+        dir.join("b.lv"),
+        "from std.cell import cell\nstore: cell<(x: int) -> int> = cell((x: int) => x)\n",
+    )
+    .expect("write b");
+    std::fs::write(
+        dir.join("a.lv"),
+        "import b\n_offset: int = 10\nrecord FrozenRec { value }\nfunction _f(x: int) -> int { return x + _offset }\nb.store.set(_f)\nthrow \"a-boom\"\n",
+    )
+    .expect("write a");
+    let mut interp = Interpreter::new();
+    interp.register_bundled_modules().expect("bundled modules");
+    interp.set_project_root(dir.clone());
+    let run = |interp: &mut Interpreter, src: &str| {
+        let tokens = lexer::lex(src).expect("lex");
+        let stmts = parser::parse(tokens).expect("parse");
+        interp.run_repl(&stmts)
+    };
+    run(&mut interp, "import b\n").expect("import b");
+    assert!(run(&mut interp, "import a\n").is_err());
+
+    let frozen_id = *interp
+        .quarantined_modules
+        .keys()
+        .next()
+        .expect("escaped module quarantined");
+    let frozen_cp = interp
+        .quarantined_modules
+        .get(&frozen_id)
+        .cloned()
+        .expect("frozen checkpoint");
+    assert!(frozen_cp.proto_len > 0);
+    let active_before = interp.core_proto_count();
+    let nominal_before = interp.nominal_type_count();
+    let env_identity = interp.loader.modules[frozen_id].identity.clone();
+    let frozen_ptrs: Vec<usize> = (frozen_cp.proto_base..frozen_cp.proto_base + frozen_cp.proto_len)
+        .map(|slot| Rc::as_ptr(&interp.vm_core_protos[slot]) as usize)
+        .collect();
+
+    let mut dest = Interpreter::new();
+    dest.share_compiled_program_from(&interp)
+        .expect("share compiled program");
+    let floor = interp.shared_proto_floor.get();
+    assert!(floor >= frozen_cp.proto_base + frozen_cp.proto_len);
+    assert_eq!(interp.core_proto_count(), active_before);
+    assert_eq!(interp.nominal_type_count(), nominal_before);
+
+    let b_id = interp
+        .loader
+        .modules
+        .iter()
+        .position(|env| env.display == "b")
+        .expect("b module");
+    let clear_store = |interp: &mut Interpreter| {
+        let store = interp.loader.modules[b_id]
+            .global_get("store")
+            .cloned()
+            .expect("store binding");
+        let Value::Cell(store) = store else {
+            panic!("store must be a cell");
+        };
+        store.set(Value::None);
+    };
+    clear_store(&mut interp);
+    interp.reclaim_unreachable_quarantined_modules();
+    assert!(
+        interp.quarantined_modules.contains_key(&frozen_id),
+        "frozen quarantine must stay alive beneath shared floor"
+    );
+    assert_eq!(interp.core_proto_count(), active_before);
+    assert_eq!(interp.nominal_type_count(), nominal_before);
+    assert!(interp.loader.modules[frozen_id].quarantined);
+    assert_eq!(interp.loader.modules[frozen_id].identity, env_identity);
+    for (offset, expected) in frozen_ptrs.iter().enumerate() {
+        let slot = frozen_cp.proto_base + offset;
+        assert_eq!(Rc::as_ptr(&interp.vm_core_protos[slot]) as usize, *expected);
+    }
+    let frozen_record = interp.vm_core_protos
+        [frozen_cp.proto_base..frozen_cp.proto_base + frozen_cp.proto_len]
+        .iter()
+        .find_map(|proto| {
+            proto.constants.iter().find_map(|value| match value {
+                Value::RecordType(typ) => Some(typ.clone()),
+                _ => None,
+            })
+        })
+        .expect("frozen record constant");
+    let canonical = interp
+        .nominal_types
+        .borrow_mut()
+        .canonical_or_insert_record(frozen_record.clone());
+    assert!(
+        Rc::ptr_eq(&canonical, &frozen_record),
+        "frozen nominal registry entry must remain canonical"
+    );
+
+    let mut samples = Vec::new();
+    for _ in 0..4 {
+        assert!(run(&mut interp, "import a\n").is_err());
+        assert!(interp.quarantined_modules.contains_key(&frozen_id));
+        assert_eq!(interp.quarantined_modules.len(), 2);
+        samples.push((
+            interp.core_proto_count(),
+            interp.nominal_type_count(),
+            interp.module_env_count(),
+            interp.vm_core_protos.len(),
+        ));
+    }
+    assert!(
+        samples.iter().all(|sample| *sample == samples[0]),
+        "post-floor escaping retries must reclaim and stay bounded: {:?}",
+        samples
+    );
+    clear_store(&mut interp);
+    interp.reclaim_unreachable_quarantined_modules();
+    assert!(interp.quarantined_modules.contains_key(&frozen_id));
+    assert_eq!(interp.quarantined_modules.len(), 1);
+    assert_eq!(interp.core_proto_count(), active_before);
+    assert_eq!(interp.nominal_type_count(), nominal_before);
+    assert_eq!(interp.loader.modules[frozen_id].identity, env_identity);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn nursery_sweep_reclaims_new_cycle_under_large_retained_heap() {
     let mut interp = Interpreter::new();
     interp.register_bundled_modules().expect("bundled modules");

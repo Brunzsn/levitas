@@ -1413,8 +1413,16 @@ impl Interpreter {
     }
 
     fn release_quarantined_module(&mut self, id: usize) {
+        let floor = self.shared_proto_floor.get();
+        if let Some(checkpoint) = self.quarantined_modules.get(&id) {
+            if checkpoint.proto_len > 0 && checkpoint.proto_base < floor {
+                return;
+            }
+        }
         let checkpoint = self.quarantined_modules.remove(&id);
-        let keep_tail_free = !self.quarantined_modules.is_empty();
+        let keep_tail_free = self.quarantined_modules.values().any(|checkpoint| {
+            !(checkpoint.proto_len > 0 && checkpoint.proto_base < floor)
+        });
         if let Some(checkpoint) = checkpoint {
             self.release_quarantined_compile_state(&checkpoint, keep_tail_free);
         }
@@ -1446,7 +1454,15 @@ impl Interpreter {
                 })
                 .collect();
             let mut released = false;
+            let floor = self.shared_proto_floor.get();
             for (id, identity) in candidates {
+                if let Some(checkpoint) = self.quarantined_modules.get(&id) {
+                    if checkpoint.proto_len > 0 && checkpoint.proto_base < floor {
+                        // Frozen below the immutable shared-program floor:
+                        // keep env, nominal declarations, and protos alive.
+                        continue;
+                    }
+                }
                 if identity.is_empty()
                     || !self.external_state_references_failed_module(id, id, &identity)
                 {
@@ -1477,6 +1493,20 @@ impl Interpreter {
                 let env = &self.loader.modules[id];
                 (env.body_started, env.init_checkpoint.clone())
             };
+            let frozen_below_floor = checkpoint
+                .as_ref()
+                .is_some_and(|checkpoint| self.checkpoint_is_frozen_below_shared_floor(checkpoint));
+            if frozen_below_floor {
+                if let Some(checkpoint) = checkpoint {
+                    self.quarantined_modules.insert(id, checkpoint);
+                    if let Some(env) = self.loader.modules.get_mut(id) {
+                        env.quarantined = true;
+                        env.body_started = false;
+                        env.init_checkpoint = None;
+                    }
+                }
+                continue;
+            }
             if body_started && self.module_env_has_escaped_values(id) {
                 if let Some(checkpoint) = checkpoint {
                     self.quarantined_modules.insert(id, checkpoint);

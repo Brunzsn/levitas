@@ -151,6 +151,15 @@ pub trait HostContext {
 
 pub type CallbackScope = RefCell<HashMap<u64, Value>>;
 
+struct CallbackScopeEntry {
+    scope: Weak<CallbackScope>,
+    /// Parse-safe pending removal list for this callback scope token. Shared
+    /// with the token's Callback owners and the owning thread registry, so an
+    /// off-thread last drop has somewhere thread-safe to enqueue without a
+    /// process-global queue tied to dead threads.
+    pending: Arc<std::sync::Mutex<Vec<u64>>>,
+}
+
 thread_local! {
     /// Thread-local registry of callback scopes created on this thread.
     /// A Callback is a Send + Sync token so it may be stored inside a
@@ -158,52 +167,71 @@ thread_local! {
     /// callees stay isolate-thread-local values: resolve() looks the
     /// token up only on the originating thread, and callbacks invoked
     /// from another thread/isolate fail with a catchable host error.
-    static CALLBACK_SCOPES: RefCell<HashMap<u64, Weak<CallbackScope>>> =
+    static CALLBACK_SCOPES: RefCell<HashMap<u64, CallbackScopeEntry>> =
         RefCell::new(HashMap::new());
 }
 
 static NEXT_CALLBACK_SCOPE_TOKEN: AtomicU64 = AtomicU64::new(1);
 
-fn register_callback_scope(scope: Weak<CallbackScope>) -> u64 {
+fn register_callback_scope(scope: Weak<CallbackScope>) -> (u64, Arc<std::sync::Mutex<Vec<u64>>>) {
     let token = NEXT_CALLBACK_SCOPE_TOKEN.fetch_add(1, Ordering::SeqCst);
+    let pending = Arc::new(std::sync::Mutex::new(Vec::new()));
     CALLBACK_SCOPES.with(|cell| {
         let mut map = cell.borrow_mut();
-        map.retain(|_, weak| weak.upgrade().is_some());
-        map.insert(token, scope);
+        map.retain(|_, entry| entry.scope.upgrade().is_some());
+        map.insert(token, CallbackScopeEntry {
+            scope,
+            pending: pending.clone(),
+        });
     });
-    token
+    (token, pending)
 }
 
 fn callback_scope_dead() -> HostError {
     HostError::host("callback scope is no longer alive")
 }
 
-struct PendingCallbackRemoval {
-    scope_thread: std::thread::ThreadId,
-    scope_token: u64,
-    id: u64,
+fn retire_callback_token(scope_token: u64) -> bool {
+    CALLBACK_SCOPES
+        .try_with(|cell| {
+            if let Ok(mut map) = cell.try_borrow_mut() {
+                map.remove(&scope_token);
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false)
 }
 
-fn pending_callback_removals() -> &'static std::sync::Mutex<Vec<PendingCallbackRemoval>> {
-    static PENDING: std::sync::OnceLock<std::sync::Mutex<Vec<PendingCallbackRemoval>>> =
-        std::sync::OnceLock::new();
-    PENDING.get_or_init(|| std::sync::Mutex::new(Vec::new()))
-}
-
-fn enqueue_callback_removal(
-    scope_thread: std::thread::ThreadId,
-    scope_token: u64,
-    id: u64,
-) {
-    let queue = pending_callback_removals();
-    let mut queue = queue
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    queue.push(PendingCallbackRemoval {
-        scope_thread,
-        scope_token,
-        id,
-    });
+/// Attempt immediate removal from the scope-owning thread. Returns true when
+/// the entry was removed (or the scope/token no longer exists), false when a
+/// borrow conflict requires queueing for a later safe point.
+fn try_remove_callback_now(scope_token: u64, id: u64) -> bool {
+    CALLBACK_SCOPES
+        .try_with(|cell| {
+            let scope = {
+                let map = match cell.try_borrow() {
+                    Ok(map) => map,
+                    Err(_) => return false,
+                };
+                let Some(entry) = map.get(&scope_token) else {
+                    return true;
+                };
+                let Some(scope) = entry.scope.upgrade() else {
+                    return true;
+                };
+                scope
+            };
+            match scope.try_borrow_mut() {
+                Ok(mut values) => {
+                    values.remove(&id);
+                    true
+                }
+                Err(_) => false,
+            }
+        })
+        .unwrap_or(false)
 }
 
 /// Drain callback-scope removals queued by the last drop of a Callback,
@@ -211,61 +239,71 @@ fn enqueue_callback_removal(
 /// borrowed. Must be called on a thread before it inspects or mutates its
 /// callback scope; safe to call from any thread.
 pub fn drain_pending_callback_removals() {
-    let current = std::thread::current().id();
-    let candidates: Vec<(u64, u64)> = {
-        let queue = pending_callback_removals();
-        let mut queue = queue
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut mine = Vec::new();
-        queue.retain(|entry| {
-            if entry.scope_thread == current {
-                mine.push((entry.scope_token, entry.id));
-                false
-            } else {
-                true
-            }
-        });
-        mine
-    };
-    if candidates.is_empty() {
-        return;
-    }
-    let mut retry: Vec<(u64, u64)> = Vec::new();
     let _ = CALLBACK_SCOPES.try_with(|cell| {
-        let map = match cell.try_borrow() {
-            Ok(map) => map,
-            Err(_) => {
-                retry = candidates.clone();
-                return;
-            }
-        };
-        for (scope_token, id) in &candidates {
-            let Some(scope) = map.get(scope_token).and_then(|weak| weak.upgrade()) else {
-                continue;
+        let tokens: Vec<(u64, Arc<std::sync::Mutex<Vec<u64>>>)> = {
+            let mut map = match cell.try_borrow_mut() {
+                Ok(map) => map,
+                Err(_) => return,
             };
-            match scope.try_borrow_mut() {
-                Ok(mut values) => {
-                    values.remove(id);
+            map.retain(|_, entry| entry.scope.upgrade().is_some());
+            map.iter()
+                .map(|(token, entry)| (*token, entry.pending.clone()))
+                .collect()
+        };
+        for (token, pending) in tokens {
+            let ids: Vec<u64> = {
+                let mut queue = pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if queue.is_empty() {
+                    continue;
                 }
-                Err(_) => retry.push((*scope_token, *id)),
+                std::mem::take(&mut *queue)
+            };
+            let scope_result = match cell.try_borrow() {
+                Ok(map) => Ok(map.get(&token).and_then(|entry| entry.scope.upgrade())),
+                Err(_) => Err(()),
+            };
+            match scope_result {
+                Err(()) => {
+                    let mut queue = pending
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    queue.extend(ids);
+                }
+                Ok(None) => {
+                    if let Ok(mut map) = cell.try_borrow_mut() {
+                        map.remove(&token);
+                    }
+                }
+                Ok(Some(scope)) => match scope.try_borrow_mut() {
+                    Ok(mut values) => {
+                        for id in ids {
+                            values.remove(&id);
+                        }
+                    }
+                    Err(_) => {
+                        let mut queue = pending
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        queue.extend(ids);
+                    }
+                },
+            }
+            // Retire the token entry once its queued removals are cleared;
+            // a nested callback drop during value removal may have queued a
+            // new removal, in which case keep the entry for the next drain.
+            let empty = pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty();
+            if empty {
+                if let Ok(mut map) = cell.try_borrow_mut() {
+                    map.remove(&token);
+                }
             }
         }
     });
-    if retry.is_empty() {
-        return;
-    }
-    let queue = pending_callback_removals();
-    let mut queue = queue
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    for (scope_token, id) in retry {
-        queue.push(PendingCallbackRemoval {
-            scope_thread: current,
-            scope_token,
-            id,
-        });
-    }
 }
 
 #[derive(Debug)]
@@ -279,10 +317,11 @@ pub struct Callback {
     /// Thread whose CALLBACK_SCOPES table owns scope_token (the creating
     /// thread for both constructors; may differ from origin_thread).
     scope_thread: std::thread::ThreadId,
-    /// Number of live clones of this callback token. The last clone queues
-    /// removal from the owning callback scope regardless of which thread
-    /// drops it, or whether the scope is currently borrowed.
+    /// Number of live clones of this callback token. The last clone removes
+    /// the script callee immediately on the owning thread when unborrowed,
+    /// or queues into the token's per-scope pending list otherwise.
     owners: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pending: Arc<std::sync::Mutex<Vec<u64>>>,
 }
 
 impl Clone for Callback {
@@ -295,6 +334,7 @@ impl Clone for Callback {
             origin_thread: self.origin_thread,
             scope_thread: self.scope_thread,
             owners: self.owners.clone(),
+            pending: self.pending.clone(),
         }
     }
 }
@@ -304,7 +344,25 @@ impl Drop for Callback {
         if self.owners.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) != 1 {
             return;
         }
-        enqueue_callback_removal(self.scope_thread, self.scope_token, self.id);
+        if std::thread::current().id() == self.scope_thread
+            && try_remove_callback_now(self.scope_token, self.id)
+        {
+            if !retire_callback_token(self.scope_token) {
+                // If the registry borrow is currently busy, queue a marker so
+                // the next drain removes the retired token entry.
+                let mut queue = self
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                queue.push(self.id);
+            }
+            return;
+        }
+        let mut queue = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        queue.push(self.id);
     }
 }
 
@@ -312,24 +370,28 @@ impl Callback {
     #[doc(hidden)]
     pub fn scope_owned(scope: Weak<CallbackScope>, interpreter_id: u64, id: u64) -> Callback {
         let current = std::thread::current().id();
+        let (scope_token, pending) = register_callback_scope(scope);
         Callback {
-            scope_token: register_callback_scope(scope),
+            scope_token,
             interpreter_id,
             id,
             origin_thread: current,
             scope_thread: current,
             owners: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+            pending,
         }
     }
     #[doc(hidden)]
     pub fn scope_owned_with_thread(scope: Weak<CallbackScope>, interpreter_id: u64, id: u64, origin_thread: std::thread::ThreadId) -> Callback {
+        let (scope_token, pending) = register_callback_scope(scope);
         Callback {
-            scope_token: register_callback_scope(scope),
+            scope_token,
             interpreter_id,
             id,
             origin_thread,
             scope_thread: std::thread::current().id(),
             owners: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+            pending,
         }
     }
     pub fn interpreter_id(&self) -> u64 { self.interpreter_id }
@@ -357,8 +419,8 @@ impl Callback {
         drain_pending_callback_removals();
         let resolved = CALLBACK_SCOPES.try_with(|cell| -> Result<Value, HostError> {
             let map = cell.try_borrow().map_err(|_| callback_scope_dead())?;
-            let weak = map.get(&self.scope_token).ok_or_else(callback_scope_dead)?;
-            let scope = weak.upgrade().ok_or_else(callback_scope_dead)?;
+            let entry = map.get(&self.scope_token).ok_or_else(callback_scope_dead)?;
+            let scope = entry.scope.upgrade().ok_or_else(callback_scope_dead)?;
             let borrowed = scope.try_borrow().map_err(|_| callback_scope_dead())?;
             borrowed.get(&self.id).cloned().ok_or_else(callback_scope_dead)
         });
@@ -368,5 +430,52 @@ impl Callback {
             Ok(Err(err)) => Err(err),
             Err(_) => Err(callback_scope_dead()),
         }
+    }
+}
+
+#[cfg(test)]
+mod callback_cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn owner_thread_drop_is_immediate_and_dead_scope_tokens_are_pruned() {
+        let scope: Rc<CallbackScope> = Rc::new(RefCell::new(HashMap::new()));
+        scope.borrow_mut().insert(1, Value::int(1));
+        let cb = Callback::scope_owned(Rc::downgrade(&scope), 7, 1);
+        let token = cb.scope_token;
+        drop(cb);
+        assert!(
+            !scope.borrow().contains_key(&1),
+            "same-thread last drop must remove immediately without a drain call"
+        );
+        assert!(
+            !CALLBACK_SCOPES.with(|cell| cell.borrow().contains_key(&token)),
+            "retired callback token entry must be removed"
+        );
+
+        let scope2: Rc<CallbackScope> = Rc::new(RefCell::new(HashMap::new()));
+        scope2.borrow_mut().insert(2, Value::int(2));
+        let cb2 = Callback::scope_owned(Rc::downgrade(&scope2), 7, 2);
+        let token2 = cb2.scope_token;
+        drop(scope2);
+        std::thread::spawn(move || drop(cb2))
+            .join()
+            .expect("drop dead-scope callback off thread");
+        drain_pending_callback_removals();
+        assert!(
+            !CALLBACK_SCOPES.with(|cell| cell.borrow().contains_key(&token2)),
+            "dead-scope token entry must be pruned instead of retained globally"
+        );
+
+        let scope3: Rc<CallbackScope> = Rc::new(RefCell::new(HashMap::new()));
+        scope3.borrow_mut().insert(3, Value::int(3));
+        let cb3 = Callback::scope_owned(Rc::downgrade(&scope3), 7, 3);
+        let token3 = cb3.scope_token;
+        std::thread::spawn(move || drop(cb3))
+            .join()
+            .expect("drop live-scope callback off thread");
+        drain_pending_callback_removals();
+        assert!(!scope3.borrow().contains_key(&3));
+        assert!(!CALLBACK_SCOPES.with(|cell| cell.borrow().contains_key(&token3)));
     }
 }

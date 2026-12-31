@@ -7,6 +7,15 @@ use super::*;
 use levitas_syntax::ast::Stmt;
 
 impl Interpreter {
+    /// True when this checkpoint's protos lie in the immutable shared
+    /// prefix and therefore cannot be released, reused, or rolled back.
+    pub(in crate::interpreter) fn checkpoint_is_frozen_below_shared_floor(
+        &self,
+        checkpoint: &crate::interpreter::loader::ModuleInitCheckpoint,
+    ) -> bool {
+        checkpoint.proto_len > 0 && checkpoint.proto_base < self.shared_proto_floor.get()
+    }
+
     /// Record that proto indices in [0, end) have been handed to another
     /// interpreter/isolate via a shared-program snapshot. Slots below the
     /// floor are never overwritten/reused; later tail slots remain reclaimable.
@@ -146,16 +155,21 @@ impl Interpreter {
         self.normalize_free_proto_ranges();
         let floor = self.shared_proto_floor.get();
         let mutable_start = base.max(floor);
-        if mutable_start < end {
-            let placeholder = Rc::new(crate::interpreter::vm::CoreProto::default());
-            for slot in &mut self.vm_core_protos[mutable_start..end] {
-                *slot = placeholder.clone();
-            }
-            self.clear_proto_cache_range(mutable_start, end - mutable_start);
-            self.free_proto_ranges.push(mutable_start..end);
-            self.merge_free_proto_ranges();
+        if mutable_start >= end {
+            // Entire range is frozen in the shared prefix: keep its proto
+            // slots and active accounting untouched.
+            return;
         }
-        self.active_proto_count = self.active_proto_count.saturating_sub(end - base);
+        let placeholder = Rc::new(crate::interpreter::vm::CoreProto::default());
+        for slot in &mut self.vm_core_protos[mutable_start..end] {
+            *slot = placeholder.clone();
+        }
+        self.clear_proto_cache_range(mutable_start, end - mutable_start);
+        self.free_proto_ranges.push(mutable_start..end);
+        self.merge_free_proto_ranges();
+        self.active_proto_count = self
+            .active_proto_count
+            .saturating_sub(end - mutable_start);
         if !keep_tail_free {
             while let Some(last) = self.free_proto_ranges.last() {
                 if last.end == self.vm_core_protos.len() && last.start >= floor {
@@ -184,9 +198,13 @@ impl Interpreter {
             return;
         }
         self.normalize_free_proto_ranges();
+        let floor = self.shared_proto_floor.get();
         let needed = self
             .quarantined_modules
             .values()
+            .filter(|checkpoint| {
+                !(checkpoint.proto_len > 0 && checkpoint.proto_base < floor)
+            })
             .map(|checkpoint| checkpoint.proto_len)
             .max()
             .unwrap_or(0);
@@ -216,6 +234,9 @@ impl Interpreter {
         checkpoint: &crate::interpreter::loader::ModuleInitCheckpoint,
         keep_tail_free: bool,
     ) {
+        if self.checkpoint_is_frozen_below_shared_floor(checkpoint) {
+            return;
+        }
         if checkpoint.proto_len > 0 {
             self.release_proto_range(
                 checkpoint.proto_base,
