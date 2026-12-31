@@ -3,7 +3,8 @@
 
 Setup (from the repository root):
 
-    cargo build -p levitas-bench --bin check_fixtures -p levitas-plugin-fixture
+    cargo build -p levitas-bench --bin check_fixtures
+    cargo build -p levitas-plugin-fixture
     python crates/bench/scripts/check_fixtures.py
 
 The benchmark-side `check_fixtures` harness registers the bench-only
@@ -33,7 +34,7 @@ PLUGIN_ROOT = REPO / "target" / "lv-check-root"
 def main():
     if not CHECKER.is_file():
         print(
-            f"missing {CHECKER}; run: cargo build -p levitas-bench --bin check_fixtures -p levitas-plugin-fixture"
+            f"missing {CHECKER}; run: cargo build -p levitas-bench --bin check_fixtures"
         )
         return 2
     if not PLUGIN_ARTIFACT.is_file():

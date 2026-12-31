@@ -25,7 +25,8 @@ The dynamic `lvtestplugin` fixture is staged in the documented checker root
 `target/lv-check-root/src/` before checking `lang_plugin` scripts:
 
 ```powershell
-cargo build -p levitas-bench --bin check_fixtures -p levitas-plugin-fixture
+cargo build -p levitas-bench --bin check_fixtures
+cargo build -p levitas-plugin-fixture
 python crates/bench/scripts/check_fixtures.py
 ```
 
