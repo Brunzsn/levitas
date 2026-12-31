@@ -138,6 +138,30 @@ pub fn collision_fixture_library() -> Result<PathBuf, String> {
         .clone()
 }
 
+/// Build (once per process) and return the protocol-next collision fixture
+/// cdylib (module name `lvprotocolnext`) whose host type declares both an
+/// iterator hook and a `next` method.
+pub fn protocol_next_fixture_library() -> Result<PathBuf, String> {
+    static ARTIFACT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    ARTIFACT
+        .get_or_init(|| {
+            build_named_fixture("levitas-plugin-protocol-next-fixture", "lvprotocolnext")
+        })
+        .clone()
+}
+
+/// Build (once per process) and return the protocol-close collision fixture
+/// cdylib (module name `lvprotocolclose`) whose host type declares both a
+/// close hook and a `close` method.
+pub fn protocol_close_fixture_library() -> Result<PathBuf, String> {
+    static ARTIFACT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    ARTIFACT
+        .get_or_init(|| {
+            build_named_fixture("levitas-plugin-protocol-close-fixture", "lvprotocolclose")
+        })
+        .clone()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

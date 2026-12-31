@@ -1073,6 +1073,12 @@ fn native_module_interface(world: &mut World, module: &NativeModule) -> ModuleIn
         if host_name.starts_with('_') {
             continue;
         }
+        // Match runtime namespace exposure exactly: only descriptors whose
+        // defining module identity equals this module are exposed as nominal
+        // host types (built-in type-name-only descriptors are omitted).
+        if descriptor.module() != Some(dotted) {
+            continue;
+        }
         let methods = descriptor
             .method_names()
             .into_iter()
@@ -1108,7 +1114,6 @@ fn native_module_interface(world: &mut World, module: &NativeModule) -> ModuleIn
     }
     let boundary_any = exports.is_empty()
         && types.is_empty()
-        && module.host_types().is_empty()
         && module.init_hook().is_some();
     ModuleInterface {
         name: dotted.to_string(),

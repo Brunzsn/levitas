@@ -79,6 +79,7 @@ fn counter_add(_ctx: &mut dyn HostContext, c: &Counter, args: &[Value]) -> Nativ
 }
 fn counter_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
     HostType::<Counter>::new("counter_value")
+        .module_name("myapp.hosts")
         .read_only_method("get", Arity::exact(0), counter_get)
         .mutating_method("inc", Arity::exact(0), counter_inc)
         .mutating_method("add", Arity::exact(1), counter_add)
@@ -104,7 +105,10 @@ fn seq_step(s: &Seq) -> Result<Option<Value>, HostError> {
     }
 }
 fn seq_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
-    HostType::<Seq>::new("seq_value").iterator(seq_step).build()
+    HostType::<Seq>::new("seq_value")
+        .module_name("myapp.hosts")
+        .iterator(seq_step)
+        .build()
 }
 fn make_seq(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
     seq_descriptor()?.wrap(Seq {
@@ -122,12 +126,40 @@ fn closable_close(c: &Closable) -> Result<(), HostError> {
 }
 fn closable_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
     HostType::<Closable>::new("closable_value")
+        .module_name("myapp.hosts")
         .close(closable_close)
         .build()
 }
 fn make_closable(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
     closable_descriptor()?.wrap(Closable {
         closed: Cell::new(false),
+    })
+}
+
+fn cross_module_descriptor(module: Option<&str>) -> Result<Rc<HostDescriptor>, HostError> {
+    let mut builder = HostType::<Counter>::new("shared_handle")
+        .read_only_method("get", Arity::exact(0), counter_get);
+    if let Some(module) = module {
+        builder = builder.module_name(module);
+    }
+    builder.build()
+}
+
+fn make_cross_a(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
+    cross_module_descriptor(Some("myapp.a"))?.wrap(Counter {
+        value: RefCell::new(1),
+    })
+}
+
+fn make_cross_b(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
+    cross_module_descriptor(Some("myapp.b"))?.wrap(Counter {
+        value: RefCell::new(2),
+    })
+}
+
+fn make_cross_c(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
+    cross_module_descriptor(None)?.wrap(Counter {
+        value: RefCell::new(3),
     })
 }
 
@@ -1780,8 +1812,16 @@ fn native_host_protocol_metadata_and_normalized_module_identity() {
             .host_types()
             .iter()
             .all(|d| d.module() == Some("myapp.hosts")),
-        "host types without module_name adopt the containing NativeModule identity"
+        "host types carry the containing NativeModule identity"
     );
+    let auto = NativeModule::new("myapp.normalize")
+        .host_type(HostType::<Counter>::new("auto_value").build().expect("descriptor"));
+    assert_eq!(
+        auto.host_types()[0].module(),
+        Some("myapp.normalize"),
+        "host_type without module_name adopts the containing module"
+    );
+    auto.validate().expect("normalized host type validates");
     let (builder, out) = captured();
     let mut interp = builder.native_module(module).build().expect("build");
     interp
@@ -1809,6 +1849,23 @@ main()
         )
         .expect("normalized host identities and protocol hooks work");
     assert_eq!(out.text(), "2\nIteratorStep { done: false, value: 0 }\nhost\n");
+
+    interp
+        .run_source(
+            "import myapp.hosts\n_c = hosts.counter(1)\n_s = hosts.seq(1)\n_cl = hosts.closable()\n",
+        )
+        .expect("bind returned fixture values");
+    for name in ["_c", "_s", "_cl"] {
+        let module = match interp.get_global(name).expect("global") {
+            Value::Host(host) => host.descriptor().module().map(str::to_string),
+            other => panic!("expected host for {name}, got {}", other.type_name()),
+        };
+        assert_eq!(
+            module.as_deref(),
+            Some("myapp.hosts"),
+            "returned host value {name} must carry the containing module identity"
+        );
+    }
 
     let close_rejected = interp.check_source(
         r#"import myapp.hosts
@@ -1928,4 +1985,123 @@ fn compile_file_retains_compiled_artifacts_for_multi_module_native_graph() {
         "{:?}",
         program.check_result().modules.iter().map(|m| (&m.dotted, m.kind)).collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn cross_module_native_host_types_use_strict_nominal_identity() {
+    let module_a = NativeModule::new("myapp.a")
+        .function("make", Arity::exact(0), make_cross_a)
+        .host_type(cross_module_descriptor(Some("myapp.a")).expect("a descriptor"));
+    let module_b = NativeModule::new("myapp.b")
+        .function("make", Arity::exact(0), make_cross_b)
+        .host_type(cross_module_descriptor(Some("myapp.b")).expect("b descriptor"));
+    let module_c = NativeModule::new("myapp.c")
+        .function("make", Arity::exact(0), make_cross_c)
+        .host_type(cross_module_descriptor(None).expect("c descriptor"));
+    let (builder, out) = captured();
+    let mut interp = builder
+        .native_module(module_a)
+        .native_module(module_b)
+        .native_module(module_c)
+        .build()
+        .expect("build");
+    interp
+        .run_source(
+            r#"import myapp.a as ma
+import myapp.b as mb
+import myapp.c as mc
+function main() -> none {
+    a = ma.make()
+    if a is mb.shared_handle { print("wrong") } else { print("a-not-b") }
+    if a is ma.shared_handle { print("a") }
+    b = mb.make()
+    if b is mb.shared_handle { print("b") }
+    if b is ma.shared_handle { print("wrong") } else { print("b-not-a") }
+    c = mc.make()
+    if c is mc.shared_handle {
+        print("wrong")
+    } else if c is ma.shared_handle {
+        print("wrong-cross")
+    } else {
+        print("c-moduleless")
+    }
+}
+main()
+"#,
+        )
+        .expect("strict nominal host type tests");
+    assert_eq!(out.text(), "a-not-b\na\nb\nb-not-a\nc-moduleless\n");
+
+    interp
+        .run_source(
+            "import myapp.a as ma\nimport myapp.b as mb\nimport myapp.c as mc\n_a = ma.make()\n_b = mb.make()\n_c = mc.make()\n",
+        )
+        .expect("bind returned host values");
+    let host_module = |name: &str| match interp.get_global(name).expect("global") {
+        Value::Host(h) => h.descriptor().module().map(str::to_string),
+        other => panic!("expected host, got {}", other.type_name()),
+    };
+    assert_eq!(host_module("_a").as_deref(), Some("myapp.a"));
+    assert_eq!(host_module("_b").as_deref(), Some("myapp.b"));
+    assert_eq!(host_module("_c"), None, "module-less value does not match nominal types");
+}
+
+#[test]
+fn native_builtin_type_only_host_descriptors_are_not_exposed_to_checker() {
+    let module = NativeModule::new("myapp.builtin")
+        .host_type_builtin(cross_module_descriptor(None).expect("builtin descriptor"));
+    assert_eq!(module.host_types()[0].module(), None);
+    module.validate().expect("type-only builtin descriptor validates");
+    let (builder, _out) = captured();
+    let mut interp = builder.native_module(module).build().expect("build");
+
+    let namespace = interp.check_source(
+        "import myapp.builtin\nfunction main() -> none {\n    x = builtin.shared_handle\n}\nmain()\n",
+    );
+    assert!(namespace.has_errors());
+    assert!(
+        namespace
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("no exported name 'shared_handle'")),
+        "{:?}",
+        namespace.diagnostics
+    );
+
+    let from_import = interp.check_source("from myapp.builtin import shared_handle\n");
+    assert!(from_import.has_errors());
+    assert!(
+        from_import
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("no exported name 'shared_handle'")),
+        "{:?}",
+        from_import.diagnostics
+    );
+
+    let runtime = interp.run_source(
+        "import myapp.builtin\nfunction main() -> none {\n    x = builtin.shared_handle\n}\nmain()\n",
+    );
+    assert!(runtime.is_err(), "runtime namespace lookup must not expose builtin host types");
+
+    // Standard-library catalog interfaces remain available when enabled.
+    let catalog_interp = Interpreter::builder()
+        .enable_all_bundled_modules()
+        .build()
+        .expect("build catalog interpreter");
+    let catalog = catalog_interp.check_source(
+        "from std.json import stringify\nfunction f() -> string { return stringify(1) }\n",
+    );
+    assert!(!catalog.has_errors(), "{:?}", catalog.diagnostics);
+    let fs_catalog = catalog_interp.check_source("from std.fs import open\n");
+    assert!(!fs_catalog.has_errors(), "{:?}", fs_catalog.diagnostics);
+}
+
+#[test]
+fn native_module_validation_rejects_duplicate_host_types() {
+    let module = NativeModule::new("myapp.dup_hosts")
+        .host_type(cross_module_descriptor(None).expect("first"))
+        .host_type(cross_module_descriptor(None).expect("second"));
+    let err = module.build().expect_err("duplicate host types must fail");
+    assert!(err.contains("duplicate host type"), "{err}");
 }

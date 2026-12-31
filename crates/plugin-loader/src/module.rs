@@ -972,4 +972,81 @@ mod tests {
         )
         .expect("distinct names are valid");
     }
+
+    extern "C" fn dummy_drop(_: *mut core::ffi::c_void) {}
+    extern "C" fn dummy_dispatch(
+        _: *mut LvContext,
+        _: u32,
+        _: u64,
+        _: u64,
+        _: *mut core::ffi::c_void,
+        _: *mut core::ffi::c_void,
+        _: *const LvHandle,
+        _: usize,
+        _: *mut core::ffi::c_void,
+    ) -> LvStatus {
+        LV_OK
+    }
+
+    fn raw_type(
+        name: &'static [u8],
+        methods: &[LvHostMethodDesc],
+        step_op: u64,
+        close_op: u64,
+    ) -> LvHostTypeDesc {
+        LvHostTypeDesc {
+            type_id: 1,
+            name_ptr: name.as_ptr(),
+            name_len: name.len(),
+            policy: LV_HOST_POLICY_LOCAL,
+            _reserved: 0,
+            state_drop: dummy_drop,
+            dispatch: dummy_dispatch,
+            methods_ptr: methods.as_ptr(),
+            methods_len: methods.len(),
+            properties_ptr: std::ptr::null(),
+            properties_len: 0,
+            display_op: LV_OP_NONE,
+            eq_op: LV_OP_NONE,
+            hash_op: LV_OP_NONE,
+            step_op,
+            close_op,
+            transfer_op: LV_OP_NONE,
+            restore_op: LV_OP_NONE,
+        }
+    }
+
+    fn raw_method(name: &'static [u8], op_id: u64) -> LvHostMethodDesc {
+        LvHostMethodDesc {
+            name_ptr: name.as_ptr(),
+            name_len: name.len(),
+            kind: LV_HOST_METHOD_READ_ONLY,
+            _reserved: 0,
+            arity: LvArity::exact(0),
+            op_id,
+        }
+    }
+
+    #[test]
+    fn host_type_protocol_method_collisions_are_rejected_by_metadata_validation() {
+        let methods = [raw_method(b"next", 1)];
+        let raw = raw_type(b"thing", &methods, 2, LV_OP_NONE);
+        let err = match read_host_type_def("plug", &raw) {
+            Ok(_) => panic!("iterator+next collision must be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), "host");
+        assert!(err.message().contains("method 'next'"), "{}", err.message());
+        assert!(err.message().contains("iterator hook"), "{}", err.message());
+
+        let methods = [raw_method(b"close", 3)];
+        let raw = raw_type(b"thing", &methods, LV_OP_NONE, 4);
+        let err = match read_host_type_def("plug", &raw) {
+            Ok(_) => panic!("close+close collision must be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), "host");
+        assert!(err.message().contains("method 'close'"), "{}", err.message());
+        assert!(err.message().contains("close hook"), "{}", err.message());
+    }
 }

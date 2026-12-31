@@ -5,8 +5,11 @@
 mod common;
 
 use common::{run_cli_in, stderr, stdout, TempProject};
-use levitas_plugin_loader::library_filename;
-use levitas_plugin_test_support::{collision_fixture_library, fixture_library};
+use levitas_plugin_loader::{library_filename, PluginModule};
+use levitas_plugin_test_support::{
+    collision_fixture_library, fixture_library, protocol_close_fixture_library,
+    protocol_next_fixture_library,
+};
 
 fn install_fixture(project: &TempProject, module_name: &str) {
     let dest = project.dir.join("src").join(library_filename(module_name));
@@ -504,6 +507,39 @@ fn cli_rejects_plugin_host_type_and_value_export_name_collision() {
             && err.contains("host type 'clash'")
             && err.contains("same name as a value export"),
         "run must reject colliding plugin metadata: {err}"
+    );
+}
+
+#[test]
+fn plugin_loader_rejects_host_type_protocol_method_collisions() {
+    let next_path =
+        protocol_next_fixture_library().expect("build lvprotocolnext fixture");
+    let err = match PluginModule::load(&next_path, "lvprotocolnext") {
+        Ok(_) => panic!("iterator+next collision must be rejected by PluginModule::load"),
+        Err(err) => err,
+    };
+    assert_eq!(err.kind(), "host");
+    assert!(
+        err.message().contains("method 'next'")
+            && err.message().contains("iterator hook")
+            && err.message().contains("bad_next"),
+        "{}",
+        err.message()
+    );
+
+    let close_path =
+        protocol_close_fixture_library().expect("build lvprotocolclose fixture");
+    let err = match PluginModule::load(&close_path, "lvprotocolclose") {
+        Ok(_) => panic!("close+close collision must be rejected by PluginModule::load"),
+        Err(err) => err,
+    };
+    assert_eq!(err.kind(), "host");
+    assert!(
+        err.message().contains("method 'close'")
+            && err.message().contains("close hook")
+            && err.message().contains("bad_close"),
+        "{}",
+        err.message()
     );
 }
 

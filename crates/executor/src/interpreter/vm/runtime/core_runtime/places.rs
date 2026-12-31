@@ -1043,10 +1043,7 @@ impl Interpreter {
                     Value::HostType(expected) => Ok(match value {
                         Value::Host(host) => {
                             host.type_name() == expected.name
-                                && host
-                                    .descriptor()
-                                    .module()
-                                    .map_or(true, |m| m == expected.module.as_str())
+                                && host.descriptor().module() == Some(expected.module.as_str())
                         }
                         _ => false,
                     }),
