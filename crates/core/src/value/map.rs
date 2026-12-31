@@ -588,8 +588,9 @@ pub(super) fn map_checked_linear(mut pairs: Vec<(Value, Value)>) -> Result<Value
 /// When it returns `Ok`, the compacted pairs are exactly the linear
 /// fold's:
 /// - equal keys hash alike (`value_equality_hash` contract, in either
-///   equality direction — numeric 1 / 1.0 included via the canonical
-///   numeric hash), so every true match sits in the new key's bucket;
+///   equality direction — same-type numeric pairs hash under their
+///   type-tagged numeric hash, while int and float keys are distinct
+///   and never match), so every true match sits in the new key's bucket;
 /// - candidates for a hash are its compacted indices in insertion
 ///   order (first index inline, later colliding indices in a side
 ///   list) and are scanned with the same `existing_key == new_key`
@@ -597,7 +598,8 @@ pub(super) fn map_checked_linear(mut pairs: Vec<(Value, Value)>) -> Result<Value
 ///   collisions are skipped by the real `==`, never trusted);
 /// - a match replaces only the value: the first key object stays in
 ///   place (observable for e.g. an `Int(1)` key later duplicated by
-///   `Float(1.0)`), and a non-match writes at the compacted cursor
+///   another `Int(1)`; `Int(1)` and `Float(1.0)` are distinct keys and
+///   never match), and a non-match writes at the compacted cursor
 ///   `w`, preserving first-occurrence order.
 ///
 /// In-place mechanics mirror `map_checked_linear`: each pair is taken

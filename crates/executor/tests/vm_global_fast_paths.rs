@@ -62,7 +62,12 @@ fn plain_self_assign_global_const_and_ops() {
 
 #[test]
 fn compound_global_ops_and_rhs() {
-    check("compound_int_ops", "s = 10\ns += 5\ns -= 3\ns *= 2\ns %= 5\ns **= 2\ns", "ok:16");
+    check("compound_int_ops", "s = 10\ns += 5\ns -= 3\ns *= 2\ns %= 5\n[type(s), s]", "ok:[\"int\", 4]");
+    check(
+        "compound_power_result_is_float",
+        "s = 10\ns += 5\ns -= 3\ns *= 2\ns %= 5\ns **= 2\n[type(s), s == 16.0]",
+        "ok:[\"float\", true]",
+    );
     check("compound_div", "s = 10\ns /= 4\ns", "ok:2.5");
     check("compound_global_rhs", "a = 2\nb = 3\na += b\na", "ok:5");
     check(

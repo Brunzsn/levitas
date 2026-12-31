@@ -129,24 +129,55 @@ fn map_constructor_is_checked_and_folds_keys() {
         .unwrap_err();
     assert_eq!(e.kind(), "value");
     assert_eq!(e.message(), NAN_MAP_KEY_MESSAGE);
+    // Split numeric runtime types are distinct keys; equal same-type
+    // keys fold with first-key retention and last-value replacement.
     let m = Value::map(vec![
         (Value::int(1), Value::str("a")),
         (Value::float(1.0), Value::str("b")),
+        (Value::int(2), Value::str("first")),
+        (Value::str("middle"), Value::int(0)),
+        (Value::int(2), Value::str("last")),
     ])
     .expect("valid map");
-    assert_eq!(m.repr(), "{1: \"a\", 1: \"b\"}");
-    assert_eq!(m.map_pairs().expect("map").len(), 2);
+    assert_eq!(m.repr(), "{1: \"a\", 1: \"b\", 2: \"last\", \"middle\": 0}");
+    let built = m.map_pairs().expect("map");
+    assert_eq!(built.len(), 4);
     assert_eq!(m.map_get(&Value::int(1)), Some(&Value::str("a")));
     assert_eq!(m.map_get(&Value::float(1.0)), Some(&Value::str("b")));
+    assert_eq!(m.map_get(&Value::int(2)), Some(&Value::str("last")));
+    assert_eq!(built[2].0, Value::int(2));
+    assert_eq!(built[3].0, Value::str("middle"));
+
+    // A duplicate composite key object folds structurally while retaining
+    // the first key object (Rc identity) at its original position.
+    let first_key = Value::list(vec![Value::str("k")]);
+    let equal_key = Value::list(vec![Value::str("k")]);
+    let m = Value::map(vec![
+        (Value::str("before"), Value::int(0)),
+        (first_key.clone(), Value::str("first")),
+        (Value::str("between"), Value::int(1)),
+        (equal_key, Value::str("second")),
+    ])
+    .expect("valid map");
+    let built = m.map_pairs().expect("map");
+    assert_eq!(built.len(), 3);
+    assert_eq!(built[0].0, Value::str("before"));
+    assert!(
+        matches!(&built[1].0, Value::List(rc) if matches!(&first_key, Value::List(first) if Rc::ptr_eq(rc, first))),
+        "first composite key object must be retained"
+    );
+    assert_eq!(built[1].1, Value::str("second"));
+    assert_eq!(built[2].0, Value::str("between"));
+    assert_eq!(m.map_get(&first_key), Some(&Value::str("second")));
 }
 
 
 #[test]
 fn map_construction_large_indexed_fold_matches_linear_semantics() {
-    // More than MAP_CONSTRUCTION_LINEAR_THRESHOLD pairs, with
-    // duplicates spanning numeric subtypes and composite keys:
-    // the indexed fold must match map_insert exactly (first key
-    // object retained, last value wins, first-occurrence order).
+    // More than MAP_CONSTRUCTION_LINEAR_THRESHOLD pairs, with equal
+    // same-type duplicate keys and distinct split numeric/composite keys:
+    // the indexed fold must match map_insert exactly (first key object
+    // retained, last value wins, first-occurrence order).
     let first_list = Value::list(vec![Value::int(1)]);
     let mut pairs: Vec<(Value, Value)> = vec![
         (Value::int(1), Value::str("a")),
@@ -155,6 +186,10 @@ fn map_construction_large_indexed_fold_matches_linear_semantics() {
         (first_list.clone(), Value::str("l1")),
         (Value::str("y"), Value::int(20)),
         (Value::list(vec![Value::float(1.0)]), Value::str("l2")),
+        // Same-type duplicates: int 1 duplicates the first key, and a
+        // distinct equal list object duplicates first_list.
+        (Value::int(1), Value::str("a-updated")),
+        (Value::list(vec![Value::int(1)]), Value::str("l-updated")),
     ];
     for i in 0..24 {
         pairs.push((Value::str_owned(format!("pad{i}")), Value::int(i)));
@@ -163,10 +198,11 @@ fn map_construction_large_indexed_fold_matches_linear_semantics() {
     let m = Value::map(pairs).expect("valid map");
     assert_eq!(m.map_pairs().expect("map"), &indexed);
     let built = m.map_pairs().expect("map");
-    // int 1 / float 1.0 keys and [1] / [1.0] list keys are all distinct.
+    // Duplicates compact away, while int 1 / float 1.0 keys and
+    // [1] / [1.0] list keys all stay distinct.
     assert_eq!(built.len(), 30);
     assert!(matches!(&built[0].0, Value::Number(Number::Int(1))));
-    assert_eq!(built[0].1, Value::str("a"));
+    assert_eq!(built[0].1, Value::str("a-updated"));
     assert_eq!(built[1].0, Value::str("x"));
     assert!(matches!(&built[2].0, Value::Number(Number::Float(f)) if *f == 1.0));
     assert_eq!(built[2].1, Value::str("b"));
@@ -174,7 +210,7 @@ fn map_construction_large_indexed_fold_matches_linear_semantics() {
         matches!(&built[3].0, Value::List(rc) if matches!(&first_list, Value::List(first_rc) if Rc::ptr_eq(rc, first_rc))),
         "first list key object retained"
     );
-    assert_eq!(built[3].1, Value::str("l1"));
+    assert_eq!(built[3].1, Value::str("l-updated"));
     assert_eq!(built[4].0, Value::str("y"));
     assert!(matches!(&built[5].0, Value::List(rc) if rc.len() == 1 && rc[0] == Value::float(1.0)));
     assert_eq!(built[5].1, Value::str("l2"));
@@ -412,7 +448,7 @@ fn map_index_retained_counts_at_scale() {
 #[test]
 fn map_index_duplicates_first_match_and_first_key_retained() {
     // Raw map (bypassing the folding constructor) with duplicate
-    // keys spanning int/float subtypes, above the threshold.
+    // same-type int keys above the threshold; float 1.0 is a distinct key.
     let mut pairs: Vec<(Value, Value)> = (0..20)
         .map(|i| (Value::str_owned(format!("pad{i}")), Value::int(i)))
         .collect();
@@ -512,9 +548,9 @@ fn map_index_maintained_insert_remove_clear() {
 
 #[test]
 fn map_index_removal_maintains_collision_buckets() {
-    // Raw map above the threshold with two equal keys (int 1 and
-    // float 1.0 share one hash bucket), so removing the first entry
-    // must promote the colliding later entry and shift it down.
+    // Raw map above the threshold with two equal same-type int keys
+    // (int 1 duplicated; they share one hash bucket), so removing the
+    // first entry must promote the colliding later entry and shift it down.
     let mut pairs: Vec<(Value, Value)> = (0..20)
         .map(|i| (Value::int(i + 2), Value::int(i)))
         .collect();
@@ -803,8 +839,15 @@ fn type_name_borrowed_and_interned_value_for_every_variant() {
         (Value::Str(a), Value::Str(b)) => assert!(!Rc::ptr_eq(a, b)),
         other => panic!("expected distinct payloads, got {other:?}"),
     }
-    let dynamic_number = record_value("number", &[], vec![]).type_name_value();
-    match (&dynamic_number, &int_a) {
+    let dynamic_int = record_value("int", &[], vec![]).type_name_value();
+    assert_eq!(dynamic_int, Value::str("int"));
+    match (&dynamic_int, &int_a) {
+        (Value::Str(a), Value::Str(b)) => assert!(!Rc::ptr_eq(a, b)),
+        other => panic!("expected distinct payloads, got {other:?}"),
+    }
+    let dynamic_float = record_value("float", &[], vec![]).type_name_value();
+    assert_eq!(dynamic_float, Value::str("float"));
+    match (&dynamic_float, &float_a) {
         (Value::Str(a), Value::Str(b)) => assert!(!Rc::ptr_eq(a, b)),
         other => panic!("expected distinct payloads, got {other:?}"),
     }

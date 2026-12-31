@@ -255,15 +255,23 @@ fn map_duplicate_first_key_retention_and_insertion_order() {
 function key_kind(k) {
   return type(k)
 }
-dup1 = {1: "a", 1.0: "b", 2: "c"}
-dup2 = {1.0: "a", 1: "b"}
+dup1 = {"k": "a", 1: "first", "mid": "m", "k": "b", 1: "last", "z": "c"}
+dup2 = {1.0: "first", 1.0: "last"}
+mixed = {1: "int", 1.0: "float", 2: "c"}
 order_a = {"x": 1, "y": 2, "z": 3}
 order_b = {"y": 2, "z": 3, "x": 1}
-[dup1.get(1), dup1.get(1.0), length(dup1), dup1.keys(), key_kind(dup1.keys()[0]), key_kind(dup2.keys()[0]), [order_a.keys(), order_b.keys()]]
+[
+  length(dup1), dup1.keys(), dup1.get("k"), dup1.get(1),
+  dup1.keys()[0] == "k", dup1.keys()[1] == 1,
+  length(dup2), dup2.keys(), dup2.get(1.0), key_kind(dup2.keys()[0]),
+  length(mixed), mixed.get(1), mixed.get(1.0), mixed.keys(),
+  key_kind(mixed.keys()[0]), key_kind(mixed.keys()[1]),
+  [order_a.keys(), order_b.keys()]
+]
 "#);
     assert_eq!(
         out,
-        "[\"a\", \"b\", 3, [1, 1, 2], \"int\", \"float\", [[\"x\", \"y\", \"z\"], [\"y\", \"z\", \"x\"]]]"
+        "[4, [\"k\", 1, \"mid\", \"z\"], \"b\", \"last\", true, true, 1, [1], \"last\", \"float\", 3, \"int\", \"float\", [1, 1, 2], \"int\", \"float\", [[\"x\", \"y\", \"z\"], [\"y\", \"z\", \"x\"]]]"
     );
 }
 

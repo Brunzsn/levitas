@@ -126,20 +126,29 @@ f()
         )
     );
 
-    // Dynamic duplicate keys fold with first-key retention and last
-    // value, preserving insertion order and key subtype.
+    // Dynamic same-type duplicate keys fold with first-occurrence
+    // ordering, first-key retention, and last-value replacement; int
+    // and float keys remain distinct runtime keys.
     let out = run_repr(
         r#"
 function key_kind(k) {
   return type(k)
 }
-k1 = 1
-k2 = 1.0
-m = {k1: "a", k2: "b", 2: "c"}
-[m.get(1), length(m), m.keys(), key_kind(m.keys()[0])]
+k1 = [1]
+k2 = [1]
+m = {k1: "a", "mid": "m", k2: "b", 2: "c"}
+mixed = {1: "int", 1.0: "float"}
+[
+  m.get([1]), length(m), m.keys(), key_kind(m.keys()[0]), m.keys()[0] == k1,
+  length(mixed), mixed.get(1), mixed.get(1.0),
+  key_kind(mixed.keys()[0]), key_kind(mixed.keys()[1])
+]
 "#,
     );
-    assert_eq!(out, "[\"a\", 3, [1, 1, 2], \"int\"]");
+    assert_eq!(
+        out,
+        "[\"b\", 3, [[1], \"mid\", 2], \"list\", true, 2, \"int\", \"float\", \"int\", \"float\"]"
+    );
 }
 
 #[test]

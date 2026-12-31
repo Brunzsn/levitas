@@ -1007,7 +1007,7 @@ fn map_method_semantics_and_nan_keys() {
 #[test]
 fn large_map_indexed_operations_end_to_end() {
     // Index get/contains (`in`, contains/has methods) at 256
-    // entries, including the float spelling of an int key.
+    // entries; float 255.0 is a distinct runtime key and stays absent.
     assert_eq!(
         val("m = {}\nfor i in range(256) { m[i] = i * 2 }\ns = 0\nfor i in range(256) { s += m[i] }\n[s, m[255], 255 in m, 999 in m, m.contains(128), m.has(999), 255.0 in m]"),
         list(vec![
