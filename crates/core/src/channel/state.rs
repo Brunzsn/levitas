@@ -367,9 +367,44 @@ pub(crate) fn prune_stale_fronts(inner: &ChannelInner, state: &mut ChannelState,
     }
 }
 
+/// Complete waiting receivers of a closed channel with `ClosedEmpty`
+/// once no buffered message remains. Entries whose token is Reserved
+/// (its wait is being completed through another endpoint) or is
+/// racing to Completed stay registered: popping a Reserved entry
+/// without completing it would lose this channel's closed-empty
+/// endpoint if the reservation rolls back, and would drop the
+/// external-reference hold still owned by the waiter. Completion
+/// cleanup removes completed entries and pumps this channel again.
+fn drain_closed_receivers_locked(
+    inner: &ChannelInner,
+    state: &mut ChannelState,
+    effects: &mut Effects,
+) {
+    if state.receivers.is_empty() {
+        return;
+    }
+    let mut kept: VecDeque<ReceiverEntry> = VecDeque::with_capacity(state.receivers.len());
+    while let Some(receiver) = state.receivers.pop_front() {
+        let completed = complete_token(
+            &receiver.token,
+            WaitOutcome::ClosedEmpty {
+                endpoint_index: receiver.endpoint_index,
+            },
+            effects,
+        );
+        if completed || receiver.token.is_completed() {
+            atomic_dec(&inner.external_refs);
+        } else {
+            kept.push_back(receiver);
+        }
+    }
+    state.receivers = kept;
+}
+
 /// Match waiting receivers/senders and promote senders into freed
 /// buffer space, FIFO. Caller holds the channel lock. After close,
-/// only buffered-to-receiver delivery runs (no sender commits).
+/// only buffered-to-receiver delivery runs (no sender commits); when
+/// the buffer is empty, waiting receivers complete closed-empty.
 pub(crate) fn pump_locked(
     inner: &ChannelInner,
     capacity: usize,
@@ -431,6 +466,14 @@ pub(crate) fn pump_locked(
             continue;
         }
         if state.closed {
+            // No sender commits after close. Once the buffer is empty,
+            // waiting receivers observe closed-empty; while it is not,
+            // delivery stopped at a non-pending front receiver (Reserved
+            // via another endpoint), so keep every waiter queued for the
+            // FIFO drain when that reservation resolves.
+            if state.queue.is_empty() {
+                drain_closed_receivers_locked(inner, state, effects);
+            }
             break;
         }
         // 2. Rendezvous: head sender -> head receiver, never one token
@@ -449,12 +492,11 @@ pub(crate) fn pump_locked(
                 .expect("receiver checked")
                 .token
                 .clone();
-            if !receiver_token.try_reserve() {
-                break;
-            }
             let sender_token = state.senders.front().expect("sender checked").token.clone();
-            if !sender_token.try_reserve() {
-                receiver_token.release_reservation();
+            // Claim both endpoints atomically: a partial claim must not
+            // roll a receiver reservation back to Pending while a
+            // concurrent closer/pruner could observe it.
+            if !WaitInner::try_reserve_pair(&receiver_token, &sender_token) {
                 break;
             }
             let deferred_mark = effects.deferred_edges.len();
@@ -595,20 +637,14 @@ pub(crate) fn close_locked(
         return false;
     }
     state.closed = true;
-    // Drain buffered messages FIFO into waiting receivers first…
+    // Drain buffered messages FIFO into waiting receivers first, then
+    // complete receivers that still wait with closed-empty. If a
+    // Reserved front receiver stops the pump with messages still
+    // buffered, the waiters stay queued so the buffered messages are
+    // delivered FIFO once that reservation resolves (cleanup pumps
+    // this closed channel).
     pump_locked(inner, capacity, state, effects);
-    // …receivers still waiting observe closed-empty…
-    while let Some(receiver) = state.receivers.pop_front() {
-        atomic_dec(&inner.external_refs);
-        complete_token(
-            &receiver.token,
-            WaitOutcome::ClosedEmpty {
-                endpoint_index: receiver.endpoint_index,
-            },
-            effects,
-        );
-    }
-    // …and waiting senders fail: closed before commit.
+    // Waiting senders fail: closed before commit.
     while let Some(sender) = state.senders.pop_front() {
         atomic_dec(&inner.external_refs);
         defer_release_edges(effects, &sender.snapshot);

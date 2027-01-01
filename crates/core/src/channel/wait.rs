@@ -88,6 +88,32 @@ impl WaitInner {
             false
         }
     }
+    /// Atomically claim both tokens for a rendezvous match: either
+    /// both become Reserved or neither changes. Token state locks are
+    /// leaf locks, so taking the two in ascending `id` order keeps
+    /// the fixed lock ordering; this removes the partial-reservation
+    /// rollback that returned one endpoint to Pending.
+    pub(crate) fn try_reserve_pair(first: &Arc<WaitInner>, second: &Arc<WaitInner>) -> bool {
+        if Arc::ptr_eq(first, second) {
+            return false;
+        }
+        let (low, high) = if first.id < second.id {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        let mut low_state = lock(&low.state);
+        if low_state.phase != TokenPhase::Pending {
+            return false;
+        }
+        let mut high_state = lock(&high.state);
+        if high_state.phase != TokenPhase::Pending {
+            return false;
+        }
+        low_state.phase = TokenPhase::Reserved;
+        high_state.phase = TokenPhase::Reserved;
+        true
+    }
     /// Roll back a reservation whose match partner was claimed first.
     pub(crate) fn release_reservation(&self) {
         let mut state = lock(&self.state);
