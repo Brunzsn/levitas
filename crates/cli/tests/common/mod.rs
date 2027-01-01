@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
-// Shared integration-test harness. Each test binary compiles this module
-// independently and uses a subset of the helpers, so helpers not exercised by
-// every binary carry a targeted #[allow(dead_code)].
+// Shared integration-test harness. The consolidated integration test binary
+// includes this module once; helpers not exercised by every test carry a
+// targeted #[allow(dead_code)].
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

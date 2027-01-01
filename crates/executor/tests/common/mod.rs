@@ -1,8 +1,7 @@
-//! Shared helpers for executor integration-test binaries.
+//! Shared helpers for executor integration tests.
 //!
-//! Each integration test file is compiled as its own crate, so this module is
-//! included with `pub mod common;` and only the helpers used by that binary
-//! are referenced.
+//! The consolidated `tests/main.rs` suite declares this module once, while
+//! each allocation-counting test target includes it directly.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};

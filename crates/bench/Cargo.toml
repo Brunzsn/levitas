@@ -16,6 +16,15 @@ bench = false
 test = false
 doctest = false
 
+# Manual benchmark-fixture checker; not a test target, and keeping it out of
+# `cargo test` stops the criterion dev-dependency from being built for the
+# workspace test run.
+[[bin]]
+name = "check_fixtures"
+path = "src/bin/check_fixtures.rs"
+test = false
+bench = false
+
 [[bench]]
 name = "language"
 path = "benches/language.rs"

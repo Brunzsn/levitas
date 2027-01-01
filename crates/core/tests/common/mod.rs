@@ -1,4 +1,4 @@
-//! Channel/snapshot helpers shared by the core integration-test binaries.
+//! Channel/snapshot helpers shared by the core integration tests.
 
 use levitas_core::{ChannelShared, TransferSnapshot, Value};
 use std::sync::Arc;

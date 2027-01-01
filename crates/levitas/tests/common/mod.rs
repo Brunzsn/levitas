@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-// Shared test harness for embedding.rs and plugins.rs; helpers used by only
-// one of the two binaries carry a targeted allow.
+// Shared test harness for the embedding and plugin integration tests; helpers
+// used by only one carry a targeted allow.
 
 use std::cell::{Cell, RefCell};
 use std::io::{self, Write};
