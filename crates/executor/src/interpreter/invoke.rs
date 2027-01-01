@@ -66,17 +66,17 @@ impl Interpreter {
     /// statically linked namespace call: uses the direct slot after the
     /// same local-interpreter/identity check as module attribute reads and
     /// falls back to the exact method-call export diagnostics on any miss.
-    pub(crate) fn call_module_export_value_slot_slice(&mut self, receiver: &Value, slot: u16, name: &str, args: &[Value], line: usize) -> IResult<Value> {
+    pub(crate) fn call_module_export_value_slot_slice(&mut self, receiver: &Value, slot: u32, name: &str, args: &[Value], line: usize) -> IResult<Value> {
         let v = self.module_export_call_slot_target(receiver, slot, name, line)?;
         self.call_value_slice(&v, args, line)
     }
 
-    pub(crate) fn call_module_export_value_slot_args(&mut self, receiver: &Value, slot: u16, name: &str, args: EvaluatedArgs, line: usize) -> IResult<Value> {
+    pub(crate) fn call_module_export_value_slot_args(&mut self, receiver: &Value, slot: u32, name: &str, args: EvaluatedArgs, line: usize) -> IResult<Value> {
         let v = self.module_export_call_slot_target(receiver, slot, name, line)?;
         self.call_value_with_args(&v, args, line)
     }
 
-    fn module_export_call_slot_target(&self, receiver: &Value, slot: u16, name: &str, line: usize) -> IResult<Value> {
+    fn module_export_call_slot_target(&self, receiver: &Value, slot: u32, name: &str, line: usize) -> IResult<Value> {
         if let Value::Module(mv) = receiver {
             if mv.interpreter_id == self.id {
                 if let Some(env) = self.loader.modules.get(mv.id) {

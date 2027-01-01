@@ -288,12 +288,15 @@ impl Interpreter {
     ) -> IResult<(usize, usize, usize)> {
         let bindings = collect_bindings(stmts);
         {
+            let display = self.loader.modules[module_id].display.clone();
             let env = &mut self.loader.modules[module_id];
             let mut names: Vec<String> = bindings.into_iter().collect();
             names.sort();
             for name in names {
                 if !env.import_contains(&name) {
-                    env.ensure_global_slot(&name);
+                    env.ensure_global_slot(&name).map_err(|err| {
+                        err_kind(0, "value", format!("module '{}': {}", display, err))
+                    })?;
                 }
             }
         }
@@ -320,7 +323,7 @@ impl Interpreter {
         };
         let ctx = {
             let env = &self.loader.modules[module_id];
-            let import_slots: HashMap<String, u16> = env
+            let import_slots: HashMap<String, u32> = env
                 .import_index
                 .iter()
                 .map(|(name, slot)| (name.clone(), *slot))
@@ -332,7 +335,7 @@ impl Interpreter {
                     namespace_imports.insert(binding.clone(), *dep_id);
                 }
             }
-            let mut module_export_slots: HashMap<usize, HashMap<String, u16>> = HashMap::new();
+            let mut module_export_slots: HashMap<usize, HashMap<String, u32>> = HashMap::new();
             for &dep_id in namespace_imports.values() {
                 if let Some(dep_env) = self.loader.modules.get(dep_id) {
                     module_export_slots.entry(dep_id).or_insert_with(|| {
@@ -349,7 +352,7 @@ impl Interpreter {
                 globals: env
                     .global_index
                     .iter()
-                    .map(|(k, v)| (k.clone(), *v as u16))
+                    .map(|(k, v)| (k.clone(), *v))
                     .collect(),
                 imports,
                 import_slots,

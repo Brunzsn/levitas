@@ -48,7 +48,9 @@ impl PreparedModuleTransfer {
             let dest_id = dest.loader.modules.len();
             let mut env = ModuleEnv::new(entry.display.clone(), Rc::from(entry.identity.as_str()));
             for name in &entry.global_names {
-                env.ensure_global_slot(name);
+                env.ensure_global_slot(name).map_err(|err| {
+                    HostError::host(format!("module '{}': {}", entry.display, err))
+                })?;
             }
             dest.loader.modules.push(env);
             dest.loader.module_cache.insert(entry.identity.clone(), dest_id);
@@ -103,13 +105,19 @@ impl PreparedModuleTransfer {
                     .iter()
                     .map(|(name, root)| (name.clone(), values[*root].clone()))
                     .collect();
-                dest.loader.modules[dest_id].set_exports(exports);
+                dest.loader.modules[dest_id]
+                    .set_exports(exports)
+                    .map_err(|err| {
+                        HostError::host(format!("module '{}': {}", entry.display, err))
+                    })?;
             } else {
                 // Source module had not frozen exports yet (e.g. an
                 // entry module spawning mid-execution): freeze the
                 // destination copy from its copied globals, exactly
                 // the snapshot a completed initialization would take.
-                dest.loader.freeze_exports(dest_id);
+                dest.loader.freeze_exports(dest_id).map_err(|err| {
+                    HostError::host(format!("module '{}': {}", entry.display, err))
+                })?;
             }
         }
         // Second pass: symbolic import wiring, now that every
@@ -140,12 +148,15 @@ impl PreparedModuleTransfer {
                     };
                     (v, did)
                 };
-                match imp.slot {
+                let bind_result = match imp.slot {
                     Some(slot) => dest.loader.modules[dest_id]
                         .import_bind_at_slot(imp.binding.clone(), slot, value),
                     None => dest.loader.modules[dest_id]
                         .import_bind(imp.binding.clone(), value),
-                }
+                };
+                bind_result.map_err(|err| {
+                    HostError::host(format!("module '{}': {}", entry.display, err))
+                })?;
                 // Preserve symbolic sources in the destination so a
                 // nested spawn from this isolate can re-transfer the
                 // same module graph (SPEC 10.7 nested isolates).

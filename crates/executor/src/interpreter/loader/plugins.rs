@@ -95,6 +95,7 @@ impl Interpreter {
             });
         }
         let identity = format!("native:{}", dotted);
-        Ok(self.install_native_module_env(dotted, identity, exports))
+        self.install_native_module_env(dotted, identity, exports)
+            .map_err(|err| HostError::host(format!("module '{}': {}", dotted, err)))
     }
 }

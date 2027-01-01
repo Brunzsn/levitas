@@ -393,7 +393,7 @@ fn format_operand_value(proto: &CoreProto, kind: OperandKind, value: u32) -> Str
         OperandKind::GlobalSlot => format!("g{value}"),
         OperandKind::CaptureIndex => format!("c{value}"),
         OperandKind::ImportSlot => {
-            if value == u16::MAX as u32 {
+            if value == crate::IMPORT_SLOT_NONE {
                 "none".to_string()
             } else {
                 format!("import{value}")

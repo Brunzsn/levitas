@@ -168,7 +168,9 @@ impl Interpreter {
             let exports = self
                 .native_module_exports(dotted, &module)
                 .map_err(|e| host_err(0, &e))?;
-            let id = self.install_native_module_env(dotted, identity, exports);
+            let id = self
+                .install_native_module_env(dotted, identity, exports)
+                .map_err(|err| err_kind(0, "value", format!("module '{}': {}", dotted, err)))?;
             loaded.push(LoadedModule { id, stmts: Vec::new(), decls: Vec::new() });
             return Ok(id);
         }
