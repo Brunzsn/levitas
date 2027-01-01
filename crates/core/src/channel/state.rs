@@ -214,6 +214,12 @@ pub(crate) struct Effects {
     /// counter changes with the guarded sweep's revalidation under
     /// that same lock; no channel lock is ever taken nested here.
     pub(crate) deferred_edges: Vec<DeferredEdge>,
+    /// Channels to pump after every current channel lock is released.
+    /// Queued when a Reserved token rolls back to Pending without being
+    /// completed: its entries stay registered on every channel it
+    /// joined and may be blocked behind a closed or Reserved front, so
+    /// each channel is pumped (one lock at a time) by `finish_effects`.
+    pub(crate) repump_channels: Vec<Arc<ChannelInner>>,
 }
 
 pub(crate) enum DeferredEdge {
@@ -257,6 +263,17 @@ pub(crate) fn defer_release_edges(effects: &mut Effects, snapshot: &TransferSnap
         target.inner.raise_in_flight_claim();
         effects.deferred_edges.push(DeferredEdge::Release(target));
     }
+}
+
+/// Schedule deferred pumps of every channel the token registered on.
+/// Used when a reservation is rolled back to Pending without
+/// completion, so entries retained on other channels (e.g. a closed
+/// channel's Reserved waiter slot) are reconsidered once the current
+/// channel locks are released.
+pub(crate) fn defer_repump_channels(effects: &mut Effects, token: &Arc<WaitInner>) {
+    effects
+        .repump_channels
+        .extend(token.channels.iter().cloned());
 }
 
 /// Undo deferred edges recorded since `mark` (abandoned-delivery
@@ -312,6 +329,18 @@ pub(crate) fn apply_deferred_edges(edges: Vec<DeferredEdge>) {
     }
 }
 
+/// Pump one channel after every caller lock is released, returning the
+/// pump's deferred effects for `finish_effects` to drain.
+fn pump_channel_effects(inner: &Arc<ChannelInner>) -> Effects {
+    let mut effects = Effects::default();
+    {
+        let mut state = lock(&inner.state);
+        pump_locked(inner, inner.capacity, &mut state, &mut effects);
+        inner.changed.notify_all();
+    }
+    effects
+}
+
 pub(crate) fn finish_effects(mut effects: Effects) {
     // Deferred edge adjustments first (each under its target lock):
     // counters are coherent before any cleanup pump observes them.
@@ -320,23 +349,33 @@ pub(crate) fn finish_effects(mut effects: Effects) {
     // strong shared handles deterministically.
     let dropped = std::mem::take(&mut effects.dropped_snapshots);
     drop(dropped);
-    // Remove completed tokens' losing entries on other channels (one
-    // channel lock at a time, snapshots dropped after releasing it),
-    // pumping each cleaned channel so pairs unblocked by the removal
-    // still match. Tokens completed by those pumps join the worklist.
+    // Worklist: remove completed tokens' losing entries on other
+    // channels (one channel lock at a time, snapshots dropped after
+    // releasing it), pumping each cleaned channel so pairs unblocked by
+    // the removal still match; and pump every channel of a token whose
+    // reservation rolled back to Pending without completion. Tokens
+    // completed and channels re-queued by those pumps join the worklist.
     let mut wakes = std::mem::take(&mut effects.wakes);
-    let mut pending: VecDeque<Arc<WaitInner>> = effects.completed_tokens.into();
+    let mut pending_tokens: VecDeque<Arc<WaitInner>> = effects.completed_tokens.into();
+    let mut pending_pumps: VecDeque<Arc<ChannelInner>> = effects.repump_channels.into();
     let mut seen: HashSet<usize> = HashSet::new();
-    while let Some(token) = pending.pop_front() {
-        if !seen.insert(Arc::as_ptr(&token) as usize) {
-            continue;
-        }
-        let mut cleanup_effects = cleanup_token_channels(&token);
-        apply_deferred_edges(std::mem::take(&mut cleanup_effects.deferred_edges));
-        let dropped = std::mem::take(&mut cleanup_effects.dropped_snapshots);
+    loop {
+        let mut work_effects = if let Some(token) = pending_tokens.pop_front() {
+            if !seen.insert(Arc::as_ptr(&token) as usize) {
+                continue;
+            }
+            cleanup_token_channels(&token)
+        } else if let Some(inner) = pending_pumps.pop_front() {
+            pump_channel_effects(&inner)
+        } else {
+            break;
+        };
+        apply_deferred_edges(std::mem::take(&mut work_effects.deferred_edges));
+        let dropped = std::mem::take(&mut work_effects.dropped_snapshots);
         drop(dropped);
-        wakes.append(&mut cleanup_effects.wakes);
-        pending.extend(cleanup_effects.completed_tokens);
+        wakes.append(&mut work_effects.wakes);
+        pending_tokens.extend(work_effects.completed_tokens);
+        pending_pumps.extend(work_effects.repump_channels);
     }
     for waker in wakes {
         waker.wake();
@@ -367,9 +406,80 @@ pub(crate) fn prune_stale_fronts(inner: &ChannelInner, state: &mut ChannelState,
     }
 }
 
+/// Complete waiting receivers of a closed channel with `ClosedEmpty`
+/// once no buffered message remains. Entries whose token is Reserved
+/// (its wait is being completed through another endpoint) or is
+/// racing to Completed stay registered: popping a Reserved entry
+/// without completing it would lose this channel's closed-empty
+/// endpoint if the reservation rolls back, and would drop the
+/// external-reference hold still owned by the waiter. Completion
+/// cleanup removes completed entries and pumps this channel again.
+fn drain_closed_receivers_locked(
+    inner: &ChannelInner,
+    state: &mut ChannelState,
+    effects: &mut Effects,
+) {
+    if state.receivers.is_empty() {
+        return;
+    }
+    let mut kept: VecDeque<ReceiverEntry> = VecDeque::with_capacity(state.receivers.len());
+    while let Some(receiver) = state.receivers.pop_front() {
+        let completed = complete_token(
+            &receiver.token,
+            WaitOutcome::ClosedEmpty {
+                endpoint_index: receiver.endpoint_index,
+            },
+            effects,
+        );
+        if completed || receiver.token.is_completed() {
+            atomic_dec(&inner.external_refs);
+        } else {
+            kept.push_back(receiver);
+        }
+    }
+    state.receivers = kept;
+}
+
+/// Fail waiting senders of a closed channel with `SendClosed` (dropping
+/// their snapshots and internal edges), retaining entries whose token
+/// is Reserved while its reservation resolves through another endpoint.
+/// Popping a Reserved entry without completing it would lose this
+/// channel's closed-send outcome if the reservation rolls back to
+/// Pending and cleanup/deferred pumps this channel again.
+fn drain_closed_senders_locked(
+    inner: &ChannelInner,
+    state: &mut ChannelState,
+    effects: &mut Effects,
+) {
+    if state.senders.is_empty() {
+        return;
+    }
+    let mut kept: VecDeque<SenderEntry> = VecDeque::with_capacity(state.senders.len());
+    while let Some(sender) = state.senders.pop_front() {
+        let completed = complete_token(
+            &sender.token,
+            WaitOutcome::SendClosed {
+                endpoint_index: sender.endpoint_index,
+            },
+            effects,
+        );
+        if completed || sender.token.is_completed() {
+            atomic_dec(&inner.external_refs);
+            defer_release_edges(effects, &sender.snapshot);
+            effects.dropped_snapshots.push(sender.snapshot);
+        } else {
+            kept.push_back(sender);
+        }
+    }
+    state.senders = kept;
+}
+
 /// Match waiting receivers/senders and promote senders into freed
 /// buffer space, FIFO. Caller holds the channel lock. After close,
-/// only buffered-to-receiver delivery runs (no sender commits).
+/// only buffered-to-receiver delivery runs (no sender commits); when
+/// the buffer is empty, waiting receivers complete closed-empty, and
+/// waiting senders fail closed (Reserved entries stay queued until
+/// their reservation resolves and a pump revisits the closed channel).
 pub(crate) fn pump_locked(
     inner: &ChannelInner,
     capacity: usize,
@@ -431,6 +541,14 @@ pub(crate) fn pump_locked(
             continue;
         }
         if state.closed {
+            // No sender commits after close. Once the buffer is empty,
+            // waiting receivers observe closed-empty; while it is not,
+            // delivery stopped at a non-pending front receiver (Reserved
+            // via another endpoint), so keep every waiter queued for the
+            // FIFO drain when that reservation resolves.
+            if state.queue.is_empty() {
+                drain_closed_receivers_locked(inner, state, effects);
+            }
             break;
         }
         // 2. Rendezvous: head sender -> head receiver, never one token
@@ -449,12 +567,11 @@ pub(crate) fn pump_locked(
                 .expect("receiver checked")
                 .token
                 .clone();
-            if !receiver_token.try_reserve() {
-                break;
-            }
             let sender_token = state.senders.front().expect("sender checked").token.clone();
-            if !sender_token.try_reserve() {
-                receiver_token.release_reservation();
+            // Claim both endpoints atomically: a partial claim must not
+            // roll a receiver reservation back to Pending while a
+            // concurrent closer/pruner could observe it.
+            if !WaitInner::try_reserve_pair(&receiver_token, &sender_token) {
                 break;
             }
             let deferred_mark = effects.deferred_edges.len();
@@ -512,7 +629,14 @@ pub(crate) fn pump_locked(
                         let _ =
                             store_reserved_outcome(&sender_token, WaitOutcome::Cancelled, effects);
                     } else {
+                        // Non-completing rollback: the sender token
+                        // returns to Pending with its entries intact,
+                        // including ones retained on closed channels.
+                        // Schedule deferred pumps of every channel it
+                        // joined so those entries are revisited once
+                        // this channel's lock is released.
                         sender_token.release_reservation();
+                        defer_repump_channels(effects, &sender_token);
                     }
                     continue;
                 }
@@ -583,6 +707,9 @@ pub(crate) fn pump_locked(
         }
         break;
     }
+    if state.closed {
+        drain_closed_senders_locked(inner, state, effects);
+    }
 }
 
 pub(crate) fn close_locked(
@@ -595,32 +722,15 @@ pub(crate) fn close_locked(
         return false;
     }
     state.closed = true;
-    // Drain buffered messages FIFO into waiting receivers first…
+    // Drain buffered messages FIFO into waiting receivers first, then
+    // complete receivers that still wait with closed-empty and fail
+    // waiting senders with SendClosed (pump_locked). If a Reserved
+    // front stops the pump with messages still buffered, receivers and
+    // senders whose tokens are Reserved stay queued so buffered
+    // messages are delivered FIFO and closed outcomes are delivered
+    // once that reservation resolves (cleanup/deferred pumps revisit
+    // this closed channel).
     pump_locked(inner, capacity, state, effects);
-    // …receivers still waiting observe closed-empty…
-    while let Some(receiver) = state.receivers.pop_front() {
-        atomic_dec(&inner.external_refs);
-        complete_token(
-            &receiver.token,
-            WaitOutcome::ClosedEmpty {
-                endpoint_index: receiver.endpoint_index,
-            },
-            effects,
-        );
-    }
-    // …and waiting senders fail: closed before commit.
-    while let Some(sender) = state.senders.pop_front() {
-        atomic_dec(&inner.external_refs);
-        defer_release_edges(effects, &sender.snapshot);
-        effects.dropped_snapshots.push(sender.snapshot);
-        complete_token(
-            &sender.token,
-            WaitOutcome::SendClosed {
-                endpoint_index: sender.endpoint_index,
-            },
-            effects,
-        );
-    }
     true
 }
 

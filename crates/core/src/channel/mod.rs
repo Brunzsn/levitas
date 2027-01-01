@@ -25,8 +25,11 @@
 //!   rendezvous pairs head sender with head receiver. A token never
 //!   matches its own send entry to its own receive entry.
 //! - `closed`: no further send commits; buffered messages still drain
-//!   FIFO, then receivers observe closed-empty. Waiting senders fail
-//!   with `send on closed channel` (kind `"channel"`).
+//!   FIFO, then receivers observe closed-empty. A Reserved front
+//!   receiver defers buffered drain and closed-empty completion (all
+//!   waiters stay queued) until its token resolves and cleanup pumps
+//!   the closed channel. Waiting senders fail with `send on closed
+//!   channel` (kind `"channel"`).
 //! - cancellation is a caller-supplied flag/hook checked before any
 //!   commit or registration: a cancelled operation enqueues and
 //!   consumes nothing. Cancelling a waiting operation removes its
@@ -50,7 +53,10 @@
 //! A pump that loses the reservation leaves every queued/waiting
 //! snapshot untouched, so no message is ever lost or reordered by a
 //! losing endpoint; cleanup then pumps each channel it cleaned so
-//! pairs unblocked by stale-entry removal still match.
+//! pairs unblocked by stale-entry removal still match. A reservation
+//! rollback that returns a token to Pending without completing it
+//! schedules deferred pumps of every channel the token joined, so
+//! entries retained there (e.g. on a closed channel) are revisited.
 //!
 //! Channel graph: every channel counts external references (handles
 //! held by isolate heaps/frames/registers and in-progress roots; a
@@ -88,8 +94,10 @@
 //!    are deferred until after all channel locks are released.
 //! Deferred edges then take their *target* lock one at a time
 //! (never nested), which is what synchronizes them with the guarded
-//! sweep. Waker wakeups, snapshot drops, and cross-channel cleanup
-//! are likewise deferred until after all channel locks are released.
+//! sweep. Waker wakeups, snapshot drops, cross-channel cleanup, and
+//! pumps scheduled by a non-completing reservation rollback are
+//! likewise deferred until after all channel locks are released and
+//! run one lock at a time.
 //! Collection therefore never races a mutating operation on a
 //! channel being swept: sweeping revalidates and clears under that
 //! channel's own lock.
@@ -657,6 +665,19 @@ mod tests {
         TransferSnapshot::from_value(value).expect("snapshot")
     }
 
+    /// Drive one production pump pass on a partner channel and finish
+    /// all deferred effects. Regression tests use this on the partner
+    /// that performs the rollback; they never pump the closed target
+    /// channel manually.
+    fn drive_partner_pump(channel: &Arc<ChannelShared>) {
+        let mut effects = Effects::default();
+        {
+            let mut state = lock(&channel.inner.state);
+            pump_locked(&channel.inner, channel.capacity, &mut state, &mut effects);
+        }
+        finish_effects(effects);
+    }
+
     /// A Reserved front receiver (its multi-wait token is being
     /// completed via another channel) must block bounded sends from
     /// overflowing the buffer and immediate receives from bypassing
@@ -739,6 +760,403 @@ mod tests {
         }
         assert_eq!(a.external_ref_count(), 1);
         assert_eq!(b.external_ref_count(), 1);
+    }
+
+    /// Issue 241: closing a channel whose front receiver is Reserved
+    /// (claimed by another endpoint of a multi-wait token) must not
+    /// complete receivers behind it closed-empty while buffered
+    /// messages remain. Once the reservation resolves through the other
+    /// endpoint, cleanup removes the stale front and the closed channel
+    /// drains its buffered messages FIFO, then closes the rest empty.
+    #[test]
+    fn close_with_reserved_front_delivers_buffered_messages_fifo() {
+        let a = Arc::new(ChannelShared::new_with_capacity(101, 2));
+        let b = Arc::new(ChannelShared::new_with_capacity(102, 0));
+        let reserved = match register_wait(
+            vec![WaitEndpoint::receive(&a), WaitEndpoint::receive(&b)],
+            false,
+        )
+        .expect("register")
+        {
+            WaitRegistration::Waiting(token) => token,
+            other => panic!("expected Waiting, got {other:?}"),
+        };
+        assert!(
+            reserved.inner.try_reserve(),
+            "simulate another-channel pump claiming the token"
+        );
+
+        // Buffer two messages while the front receiver is Reserved: the
+        // pump cannot deliver into it, so both stay queued.
+        assert!(matches!(
+            a.try_send(snap_int(1), false),
+            Ok(TrySend::Committed)
+        ));
+        assert!(matches!(
+            a.try_send(snap_int(2), false),
+            Ok(TrySend::Committed)
+        ));
+        assert_eq!(a.queued_count(), 2);
+
+        // Receivers behind the Reserved front and a sender behind the
+        // full buffer register (in FIFO order).
+        let first_behind = match a.try_receive(false).expect("receive") {
+            TryReceive::Waiting(token) => token,
+            other => panic!("expected Waiting behind Reserved front, got {other:?}"),
+        };
+        let second_behind = match a.try_receive(false).expect("receive") {
+            TryReceive::Waiting(token) => token,
+            other => panic!("expected second Waiting, got {other:?}"),
+        };
+        let blocked_sender = match a.try_send(snap_int(3), false).expect("send") {
+            TrySend::Waiting(token) => token,
+            other => panic!("expected Waiting sender, got {other:?}"),
+        };
+
+        assert!(a.close());
+        assert_eq!(a.waiting_sender_count(), 0);
+        match blocked_sender.take_completion() {
+            Some(WaitOutcome::SendClosed { endpoint_index: 0 }) => {}
+            other => panic!("expected SendClosed, got {other:?}"),
+        }
+        assert_eq!(
+            a.queued_count(),
+            2,
+            "buffered messages must stay queued behind the Reserved front"
+        );
+        assert_eq!(
+            a.waiting_receiver_count(),
+            3,
+            "Reserved front and both followers remain registered"
+        );
+        assert!(
+            !first_behind.is_completed() && !second_behind.is_completed(),
+            "receivers behind a Reserved front must not close empty while messages are buffered"
+        );
+        assert_eq!(
+            a.external_ref_count(),
+            4,
+            "three waiter holds plus the creating handle"
+        );
+
+        // The other endpoint's pump completes the Reserved token: its
+        // completion cleanup removes the stale entry here and pumps this
+        // closed channel, draining messages FIFO to the waiting
+        // receivers before any of them observes closed-empty.
+        let mut effects = Effects::default();
+        let stored = store_reserved_outcome(
+            &reserved.inner,
+            WaitOutcome::Received {
+                endpoint_index: 1,
+                snapshot: snap_int(99),
+            },
+            &mut effects,
+        );
+        assert!(matches!(stored, StoreResult::Stored));
+        finish_effects(effects);
+        match reserved.take_completion() {
+            Some(WaitOutcome::Received {
+                endpoint_index,
+                snapshot,
+            }) => {
+                assert_eq!(
+                    snapshot.materialize_default().expect("materialize"),
+                    Value::int(99)
+                );
+                assert_eq!(endpoint_index, 1);
+            }
+            other => panic!("expected Received on other endpoint, got {other:?}"),
+        }
+        match first_behind.take_completion() {
+            Some(WaitOutcome::Received { snapshot, .. }) => {
+                assert_eq!(
+                    snapshot.materialize_default().expect("materialize"),
+                    Value::int(1)
+                );
+            }
+            other => panic!("expected Received(1), got {other:?}"),
+        }
+        match second_behind.take_completion() {
+            Some(WaitOutcome::Received { snapshot, .. }) => {
+                assert_eq!(
+                    snapshot.materialize_default().expect("materialize"),
+                    Value::int(2)
+                );
+            }
+            other => panic!("expected Received(2), got {other:?}"),
+        }
+        assert_eq!(a.queued_count(), 0);
+        assert_eq!(a.waiting_receiver_count(), 0);
+        assert_eq!(a.external_ref_count(), 1);
+        assert_eq!(b.external_ref_count(), 1);
+    }
+
+    /// Issue 241 follow-up: a multi-wait token [Send(B), Receive(A)]
+    /// owned by a closed channel A is Reserved by B's pump while A
+    /// closes (retaining its A receiver entry). B's pump then pairs it
+    /// with an abandoned receiver and rolls the token back to Pending
+    /// without completing it. The rollback must schedule deferred pumps
+    /// of every channel the token joined, so A's retained front waiter
+    /// observes ClosedEmpty without anyone pumping A manually.
+    #[test]
+    fn close_with_reserved_front_empty_rollback_completes_after_partner_pump() {
+        let a = Arc::new(ChannelShared::new_with_capacity(103, 1));
+        let b = Arc::new(ChannelShared::new_with_capacity(104, 0));
+
+        // A partner receiver on B is Reserved purely so the multi-wait
+        // token [Send(B), Receive(A)] registers as live instead of
+        // matching immediately.
+        let partner_receiver = match b.try_receive(false).expect("partner receive") {
+            TryReceive::Waiting(token) => token,
+            other => panic!("expected partner Waiting, got {other:?}"),
+        };
+        assert!(partner_receiver.inner.try_reserve());
+        let reserved = match register_wait(
+            vec![
+                WaitEndpoint::send(&b, snap_int(5)),
+                WaitEndpoint::receive(&a),
+            ],
+            false,
+        )
+        .expect("register")
+        {
+            WaitRegistration::Waiting(token) => token,
+            other => panic!("expected Waiting, got {other:?}"),
+        };
+        let follower = match a.try_receive(false).expect("follower receive") {
+            TryReceive::Waiting(token) => token,
+            other => panic!("expected follower Waiting, got {other:?}"),
+        };
+
+        // Simulate B's pump claiming the token while A closes: A's
+        // close retains the token's Reserved receiver entry (and the
+        // pending follower closes empty), since no reservation rollback
+        // path has run yet.
+        assert!(reserved.inner.try_reserve());
+        assert!(a.close());
+        match follower.take_completion() {
+            Some(WaitOutcome::ClosedEmpty { endpoint_index: 0 }) => {}
+            other => panic!("expected follower ClosedEmpty, got {other:?}"),
+        }
+        assert_eq!(a.waiting_receiver_count(), 1);
+        assert_eq!(
+            a.external_ref_count(),
+            2,
+            "Reserved waiter hold retained until its wait resolves"
+        );
+        assert!(!reserved.is_completed());
+
+        // Arrange the production rollback state on partner B: both the
+        // partner receiver and the multi-wait token are Pending; the
+        // receiver is abandoned, so B's pump rollback releases the
+        // non-abandoned sender token back to Pending without completing
+        // it. Only the partner pump (and its deferred effects) runs
+        // below; the closed channel A is never pumped manually.
+        reserved.inner.release_reservation();
+        partner_receiver.inner.release_reservation();
+        set_abandoned(&partner_receiver.inner);
+        drive_partner_pump(&b);
+
+        match partner_receiver.take_completion() {
+            Some(WaitOutcome::Cancelled) => {}
+            other => panic!("expected partner receiver Cancelled, got {other:?}"),
+        }
+        match reserved.take_completion() {
+            Some(WaitOutcome::ClosedEmpty { endpoint_index: 1 }) => {}
+            other => panic!("expected reserved waiter ClosedEmpty(1), got {other:?}"),
+        }
+        assert_eq!(a.waiting_receiver_count(), 0);
+        assert_eq!(a.external_ref_count(), 1);
+        assert_eq!(b.waiting_receiver_count(), 0);
+        assert_eq!(b.waiting_sender_count(), 0);
+        assert_eq!(b.external_ref_count(), 1);
+    }
+
+    /// Issue 241 follow-up: same reserved rollback path with buffered
+    /// messages retained on the closed channel. The deferred pump after
+    /// the partner rollback must deliver the buffered messages FIFO to
+    /// the pending front waiter and follower, then close the remaining
+    /// follower empty, without any manual pump of the closed channel.
+    #[test]
+    fn close_with_reserved_front_buffered_rollback_drains_after_partner_pump() {
+        let a = Arc::new(ChannelShared::new_with_capacity(107, 2));
+        let b = Arc::new(ChannelShared::new_with_capacity(108, 0));
+
+        let partner_receiver = match b.try_receive(false).expect("partner receive") {
+            TryReceive::Waiting(token) => token,
+            other => panic!("expected partner Waiting, got {other:?}"),
+        };
+        assert!(partner_receiver.inner.try_reserve());
+        let reserved = match register_wait(
+            vec![
+                WaitEndpoint::send(&b, snap_int(99)),
+                WaitEndpoint::receive(&a),
+            ],
+            false,
+        )
+        .expect("register")
+        {
+            WaitRegistration::Waiting(token) => token,
+            other => panic!("expected Waiting, got {other:?}"),
+        };
+        let first_behind = match a.try_receive(false).expect("first follower") {
+            TryReceive::Waiting(token) => token,
+            other => panic!("expected first follower Waiting, got {other:?}"),
+        };
+        let second_behind = match a.try_receive(false).expect("second follower") {
+            TryReceive::Waiting(token) => token,
+            other => panic!("expected second follower Waiting, got {other:?}"),
+        };
+
+        // Claim the multi-wait token, then buffer two messages while A
+        // is still open: the Reserved front stops delivery.
+        assert!(reserved.inner.try_reserve());
+        assert!(matches!(
+            a.try_send(snap_int(1), false),
+            Ok(TrySend::Committed)
+        ));
+        assert!(matches!(
+            a.try_send(snap_int(2), false),
+            Ok(TrySend::Committed)
+        ));
+        assert!(a.close());
+
+        assert_eq!(a.queued_count(), 2);
+        assert_eq!(a.waiting_receiver_count(), 3);
+        assert!(
+            !reserved.is_completed()
+                && !first_behind.is_completed()
+                && !second_behind.is_completed(),
+            "close must not close waiters empty while buffered messages remain"
+        );
+
+        // Drive the non-completing rollback through B's pump only.
+        reserved.inner.release_reservation();
+        partner_receiver.inner.release_reservation();
+        set_abandoned(&partner_receiver.inner);
+        drive_partner_pump(&b);
+
+        match partner_receiver.take_completion() {
+            Some(WaitOutcome::Cancelled) => {}
+            other => panic!("expected partner receiver Cancelled, got {other:?}"),
+        }
+        match reserved.take_completion() {
+            Some(WaitOutcome::Received {
+                endpoint_index,
+                snapshot,
+            }) => {
+                assert_eq!(endpoint_index, 1);
+                assert_eq!(
+                    snapshot.materialize_default().expect("materialize"),
+                    Value::int(1)
+                );
+            }
+            other => panic!("expected front waiter Received(1), got {other:?}"),
+        }
+        match first_behind.take_completion() {
+            Some(WaitOutcome::Received {
+                endpoint_index,
+                snapshot,
+            }) => {
+                assert_eq!(endpoint_index, 0);
+                assert_eq!(
+                    snapshot.materialize_default().expect("materialize"),
+                    Value::int(2)
+                );
+            }
+            other => panic!("expected first follower Received(2), got {other:?}"),
+        }
+        match second_behind.take_completion() {
+            Some(WaitOutcome::ClosedEmpty { endpoint_index: 0 }) => {}
+            other => panic!("expected second follower ClosedEmpty, got {other:?}"),
+        }
+        assert_eq!(a.queued_count(), 0);
+        assert_eq!(a.waiting_receiver_count(), 0);
+        assert_eq!(a.external_ref_count(), 1);
+        assert_eq!(b.waiting_receiver_count(), 0);
+        assert_eq!(b.waiting_sender_count(), 0);
+        assert_eq!(b.external_ref_count(), 1);
+    }
+
+    /// Issue 241 follow-up: close must retain a Reserved sender entry
+    /// (and its snapshot/internal edge) instead of dropping it when
+    /// complete_token cannot reserve it. After the same partner-pump
+    /// rollback returns the token to Pending, the deferred pump must
+    /// fail the sender closed with SendClosed and release its snapshot.
+    #[test]
+    fn close_with_reserved_sender_delivers_send_closed_after_partner_pump() {
+        let a = Arc::new(ChannelShared::new_with_capacity(109, 0));
+        let b = Arc::new(ChannelShared::new_with_capacity(110, 0));
+        let target = Arc::new(ChannelShared::new_with_capacity(111, 1));
+        let held = Value::channel_with_shared(target.clone());
+
+        let partner_receiver = match b.try_receive(false).expect("partner receive") {
+            TryReceive::Waiting(token) => token,
+            other => panic!("expected partner Waiting, got {other:?}"),
+        };
+        assert!(partner_receiver.inner.try_reserve());
+        let reserved = match register_wait(
+            vec![
+                WaitEndpoint::send(&a, snap_value(&held)),
+                WaitEndpoint::send(&b, snap_int(2)),
+            ],
+            false,
+        )
+        .expect("register")
+        {
+            WaitRegistration::Waiting(token) => token,
+            other => panic!("expected Waiting, got {other:?}"),
+        };
+        assert_eq!(target.internal_ref_count(), 1);
+        assert_eq!(a.external_ref_count(), 2);
+
+        // Claim the token while A closes: close retains its Reserved
+        // sender entry, snapshot, and external-reference hold.
+        assert!(reserved.inner.try_reserve());
+        assert!(a.close());
+        assert_eq!(
+            a.waiting_sender_count(),
+            1,
+            "Reserved sender entry must stay registered"
+        );
+        assert_eq!(
+            a.external_ref_count(),
+            2,
+            "Reserved sender hold retained until its reservation resolves"
+        );
+        assert_eq!(
+            target.internal_ref_count(),
+            1,
+            "Reserved sender snapshot edge retained"
+        );
+        assert!(!reserved.is_completed());
+
+        // Drive the non-completing rollback through B's pump only.
+        reserved.inner.release_reservation();
+        partner_receiver.inner.release_reservation();
+        set_abandoned(&partner_receiver.inner);
+        drive_partner_pump(&b);
+
+        match partner_receiver.take_completion() {
+            Some(WaitOutcome::Cancelled) => {}
+            other => panic!("expected partner receiver Cancelled, got {other:?}"),
+        }
+        match reserved.take_completion() {
+            Some(WaitOutcome::SendClosed { endpoint_index }) => {
+                assert_eq!(endpoint_index, 0, "closed sender endpoint is A's");
+            }
+            other => panic!("expected SendClosed(0), got {other:?}"),
+        }
+        assert_eq!(a.waiting_sender_count(), 0);
+        assert_eq!(a.external_ref_count(), 1);
+        assert_eq!(b.waiting_sender_count(), 0);
+        assert_eq!(b.waiting_receiver_count(), 0);
+        assert_eq!(b.external_ref_count(), 1);
+        assert_eq!(
+            target.internal_ref_count(),
+            0,
+            "SendClosed drops the retained snapshot and releases its edge"
+        );
     }
 
     #[test]
