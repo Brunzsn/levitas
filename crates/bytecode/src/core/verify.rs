@@ -1129,26 +1129,35 @@ impl<'a> Checker<'a> {
             let mut reason = None;
             if desc.try_id as usize >= proto.try_states.len() {
                 reason = Some("finally try_id out of range");
-            } else if !starts.contains_key(&desc.after) {
+            }
+            if reason.is_none() && !starts.contains_key(&desc.after) {
                 reason = Some("finally after target is not an instruction start");
-            } else if let Some(outer) = desc.outer {
-                if outer.try_id as usize >= proto.try_states.len()
-                    || !starts.contains_key(&outer.finally)
-                {
-                    reason = Some("finally outer reference is invalid");
+            }
+            if reason.is_none() {
+                if let Some(outer) = desc.outer {
+                    if outer.try_id as usize >= proto.try_states.len()
+                        || !starts.contains_key(&outer.finally)
+                    {
+                        reason = Some("finally outer reference is invalid");
+                    }
                 }
-            } else if let Some(outer) = desc.outer_jump {
-                if outer.try_id as usize >= proto.try_states.len()
-                    || !starts.contains_key(&outer.finally)
-                {
-                    reason = Some("finally outer_jump reference is invalid");
+            }
+            if reason.is_none() {
+                if let Some(outer) = desc.outer_jump {
+                    if outer.try_id as usize >= proto.try_states.len()
+                        || !starts.contains_key(&outer.finally)
+                    {
+                        reason = Some("finally outer_jump reference is invalid");
+                    }
                 }
-            } else if desc
-                .break_target
-                .is_some_and(|target| !starts.contains_key(&target))
-                || desc
-                    .continue_target
+            }
+            if reason.is_none()
+                && (desc
+                    .break_target
                     .is_some_and(|target| !starts.contains_key(&target))
+                    || desc
+                        .continue_target
+                        .is_some_and(|target| !starts.contains_key(&target)))
             {
                 reason = Some("finally break/continue target is not an instruction start");
             }

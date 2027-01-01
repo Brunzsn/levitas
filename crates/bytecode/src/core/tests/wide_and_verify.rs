@@ -1065,6 +1065,47 @@ fn verifier_rejects_invalid_inline_ranges_and_metadata_references() {
         |error| matches!(error, VerifyError::InvalidFinallyDesc { .. }),
         "finally outer target",
     );
+
+    // A valid outer must not mask validation of outer_jump,
+    // break_target, or continue_target.
+    let mut proto = proto_with_try_state();
+    proto.finally_descs = vec![CoreFinallyDesc {
+        try_id: 0,
+        after: 0,
+        outer: Some(CoreFinallyOuter {
+            try_id: 0,
+            finally: 0,
+        }),
+        outer_jump: Some(CoreFinallyOuter {
+            try_id: 0,
+            finally: 9,
+        }),
+        break_target: None,
+        continue_target: None,
+    }];
+    expect_error(
+        &proto,
+        |error| matches!(error, VerifyError::InvalidFinallyDesc { .. }),
+        "finally outer_jump target masked by outer",
+    );
+
+    let mut proto = proto_with_try_state();
+    proto.finally_descs = vec![CoreFinallyDesc {
+        try_id: 0,
+        after: 0,
+        outer: Some(CoreFinallyOuter {
+            try_id: 0,
+            finally: 0,
+        }),
+        outer_jump: None,
+        break_target: Some(9),
+        continue_target: None,
+    }];
+    expect_error(
+        &proto,
+        |error| matches!(error, VerifyError::InvalidFinallyDesc { .. }),
+        "finally break target masked by outer",
+    );
 }
 
 
