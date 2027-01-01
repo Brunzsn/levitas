@@ -523,9 +523,70 @@ pub(crate) fn substitute_single_operand(
     rewritten
 }
 
+/// Flatten replacement chains so every key maps directly to its terminal
+/// operand. Intermediate nodes are memoized so long chains collapse in linear
+/// work. Entries whose chains enter a cycle (including self-maps and tails
+/// leading into a cycle) are omitted: there is no terminal value to rewrite
+/// them to, and redirecting a use to another key in the same map would leave
+/// it referencing a definition the caller may delete.
+pub(crate) fn canonical_replacements(
+    replacements: &HashMap<ValueId, Operand>,
+) -> HashMap<ValueId, Operand> {
+    let mut canonical: HashMap<ValueId, Operand> = HashMap::with_capacity(replacements.len());
+    let mut cyclic: HashSet<ValueId> = HashSet::new();
+    for &start in replacements.keys() {
+        if canonical.contains_key(&start) || cyclic.contains(&start) {
+            continue;
+        }
+        let mut path: Vec<ValueId> = Vec::new();
+        let mut seen: HashSet<ValueId> = HashSet::new();
+        let mut current = Operand::Value(start);
+        let terminal = loop {
+            match current {
+                Operand::Const(_) => break Some(current),
+                Operand::Value(value) => {
+                    if let Some(&resolved) = canonical.get(&value) {
+                        break Some(resolved);
+                    }
+                    if cyclic.contains(&value) || !seen.insert(value) {
+                        break None;
+                    }
+                    let Some(&next) = replacements.get(&value) else {
+                        break Some(Operand::Value(value));
+                    };
+                    path.push(value);
+                    current = next;
+                }
+            }
+        };
+        match terminal {
+            Some(target) => {
+                for visited in path {
+                    canonical.insert(visited, target);
+                }
+            }
+            None => {
+                for visited in path {
+                    cyclic.insert(visited);
+                }
+                cyclic.insert(start);
+            }
+        }
+    }
+    canonical
+}
+
+fn replacements_have_chains(replacements: &HashMap<ValueId, Operand>) -> bool {
+    replacements.values().any(|operand| {
+        matches!(operand, Operand::Value(value) if replacements.contains_key(value))
+    })
+}
+
 /// Substitute value operands according to `replacements`, visiting every
 /// instruction in every block and every terminator. Pattern table metadata is
-/// intentionally left untouched. Returns the number of rewritten operands.
+/// intentionally left untouched. Replacement chains are flattened transitively
+/// before rewriting so every use targets the final operand. Returns the number
+/// of rewritten operands.
 pub(crate) fn substitute_operands(
     function: &mut CFunction,
     replacements: &HashMap<ValueId, Operand>,
@@ -533,6 +594,13 @@ pub(crate) fn substitute_operands(
     if replacements.is_empty() {
         return 0;
     }
+    let canonical;
+    let replacements = if replacements_have_chains(replacements) {
+        canonical = canonical_replacements(replacements);
+        &canonical
+    } else {
+        replacements
+    };
     let mut rewritten = 0usize;
     for block in &mut function.blocks {
         for inst in &mut block.insts {
@@ -557,4 +625,138 @@ pub(crate) fn substitute_operands(
         });
     }
     rewritten
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_support::*;
+    use super::*;
+    use crate::ssa::{BlockId, InstKind, Terminator};
+    use crate::{ConstId, Operand, ValueId};
+    use std::collections::HashMap;
+
+    #[test]
+    fn substitute_operands_flattens_transitive_replacement_chains() {
+        let mut replacements = HashMap::new();
+        replacements.insert(ValueId(0), Operand::Value(ValueId(1)));
+        replacements.insert(ValueId(1), Operand::Const(ConstId(0)));
+
+        let mut f = test_function(vec![]);
+        f.entry = BlockId(0);
+        f.blocks = vec![test_block(
+            vec![],
+            vec![test_inst(
+                InstKind::Truthy(Operand::Value(ValueId(0))),
+                vec![ValueId(2)],
+                1,
+            )],
+            Terminator::Return(Some(Operand::Value(ValueId(1)))),
+        )];
+        assert_eq!(substitute_operands(&mut f, &replacements), 2);
+        assert_eq!(
+            f.blocks[0].insts[0].kind,
+            InstKind::Truthy(Operand::Const(ConstId(0)))
+        );
+        assert_eq!(
+            f.blocks[0].term,
+            Terminator::Return(Some(Operand::Const(ConstId(0))))
+        );
+    }
+
+    #[test]
+    fn canonical_replacements_flattens_long_chains() {
+        let mut replacements = HashMap::new();
+        for value in 0..100u32 {
+            let target = if value == 99 {
+                Operand::Const(ConstId(0))
+            } else {
+                Operand::Value(ValueId(value + 1))
+            };
+            replacements.insert(ValueId(value), target);
+        }
+        let canonical = canonical_replacements(&replacements);
+        for value in 0..100u32 {
+            assert_eq!(
+                canonical.get(&ValueId(value)),
+                Some(&Operand::Const(ConstId(0)))
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_replacements_omits_self_map_and_tail_into_cycle() {
+        let mut replacements = HashMap::new();
+        // Acyclic chain: 1 -> 2 -> const.
+        replacements.insert(ValueId(1), Operand::Value(ValueId(2)));
+        replacements.insert(ValueId(2), Operand::Const(ConstId(0)));
+        // Self-map: 10 -> 10.
+        replacements.insert(ValueId(10), Operand::Value(ValueId(10)));
+        // Tail into cycle: 11 -> 12 -> 13 -> 12.
+        replacements.insert(ValueId(11), Operand::Value(ValueId(12)));
+        replacements.insert(ValueId(12), Operand::Value(ValueId(13)));
+        replacements.insert(ValueId(13), Operand::Value(ValueId(12)));
+        // Another tail into the same cycle.
+        replacements.insert(ValueId(14), Operand::Value(ValueId(12)));
+
+        let canonical = canonical_replacements(&replacements);
+        assert_eq!(
+            canonical.get(&ValueId(1)),
+            Some(&Operand::Const(ConstId(0)))
+        );
+        assert_eq!(
+            canonical.get(&ValueId(2)),
+            Some(&Operand::Const(ConstId(0)))
+        );
+        for cyclic in [10u32, 11, 12, 13, 14] {
+            assert!(
+                !canonical.contains_key(&ValueId(cyclic)),
+                "cyclic entry {cyclic} must not be canonicalized"
+            );
+        }
+        assert!(canonical.values().all(|operand| match operand {
+            Operand::Const(_) => true,
+            Operand::Value(value) => !replacements.contains_key(value),
+        }));
+
+        let mut f = test_function(vec![]);
+        f.entry = BlockId(0);
+        f.blocks = vec![test_block(
+            vec![],
+            vec![
+                test_inst(
+                    InstKind::Truthy(Operand::Value(ValueId(1))),
+                    vec![ValueId(20)],
+                    1,
+                ),
+                test_inst(
+                    InstKind::Truthy(Operand::Value(ValueId(10))),
+                    vec![ValueId(21)],
+                    2,
+                ),
+                test_inst(
+                    InstKind::Truthy(Operand::Value(ValueId(11))),
+                    vec![ValueId(22)],
+                    3,
+                ),
+            ],
+            Terminator::Return(Some(Operand::Value(ValueId(2)))),
+        )];
+        assert_eq!(substitute_operands(&mut f, &replacements), 2);
+        assert_eq!(
+            f.blocks[0].insts[0].kind,
+            InstKind::Truthy(Operand::Const(ConstId(0)))
+        );
+        assert_eq!(
+            f.blocks[0].insts[1].kind,
+            InstKind::Truthy(Operand::Value(ValueId(10)))
+        );
+        assert_eq!(
+            f.blocks[0].insts[2].kind,
+            InstKind::Truthy(Operand::Value(ValueId(11)))
+        );
+        assert_eq!(
+            f.blocks[0].term,
+            Terminator::Return(Some(Operand::Const(ConstId(0))))
+        );
+    }
 }
