@@ -1,4 +1,4 @@
-use super::{Checker, GlobalKind, ImportDeclSpec, ModuleInput, Site};
+use super::{Checker, FlowState, GlobalKind, ImportDeclSpec, ModuleInput, Site};
 use crate::bindings::{collect_bindings, collect_expr_var_refs, collect_function_locals, collect_stmt_var_refs};
 use crate::solve::{assign, Solver, UnifyError};
 use crate::ty::{
@@ -206,6 +206,22 @@ impl<'w> Checker<'w> {
     /// new statements are predeclared and checked; existing bindings remain.
     pub(crate) fn check_repl_input(&mut self, stmts: &[Stmt], imports: &[ImportDeclSpec]) {
         self.repl_declared.clear();
+        // Bindings persisted from earlier REPL inputs are already initialized;
+        // only bindings introduced by this input start unassigned.
+        self.top_flow = FlowState::new();
+        for (name, binding) in &self.module.globals {
+            if matches!(
+                binding.kind,
+                GlobalKind::OwnValue
+                    | GlobalKind::OwnFunction
+                    | GlobalKind::OwnInferred
+                    | GlobalKind::ImportValue
+                    | GlobalKind::ImportNamespace
+                    | GlobalKind::ImportType
+            ) {
+                self.top_flow.assigned.insert(name.clone());
+            }
+        }
         self.register_import_bindings(imports);
         self.module.own_names.extend(collect_bindings(stmts));
         let mut pending_types: Vec<PendingTypeDecl> = Vec::new();

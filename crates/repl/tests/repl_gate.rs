@@ -151,6 +151,28 @@ exit
 }
 
 #[test]
+fn top_level_global_reads_require_definite_assignment_across_repl_inputs() {
+    let project = TempProject::new("global-definite");
+    let input = "\
+x: int = 5
+x
+print(y); y: int = 1
+x
+exit
+";
+    let (code, stdout, stderr) = run_repl(Some(&project.dir), true, input);
+    assert_eq!(code, 0, "stderr={stderr}");
+    // Persisted globals stay readable in later inputs; the rejected input
+    // containing a read before assignment executes nothing.
+    assert_eq!(stdout.matches("5\n").count(), 2, "stdout={stdout}");
+    assert!(stderr.contains("Error:"), "stderr={stderr}");
+    assert!(
+        stderr.contains("global variable 'y' is used before assignment"),
+        "stderr={stderr}"
+    );
+}
+
+#[test]
 fn incompatible_function_redeclaration_is_rejected_and_keeps_runtime_function() {
     let project = TempProject::new("redeclare");
     let input = "\
