@@ -442,6 +442,13 @@ impl<'a> Peephole<'a> {
                     }
                 }
             }
+            CoreOp::BindPattern | CoreOp::TestPattern => {
+                if let LirOperand::PatternDesc(idx) = inst.a {
+                    if let Some(pattern) = self.function.patterns.get(idx as usize) {
+                        visit_pattern_write_regs(pattern, visit);
+                    }
+                }
+            }
             CoreOp::Construct => {
                 if let LirOperand::ConstructDesc(idx) = inst.b {
                     if let Some(ConstructDesc::PrepareHead {
@@ -452,21 +459,73 @@ impl<'a> Peephole<'a> {
                     }
                 }
             }
-            CoreOp::ForNext => {
-                if let LirOperand::ForDesc(idx) = inst.b {
-                    match self.function.for_descs.get(idx as usize) {
-                        Some(ForDesc::IterNext { item, .. }) => visit(*item),
-                        Some(ForDesc::RangeNext {
-                            item, next_state, ..
-                        }) => {
-                            visit(*item);
-                            visit(*next_state);
+            CoreOp::ClearTemps => {
+                if let LirOperand::Register(base) = inst.a {
+                    let end = match inst.b {
+                        LirOperand::Register(end) if end != 0 => end,
+                        _ => self.function.max_registers,
+                    };
+                    if base < end {
+                        for reg in base..end {
+                            visit(reg);
                         }
-                        _ => {}
+                    }
+                }
+            }
+            CoreOp::ForPrepare | CoreOp::ForNext => {
+                if let LirOperand::Register(base) = inst.a {
+                    if let Some(limit) = base.checked_add(4) {
+                        for reg in base..limit {
+                            visit(reg);
+                        }
+                    }
+                }
+                if inst.op == CoreOp::ForNext {
+                    if let LirOperand::ForDesc(idx) = inst.b {
+                        match self.function.for_descs.get(idx as usize) {
+                            Some(ForDesc::IterNext { item, clear, .. }) => {
+                                visit(*item);
+                                if let Some(watermark) = clear {
+                                    self.visit_watermark_write_regs(*watermark, visit);
+                                }
+                            }
+                            Some(ForDesc::RangeNext {
+                                item,
+                                next_state,
+                                clear,
+                                ..
+                            }) => {
+                                visit(*item);
+                                visit(*next_state);
+                                if let Some(watermark) = clear {
+                                    self.visit_watermark_write_regs(*watermark, visit);
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
             _ => {}
+        }
+    }
+
+    fn visit_watermark_write_regs(
+        &self,
+        watermark: Watermark,
+        visit: &mut impl FnMut(Register),
+    ) {
+        let max = self.function.max_registers as u32;
+        let start = watermark.base.min(max) as Register;
+        let end = if watermark.end == 0 {
+            self.function.max_registers
+        } else {
+            watermark.end.min(max) as Register
+        };
+        if start < end {
+            for reg in start..end {
+                visit(reg);
+            }
         }
     }
 
@@ -696,6 +755,15 @@ impl<'a> Peephole<'a> {
                     false
                 }
             }
+            CoreOp::BindPattern | CoreOp::TestPattern => {
+                if let LirOperand::PatternDesc(idx) = inst.a {
+                    self.function.patterns
+                        .get(idx as usize)
+                        .is_some_and(|pattern| pattern_binds_register(pattern, reg))
+                } else {
+                    false
+                }
+            }
             CoreOp::Construct => {
                 if let LirOperand::ConstructDesc(idx) = inst.b {
                     matches!(
@@ -707,40 +775,57 @@ impl<'a> Peephole<'a> {
                     false
                 }
             }
-            CoreOp::ForNext => {
-                if let LirOperand::ForDesc(idx) = inst.b {
-                    match self.function.for_descs.get(idx as usize) {
-                        Some(ForDesc::IterNext { item, .. }) => *item == reg,
-                        Some(ForDesc::RangeNext {
-                            item, next_state, ..
-                        }) => *item == reg || *next_state == reg,
-                        _ => false,
-                    }
+            CoreOp::ClearTemps => {
+                if let LirOperand::Register(base) = inst.a {
+                    let end = match inst.b {
+                        LirOperand::Register(end) if end != 0 => end,
+                        _ => self.function.max_registers,
+                    };
+                    base <= reg && reg < end
                 } else {
                     false
                 }
+            }
+            CoreOp::ForPrepare | CoreOp::ForNext => {
+                let mut hit = if let LirOperand::Register(base) = inst.a {
+                    let base = base as u32;
+                    base <= reg as u32 && (reg as u32) < base + 4
+                } else {
+                    false
+                };
+                if inst.op == CoreOp::ForNext {
+                    if let LirOperand::ForDesc(idx) = inst.b {
+                        if let Some(desc) = self.function.for_descs.get(idx as usize) {
+                            match desc {
+                                ForDesc::IterNext { item, clear, .. } => {
+                                    hit |= *item == reg;
+                                    if let Some(watermark) = clear {
+                                        hit |= self.watermark_clobbers_register(*watermark, reg);
+                                    }
+                                }
+                                ForDesc::RangeNext {
+                                    item,
+                                    next_state,
+                                    clear,
+                                    ..
+                                } => {
+                                    hit |= *item == reg || *next_state == reg;
+                                    if let Some(watermark) = clear {
+                                        hit |= self.watermark_clobbers_register(*watermark, reg);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                hit
             }
             _ => false,
         }
     }
 
     fn inst_clobbers_local(&self, inst: &LirInst, local: u16) -> bool {
-        for desc in inst.op.meta().operands {
-            if !matches!(desc.role, OperandRole::Write | OperandRole::ReadWrite) {
-                continue;
-            }
-            let operand = match desc.slot {
-                OperandSlot::A => inst.a,
-                OperandSlot::B => inst.b,
-                OperandSlot::C => inst.c,
-                OperandSlot::Extra => continue,
-            };
-            if operand == LirOperand::Register(local) {
-                return true;
-            }
-        }
-        // Descriptor-recorded register writes that are not direct operands:
-        // BIND_CAUGHT target, CONSTRUCT variant flag, FOR_NEXT item/state.
         if self.inst_writes_reg(inst, local) {
             return true;
         }
@@ -761,15 +846,6 @@ impl<'a> Peephole<'a> {
                         matches!(&desc.receiver, MethodReceiverDesc::Place(place)
                             if matches!(place.root, LirSlotRef::Local(l) if l.0 == local))
                     })
-                } else {
-                    false
-                }
-            }
-            CoreOp::BindPattern | CoreOp::TestPattern => {
-                if let LirOperand::PatternDesc(idx) = inst.a {
-                    self.function.patterns
-                        .get(idx as usize)
-                        .is_some_and(|pattern| pattern_binds_register(pattern, local))
                 } else {
                     false
                 }
@@ -796,51 +872,17 @@ impl<'a> Peephole<'a> {
             CoreOp::MoveReg | CoreOp::StoreGlobal => {
                 inst.b == LirOperand::Register(local)
             }
-            CoreOp::ClearTemps => {
-                if let LirOperand::Register(base) = inst.a {
-                    let end = match inst.b {
-                        LirOperand::Register(end) if end != 0 => end,
-                        _ => self.function.max_registers,
-                    };
-                    base <= local && local < end
-                } else {
-                    false
-                }
-            }
-            CoreOp::ForPrepare | CoreOp::ForNext => {
-                let mut hit = if let LirOperand::Register(base) = inst.a {
-                    let base = base as u32;
-                    base <= local as u32 && (local as u32) < base + 4
-                } else {
-                    false
-                };
-                if inst.op == CoreOp::ForNext {
-                    if let LirOperand::ForDesc(idx) = inst.b {
-                        if let Some(desc) = self.function.for_descs.get(idx as usize) {
-                            let clear = match desc {
-                                ForDesc::IterNext { clear, .. }
-                                | ForDesc::RangeNext { clear, .. } => *clear,
-                                _ => None,
-                            };
-                            if let Some(watermark) = clear {
-                                hit |= self.watermark_clobbers_local(watermark, local);
-                            }
-                        }
-                    }
-                }
-                hit
-            }
             _ => false,
         }
     }
 
-    fn watermark_clobbers_local(&self, watermark: Watermark, local: u16) -> bool {
+    fn watermark_clobbers_register(&self, watermark: Watermark, reg: Register) -> bool {
         let end = if watermark.end == 0 {
             self.function.max_registers as u32
         } else {
             watermark.end
         };
-        watermark.base <= local as u32 && (local as u32) < end
+        watermark.base <= reg as u32 && (reg as u32) < end
     }
 
     /// True when no kept instruction writes `local` and no implicit
@@ -853,14 +895,14 @@ impl<'a> Peephole<'a> {
             }
         }
         for range in &self.function.inline_ranges {
-            if self.watermark_clobbers_local(range.clear, local)
+            if self.watermark_clobbers_register(range.clear, local)
                 || range.result_register == Some(local)
             {
                 return false;
             }
         }
         for handler in &self.function.exception_table {
-            if self.watermark_clobbers_local(
+            if self.watermark_clobbers_register(
                 Watermark {
                     base: handler.waterline as u32,
                     end: 0,
@@ -880,7 +922,7 @@ impl<'a> Peephole<'a> {
                     .try_states
                     .get(try_id.index())
                     .is_some_and(|state| {
-                        self.watermark_clobbers_local(
+                        self.watermark_clobbers_register(
                             Watermark {
                                 base: state.waterline as u32,
                                 end: 0,
@@ -894,7 +936,7 @@ impl<'a> Peephole<'a> {
             }
             if self.function.try_states.iter().any(|state| {
                 state.handler == handler
-                    && self.watermark_clobbers_local(
+                    && self.watermark_clobbers_register(
                         Watermark {
                             base: state.waterline as u32,
                             end: 0,
@@ -910,7 +952,7 @@ impl<'a> Peephole<'a> {
 
     fn edge_clear_clobbers_local(&self, clear: EdgeClear, local: u16) -> bool {
         match clear {
-            EdgeClear::Range(watermark) => self.watermark_clobbers_local(watermark, local),
+            EdgeClear::Range(watermark) => self.watermark_clobbers_register(watermark, local),
             EdgeClear::Register(register) => register == local,
         }
     }
@@ -1731,6 +1773,31 @@ fn visit_place_read_regs(place: &PlaceDesc, visit: &mut impl FnMut(Register)) {
         if let PlaceSegmentDesc::Index(value) = segment {
             visit_lir_value_read_reg(*value, visit);
         }
+    }
+}
+
+fn visit_pattern_write_regs(pattern: &PatternDesc, visit: &mut impl FnMut(Register)) {
+    match pattern {
+        PatternDesc::Bind(LirBindingTarget::Register(target))
+        | PatternDesc::TypedBind {
+            target: LirBindingTarget::Register(target),
+            ..
+        } => visit(*target),
+        PatternDesc::List(items) => {
+            for item in items {
+                visit_pattern_write_regs(item, visit);
+            }
+        }
+        PatternDesc::Variant { fields, .. } => {
+            for (_, sub) in fields {
+                visit_pattern_write_regs(sub, visit);
+            }
+        }
+        PatternDesc::Wildcard
+        | PatternDesc::Bind(_)
+        | PatternDesc::TypedBind { .. }
+        | PatternDesc::TypeTest(_)
+        | PatternDesc::Literal(_) => {}
     }
 }
 
