@@ -854,7 +854,20 @@ impl PluginModule {
         // fields. The plugin entry fills it before returning LV_OK.
         let mut desc: LvModuleDesc = unsafe { std::mem::zeroed() };
         // SAFETY: HOST_API is a static table valid for process lifetime.
-        let status = entry(&host::HOST_API as *const LvHostApi, &mut desc);
+        // Catch any unwind escaping a non-SDK entry implementation so a
+        // plugin setup panic becomes a load error instead of unwinding host
+        // loading code.
+        let status = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            entry(&host::HOST_API as *const LvHostApi, &mut desc)
+        })) {
+            Ok(status) => status,
+            Err(_) => {
+                return Err(PluginLoadError::new(
+                    "host",
+                    format!("native module '{}' entry point panicked", module_name),
+                ));
+            }
+        };
         if status != LV_OK {
             if status == LV_ERR_ABI {
                 let plugin_abi = desc.abi_version;
