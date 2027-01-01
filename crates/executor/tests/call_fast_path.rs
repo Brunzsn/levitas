@@ -346,3 +346,17 @@ fn range_prepare_small_arg_slices() {
         "err:value:range() step must not be zero:1",
     );
 }
+
+#[test]
+fn same_named_parameter_shadows_function_self_in_fast_paths() {
+    check(
+        "param_shadow_micro",
+        "function id(x) { return x }\nfunction f(f) { return id(f) }\nf(5)",
+        "ok:5",
+    );
+    check(
+        "param_shadow_list",
+        "function f(f) { return [f] }\nf(42)",
+        "ok:[42]",
+    );
+}

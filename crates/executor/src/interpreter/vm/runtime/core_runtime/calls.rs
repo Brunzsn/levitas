@@ -712,6 +712,15 @@ fn core_mini_run(
             }
             let mut child_regs: [Option<Value>; MINI_MAX_REGS] =
                 [const { None }; MINI_MAX_REGS];
+            // Bind the function self value before positional parameters so a
+            // parameter sharing the function's name shadows it, matching the
+            // generic frame builder.
+            if let Some(slot) = child_proto.self_slot {
+                let slot = slot as usize;
+                if slot < child_reg_size {
+                    child_regs[slot] = Some(Value::VmFunction(f_rc));
+                }
+            }
             for (i, arg) in desc.args.iter().enumerate() {
                 let Some(value) = fast_take_operand(proto, &mut *regs, *arg) else {
                     return None;
@@ -721,12 +730,6 @@ fn core_mini_run(
                     return None;
                 }
                 child_regs[slot] = Some(value);
-            }
-            if let Some(slot) = child_proto.self_slot {
-                let slot = slot as usize;
-                if slot < child_reg_size {
-                    child_regs[slot] = Some(Value::VmFunction(f_rc));
-                }
             }
             let result = core_mini_run(
                 child_proto,
@@ -788,6 +791,13 @@ pub(in crate::interpreter) fn core_fast_try_mini_call(
     }
     let mut regs: [Option<Value>; MINI_MAX_REGS] = [const { None }; MINI_MAX_REGS];
     let mut target_bound: [bool; 0] = [];
+    // Self value first: an argument in the same slot shadows it.
+    if let Some(slot) = cp.self_slot {
+        let slot = slot as usize;
+        if slot < reg_size {
+            regs[slot] = Some(Value::VmFunction(f_rc.clone()));
+        }
+    }
     if core_fill_fast_args(
         caller_proto,
         desc,
@@ -802,12 +812,6 @@ pub(in crate::interpreter) fn core_fast_try_mini_call(
     .is_err()
     {
         return None;
-    }
-    if let Some(slot) = cp.self_slot {
-        let slot = slot as usize;
-        if slot < reg_size {
-            regs[slot] = Some(Value::VmFunction(f_rc.clone()));
-        }
     }
     let mut depth_exceeded = false;
     let result = core_mini_run(
@@ -1254,6 +1258,15 @@ impl Interpreter {
                                 false,
                             );
                             frame.discard_return = desc.discard;
+                            // Bind self before arguments: a same-named
+                            // parameter occupies the same slot and shadows
+                            // the function self value.
+                            if let Some(slot) = self_slot {
+                                let slot = slot as usize;
+                                if slot < frame.registers.len() {
+                                    frame.registers[slot] = Some(Value::VmFunction(f_rc));
+                                }
+                            }
                             let fill_err = if simple_positional {
                                 let caller_regs = &mut self.vm_frames[fi].registers;
                                 let mut fill_err: Option<RuntimeError> = None;
@@ -1286,12 +1299,6 @@ impl Interpreter {
                             if let Some(err) = fill_err {
                                 self.vm_recycle_frame(frame);
                                 return Err(err);
-                            }
-                            if let Some(slot) = self_slot {
-                                let slot = slot as usize;
-                                if slot < frame.registers.len() {
-                                    frame.registers[slot] = Some(Value::VmFunction(f_rc));
-                                }
                             }
                             {
                                 let caller = &mut self.vm_frames[fi];
