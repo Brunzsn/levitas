@@ -1876,6 +1876,137 @@ function value() -> int { return _die() }
 }
 
 #[test]
+fn inferred_return_not_widened_after_caller_constrains_it() {
+    // Issue #224: a caller checked before the unannotated callee body binds
+    // the fresh return variable to int. Falling off the end must report a
+    // missing return rather than silently rebinding the variable to int?.
+    err_contains(
+        r#"
+function main() -> none {
+    x: int = _f()
+    print(x + 1)
+}
+function _f() {
+}
+main()
+"#,
+        "missing return",
+    );
+    // The same applies when the body itself returns a value on some paths.
+    err_contains(
+        r#"
+function main() -> none {
+    x: int = _f(true)
+    print(x + 1)
+}
+function _f(c: bool) {
+    if c { return 1 }
+}
+main()
+"#,
+        "missing return",
+    );
+    // Reverse declaration order still rejects the none mismatch.
+    err_contains(
+        r#"
+function _f() {
+}
+function main() -> none {
+    x: int = _f()
+    print(x + 1)
+}
+main()
+"#,
+        "type mismatch",
+    );
+    // An optional expected type admits none and remains valid.
+    check_ok(
+        r#"
+function main() -> none {
+    x: int? = _f()
+    if x != none { print(x) }
+}
+function _f() {
+}
+main()
+"#,
+    );
+    // A concrete never constraint is not silently overwritten by none either.
+    err_contains(
+        r#"
+function main() -> none {
+    x: never = _f()
+    print(x)
+}
+function _f() {
+}
+main()
+"#,
+        "missing return",
+    );
+    // Async calls constrain the unannotated return variable the same way.
+    err_contains(
+        r#"
+async function main() -> none {
+    t: task<int> = _f()
+    print(await t)
+}
+async function _f() {
+}
+"#,
+        "missing return",
+    );
+}
+
+#[test]
+fn unconstrained_inferred_return_still_widens_to_optional() {
+    // Without an earlier non-optional constraint, falling off the end still
+    // infers T? from the returned value.
+    check_ok(
+        r#"
+function _f(c: bool) {
+    if c { return 1 }
+}
+function main() -> none {
+    x: int? = _f(true)
+    if x != none { print(x) }
+}
+main()
+"#,
+    );
+    // A later caller that requires int rejects the inferred optional type.
+    err_contains(
+        r#"
+function _f(c: bool) {
+    if c { return 1 }
+}
+function main() -> none {
+    x: int = _f(true)
+    print(x + 1)
+}
+main()
+"#,
+        "type mismatch",
+    );
+    // Widening must reach the representative variable of a generic alias, so
+    // later uses of the earlier call result see int? instead of stale int.
+    err_contains(
+        r#"
+function _id<T>(x: T) -> T { return x }
+function _f(c: bool) {
+    if c { return 1 }
+}
+_y = _id(_f())
+function _later() -> none {
+    print(_y + 1)
+}
+_later()
+"#,
+        "cannot be applied",
+    );
+}
+
+#[test]
 fn while_break_and_finally_definite_assignment_flows() {
     check_ok(
         r#"
