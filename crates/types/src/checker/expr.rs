@@ -498,7 +498,16 @@ impl<'w> Checker<'w> {
                 if rr == Ty::Any {
                     return Ty::Never;
                 }
-                if left_never || (rhs_reachable && matches!(rr, Ty::Never)) {
+                // The whole expression is never only when the left always
+                // evaluates the right (true and ..., false or ...) or the
+                // left itself never returns. With a non-constant left the
+                // short-circuit result is still a bool.
+                let rhs_always = match op {
+                    BinaryOp::And => lhs_const == Some(true),
+                    BinaryOp::Or => lhs_const == Some(false),
+                    _ => false,
+                };
+                if left_never || (rhs_always && matches!(rr, Ty::Never)) {
                     return Ty::Never;
                 }
                 Ty::Bool

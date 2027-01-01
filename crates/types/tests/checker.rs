@@ -2394,3 +2394,14 @@ fn bare_return_in_never_function_is_rejected() {
         "type mismatch",
     );
 }
+
+#[test]
+fn short_circuit_with_never_rhs_stays_bool_for_dynamic_lhs() {
+    err_contains(
+        "function _die() -> never { exit(1) }\nfunction f(c: bool) -> int { c and _die() }",
+        "missing return",
+    );
+    check_ok(
+        "function _die() -> never { exit(1) }\nfunction f(c: bool) -> bool { return c and _die() }",
+    );
+}
