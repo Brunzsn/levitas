@@ -240,6 +240,60 @@ impl Interpreter {
     }
 }
 
+/// Deliver this isolate's single completion event to the parent queue.
+/// The single-delivery claim is shared with the panic-containment
+/// fallback in run_child_isolate: a panic during child teardown after
+/// the real outcome was already pushed must not enqueue a second stale
+/// error event. If a fallback ever loses the claim while holding a
+/// result snapshot, release the snapshot's registered internal edges
+/// exactly once (same rule as any discarded stale event).
+fn push_completion_once(queue: &ExternalWakeQueue, event: ExternalEvent) {
+    if !event.shared.claim_completion() {
+        if let ExternalOutcome::Value(snapshot) = &event.outcome {
+            release_snapshot_internal_edges(snapshot);
+        }
+        return;
+    }
+    queue.push_completion(event);
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::*;
+
+    fn error_event(task_key: usize, shared: Arc<IsolateShared>, message: &str) -> ExternalEvent {
+        ExternalEvent {
+            task_key,
+            shared,
+            outcome: ExternalOutcome::Error {
+                kind: "host".to_string(),
+                message: message.to_string(),
+            },
+            reverse_modules: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn duplicate_fallback_completion_after_real_delivery_is_suppressed() {
+        let queue = ExternalWakeQueue::new();
+        let child_queue = Arc::new(ExternalWakeQueue::new());
+        let signal = Arc::new(CancelSignal::new(child_queue));
+        let shared = Arc::new(IsolateShared::new(signal));
+        queue.register_pending(7);
+
+        push_completion_once(&queue, error_event(7, shared.clone(), "real outcome"));
+        assert_eq!(queue.pending_count(), 1, "real delivery releases only on pop");
+
+        // Teardown panic fallback for the same isolate after the real
+        // outcome was delivered must not enqueue a second stale event.
+        push_completion_once(&queue, error_event(7, shared, "isolate panicked"));
+        let first = queue.pop_event().expect("real completion");
+        assert_eq!(first.task_key, 7);
+        assert!(queue.pop_event().is_none(), "stale fallback must not be enqueued");
+        assert_eq!(queue.pending_count(), 0);
+    }
+}
+
 /// Child-thread entry: build a fresh interpreter, materialize the
 /// prepared transfer, drive the root invoke task to completion, and
 /// deliver the outcome snapshot/error to the parent queue.
@@ -251,8 +305,9 @@ impl Interpreter {
 /// delivered, and the parent task would block on its insertion queue
 /// forever. The wrapper catches the unwind and delivers a catchable
 /// "host" error outcome instead; if the panic landed after the real
-/// outcome was already queued (e.g. during child teardown), the
-/// fallback delivery is simply a stale duplicate the parent ignores.
+/// outcome was already queued (e.g. during child teardown), the shared
+/// single-delivery claim suppresses the fallback so no duplicate event
+/// is enqueued.
 /// Native code is still expected to return HostError rather than
 /// panic (SPEC 10.6); this is containment, not a panic API.
 #[allow(clippy::too_many_arguments)]
@@ -287,15 +342,18 @@ pub(crate) fn run_child_isolate(
         )
     }));
     if result.is_err() {
-        fallback_queue.push_completion(ExternalEvent {
-            task_key: parent_task_key,
-            shared: fallback_shared,
-            outcome: ExternalOutcome::Error {
-                kind: "host".to_string(),
-                message: "isolate panicked".to_string(),
+        push_completion_once(
+            &fallback_queue,
+            ExternalEvent {
+                task_key: parent_task_key,
+                shared: fallback_shared,
+                outcome: ExternalOutcome::Error {
+                    kind: "host".to_string(),
+                    message: "isolate panicked".to_string(),
+                },
+                reverse_modules: HashMap::new(),
             },
-            reverse_modules: HashMap::new(),
-        });
+        );
     }
 }
 
@@ -316,15 +374,18 @@ fn run_child_isolate_inner(
     let mut child = Interpreter::new();
     child.id = child_interpreter_id;
     if let Err(e) = Interpreter::configure_child(config, &mut child) {
-        parent_queue.push_completion(ExternalEvent {
-            task_key: parent_task_key,
-            shared,
-            outcome: ExternalOutcome::Error {
-                kind: e.kind().to_string(),
-                message: e.message().to_string(),
+        push_completion_once(
+            &parent_queue,
+            ExternalEvent {
+                task_key: parent_task_key,
+                shared,
+                outcome: ExternalOutcome::Error {
+                    kind: e.kind().to_string(),
+                    message: e.message().to_string(),
+                },
+                reverse_modules: HashMap::new(),
             },
-            reverse_modules: HashMap::new(),
-        });
+        );
         return;
     }
     child.vm_core_protos = shared_program
@@ -344,15 +405,18 @@ fn run_child_isolate_inner(
     let transfer = match prepared_result {
         Ok(transfer) => transfer,
         Err(e) => {
-            parent_queue.push_completion(ExternalEvent {
-                task_key: parent_task_key,
-                shared,
-                outcome: ExternalOutcome::Error {
-                    kind: e.kind().to_string(),
-                    message: e.message().to_string(),
+            push_completion_once(
+                &parent_queue,
+                ExternalEvent {
+                    task_key: parent_task_key,
+                    shared,
+                    outcome: ExternalOutcome::Error {
+                        kind: e.kind().to_string(),
+                        message: e.message().to_string(),
+                    },
+                    reverse_modules: HashMap::new(),
                 },
-                reverse_modules: HashMap::new(),
-            });
+            );
             return;
         }
     };
@@ -407,12 +471,15 @@ fn run_child_isolate_inner(
             ExternalOutcome::Error { kind, message }
         }
     };
-    parent_queue.push_completion(ExternalEvent {
-        task_key: parent_task_key,
-        shared,
-        outcome,
-        reverse_modules,
-    });
+    push_completion_once(
+        &parent_queue,
+        ExternalEvent {
+            task_key: parent_task_key,
+            shared,
+            outcome,
+            reverse_modules,
+        },
+    );
 }
 
 /// Probe every Transfer host payload in a spawn transfer snapshot

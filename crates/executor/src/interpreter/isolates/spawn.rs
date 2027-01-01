@@ -245,7 +245,7 @@ impl Interpreter {
         // that prefix while keeping later tail slots reclaimable.
         self.mark_proto_program_shared(shared_program_len);
         shared.store_join(join_handle);
-        self.external_queue.register_pending();
+        self.external_queue.register_pending(parent_key);
         let key = self.vm_register_task(handle.clone(), TaskKind::External, false);
         debug_assert_eq!(key, parent_key);
         {
