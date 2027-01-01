@@ -70,9 +70,12 @@
 //! each candidate only after revalidating under all candidate
 //! locks simultaneously (no external refs, no waiters, nothing
 //! in flight, internal count exactly the edges enumerated from
-//! the candidate set in one pass over its snapshots), processing
-//! cascade releases through a worklist over those recorded
-//! candidate edges instead of restarting full passes.
+//! the remaining sweepable candidate set). Refused candidates keep
+//! their outgoing snapshots alive, so refusal propagates through
+//! recorded candidate edges (fixed point) before any clear. In-flight
+//! edge claims are synchronized atomically with the sweep reservation
+//! in each channel's edge-state word, so a claim raised after the
+//! sweep's counter classification still refuses its channel.
 //!
 //! Fixed lock ordering (never inverted anywhere in this module):
 //! 1. `ChannelGraph` registry lock — never held while locking a
@@ -451,6 +454,11 @@ impl ChannelShared {
         let mut effects = Effects::default();
         let report = {
             let mut state = lock(&self.inner.state);
+            // Explicit teardown bypasses the guarded reservation, but
+            // still commits the atomic swept marker so post-sweep edge
+            // claims see the channel as permanently swept and only
+            // increment the paired in-flight count.
+            self.inner.mark_swept_unconditionally();
             let report = clear_locked(&self.inner, &mut state, &mut effects);
             self.inner.changed.notify_all();
             report
@@ -472,7 +480,10 @@ impl ChannelShared {
     /// channel enumerated from the unreachable candidate set — a
     /// mismatch means a new edge arrived from outside the set, e.g.
     /// a concurrent enqueue or an in-flight delivery from a live
-    /// channel, so this channel may be reachable after all).
+    /// channel, so this channel may be reachable after all). The
+    /// channel's edge-state word is then atomically reserved for the
+    /// sweep, so a lock-free in-flight claim raised after these checks
+    /// fails the reservation and the channel is left untouched.
     pub fn sweep_if_unreachable(
         &self,
         expected_internal_from_candidates: u64,
@@ -489,6 +500,14 @@ impl ChannelShared {
             if !still_unreachable {
                 return None;
             }
+            // Atomically reserve against concurrent lock-free edge
+            // claims; a claim that landed after the checks above makes
+            // the reservation fail, and claims that arrive after it is
+            // held wait for the commit/abort decision below.
+            if !self.inner.reserve_for_sweep() {
+                return None;
+            }
+            self.inner.commit_sweep();
             let report = clear_locked(&self.inner, &mut state, &mut effects);
             self.inner.changed.notify_all();
             report
@@ -580,11 +599,11 @@ impl ChannelShared {
     /// restored message itself).
     pub fn requeue_received_snapshot(&self, snapshot: TransferSnapshot) {
         for target in snapshot.channel_handles() {
-            atomic_inc(&target.inner.in_flight_edges);
+            target.inner.raise_in_flight_claim();
             let _guard = lock(&target.inner.state);
             atomic_inc(&target.inner.internal_refs);
             atomic_dec(&target.inner.external_refs);
-            atomic_dec(&target.inner.in_flight_edges);
+            target.inner.release_in_flight_claim();
         }
         let mut effects = Effects::default();
         {
@@ -768,10 +787,10 @@ mod tests {
         drop(snapshot);
         // Simulate a delivery pop whose conversion is deferred: the
         // target is still counted internal, plus one in flight.
-        atomic_inc(&target.inner.in_flight_edges);
+        target.inner.raise_in_flight_claim();
         assert!(target.sweep_if_unreachable(1).is_none());
         assert!(!target.is_swept());
-        atomic_dec(&target.inner.in_flight_edges);
+        target.inner.release_in_flight_claim();
         assert!(target.sweep_if_unreachable(1).is_some());
         assert!(target.is_swept());
     }
@@ -843,7 +862,6 @@ mod tests {
 
     #[test]
     fn deferred_register_raises_in_flight_and_blocks_guarded_sweep() {
-        use std::sync::atomic::Ordering::SeqCst;
         let target = Arc::new(ChannelShared::new_with_capacity(4, 0));
         assert!(target.release_external_ref().reached_zero);
         let held = Value::channel_with_shared(target.clone());
@@ -851,21 +869,21 @@ mod tests {
         let mut effects = Effects::default();
         raise_registration_claims(&snapshot);
         defer_register_edges(&mut effects, &snapshot);
-        assert_eq!(target.inner.in_flight_edges.load(SeqCst), 1);
+        assert_eq!(target.inner.in_flight_claim_count(), 1);
         assert_eq!(target.internal_ref_count(), 0, "deferred: not yet applied");
         // Candidate-only prediction (0): in-flight blocks the sweep.
         assert!(target.sweep_if_unreachable(0).is_none());
         assert!(!target.is_swept());
         apply_deferred_edges(std::mem::take(&mut effects.deferred_edges));
         assert_eq!(target.internal_ref_count(), 1);
-        assert_eq!(target.inner.in_flight_edges.load(SeqCst), 0);
+        assert_eq!(target.inner.in_flight_claim_count(), 0);
         // Applied edge still mismatches a candidate-only prediction.
         assert!(target.sweep_if_unreachable(0).is_none());
         defer_release_edges(&mut effects, &snapshot);
-        assert_eq!(target.inner.in_flight_edges.load(SeqCst), 1);
+        assert_eq!(target.inner.in_flight_claim_count(), 1);
         apply_deferred_edges(std::mem::take(&mut effects.deferred_edges));
         assert_eq!(target.internal_ref_count(), 0);
-        assert_eq!(target.inner.in_flight_edges.load(SeqCst), 0);
+        assert_eq!(target.inner.in_flight_claim_count(), 0);
         assert!(target.sweep_if_unreachable(0).is_some());
         assert!(target.is_swept());
     }
@@ -1040,7 +1058,6 @@ mod tests {
     /// transfers to the waiting-sender registration.
     #[test]
     fn direct_handoff_abandonment_reraises_claim_and_waits() {
-        use std::sync::atomic::Ordering::SeqCst;
         let target = Arc::new(ChannelShared::new_with_capacity(9, 0));
         let a = Arc::new(ChannelShared::new_with_capacity(10, 0));
         let receiver_token = match a.try_receive(false).expect("receive") {
@@ -1062,7 +1079,7 @@ mod tests {
             "waiting sender edge registered"
         );
         assert_eq!(
-            target.inner.in_flight_edges.load(SeqCst),
+            target.inner.in_flight_claim_count(),
             0,
             "claims settled after apply"
         );
@@ -1229,8 +1246,6 @@ mod tests {
     /// same sweep sweeps the whole cycle with exact counts.
     #[test]
     fn graph_sweep_refuses_candidates_with_in_flight_edges() {
-        use std::sync::atomic::Ordering::SeqCst;
-
         let graph = ChannelGraph::new();
         let a = Arc::new(ChannelShared::new_with_capacity(41, 1));
         let b = Arc::new(ChannelShared::new_with_capacity(42, 1));
@@ -1243,10 +1258,10 @@ mod tests {
         assert!(a.release_external_ref().reached_zero);
         assert!(b.release_external_ref().reached_zero);
 
-        atomic_inc(&a.inner.in_flight_edges);
-        atomic_inc(&b.inner.in_flight_edges);
-        assert_eq!(a.inner.in_flight_edges.load(SeqCst), 1);
-        assert_eq!(b.inner.in_flight_edges.load(SeqCst), 1);
+        a.inner.raise_in_flight_claim();
+        b.inner.raise_in_flight_claim();
+        assert_eq!(a.inner.in_flight_claim_count(), 1);
+        assert_eq!(b.inner.in_flight_claim_count(), 1);
         let refused = graph.sweep_unreachable();
         assert_eq!(refused.channels_swept, 0);
         assert_eq!(refused.buffered_dropped, 0);
@@ -1256,8 +1271,8 @@ mod tests {
         assert_eq!(b.queued_count(), 1);
         assert_eq!(graph.registered_count(), 2);
 
-        atomic_dec(&a.inner.in_flight_edges);
-        atomic_dec(&b.inner.in_flight_edges);
+        a.inner.release_in_flight_claim();
+        b.inner.release_in_flight_claim();
         let report = graph.sweep_unreachable();
         assert_eq!(report.channels_swept, 2);
         assert_eq!(report.buffered_dropped, 2);
@@ -1346,6 +1361,140 @@ mod tests {
         assert_eq!(report.buffered_dropped, 2);
         assert_eq!(report.internal_edges_released, 2);
         assert!(a.is_swept() && b.is_swept());
+        assert_eq!(graph.registered_count(), 0);
+    }
+
+    /// Regression (issue #242): a candidate source refused under the
+    /// candidate locks (here it has a live waiter entry while its
+    /// external count was isolated to zero) must also refuse the
+    /// candidate it references; its surviving snapshot edge must not
+    /// keep that target looking sweepable.
+    #[test]
+    fn graph_sweep_refused_source_does_not_let_target_sweep() {
+        let graph = ChannelGraph::new();
+        let source = Arc::new(ChannelShared::new_with_capacity(101, 0));
+        let target = Arc::new(ChannelShared::new_with_capacity(102, 1));
+        graph.register(&source);
+        graph.register(&target);
+        assert!(source.release_external_ref().reached_zero);
+        assert!(target.release_external_ref().reached_zero);
+        let held = Value::list(vec![Value::channel_with_shared(target.clone())]);
+        let sender = match source.try_send(snap_value(&held), false).expect("send waits") {
+            TrySend::Waiting(token) => token,
+            other => panic!("expected Waiting, got {other:?}"),
+        };
+        assert_eq!(source.waiting_sender_count(), 1);
+        assert_eq!(target.internal_ref_count(), 1, "sender snapshot edge");
+        // Isolate the waiter-entry refusal: drop the waiter-held
+        // external reference so the mark phase sees zero on both
+        // channels while the waiter entry remains registered.
+        assert!(source.release_external_ref().reached_zero);
+        assert_eq!(source.external_ref_count(), 0);
+        assert_eq!(target.external_ref_count(), 0);
+
+        let refused = graph.sweep_unreachable();
+        assert_eq!(
+            refused.channels_swept, 0,
+            "live waiter's referenced target must not sweep"
+        );
+        assert_eq!(refused.buffered_dropped, 0);
+        assert_eq!(refused.internal_edges_released, 0);
+        assert!(!source.is_swept());
+        assert!(!target.is_swept());
+        assert_eq!(source.waiting_sender_count(), 1);
+        assert_eq!(target.internal_ref_count(), 1);
+        assert_eq!(graph.registered_count(), 2);
+
+        assert!(matches!(sender.cancel(), UnregisterOutcome::Removed));
+        assert_eq!(source.waiting_sender_count(), 0);
+        assert_eq!(
+            target.internal_ref_count(),
+            0,
+            "cancelled sender edge released"
+        );
+        let report = graph.sweep_unreachable();
+        assert_eq!(report.channels_swept, 2);
+        assert_eq!(report.internal_edges_released, 0);
+        assert!(source.is_swept() && target.is_swept());
+        assert_eq!(graph.registered_count(), 0);
+    }
+
+    /// Regression (issue #242): an in-flight edge claim raised after
+    /// the sweep classified its candidates (the old post-sampling
+    /// window) must still refuse the claimed candidate instead of
+    /// being missed and swept.
+    #[test]
+    fn graph_sweep_post_classify_claim_blocks_candidate() {
+        let graph = ChannelGraph::new();
+        let target = Arc::new(ChannelShared::new_with_capacity(111, 1));
+        graph.register(&target);
+        assert!(target.release_external_ref().reached_zero);
+        let claim_target = target.clone();
+        super::graph::set_sweep_post_classify_hook(move || {
+            claim_target.inner.raise_in_flight_claim();
+        });
+
+        let refused = graph.sweep_unreachable();
+        assert_eq!(
+            refused.channels_swept, 0,
+            "post-classification claim must refuse the candidate"
+        );
+        assert!(!target.is_swept());
+        assert_eq!(target.inner.in_flight_claim_count(), 1);
+        assert_eq!(graph.registered_count(), 1);
+
+        // Still refused while the claim remains active.
+        assert_eq!(graph.sweep_unreachable().channels_swept, 0);
+        assert!(!target.is_swept());
+
+        target.inner.release_in_flight_claim();
+        let report = graph.sweep_unreachable();
+        assert_eq!(report.channels_swept, 1);
+        assert!(target.is_swept());
+        assert_eq!(graph.registered_count(), 0);
+    }
+
+    /// Regression (issue #242): a claim raised after classification
+    /// refuses its source candidate and propagates through surviving
+    /// snapshot edges so the referenced target is not swept; any
+    /// tentative sweep reservation is aborted, leaving both channels
+    /// claimable and sweepable once the claim settles.
+    #[test]
+    fn graph_sweep_post_classify_claim_refusal_propagates_and_aborts_reservation() {
+        let graph = ChannelGraph::new();
+        let source = Arc::new(ChannelShared::new_with_capacity(121, 1));
+        let target = Arc::new(ChannelShared::new_with_capacity(122, 1));
+        graph.register(&source);
+        graph.register(&target);
+        let held = Value::list(vec![Value::channel_with_shared(target.clone())]);
+        assert!(matches!(
+            source.try_send(snap_value(&held), false).expect("buffered"),
+            TrySend::Committed
+        ));
+        assert!(source.release_external_ref().reached_zero);
+        assert!(target.release_external_ref().reached_zero);
+        assert_eq!(target.internal_ref_count(), 1);
+
+        let claim_source = source.clone();
+        super::graph::set_sweep_post_classify_hook(move || {
+            claim_source.inner.raise_in_flight_claim();
+        });
+        let refused = graph.sweep_unreachable();
+        assert_eq!(refused.channels_swept, 0);
+        assert_eq!(refused.buffered_dropped, 0);
+        assert_eq!(refused.internal_edges_released, 0);
+        assert!(!source.is_swept() && !target.is_swept());
+        assert_eq!(source.queued_count(), 1);
+        assert_eq!(target.internal_ref_count(), 1);
+        assert_eq!(source.inner.in_flight_claim_count(), 1);
+        assert_eq!(graph.registered_count(), 2);
+
+        source.inner.release_in_flight_claim();
+        let report = graph.sweep_unreachable();
+        assert_eq!(report.channels_swept, 2);
+        assert_eq!(report.buffered_dropped, 1);
+        assert_eq!(report.internal_edges_released, 1);
+        assert!(source.is_swept() && target.is_swept());
         assert_eq!(graph.registered_count(), 0);
     }
 }
