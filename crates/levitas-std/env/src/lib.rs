@@ -9,11 +9,14 @@
 //!
 //! Environment variables are process-global state: mutations made through
 //! `set` and `remove` are visible to later calls and to isolates in the same
-//! process. All access made through this module is serialized by one
-//! process-wide lock. Argument validation raises `"type"`/`"value"`;
-//! non-Unicode environment data raises `"io"`; an OS failure to update the
-//! environment raises `"host"`. The only `unsafe` boundary is the `sys`
-//! submodule; see its safety comment. No host values are created or exposed.
+//! process. All access made through this module and every environment read or
+//! child-process spawn in `std.process` share one process-wide lock
+//! (`levitas_std_util::lock_environment`), so script-level concurrent access
+//! is serialized across isolates. Argument validation raises
+//! `"type"`/`"value"`; non-Unicode environment data raises `"io"`; an OS
+//! failure to update the environment raises `"host"`. The only `unsafe`
+//! boundary is the `sys` submodule; see its safety comment. No host values
+//! are created or exposed.
 
 use levitas_core::host::{Arity, HostContext, HostError, NativeModule, NativeResult};
 use levitas_core::value::Value;
@@ -21,25 +24,18 @@ use levitas_std_util::string_arg;
 
 /// The single audited unsafe boundary for process-environment mutation.
 ///
-/// All reads and writes through this module take `ENV_LOCK`, so script-level
-/// concurrent access (including across isolates) is serialized. Keys and
-/// values are validated by the caller before reaching `set`/`remove`, so
-/// the documented panic conditions of `std::env::set_var`/`remove_var`
-/// (empty key, `=`, NUL) cannot occur.
+/// All reads and writes through this module take the shared process-wide
+/// environment lock in `levitas_std_util`, which `std.process` also holds
+/// for its environment reads and child-process spawns, so script-level
+/// concurrent access (including across isolates on separate OS threads) is
+/// serialized. Keys and values are validated by the caller before reaching
+/// `set`/`remove`, so the documented panic conditions of
+/// `std::env::set_var`/`remove_var` (empty key, `=`, NUL) cannot occur.
 #[allow(unsafe_code)]
 mod sys {
     use std::any::Any;
     use std::ffi::{OsStr, OsString};
     use std::panic::{catch_unwind, AssertUnwindSafe};
-    use std::sync::{Mutex, MutexGuard};
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-    fn lock() -> MutexGuard<'static, ()> {
-        ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
 
     fn panic_text(payload: Box<dyn Any + Send>) -> String {
         if let Some(text) = payload.downcast_ref::<&str>() {
@@ -52,27 +48,29 @@ mod sys {
     }
 
     pub fn get(name: &str) -> Option<OsString> {
-        let _guard = lock();
+        let _guard = levitas_std_util::lock_environment();
         std::env::var_os(name)
     }
 
     pub fn has(name: &str) -> bool {
-        let _guard = lock();
+        let _guard = levitas_std_util::lock_environment();
         std::env::var_os(name).is_some()
     }
 
     pub fn vars() -> Result<Vec<(OsString, OsString)>, String> {
-        let _guard = lock();
+        let _guard = levitas_std_util::lock_environment();
         catch_unwind(|| std::env::vars_os().collect::<Vec<_>>())
             .map_err(|payload| format!("failed to read environment: {}", panic_text(payload)))
     }
 
     pub fn set(name: &str, value: &str) -> Result<(), String> {
-        let _guard = lock();
+        let _guard = levitas_std_util::lock_environment();
         // SAFETY: see the module-level safety note. Rust 2024 marks
         // `std::env::set_var` unsafe because on non-Windows platforms it races
-        // with concurrent C `getenv` calls. This crate routes every
-        // environment access through `ENV_LOCK`, and callers validate the
+        // with concurrent C `getenv` calls. Every script-level environment
+        // access (including `std.process` reads and child spawns) is routed
+        // through the shared process-wide environment lock
+        // (`levitas_std_util::lock_environment`), and callers validate the
         // name/value first (non-empty name, no '=' or NUL, no NUL in value),
         // eliminating the documented panic inputs. On Windows the operation
         // is sound in multithreaded programs. Embedders that concurrently
@@ -91,14 +89,14 @@ mod sys {
     }
 
     pub fn remove(name: &str) -> Result<bool, String> {
-        let _guard = lock();
+        let _guard = levitas_std_util::lock_environment();
         if std::env::var_os(name).is_none() {
             return Ok(false);
         }
         // SAFETY: see the module-level safety note; the key is validated and
-        // all module accesses are serialized by `ENV_LOCK`. The existence
-        // check above makes the return value report whether a variable was
-        // actually removed.
+        // all script-level environment accesses are serialized by the shared
+        // process-wide environment lock. The existence check above makes the
+        // return value report whether a variable was actually removed.
         let result = catch_unwind(AssertUnwindSafe(|| unsafe {
             std::env::remove_var(OsStr::new(name));
         }));
@@ -341,5 +339,40 @@ mod tests {
         assert!(!remove_value(&key).unwrap());
         assert!(!has_value(&key));
         assert_eq!(get_lookup(&key, None).unwrap(), Value::None);
+    }
+
+    /// Regression (issue #243): environment access must serialize on the
+    /// process-wide lock shared with `std.process`, not a crate-private lock.
+    #[test]
+    fn env_access_uses_shared_process_environment_lock() {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        use std::time::Duration;
+
+        let guard = levitas_std_util::lock_environment();
+        let (started_tx, started_rx) = channel();
+        let (done_tx, done_rx) = channel();
+        let worker = std::thread::spawn(move || {
+            started_tx.send(()).expect("signal start");
+            done_tx
+                .send(sys::has("PATH"))
+                .expect("send environment result");
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker must start");
+        match done_rx.recv_timeout(Duration::from_millis(300)) {
+            Err(RecvTimeoutError::Timeout) => {}
+            Ok(value) => panic!(
+                "std.env access completed with {value} while the shared environment lock was held"
+            ),
+            Err(RecvTimeoutError::Disconnected) => {
+                panic!("std.env worker panicked before acquiring the shared environment lock")
+            }
+        }
+        drop(guard);
+        let _has_path = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("std.env access must resume after the shared lock is released");
+        worker.join().expect("environment lock worker thread");
     }
 }

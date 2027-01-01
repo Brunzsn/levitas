@@ -291,8 +291,7 @@ pub(crate) fn run_to_completion(
     }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     isolate_process_group(cmd);
-    let mut child = cmd
-        .spawn()
+    let mut child = spawn_command(cmd)
         .map_err(|e| HostError::io(format!("{}() cannot run {}: {}", func, label, e)))?;
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
@@ -432,9 +431,11 @@ pub(crate) fn run_fn(ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult 
 pub(crate) fn shell_command(shell_command: &str) -> Command {
     #[cfg(windows)]
     {
-        let shell = std::env::var_os("COMSPEC")
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| "cmd.exe".into());
+        let shell = with_env_lock(|| {
+            std::env::var_os("COMSPEC")
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "cmd.exe".into())
+        });
         let mut cmd = Command::new(shell);
         cmd.arg("/C").arg(shell_command);
         cmd
@@ -471,8 +472,7 @@ pub(crate) fn spawn_fn(ctx: &mut dyn HostContext, args: &[Value]) -> NativeResul
         .stdout(stdio_for(parsed.stdout_mode))
         .stderr(stdio_for(parsed.stderr_mode));
     isolate_process_group(&mut cmd);
-    let mut child = cmd
-        .spawn()
+    let mut child = spawn_command(&mut cmd)
         .map_err(|e| HostError::io(format!("spawn() cannot spawn '{}': {}", program, e)))?;
     let pid = child.id();
     let stdin = child.stdin.take().map(|writer| {

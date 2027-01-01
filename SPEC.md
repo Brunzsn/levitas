@@ -4006,10 +4006,12 @@ update the environment raises kind `"host"`.
 - **Concurrency:** environment mutation is process-global; isolates in the
   same process observe each other's changes (this module creates no values
   subject to transfer snapshots). Access made through `std.env` is
-  serialized internally so concurrent script calls do not race; embedders
-  that access the process environment from other native threads while
-  scripts mutate it must synchronize with script execution (on non-Windows
-  platforms C `setenv` is not thread-safe).
+  serialized internally so concurrent script calls do not race; that same
+  process-wide lock also serializes `std.process` environment reads
+  (`which`, `shell` selection) and child-process startup with `std.env`
+  mutations across isolates. Embedders that access the process environment
+  from other native threads while scripts mutate it must synchronize with
+  script execution (on non-Windows platforms C `setenv` is not thread-safe).
 - **Errors:** wrong argument types raise `"type"` (`NAME() ARG must be a
   string, got TYPE`); invalid names and values raise `"value"`; wrong arity
   and keyword arguments follow the uniform rules of §8.
