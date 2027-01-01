@@ -183,6 +183,15 @@ impl<'w> Checker<'w> {
         if let Some(binding) = self.module.globals.get(name).cloned() {
             match binding.kind {
                 GlobalKind::OwnValue | GlobalKind::OwnFunction | GlobalKind::OwnInferred => {
+                    if self.funcs.is_empty() && !self.top_flow.assigned.contains(name) {
+                        self.error_at(
+                            site,
+                            format!("global variable '{}' is used before assignment", name),
+                        );
+                        return VarLookup::Value(super::ResolvedValue {
+                            ty: Ty::Never,
+                        });
+                    }
                     let ty = self.effective_ty(name, &binding.ty);
                     return VarLookup::Value(super::ResolvedValue {
                         ty,

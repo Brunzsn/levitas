@@ -652,6 +652,80 @@ function g(c: bool) -> int {
 }
 
 #[test]
+fn definite_assignment_checked_for_top_level_module_globals() {
+    // Predeclared typed globals are not readable before initialization.
+    err_contains(
+        "print(x)\nx: int = 1",
+        "global variable 'x' is used before assignment",
+    );
+    err_contains(
+        "_y = x\nx: int = 1",
+        "global variable 'x' is used before assignment",
+    );
+    // Place reads also require initialization.
+    err_contains(
+        "x += 1\nx: int = 0",
+        "global variable 'x' is used before assignment",
+    );
+    err_contains(
+        "x[0] = 1\nx: list<int> = [0]",
+        "global variable 'x' is used before assignment",
+    );
+    err_contains(
+        "x.append(1)\nx: list<int> = []",
+        "global variable 'x' is used before assignment",
+    );
+    // Conditional, loop, and catch bindings are not definite after the construct.
+    err_contains(
+        "function _flag() -> bool { return false }\nif _flag() { x: int = 1 }\nprint(x)",
+        "global variable 'x' is used before assignment",
+    );
+    err_contains(
+        "function _flag() -> bool { return false }\nwhile _flag() { x: int = 1 }\nprint(x)",
+        "global variable 'x' is used before assignment",
+    );
+    err_contains(
+        "function _flag() -> bool { return false }\nif _flag() { _x = 1 }\nprint(_x)",
+        "global variable '_x' is used before assignment",
+    );
+    err_contains(
+        "for _i in [1] { }\nprint(_i)",
+        "global variable '_i' is used before assignment",
+    );
+    err_contains(
+        "function _may() -> int { return 1 }\ntry { _may() } catch _e { }\nprint(_e)",
+        "global variable '_e' is used before assignment",
+    );
+    // A top-level function name is initialized when its definition runs.
+    err_contains(
+        "print(f())\nfunction f() -> int { return 1 }",
+        "global variable 'f' is used before assignment",
+    );
+    // Definite assignment accepts fully initialized paths.
+    check_ok(
+        r#"
+if true { x: int = 1 }
+print(x)
+function _flag() -> bool { return false }
+if _flag() { y: int = 1 } else { y: int = 2 }
+print(y)
+while true { z: int = 1; break }
+print(z)
+for _i in [1] { print(_i) }
+function f() -> int { return 1 }
+print(f())
+function later() -> int { return w }
+w: int = 1
+print(later())
+"#,
+    );
+    // A simple assignment initializes a predeclared global even when the
+    // typed binding appears later textually.
+    check_ok("_x = 1\nprint(_x)\n_x: int = 2\nprint(_x)");
+    check_ok("[_a, _b] = [1, 2]\nprint(_a, _b)");
+}
+
+#[test]
 fn return_paths_and_control_context() {
     check_ok(
         r#"
