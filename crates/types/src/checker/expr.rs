@@ -2017,25 +2017,71 @@ impl<'w> Checker<'w> {
             let pre_covered = !scrutinee_never
                 && !total_covered
                 && pattern_pre_covered(&shape, &coverage, &arm.pattern);
-            let use_original_scrutinee = (total_covered || pre_covered)
-                && matches!(
-                    &arm.pattern,
-                    AstPattern::NoneLit
-                        | AstPattern::BoolLit(_)
-                        | AstPattern::Variant { .. }
-                        | AstPattern::TypedBinding { .. }
-                );
-            let bind_scrutinee = if use_original_scrutinee {
-                // Already-covered arms still get their patterns checked for
-                // diagnostics, but validate them against the original
-                // scrutinee type rather than a narrowed remainder.
-                s.clone()
+            let typed_binding = match &arm.pattern {
+                AstPattern::TypedBinding { name, ty } => {
+                    let target = self.resolve_type(ty, super::types::TypeMode::Boundary);
+                    Some((name.clone(), ty.clone(), target))
+                }
+                _ => None,
+            };
+            let bind_scrutinee = if let Some((_, ty, target)) = &typed_binding {
+                let typed_summary = self.typed_binding_summary(&s, target);
+                let typed_covered =
+                    pre_covered || coverage.summary_covered(&shape, &typed_summary);
+                let already_covered = scrutinee_never || total_covered || typed_covered;
+                if !already_covered {
+                    // Reachable typed arms must be validated against the
+                    // narrowed remainder (e.g. nested optional scrutinees).
+                    remaining.clone()
+                } else {
+                    let site_t = self.site_type(ty);
+                    if self.type_test_valid(&remaining, target, site_t) {
+                        // Prefer the narrowed remainder when it still accepts
+                        // the arm's type test (duplicate nested-optional arms).
+                        remaining.clone()
+                    } else if remaining != s && self.type_test_valid(&s, target, site_t) {
+                        // An already-covered arm may only be expressible
+                        // against the original scrutinee (e.g. present values
+                        // covered, remainder narrowed to none).
+                        s.clone()
+                    } else {
+                        remaining.clone()
+                    }
+                }
             } else {
-                remaining.clone()
+                let use_original_scrutinee = (total_covered || pre_covered)
+                    && matches!(
+                        &arm.pattern,
+                        AstPattern::NoneLit
+                            | AstPattern::BoolLit(_)
+                            | AstPattern::Variant { .. }
+                    );
+                if use_original_scrutinee {
+                    // Already-covered arms still get their patterns checked for
+                    // diagnostics, but validate them against the original
+                    // scrutinee type rather than a narrowed remainder.
+                    s.clone()
+                } else {
+                    remaining.clone()
+                }
             };
             let mut flow = base_flow.clone();
-            let summary =
-                self.bind_match_pattern(&arm.pattern, &bind_scrutinee, &mut flow, arm_site);
+            let summary = match &typed_binding {
+                Some((name, ty, target)) => self.bind_typed_match_pattern(
+                    name,
+                    ty,
+                    target,
+                    &bind_scrutinee,
+                    &mut flow,
+                    arm_site,
+                ),
+                None => self.bind_match_pattern(
+                    &arm.pattern,
+                    &bind_scrutinee,
+                    &mut flow,
+                    arm_site,
+                ),
+            };
             let arm_covered = pre_covered || coverage.summary_covered(&shape, &summary);
             let unreachable_arm = scrutinee_never || total_covered || arm_covered;
             if total_covered || (!scrutinee_never && arm_covered) {

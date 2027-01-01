@@ -2575,7 +2575,7 @@ function assigned_in_arm() -> none {
 
 #[test]
 fn typed_match_arm_after_optional_narrowing_uses_narrowed_type() {
-    check_ok(
+    let result = check_ok(
         r#"
 function nested_optional(m: map<string, int?>) -> int {
     return match m.get("k") {
@@ -2592,8 +2592,28 @@ function nested_optional_uses_binding(m: map<string, int?>) -> int {
         }
     }
 }
+function nested_optional_duplicate_arm(m: map<string, int?>) -> int {
+    return match m.get("k") {
+        none => 0
+        v: int? => 1
+        w: int? => 2
+    }
+}
+function covered_typed_arm_before_none(x: int?) -> int {
+    return match x {
+        v: int => 0
+        w: int => 1
+        none => 0
+    }
+}
 "#,
     );
+    let warnings = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.message.contains("unreachable match arm"))
+        .count();
+    assert_eq!(warnings, 2, "{:?}", result.diagnostics);
 }
 
 #[test]
