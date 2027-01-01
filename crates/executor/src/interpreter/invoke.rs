@@ -356,19 +356,33 @@ impl Interpreter {
             env.exports_clear();
             env.initialized = false;
         }
+        // Previous entry identities all point at the root slot; drop them so
+        // a later import of one of those paths cannot bind the current root.
+        self.loader.module_cache.retain(|_, id| *id != 0);
         self.loader.module_cache.insert(identity.clone(), 0);
         let mut loaded: Vec<LoadedModule> = vec![LoadedModule { id: 0, stmts: stmts.to_vec(), decls }];
         let mut stack = LoadStack::with_root(LoadFrame { identity: identity.clone(), display: stem.clone() });
-        for i in 0..loaded[0].decls.len() {
-            let dotted = loaded[0].decls[i].dotted.clone();
-            let dep_id = self.load_module_graph(&mut loaded, &mut stack, &dotted, &root)?;
-            loaded[0].decls[i].dep_id = Some(dep_id);
+        let mut loaded_ids: Vec<usize> = Vec::new();
+        let result = (|| -> IResult<()> {
+            for i in 0..loaded[0].decls.len() {
+                let dotted = loaded[0].decls[i].dotted.clone();
+                let dep_id = self.load_module_graph(&mut loaded, &mut stack, &dotted, &root)?;
+                loaded[0].decls[i].dep_id = Some(dep_id);
+            }
+            for lm in loaded.iter() {
+                validate_import_decls(&lm.stmts, &lm.decls)?;
+            }
+            let steps = self.module_init_steps(&mut loaded, 0);
+            loaded_ids = loaded.iter().map(|m| m.id).collect();
+            let to_drive = std::mem::take(&mut loaded);
+            self.vm_drive_module_init(to_drive, steps).map(|_| ())
+        })();
+        if result.is_err() {
+            if loaded_ids.is_empty() {
+                loaded_ids = loaded.iter().map(|m| m.id).collect();
+            }
+            self.evict_uninitialized_from_module_cache(&loaded_ids);
         }
-        for lm in loaded.iter() {
-            validate_import_decls(&lm.stmts, &lm.decls)?;
-        }
-        let steps = self.module_init_steps(&mut loaded, 0);
-        let result = self.vm_drive_module_init(loaded, steps).map(|_| ());
         self.reclaim_unreachable_quarantined_modules();
         self.collect_scoped_cycles();
         result
