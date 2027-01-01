@@ -10,6 +10,7 @@
 pub mod ast;
 pub mod lexer;
 pub mod parser;
+pub mod snapshot;
 
 pub use levitas_diagnostics::Span;
 

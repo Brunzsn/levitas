@@ -5,6 +5,7 @@
 
 use super::*;
 use levitas_syntax::ast::Stmt;
+use levitas_syntax::snapshot::ModuleSnapshot;
 
 impl Interpreter {
     /// True when this checkpoint's protos lie in the immutable shared
@@ -437,13 +438,14 @@ impl Interpreter {
         stmts: &[Stmt],
         repl_result: bool,
         flow_line_zero: bool,
+        snapshot: &ModuleSnapshot,
     ) -> IResult<Option<Value>> {
         let has_trailing_expr = repl_result
             && stmts
                 .last()
                 .map(|s| matches!(s.kind, levitas_syntax::ast::StmtKind::Expr(_)))
                 .unwrap_or(false);
-        let (mut loaded, mut steps) = self.prepare_repl_entry(stmts)?;
+        let (mut loaded, mut steps) = self.prepare_repl_entry(stmts, snapshot)?;
         loaded.push(crate::interpreter::LoadedModule {
             id: 0,
             stmts: stmts.to_vec(),

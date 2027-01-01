@@ -4,6 +4,7 @@ use super::*;
 use super::core_runtime::{try_core_fast_step, CoreDispatch};
 use crate::interpreter::vm::bytecode::core::{word_a, word_b, word_opcode, WIDE_OPCODE};
 use crate::interpreter::vm::bytecode::core_isa::CoreOp;
+use levitas_syntax::snapshot::ModuleSnapshot;
 
 fn proto_word_at(proto: &crate::interpreter::vm::bytecode::core::CoreProto, ip: usize) -> Option<u32> {
     proto.code.get(ip).copied()
@@ -36,12 +37,12 @@ impl Interpreter {
     /// Resolve top-level imports for a script/REPL batch into loaded modules
     /// and module-init steps. A dependency shared by two imports is planned
     /// once, at its first step position.
-    pub(in crate::interpreter) fn prepare_repl_entry(&mut self, stmts: &[Stmt]) -> IResult<(Vec<crate::interpreter::LoadedModule>, Vec<InitStep>)> {
+    pub(in crate::interpreter) fn prepare_repl_entry(&mut self, stmts: &[Stmt], snapshot: &ModuleSnapshot) -> IResult<(Vec<crate::interpreter::LoadedModule>, Vec<InitStep>)> {
         let decls = crate::interpreter::extract_import_decls(stmts);
         let mut loaded: Vec<crate::interpreter::LoadedModule> = Vec::new();
         let mut steps: Vec<InitStep> = Vec::new();
         if !decls.is_empty() {
-            let (prepared_loaded, resolved) = self.prepare_repl_imports(stmts, &decls)?;
+            let (prepared_loaded, resolved) = self.prepare_repl_imports(stmts, &decls, snapshot)?;
             loaded = prepared_loaded;
             let mut planned: HashSet<usize> = HashSet::new();
             let by_id = crate::interpreter::loaded_module_index(&loaded);
@@ -54,12 +55,12 @@ impl Interpreter {
         Ok((loaded, steps))
     }
 
-    pub(in crate::interpreter) fn vm_run_repl(&mut self, stmts: &[Stmt]) -> IResult<Option<Value>> {
-        self.vm_run_core_inner(stmts, true, false)
+    pub(in crate::interpreter) fn vm_run_repl(&mut self, stmts: &[Stmt], snapshot: &ModuleSnapshot) -> IResult<Option<Value>> {
+        self.vm_run_core_inner(stmts, true, false, snapshot)
     }
 
-    pub(in crate::interpreter) fn vm_run_stmts(&mut self, stmts: &[Stmt]) -> IResult<()> {
-        self.vm_run_core_inner(stmts, false, true).map(|_| ())
+    pub(in crate::interpreter) fn vm_run_stmts(&mut self, stmts: &[Stmt], snapshot: &ModuleSnapshot) -> IResult<()> {
+        self.vm_run_core_inner(stmts, false, true, snapshot).map(|_| ())
     }
 
     /// The single tight core dispatch loop: one envelope serving both the

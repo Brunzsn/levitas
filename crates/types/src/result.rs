@@ -195,9 +195,17 @@ pub struct CheckResult {
     pub modules: Vec<CheckedModule>,
     /// Entry module ids in the order entries were checked.
     pub entry_ids: Vec<usize>,
+    /// Parsed source modules and import resolutions read by this check, so
+    /// execution can run the checked snapshot without re-reading the disk.
+    pub source_snapshot: levitas_syntax::snapshot::ModuleSnapshot,
 }
 
 impl CheckResult {
+    /// Parsed source modules and import resolutions read by this check.
+    pub fn source_snapshot(&self) -> &levitas_syntax::snapshot::ModuleSnapshot {
+        &self.source_snapshot
+    }
+
     pub fn has_errors(&self) -> bool {
         self.diagnostics.iter().any(|d| d.is_error())
     }
