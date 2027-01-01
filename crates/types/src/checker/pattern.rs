@@ -1,4 +1,4 @@
-use super::{Checker, FlowState, Site};
+use super::{Checker, FlowState, GlobalKind, Site};
 use crate::ty::{
     Constraints, HostKind, Ty, TypeExport,
 };
@@ -63,7 +63,7 @@ impl<'w> Checker<'w> {
             self.error_at(
                 site,
                 format!(
-                    "cannot verify runtime type test against '{}'; generic type arguments and function signatures are erased at runtime",
+                    "cannot verify runtime type test against '{}'; generic type arguments/function signatures are erased and writable shared handles cannot be refined from a dynamic value",
                     t
                 ),
             );
@@ -182,13 +182,14 @@ impl<'w> Checker<'w> {
     /// by `ty`. Primitive values and `list`/`map`/`optional` elements are
     /// checked recursively at runtime, and `task` checks its result type, so
     /// those are precise when their inner descriptor is precise.
-    /// `cell`/`channel`/`iterator` only verify the outer handle shape:
-    /// cells are shared mutable handles whose interior can change through
-    /// aliases after a test, so concrete element types cannot be trusted from
-    /// a dynamic value; these allow only the boundary-shape `any` argument.
-    /// Non-generic records/enums and host types verify their nominal identity;
-    /// generic record/enum arguments and function signatures are erased and
-    /// cannot be verified from a dynamic value.
+    /// `iterator` only verifies the outer handle shape, so it is precise only
+    /// for the boundary-shape `any` argument. `cell` and `channel` are
+    /// writable shared handles: a write through an `any`-parameterized alias
+    /// mutates the same concrete handle visible through another alias, so no
+    /// dynamic `cell`/`channel` test is a safe refinement target. Non-generic
+    /// records/enums and host types verify their nominal identity; generic
+    /// record/enum arguments and function signatures are erased and cannot be
+    /// verified from a dynamic value.
     fn runtime_type_test_precise(&self, ty: &Ty) -> bool {
         match self.resolve(ty) {
             Ty::Any
@@ -207,9 +208,8 @@ impl<'w> Checker<'w> {
             Ty::Map(key, value) => {
                 self.runtime_type_test_precise(&key) && self.runtime_type_test_precise(&value)
             }
-            Ty::Cell(inner) | Ty::Channel(inner) | Ty::Iterator(inner) => {
-                matches!(self.resolve(&inner), Ty::Any)
-            }
+            Ty::Iterator(inner) => matches!(self.resolve(&inner), Ty::Any),
+            Ty::Cell(_) | Ty::Channel(_) => false,
             Ty::Record(_, _, args) | Ty::Enum(_, _, args) => args.is_empty(),
             Ty::Function(_)
             | Ty::GenericParam { .. }
@@ -220,33 +220,41 @@ impl<'w> Checker<'w> {
         }
     }
 
-    fn host_iterator_compatible(&self, host: &Ty, iterator: &Ty) -> bool {
+    fn host_iterator_compatible(&mut self, host: &Ty, iterator: &Ty) -> bool {
         let Ty::Host(HostKind::Plugin { module, name }) = host else {
             return false;
         };
         let Ty::Iterator(item) = iterator else {
             return false;
         };
-        let Some(decl) = self.world.host_type(module, name) else {
+        let Some(decl) = self.world.host_type(module, name).cloned() else {
             return false;
         };
         if !decl.is_iterator {
             return false;
         }
-        let item = self.resolve(item);
-        let Some(decl_item) = decl.iterator_item.as_ref().map(|t| self.resolve(t)) else {
-            // Untyped host iterator: only the outer `iterator<any>` boundary
-            // shape can be asserted.
-            return matches!(item, Ty::Any | Ty::Var(_));
-        };
-        if matches!(item, Ty::Any | Ty::Var(_)) {
+        let declared_item = decl.iterator_item.unwrap_or(Ty::Any);
+        self.iterator_item_may_match(&declared_item, item)
+    }
+
+    /// Whether an iterator's declared element type can ever pass a test for
+    /// the target element type. This only establishes possibility; coverage
+    /// decisions must use `type_always_matches`.
+    fn iterator_item_may_match(&mut self, declared: &Ty, tested: &Ty) -> bool {
+        let d = self.resolve(declared);
+        let t = self.resolve(tested);
+        if self.type_always_matches(&d, &t) {
             return true;
         }
-        if matches!(decl_item, Ty::Any) {
-            return false;
+        if let Ty::Optional(ti) = &t {
+            if self.iterator_item_may_match(&d, ti) {
+                return true;
+            }
         }
-        let mut trial = self.solver.clone();
-        crate::solve::unify(&decl_item, &item, &mut trial, self.world).is_ok()
+        if let Ty::Optional(di) = &d {
+            return self.iterator_item_may_match(di, &t);
+        }
+        self.types_compatible_for_test(&d, &t)
     }
 
     fn types_compatible_for_test(&mut self, a: &Ty, b: &Ty) -> bool {
@@ -503,41 +511,7 @@ impl<'w> Checker<'w> {
             }
             Pattern::TypedBinding { name, ty } => {
                 let target = self.resolve_type(ty, super::types::TypeMode::Boundary);
-                let site_t = self.site_type(ty);
-                self.validate_type_test(&s, &target, site_t);
-                summary.narrow = Some(target.clone());
-                // Coverage relative to the scrutinee type.
-                match &s {
-                    Ty::Any => {}
-                    Ty::Optional(inner) => match &target {
-                        Ty::None => summary.covers_none = true,
-                        Ty::Optional(_) => {
-                            if self.types_compatible_for_test(&s, &target) {
-                                summary.covers_none = true;
-                                summary.covers_present = true;
-                                summary.is_irrefutable = true;
-                            }
-                        }
-                        _ => {
-                            if self.types_compatible_for_test(inner, &target) {
-                                summary.covers_present = true;
-                            }
-                        }
-                    },
-                    _ => {
-                        if matches!(s, Ty::Never)
-                            || self.types_compatible_for_test(&s, &target)
-                        {
-                            summary.is_irrefutable = true;
-                            summary.covers_none = true;
-                            summary.covers_present = true;
-                        }
-                    }
-                }
-                if name != "_" {
-                    self.bind_pattern_name(name, &target, flow, site, BindingOrigin::MatchTyped);
-                    flow.refined.insert(name.clone(), target.clone());
-                }
+                return self.bind_typed_match_pattern(name, ty, &target, &s, flow, site);
             }
             Pattern::NoneLit => {
                 let compatible = match &s {
@@ -703,6 +677,60 @@ impl<'w> Checker<'w> {
         summary
     }
 
+    /// Coverage summary a typed binding with resolved `target` would have
+    /// against `scrutinee_ty`, without emitting diagnostics or bindings.
+    pub(crate) fn typed_binding_summary(
+        &mut self,
+        scrutinee_ty: &Ty,
+        target: &Ty,
+    ) -> PatternSummary {
+        let s = self.resolve(scrutinee_ty);
+        let mut summary = PatternSummary::default();
+        summary.narrow = Some(target.clone());
+        // A typed binding only covers a case when the runtime type test is
+        // guaranteed to succeed for every value of the scrutinee type; mere
+        // compatibility (a test that could succeed) is not coverage.
+        if let Ty::Optional(inner) = &s {
+            summary.covers_none = self.type_always_matches(&Ty::None, target);
+            summary.covers_present = self.type_always_matches(inner, target);
+            summary.is_irrefutable = summary.covers_none && summary.covers_present;
+        } else if self.type_always_matches(&s, target) {
+            summary.is_irrefutable = true;
+            summary.covers_none = true;
+            summary.covers_present = true;
+        }
+        summary
+    }
+
+    pub(crate) fn bind_typed_match_pattern(
+        &mut self,
+        name: &str,
+        ty: &levitas_syntax::ast::Type,
+        target: &Ty,
+        scrutinee_ty: &Ty,
+        flow: &mut FlowState,
+        site: Site,
+    ) -> PatternSummary {
+        let s = self.resolve(scrutinee_ty);
+        let site_t = self.site_type(ty);
+        self.validate_type_test(&s, target, site_t);
+        let summary = self.typed_binding_summary(&s, target);
+        if name != "_" {
+            self.bind_pattern_name(name, target, flow, site, BindingOrigin::MatchTyped);
+            flow.refined.insert(name.to_string(), target.clone());
+        }
+        summary
+    }
+
+    /// Test whether a runtime type test would be accepted without committing
+    /// any diagnostics.
+    pub(crate) fn type_test_valid(&mut self, scrutinee: &Ty, target: &Ty, site: Site) -> bool {
+        let before = self.diagnostics.len();
+        let ok = self.validate_type_test(scrutinee, target, site);
+        self.diagnostics.truncate(before);
+        ok
+    }
+
     fn fresh_enum_args(
         &mut self,
         params: &[crate::ty::TypeParamDef],
@@ -736,6 +764,21 @@ impl<'w> Checker<'w> {
                 self.error_at(site, format!("type parameter '{}' is not an enum declaration", name));
                 return None;
             }
+            if let Some(shadow) = self.value_binding_shadow(name) {
+                let type_exists = self.module.own_types.contains_key(name)
+                    || self.module.imported_types.contains_key(name)
+                    || self.world.prelude_type(name).is_some();
+                if type_exists {
+                    self.error_at(
+                        site,
+                        format!(
+                            "variant pattern head '{}' is shadowed by a {} binding, not an enum type",
+                            name, shadow
+                        ),
+                    );
+                    return None;
+                }
+            }
             self.module
                 .own_types
                 .get(name)
@@ -745,7 +788,24 @@ impl<'w> Checker<'w> {
         } else if head.len() == 2 {
             let ns_name = &head[0];
             let type_name = &head[1];
-            let Some(ns) = self.module.namespaces.get(ns_name).cloned() else {
+            let Some(ns) = self.visible_namespace(ns_name) else {
+                if let Some(shadow) = self.value_binding_shadow(ns_name) {
+                    let shadows_import = self
+                        .module
+                        .globals
+                        .get(ns_name)
+                        .is_some_and(|b| b.kind == GlobalKind::ImportNamespace);
+                    if shadows_import {
+                        self.error_at(
+                            site,
+                            format!(
+                                "variant pattern head '{}' is shadowed by a {} binding, not a module namespace",
+                                ns_name, shadow
+                            ),
+                        );
+                        return None;
+                    }
+                }
                 self.error_at(site, format!("unknown type namespace '{}'", ns_name));
                 return None;
             };

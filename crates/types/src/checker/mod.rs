@@ -178,6 +178,11 @@ pub(crate) struct FunctionState {
     pub return_ty: Ty,
     pub return_inferred: bool,
     pub return_var_id: Option<u32>,
+    /// True when an inferred return variable was already constrained to a
+    /// non-optional type by earlier call sites before this body was checked.
+    /// Falling off the end must then report a missing return instead of
+    /// widening the variable to `T?` after callers were checked against `T`.
+    pub return_pinned: bool,
     pub locals: HashMap<String, LocalInfo>,
     pub captures: Vec<CaptureFrame>,
     pub flow: FlowState,
@@ -895,10 +900,30 @@ impl<'w> Checker<'w> {
     }
 
     pub fn rebind_var_checked(&mut self, id: u32, new_ty: &Ty, site: Site) -> bool {
-        if let Some(var) = self.solver.vars.get_mut(id as usize) {
+        // Follow variable-to-variable aliases to the representative variable
+        // so widening an inferred return type also updates every variable that
+        // was unified with it (for example through a generic call).
+        let mut root = id;
+        let mut guard = 0u32;
+        loop {
+            guard += 1;
+            if guard > 10_000 {
+                break;
+            }
+            let next = self
+                .solver
+                .vars
+                .get(root as usize)
+                .and_then(|v| v.binding.clone());
+            match next {
+                Some(Ty::Var(other)) if other != root => root = other,
+                _ => break,
+            }
+        }
+        if let Some(var) = self.solver.vars.get_mut(root as usize) {
             var.binding = None;
         }
-        match crate::solve::assign(new_ty, &Ty::Var(id), &mut self.solver, self.world) {
+        match crate::solve::assign(new_ty, &Ty::Var(root), &mut self.solver, self.world) {
             Ok(()) => true,
             Err(err) => {
                 self.emit_type_error(site, err);

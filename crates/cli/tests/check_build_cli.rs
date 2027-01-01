@@ -393,14 +393,50 @@ main()
     assert!(stderr(&out).contains("cannot verify runtime type test"), "{}", stderr(&out));
     assert_eq!(stdout(&out), "");
 
-    let cell_static = project.write(
-        "cell_static.lv",
-        r#"
+    for (name, source) in [
+        (
+            "cell_any_dynamic.lv",
+            r#"
 from std.cell import cell
 function is_any_cell<T>(x: T) -> bool { return x is cell<any> }
 function main() -> none {
     c: cell<int> = cell(7)
-    print(c is cell<int>, is_any_cell(c))
+    print(is_any_cell(c))
+}
+main()
+"#,
+        ),
+        (
+            "channel_any_dynamic.lv",
+            r#"
+from std.channel import channel
+function is_any_channel<T>(x: T) -> bool { return x is channel<any> }
+async function main() -> none {
+    ch: channel<int> = channel(1)
+    print(is_any_channel(ch))
+}
+await main()
+"#,
+        ),
+    ] {
+        let file = project.write(name, source);
+        let out = run_cli(&["run", file.to_str().unwrap()], None);
+        assert_eq!(out.status.code(), Some(1), "{name}: {}", stderr(&out));
+        assert!(
+            stderr(&out).contains("cannot verify runtime type test"),
+            "{name}: {}",
+            stderr(&out)
+        );
+        assert_eq!(stdout(&out), "", "{name}");
+    }
+
+    let cell_static = project.write(
+        "cell_static.lv",
+        r#"
+from std.cell import cell
+function main() -> none {
+    c: cell<int> = cell(7)
+    print(c is cell<int>, c is cell<any>)
 }
 main()
 "#,

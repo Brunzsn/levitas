@@ -1761,3 +1761,691 @@ fn rule_0f_rejects_inline_range_result_register_clear_on_error_edge() {
     );
 }
 
+fn optimize_hand_lir_with_facts(
+    function: &mut LFunction,
+    facts: &crate::opt::PeepholeFacts,
+) {
+    verify_lir_function(function).expect("hand-built peephole fixture must verify");
+    crate::opt::optimize(function, facts);
+    verify_lir_function(function).expect("optimized peephole fixture must verify");
+}
+
+#[test]
+fn rule_0f_rejects_test_pattern_variant_binding_local_clobber() {
+    let dst = 5;
+    let src = 2;
+    let mut function = peephole_lir(
+        "test_pattern_local_clobber",
+        2,
+        6,
+        Some(LocalId(1)),
+        Vec::new(),
+        peephole_labels(&[0]),
+        vec![
+            peephole_inst(
+                CoreOp::LoadLocal,
+                LirOperand::Register(src),
+                LirOperand::Local(LocalId(0)),
+                LirOperand::None,
+                None,
+            ),
+            // A valid enum-variant pattern whose field binds the tracked local
+            // on a successful match (the bind-only pattern is covered by the
+            // temp-binding test below).
+            peephole_inst(
+                CoreOp::TestPattern,
+                LirOperand::PatternDesc(0),
+                LirOperand::Register(4),
+                LirOperand::Register(3),
+                None,
+            ),
+            peephole_inst(
+                CoreOp::StoreLocal,
+                LirOperand::Local(LocalId(1)),
+                LirOperand::Register(src),
+                LirOperand::None,
+                None,
+            ),
+            peephole_inst(
+                CoreOp::LoadLocal,
+                LirOperand::Register(dst),
+                LirOperand::Local(LocalId(1)),
+                LirOperand::None,
+                None,
+            ),
+            peephole_inst(
+                CoreOp::LoadNone,
+                LirOperand::Register(1),
+                LirOperand::None,
+                LirOperand::None,
+                None,
+            ),
+            peephole_inst(
+                CoreOp::Return,
+                LirOperand::Register(dst),
+                LirOperand::None,
+                LirOperand::None,
+                None,
+            ),
+        ],
+    );
+    function.names = vec![
+        "Shape".to_string(),
+        "Circle".to_string(),
+        "radius".to_string(),
+    ];
+    function.patterns.push(PatternDesc::Variant {
+        root: PatternHeadRoot::Undefined(NameId(0)),
+        head: Vec::new(),
+        variant: NameId(1),
+        fields: vec![(
+            NameId(2),
+            PatternDesc::Bind(LirBindingTarget::Register(0)),
+        )],
+        resolved_head: None,
+    });
+    optimize_hand_lir(&mut function);
+    assert!(
+        !has_load_from_local(&function, dst, LocalId(0)),
+        "TEST_PATTERN binding local L on match must count as a clobber: {:#?}",
+        function.insts
+    );
+    assert!(
+        has_clone_scratch_copy(&function, src, LocalId(1)),
+        "the scratch clone must remain when TEST_PATTERN clobbers L: {:#?}",
+        function.insts
+    );
+}
+
+#[test]
+fn rule_0f_rejects_construct_prepare_head_variant_selected_local_clobber() {
+    let dst = 5;
+    let src = 2;
+    let mut function = peephole_lir(
+        "prepare_head_local_clobber",
+        2,
+        6,
+        Some(LocalId(1)),
+        Vec::new(),
+        peephole_labels(&[0]),
+        vec![
+            peephole_inst(
+                CoreOp::LoadLocal,
+                LirOperand::Register(src),
+                LirOperand::Local(LocalId(0)),
+                LirOperand::None,
+                None,
+            ),
+            peephole_inst(
+                CoreOp::Construct,
+                LirOperand::Register(3),
+                LirOperand::ConstructDesc(0),
+                LirOperand::None,
+                None,
+            ),
+            peephole_inst(
+                CoreOp::StoreLocal,
+                LirOperand::Local(LocalId(1)),
+                LirOperand::Register(src),
+                LirOperand::None,
+                None,
+            ),
+            peephole_inst(
+                CoreOp::LoadLocal,
+                LirOperand::Register(dst),
+                LirOperand::Local(LocalId(1)),
+                LirOperand::None,
+                None,
+            ),
+            peephole_inst(
+                CoreOp::LoadNone,
+                LirOperand::Register(1),
+                LirOperand::None,
+                LirOperand::None,
+                None,
+            ),
+            peephole_inst(
+                CoreOp::Return,
+                LirOperand::Register(dst),
+                LirOperand::None,
+                LirOperand::None,
+                None,
+            ),
+        ],
+    );
+    function.names = vec!["Marker".to_string()];
+    function.constructs.push(ConstructDesc::PrepareHead {
+        head: LirValue::Reg(4),
+        name: NameId(0),
+        variant_selected: 0,
+    });
+    optimize_hand_lir(&mut function);
+    assert!(
+        !has_load_from_local(&function, dst, LocalId(0)),
+        "CONSTRUCT PrepareHead writing variant_selected into local L must count as a clobber: {:#?}",
+        function.insts
+    );
+    assert!(
+        has_clone_scratch_copy(&function, src, LocalId(1)),
+        "the scratch clone must remain when PrepareHead writes L: {:#?}",
+        function.insts
+    );
+}
+
+#[test]
+fn rule_0f_rejects_clear_temps_range_local_clobber() {
+    let dst = 6;
+    let src = 3;
+    let mut function = peephole_lir(
+        "clear_temps_range_local_clobber",
+        3,
+        8,
+        Some(LocalId(1)),
+        Vec::new(),
+        peephole_labels(&[0]),
+        vec![
+            peephole_inst(
+                CoreOp::LoadLocal,
+                LirOperand::Register(src),
+                LirOperand::Local(LocalId(2)),
+                LirOperand::None,
+                None,
+            ),
+            // Clears 0..3, which includes local 2 without naming it as base.
+            peephole_inst(
+                CoreOp::ClearTemps,
+                LirOperand::Register(0),
+                LirOperand::Register(3),
+                LirOperand::None,
+                None,
+            ),
+            peephole_inst(
+                CoreOp::StoreLocal,
+                LirOperand::Local(LocalId(1)),
+                LirOperand::Register(src),
+                LirOperand::None,
+                None,
+            ),
+            peephole_inst(
+                CoreOp::LoadLocal,
+                LirOperand::Register(dst),
+                LirOperand::Local(LocalId(1)),
+                LirOperand::None,
+                None,
+            ),
+            peephole_inst(
+                CoreOp::LoadNone,
+                LirOperand::Register(1),
+                LirOperand::None,
+                LirOperand::None,
+                None,
+            ),
+            peephole_inst(
+                CoreOp::Return,
+                LirOperand::Register(dst),
+                LirOperand::None,
+                LirOperand::None,
+                None,
+            ),
+        ],
+    );
+    optimize_hand_lir(&mut function);
+    assert!(
+        !has_load_from_local(&function, dst, LocalId(2)),
+        "CLEAR_TEMPS clearing local L inside its range must count as a clobber: {:#?}",
+        function.insts
+    );
+    assert!(
+        has_clone_scratch_copy(&function, src, LocalId(1)),
+        "the scratch clone must remain when CLEAR_TEMPS clears L: {:#?}",
+        function.insts
+    );
+}
+
+fn for_next_clobber_fixture(name: &str, desc: ForDesc) -> LFunction {
+    let mut function = peephole_lir(
+        name,
+        2,
+        12,
+        Some(LocalId(1)),
+        Vec::new(),
+        peephole_labels(&[0, 6]),
+        vec![
+            peephole_inst(
+                CoreOp::LoadLocal,
+                LirOperand::Register(2),
+                LirOperand::Local(LocalId(0)),
+                LirOperand::None,
+                None,
+            ),
+            peephole_inst(
+                CoreOp::ForNext,
+                LirOperand::Register(4),
+                LirOperand::ForDesc(0),
+                LirOperand::None,
+                None,
+            ),
+            peephole_inst(
+                CoreOp::StoreLocal,
+                LirOperand::Local(LocalId(1)),
+                LirOperand::Register(2),
+                LirOperand::None,
+                None,
+            ),
+            peephole_inst(
+                CoreOp::LoadLocal,
+                LirOperand::Register(9),
+                LirOperand::Local(LocalId(1)),
+                LirOperand::None,
+                None,
+            ),
+            peephole_inst(
+                CoreOp::LoadNone,
+                LirOperand::Register(1),
+                LirOperand::None,
+                LirOperand::None,
+                None,
+            ),
+            peephole_inst(
+                CoreOp::Return,
+                LirOperand::Register(9),
+                LirOperand::None,
+                LirOperand::None,
+                None,
+            ),
+            peephole_inst(
+                CoreOp::ReturnNone,
+                LirOperand::None,
+                LirOperand::None,
+                LirOperand::None,
+                None,
+            ),
+        ],
+    );
+    function.for_descs.push(desc);
+    function
+}
+
+#[test]
+fn rule_0f_rejects_for_next_next_state_local_clobber() {
+    let mut function = for_next_clobber_fixture(
+        "for_next_next_state_clobber",
+        ForDesc::RangeNext {
+            item: 8,
+            next_state: 0,
+            done: LabelId(1),
+            backedge_safepoint: false,
+            clear: None,
+        },
+    );
+    optimize_hand_lir(&mut function);
+    assert!(
+        !has_load_from_local(&function, 9, LocalId(0)),
+        "FOR_NEXT writing next_state into local L must count as a clobber: {:#?}",
+        function.insts
+    );
+    assert!(
+        has_clone_scratch_copy(&function, 2, LocalId(1)),
+        "the scratch clone must remain when FOR_NEXT writes next_state into L: {:#?}",
+        function.insts
+    );
+}
+
+#[test]
+fn rule_0f_rejects_for_next_clear_watermark_local_clobber() {
+    let mut function = for_next_clobber_fixture(
+        "for_next_clear_watermark_clobber",
+        ForDesc::IterNext {
+            item: 8,
+            done: LabelId(1),
+            backedge_safepoint: false,
+            clear: Some(Watermark::new(0, 2)),
+        },
+    );
+    optimize_hand_lir(&mut function);
+    assert!(
+        !has_load_from_local(&function, 9, LocalId(0)),
+        "FOR_NEXT clear watermark covering local L must count as a clobber: {:#?}",
+        function.insts
+    );
+    assert!(
+        has_clone_scratch_copy(&function, 2, LocalId(1)),
+        "the scratch clone must remain when the FOR_NEXT clear watermark covers L: {:#?}",
+        function.insts
+    );
+}
+
+#[test]
+fn rule_0f_rejects_test_pattern_binding_temp_source_clobber() {
+    // A descriptor binding can target a temporary register too. TEST_PATTERN
+    // overwriting the tracked source temp after its LOAD_LOCAL producer means
+    // the clone must keep reading the temp instead of reloading the local.
+    let dst = 5;
+    let src = 2;
+    let mut function = peephole_lir(
+        "test_pattern_temp_source_clobber",
+        2,
+        6,
+        Some(LocalId(1)),
+        Vec::new(),
+        peephole_labels(&[0]),
+        vec![
+            peephole_inst(
+                CoreOp::LoadLocal,
+                LirOperand::Register(src),
+                LirOperand::Local(LocalId(0)),
+                LirOperand::None,
+                None,
+            ),
+            peephole_inst(
+                CoreOp::TestPattern,
+                LirOperand::PatternDesc(0),
+                LirOperand::Register(3),
+                LirOperand::Register(4),
+                None,
+            ),
+            peephole_inst(
+                CoreOp::StoreLocal,
+                LirOperand::Local(LocalId(1)),
+                LirOperand::Register(src),
+                LirOperand::None,
+                None,
+            ),
+            peephole_inst(
+                CoreOp::LoadLocal,
+                LirOperand::Register(dst),
+                LirOperand::Local(LocalId(1)),
+                LirOperand::None,
+                None,
+            ),
+            peephole_inst(
+                CoreOp::LoadNone,
+                LirOperand::Register(1),
+                LirOperand::None,
+                LirOperand::None,
+                None,
+            ),
+            peephole_inst(
+                CoreOp::Return,
+                LirOperand::Register(dst),
+                LirOperand::None,
+                LirOperand::None,
+                None,
+            ),
+        ],
+    );
+    function
+        .patterns
+        .push(PatternDesc::Bind(LirBindingTarget::Register(src)));
+    optimize_hand_lir(&mut function);
+    assert!(
+        !has_load_from_local(&function, dst, LocalId(0)),
+        "TEST_PATTERN binding the tracked source temp must block rule_0f: {:#?}",
+        function.insts
+    );
+    assert!(
+        has_clone_scratch_copy(&function, src, LocalId(1)),
+        "the scratch clone must remain when TEST_PATTERN overwrites the source temp: {:#?}",
+        function.insts
+    );
+}
+
+#[test]
+fn rule_1_rejects_test_pattern_local_clobber() {
+    let mut function = peephole_lir(
+        "rule_1_test_pattern_clobber",
+        2,
+        6,
+        None,
+        Vec::new(),
+        peephole_labels(&[0]),
+        vec![
+            peephole_inst(
+                CoreOp::LoadLocal,
+                LirOperand::Register(2),
+                LirOperand::Local(LocalId(0)),
+                LirOperand::None,
+                None,
+            ),
+            peephole_inst(
+                CoreOp::TestPattern,
+                LirOperand::PatternDesc(0),
+                LirOperand::Register(3),
+                LirOperand::Register(4),
+                None,
+            ),
+            peephole_inst(
+                CoreOp::Add,
+                LirOperand::Register(5),
+                LirOperand::Register(2),
+                LirOperand::Register(4),
+                None,
+            ),
+            peephole_inst(
+                CoreOp::Return,
+                LirOperand::Register(5),
+                LirOperand::None,
+                LirOperand::None,
+                None,
+            ),
+        ],
+    );
+    function
+        .patterns
+        .push(PatternDesc::Bind(LirBindingTarget::Register(0)));
+    let mut facts = peephole_facts();
+    facts.forwardable_loads = vec![0];
+    optimize_hand_lir_with_facts(&mut function, &facts);
+    assert!(
+        has_load_from_local(&function, 2, LocalId(0)),
+        "rule_1 must not forward a load of L across a TEST_PATTERN that binds L: {:#?}",
+        function.insts
+    );
+    let add = function
+        .insts
+        .iter()
+        .find(|inst| inst.op == CoreOp::Add)
+        .expect("add");
+    assert_eq!(
+        add.b,
+        LirOperand::Register(2),
+        "rule_1 must keep reading the loaded temp instead of the rebound local: {:#?}",
+        function.insts
+    );
+}
+
+#[test]
+fn rule_2_rejects_test_pattern_local_clobber() {
+    let mut function = peephole_lir(
+        "rule_2_test_pattern_clobber",
+        2,
+        7,
+        None,
+        vec![Value::int(7)],
+        peephole_labels(&[0]),
+        vec![
+            peephole_inst(
+                CoreOp::LoadConst,
+                LirOperand::Register(2),
+                LirOperand::Const(ConstId(0)),
+                LirOperand::None,
+                None,
+            ),
+            peephole_inst(
+                CoreOp::StoreLocal,
+                LirOperand::Local(LocalId(0)),
+                LirOperand::Register(2),
+                LirOperand::None,
+                None,
+            ),
+            peephole_inst(
+                CoreOp::TestPattern,
+                LirOperand::PatternDesc(0),
+                LirOperand::Register(3),
+                LirOperand::Register(4),
+                None,
+            ),
+            peephole_inst(
+                CoreOp::Add,
+                LirOperand::Register(5),
+                LirOperand::Register(2),
+                LirOperand::Register(4),
+                None,
+            ),
+            peephole_inst(
+                CoreOp::Return,
+                LirOperand::Register(5),
+                LirOperand::None,
+                LirOperand::None,
+                None,
+            ),
+        ],
+    );
+    function.value_registers.insert(ValueId(0), 2);
+    function
+        .patterns
+        .push(PatternDesc::Bind(LirBindingTarget::Register(0)));
+    let mut facts = peephole_facts();
+    facts.value_classes.insert(ValueId(0), ValueClass::Scalar);
+    optimize_hand_lir_with_facts(&mut function, &facts);
+    assert_eq!(
+        function.insts[0].a,
+        LirOperand::Register(2),
+        "rule_2 must not fold the producer into L when TEST_PATTERN can overwrite it: {:#?}",
+        function.insts
+    );
+    let add = function
+        .insts
+        .iter()
+        .find(|inst| inst.op == CoreOp::Add)
+        .expect("add");
+    assert_eq!(
+        add.b,
+        LirOperand::Register(2),
+        "rule_2 must keep reading the folded temp rather than the rebound local: {:#?}",
+        function.insts
+    );
+}
+
+#[test]
+fn rule_m2_rejects_test_pattern_local_clobber() {
+    let mut function = peephole_lir(
+        "rule_m2_test_pattern_clobber",
+        2,
+        6,
+        None,
+        vec![Value::int(7)],
+        peephole_labels(&[0]),
+        vec![
+            peephole_inst(
+                CoreOp::LoadConst,
+                LirOperand::Register(2),
+                LirOperand::Const(ConstId(0)),
+                LirOperand::None,
+                None,
+            ),
+            peephole_inst(
+                CoreOp::TestPattern,
+                LirOperand::PatternDesc(0),
+                LirOperand::Register(3),
+                LirOperand::Register(4),
+                None,
+            ),
+            peephole_inst(
+                CoreOp::MoveReg,
+                LirOperand::Register(0),
+                LirOperand::Register(2),
+                LirOperand::None,
+                None,
+            ),
+            peephole_inst(
+                CoreOp::Return,
+                LirOperand::Register(0),
+                LirOperand::None,
+                LirOperand::None,
+                None,
+            ),
+        ],
+    );
+    function
+        .patterns
+        .push(PatternDesc::Bind(LirBindingTarget::Register(0)));
+    optimize_hand_lir(&mut function);
+    assert_eq!(
+        function.insts[0].a,
+        LirOperand::Register(2),
+        "rule_m2 must not retarget the producer into L across a TEST_PATTERN binding L: {:#?}",
+        function.insts
+    );
+    assert!(
+        function.insts.iter().any(|inst| {
+            inst.op == CoreOp::MoveReg
+                && inst.a == LirOperand::Register(0)
+                && inst.b == LirOperand::Register(2)
+        }),
+        "the MOVE_REG into L must remain when TEST_PATTERN clobbers L: {:#?}",
+        function.insts
+    );
+}
+
+#[test]
+fn rule_0g_rejects_clear_temps_range_temp_clobber() {
+    let mut function = peephole_lir(
+        "rule_0g_clear_temps_temp_clobber",
+        2,
+        6,
+        None,
+        Vec::new(),
+        peephole_labels(&[0]),
+        vec![
+            peephole_inst(
+                CoreOp::LoadLocal,
+                LirOperand::Register(2),
+                LirOperand::Local(LocalId(0)),
+                LirOperand::None,
+                None,
+            ),
+            peephole_inst(
+                CoreOp::ClearTemps,
+                LirOperand::Register(2),
+                LirOperand::Register(3),
+                LirOperand::None,
+                None,
+            ),
+            peephole_inst(
+                CoreOp::MoveReg,
+                LirOperand::Register(4),
+                LirOperand::Register(2),
+                LirOperand::None,
+                None,
+            ),
+            peephole_inst(
+                CoreOp::Return,
+                LirOperand::Register(4),
+                LirOperand::None,
+                LirOperand::None,
+                None,
+            ),
+        ],
+    );
+    optimize_hand_lir(&mut function);
+    assert!(
+        function.insts.iter().any(|inst| {
+            inst.op == CoreOp::ClearTemps
+                && inst.a == LirOperand::Register(2)
+                && inst.b == LirOperand::Register(3)
+        }),
+        "rule_0g must not rewrite a CLEAR_TEMPS range operand that clears the temp: {:#?}",
+        function.insts
+    );
+    assert!(
+        function.insts.iter().any(|inst| {
+            inst.op == CoreOp::LoadLocal
+                && inst.a == LirOperand::Register(2)
+                && inst.b == LirOperand::Local(LocalId(0))
+        }),
+        "the LOAD_LOCAL producer must remain when CLEAR_TEMPS clears its temp: {:#?}",
+        function.insts
+    );
+}
+

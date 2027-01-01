@@ -203,6 +203,13 @@ impl<'w> Checker<'w> {
                     flow.assigned.clear();
                 }
                 self.set_current_flow(flow.clone());
+                if pattern_is_destructuring(pattern) {
+                    // Loop destructuring binds each element with a runtime
+                    // shape/type/length check that can throw before the body
+                    // or later statements run; record the flow entering the
+                    // binding operation.
+                    self.record_throw_completion(flow.clone());
+                }
                 self.enter_loop();
                 self.bind_expr_pattern(pattern, &elem, &mut flow, Site::line(stmt.line), BindingOrigin::Loop);
                 self.set_current_flow(flow);
@@ -1189,6 +1196,14 @@ fn decompose_place(expr: &Expr, segs: &mut Vec<PlaceSeg>) -> Option<String> {
             Some(root)
         }
         _ => None,
+    }
+}
+
+fn pattern_is_destructuring(pattern: &Expr) -> bool {
+    match &pattern.kind {
+        ExprKind::Paren(inner) => pattern_is_destructuring(inner),
+        ExprKind::List(_) => true,
+        _ => false,
     }
 }
 

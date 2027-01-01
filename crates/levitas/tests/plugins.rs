@@ -624,7 +624,9 @@ await main()
 
     for source in [
         "import lvtestplugin\nfunction main() -> none {\n    ch = lvtestplugin.make_channel(1)\n    if ch is channel<int> { print(1) }\n}\nmain()\n",
+        "import lvtestplugin\nfunction main() -> none {\n    ch = lvtestplugin.make_channel(1)\n    if ch is channel<any> { print(1) }\n}\nmain()\n",
         "import lvtestplugin\nfunction main() -> none {\n    c = lvtestplugin.make_cell(1)\n    if c is cell<int> { print(1) }\n}\nmain()\n",
+        "import lvtestplugin\nfunction main() -> none {\n    c = lvtestplugin.make_cell(1)\n    if c is cell<any> { print(1) }\n}\nmain()\n",
     ] {
         let err = interp
             .run_source(source)
