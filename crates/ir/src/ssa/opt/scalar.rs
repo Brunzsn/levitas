@@ -95,6 +95,7 @@ fn merge_repeated_scalar_local_loads(function: &mut CFunction) -> usize {
         }
     }
     if removed_any {
+        let replacements = canonical_replacements(&replacements);
         util::substitute_operands(function, &replacements);
     }
     replacements.len()
@@ -718,6 +719,7 @@ pub fn optimize_scalars(function: &mut CFunction) -> ScalarStats {
         }
     }
     if !replacements.is_empty() {
+        let replacements = canonical_replacements(&replacements);
         util::substitute_operands(function, &replacements);
         for block in &mut function.blocks {
             let before = block.insts.len();
@@ -752,6 +754,11 @@ pub fn optimize_scalars(function: &mut CFunction) -> ScalarStats {
 
     stats.loads_eliminated += merge_repeated_scalar_local_loads(function);
 
+    // Removing a repeated, forwarded, or promoted LoadSlot instruction can
+    // orphan a dedicated error-edge cleanup bridge. Prune unreachable targets
+    // so the driver verifies a closed CFG after this pass.
+    super::cfg::prune_unreachable(function);
+
     stats
 }
 
@@ -776,9 +783,13 @@ fn avail_meet(current: Avail, incoming: Avail) -> Avail {
     }
 }
 
+/// Follow a replacement chain to its final operand. Replacement edges are
+/// acyclic by construction (each points at a value defined before the
+/// replaced definition), but bound the walk by the map size so a malformed
+/// cycle cannot loop forever.
 fn resolve_operand(operand: Operand, replacements: &HashMap<ValueId, Operand>) -> Operand {
     let mut current = operand;
-    for _ in 0..64 {
+    for _ in 0..=replacements.len() {
         match current {
             Operand::Value(value) => match replacements.get(&value) {
                 Some(&next) => current = next,
@@ -788,6 +799,45 @@ fn resolve_operand(operand: Operand, replacements: &HashMap<ValueId, Operand>) -
         }
     }
     current
+}
+
+/// Flatten replacement chains so callers can substitute in a single pass
+/// without leaving uses pointing at replaced (possibly removed) definitions.
+/// Later insertions can extend a chain after an earlier mapping was recorded,
+/// so every mapping is resolved against the complete map. Intermediate nodes
+/// are memoized so long chains still collapse in linear work.
+fn canonical_replacements(
+    replacements: &HashMap<ValueId, Operand>,
+) -> HashMap<ValueId, Operand> {
+    let mut canonical: HashMap<ValueId, Operand> = HashMap::with_capacity(replacements.len());
+    for (&value, &replacement) in replacements {
+        if canonical.contains_key(&value) {
+            continue;
+        }
+        let mut current = replacement;
+        let mut path = Vec::new();
+        let mut steps = 0usize;
+        while let Operand::Value(next) = current {
+            if let Some(&resolved) = canonical.get(&next) {
+                current = resolved;
+                break;
+            }
+            let Some(&following) = replacements.get(&next) else {
+                break;
+            };
+            if steps >= replacements.len() {
+                break;
+            }
+            steps += 1;
+            path.push(next);
+            current = following;
+        }
+        for visited in path {
+            canonical.insert(visited, current);
+        }
+        canonical.insert(value, current);
+    }
+    canonical
 }
 
 fn transfer_local_state(
@@ -979,11 +1029,11 @@ fn forward_scalar_local_loads(function: &mut CFunction, active: &[bool]) -> Forw
                         continue;
                     }
                     let known = match state[index] {
-                        Avail::Known(value) => Some(value),
+                        Avail::Known(value) => Some(resolve_operand(value, &replacements)),
                         Avail::Top | Avail::None => None,
                     };
                     if let Some(value) = known {
-                        if !pattern_values.contains(&result) {
+                        if !pattern_values.contains(&result) && value != Operand::Value(result) {
                             replacements.insert(result, value);
                             removed_loads.insert(result);
                         }
@@ -1039,6 +1089,7 @@ fn forward_scalar_local_loads(function: &mut CFunction, active: &[bool]) -> Forw
 
     let loads = removed_loads.len();
     if !replacements.is_empty() {
+        let replacements = canonical_replacements(&replacements);
         util::substitute_operands(function, &replacements);
         for block in &mut function.blocks {
             block.insts.retain(|inst| {
@@ -1331,6 +1382,13 @@ fn promote_local(function: &mut CFunction, local: LocalId) -> Option<Promotion> 
             .flat_map(|list| list.iter())
             .next()
             .map(|(_, value)| *value)?;
+        if loads
+            .iter()
+            .flatten()
+            .any(|&(_, result)| value == Operand::Value(result))
+        {
+            return None;
+        }
         let mut replacements = HashMap::new();
         let mut load_count = 0usize;
         for block_loads in &loads {
@@ -1340,6 +1398,7 @@ fn promote_local(function: &mut CFunction, local: LocalId) -> Option<Promotion> 
             }
         }
         if !replacements.is_empty() {
+            let replacements = canonical_replacements(&replacements);
             util::substitute_operands(function, &replacements);
         }
         for bi in 0..n {
@@ -1526,7 +1585,8 @@ fn promote_local(function: &mut CFunction, local: LocalId) -> Option<Promotion> 
                 && live_in[bi]
             {
                 if let Some(pred) = explicit_single_pred(bi) {
-                    entry_value[bi] = end_value[pred];
+                    entry_value[bi] =
+                        end_value[pred].map(|value| resolve_operand(value, &replacements));
                 } else {
                     return None;
                 }
@@ -1536,10 +1596,10 @@ fn promote_local(function: &mut CFunction, local: LocalId) -> Option<Promotion> 
             for ii in 0..block.insts.len() {
                 let inst = &block.insts[ii];
                 if let Some(value) = is_simple_local_store(&inst.kind, local) {
-                    current = Some(value);
+                    current = Some(resolve_operand(value, &replacements));
                     store_count += 1;
                 } else if is_any_local_load(&inst.kind, local) {
-                    let replacement = current?;
+                    let replacement = resolve_operand(current?, &replacements);
                     let result = inst.results[0];
                     replacements.insert(result, replacement);
                     load_count += 1;
@@ -1557,6 +1617,8 @@ fn promote_local(function: &mut CFunction, local: LocalId) -> Option<Promotion> 
         return None;
     }
 
+    let replacements = canonical_replacements(&replacements);
+
     // Resolve arguments for every incoming edge of every planned parameter.
     let mut edge_args: Vec<(usize, EdgeKind, Operand)> = Vec::new();
     for bi in 0..n {
@@ -1565,7 +1627,7 @@ fn promote_local(function: &mut CFunction, local: LocalId) -> Option<Promotion> 
         }
         let target = BlockId(bi as u32);
         for site in explicit_predecessor_edges(function, target) {
-            let arg = end_value[site.from]?;
+            let arg = resolve_operand(end_value[site.from]?, &replacements);
             edge_args.push((site.from, site.kind, arg));
         }
     }
@@ -1658,3 +1720,6 @@ fn instruction_mentions_local(kind: &InstKind, local: LocalId) -> bool {
     }
     found
 }
+
+#[cfg(test)]
+mod tests;

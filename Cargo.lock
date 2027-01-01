@@ -398,6 +398,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "levitas-plugin-arity-fixture"
+version = "0.1.0"
+dependencies = [
+ "levitas-plugin",
+]
+
+[[package]]
 name = "levitas-plugin-collision-fixture"
 version = "0.1.0"
 dependencies = [
@@ -420,6 +427,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "levitas-plugin-panic-entry-fixture"
+version = "0.1.0"
+dependencies = [
+ "levitas-plugin",
+]
+
+[[package]]
+name = "levitas-plugin-panic-signature-fixture"
+version = "0.1.0"
+dependencies = [
+ "levitas-plugin",
+]
+
+[[package]]
 name = "levitas-plugin-protocol-close-fixture"
 version = "0.1.0"
 dependencies = [
@@ -428,6 +449,13 @@ dependencies = [
 
 [[package]]
 name = "levitas-plugin-protocol-next-fixture"
+version = "0.1.0"
+dependencies = [
+ "levitas-plugin",
+]
+
+[[package]]
+name = "levitas-plugin-reserved-host-type-fixture"
 version = "0.1.0"
 dependencies = [
  "levitas-plugin",

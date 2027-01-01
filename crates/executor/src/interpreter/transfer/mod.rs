@@ -75,7 +75,7 @@ struct ImportEntry {
     /// Dense import slot in the source module environment. Transfer
     /// preserves this slot so compiled protos shared with the destination
     /// resolve import slot operands to the same binding.
-    slot: Option<u16>,
+    slot: Option<u32>,
     /// Source module id of the dependency.
     dep: usize,
     /// `Some(name)` for a `from ... import` binding; `None` for a
@@ -532,6 +532,7 @@ impl Interpreter {
             )));
         };
         let exports = self.native_module_exports(dotted, &module)?;
-        Ok(self.install_native_module_env(dotted, identity, exports))
+        self.install_native_module_env(dotted, identity, exports)
+            .map_err(|err| HostError::host(format!("module '{}': {}", dotted, err)))
     }
 }

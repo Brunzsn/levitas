@@ -1100,6 +1100,13 @@ pub(crate) extern "C" fn error_get(
 
 // Host values ---------------------------------------------------------------
 
+/// Runs plugin-owned cleanup code (destructors, payload frees, cancellation)
+/// at a host boundary so a panic from a plugin that does not guard its own
+/// unwind cannot unwind through host Drop glue or abort the host process.
+pub(crate) fn catch_plugin_panic(f: impl FnOnce()) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+}
+
 pub(crate) struct PluginHostState {
     pub(crate) ptr: *mut c_void,
     pub(crate) drop: LvStateDropFn,
@@ -1119,7 +1126,7 @@ impl Drop for PluginHostState {
             let drop_fn = self.drop;
             let ptr = self.ptr;
             self.ptr = null_mut();
-            drop_fn(ptr);
+            catch_plugin_panic(|| drop_fn(ptr));
         }
     }
 }
@@ -1303,10 +1310,11 @@ pub(crate) fn async_start_from_out(
         }
         if !out.op.is_null() {
             // Defensive cleanup of an unexpected pending op on an error.
-            unsafe {
-                let vtable = &*(*out.op).vtable;
-                (vtable.drop)(out.op);
-            }
+            let op = out.op;
+            catch_plugin_panic(|| unsafe {
+                let vtable = &*(*op).vtable;
+                (vtable.drop)(op);
+            });
         }
         return Err(context_error(
             cctx,
@@ -1431,11 +1439,12 @@ impl HostOp for PluginHostOp {
     }
     fn cancel(&mut self) {
         if !self.op.is_null() {
+            let op = self.op;
             // SAFETY: op owned by this PluginHostOp.
-            unsafe {
-                let vtable = &*(*self.op).vtable;
-                (vtable.cancel)(self.op);
-            }
+            catch_plugin_panic(|| unsafe {
+                let vtable = &*(*op).vtable;
+                (vtable.cancel)(op);
+            });
         }
     }
 }
@@ -1446,10 +1455,10 @@ impl Drop for PluginHostOp {
             let op = self.op;
             self.op = null_mut();
             // SAFETY: ownership of op is released exactly once here.
-            unsafe {
+            catch_plugin_panic(|| unsafe {
                 let vtable = &*(*op).vtable;
                 (vtable.drop)(op);
-            }
+            });
         }
     }
 }
@@ -1519,3 +1528,38 @@ pub(crate) static HOST_API: LvHostApi = LvHostApi {
     op_ctx_unregister_pending,
     op_ctx_wake,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static RECORDED_DROP_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static RECORDED_DROP_PTR: AtomicUsize = AtomicUsize::new(0);
+
+    extern "C" fn record_drop(ptr: *mut c_void) {
+        RECORDED_DROP_CALLS.fetch_add(1, Ordering::SeqCst);
+        RECORDED_DROP_PTR.store(ptr as usize, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn catch_plugin_panic_swallows_plugin_cleanup_panics() {
+        let ran = Cell::new(false);
+        catch_plugin_panic(|| {
+            ran.set(true);
+            panic!("plugin cleanup panic");
+        });
+        assert!(ran.get());
+    }
+
+    #[test]
+    fn plugin_host_state_drop_calls_plugin_destructor_once() {
+        RECORDED_DROP_CALLS.store(0, Ordering::SeqCst);
+        RECORDED_DROP_PTR.store(0, Ordering::SeqCst);
+        let state = PluginHostState::new(7 as *mut c_void, record_drop, 1, 2);
+        drop(state);
+        assert_eq!(RECORDED_DROP_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(RECORDED_DROP_PTR.load(Ordering::SeqCst), 7);
+    }
+}

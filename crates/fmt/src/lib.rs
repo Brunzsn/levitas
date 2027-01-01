@@ -3,53 +3,89 @@ use levitas_syntax::ast::{
     Expr, ExprKind, FormattedPart, MatchBody, Pattern, Stmt, StmtKind, Type, TypeKind, TypeParam,
 };
 use levitas_syntax::lexer::{Lexed, Token, TokenKind, TriviaKind};
+use std::borrow::Cow;
 
 /// Format one Levitas source file.
 ///
 /// Formatting is a pure syntax consumer: it validates through the tooling
 /// parse path and never runs the type checker, resolver, or evaluator. The
 /// layout pass is deliberately conservative and semantics-preserving: it
-/// normalizes line endings, trims trailing whitespace, collapses blank-line
-/// runs, preserves comments/literal spellings and line structure, and applies
-/// canonical spacing to type syntax (annotations, generics, `->`, `?`, `is`,
-/// typed patterns, and typed record/enum fields). Formatting is deterministic
-/// and idempotent.
+/// normalizes line endings in layout text, trims trailing layout whitespace,
+/// collapses blank-line runs, preserves token/comment spellings and line
+/// structure, and applies canonical spacing to type syntax (annotations,
+/// generics, `->`, `?`, `is`, typed patterns, and typed record/enum fields).
+/// Formatting is deterministic and idempotent.
 pub fn format_source(source: &str) -> Result<String, Diagnostic> {
     let parsed = levitas_syntax::parse_tool(source)
         .map_err(|e| Diagnostic::error(Some("syntax"), e.span, e.message))?;
     let marks = collect_type_marks(&parsed.stmts);
-    let formatted = format_tokens(source, &parsed.lexed, &marks);
-    Ok(normalize(&formatted))
+    Ok(format_tokens(source, &parsed.lexed, &marks))
 }
 
-fn normalize(source: &str) -> String {
-    let lf = source.replace("\r\n", "\n").replace('\r', "\n");
-    let mut lines: Vec<String> = Vec::new();
-    let mut blank_run = 0usize;
-    for line in lf.split('\n') {
-        let stripped = line.trim_end_matches([' ', '\t']).to_string();
-        if stripped.is_empty() {
-            blank_run += 1;
-            if blank_run <= 1 {
-                lines.push(String::new());
+/// Normalize a layout fragment (a gap, prefix, or indent between tokens and
+/// comments) that is not part of a token or comment body.
+///
+/// `\r\n` is a source line ending and becomes `\n`. A bare `\r` is ordinary
+/// whitespace to the lexer (only `\n` emits a newline token), so it becomes a
+/// space rather than a newline; turning it into a line break could change
+/// statement structure when the fragment is preserved around a comment.
+fn normalize_layout(text: &str) -> Cow<'_, str> {
+    if !text.contains('\r') {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(text.replace("\r\n", "\n").replace('\r', " "))
+}
+
+/// Normalize the source line endings of preserved block-comment text without
+/// rewriting raw CR that is part of the comment's content.
+///
+/// A block comment can span lines, so a run of `\r` characters immediately
+/// followed by `\n` is a source line ending: drop the run and keep the `\n`.
+/// Any other raw `\r` inside the comment is preserved verbatim. Dropping the
+/// whole run keeps reformatting idempotent even for `\r\r\n`.
+fn normalize_block_comment(text: &str) -> Cow<'_, str> {
+    if !text.contains('\r') {
+        return Cow::Borrowed(text);
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            let mut end = i + 1;
+            while end < bytes.len() && bytes[end] == b'\r' {
+                end += 1;
             }
+            if bytes.get(end) == Some(&b'\n') {
+                out.push_str(&text[copied..i]);
+                copied = end;
+            }
+            i = end;
         } else {
-            blank_run = 0;
-            lines.push(stripped);
+            i += 1;
         }
     }
-    while lines.first().is_some_and(|line| line.is_empty()) {
-        lines.remove(0);
+    out.push_str(&text[copied..]);
+    Cow::Owned(out)
+}
+
+/// Normalize the source line ending of a preserved line comment.
+///
+/// A line comment ends at `\n` (which the lexer leaves out of the trivia
+/// span), so trailing `\r` characters are the carriage-return half of a CRLF
+/// line ending (or a trailing CR at end of input) and are removed. Raw CR
+/// characters earlier in the comment are content and are preserved verbatim.
+fn normalize_line_comment(text: &str) -> &str {
+    text.trim_end_matches('\r')
+}
+
+fn normalize_comment(kind: TriviaKind, text: &str) -> Cow<'_, str> {
+    match kind {
+        TriviaKind::LineComment => Cow::Borrowed(normalize_line_comment(text)),
+        TriviaKind::BlockComment => normalize_block_comment(text),
+        TriviaKind::Whitespace => Cow::Borrowed(text),
     }
-    while lines.last().is_some_and(|line| line.is_empty()) {
-        lines.pop();
-    }
-    if lines.is_empty() {
-        return String::new();
-    }
-    let mut out = lines.join("\n");
-    out.push('\n');
-    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -429,10 +465,25 @@ fn next_significant(tokens: &[Token], mut idx: usize) -> Option<usize> {
     None
 }
 
+#[derive(Clone, Copy)]
+enum ItemBody {
+    Token(usize),
+    Comment(TriviaKind),
+}
+
 struct Item<'a> {
     span: Span,
     text: &'a str,
-    token: Option<usize>,
+    body: ItemBody,
+}
+
+impl Item<'_> {
+    fn token_index(&self) -> Option<usize> {
+        match self.body {
+            ItemBody::Token(idx) => Some(idx),
+            ItemBody::Comment(_) => None,
+        }
+    }
 }
 
 fn build_items<'a>(source: &'a str, lexed: &'a Lexed) -> Vec<Item<'a>> {
@@ -444,7 +495,7 @@ fn build_items<'a>(source: &'a str, lexed: &'a Lexed) -> Vec<Item<'a>> {
         items.push(Item {
             span: tok.span,
             text: &source[tok.span.start..tok.span.end],
-            token: Some(idx),
+            body: ItemBody::Token(idx),
         });
     }
     for trivia in &lexed.trivia {
@@ -454,7 +505,7 @@ fn build_items<'a>(source: &'a str, lexed: &'a Lexed) -> Vec<Item<'a>> {
         items.push(Item {
             span: trivia.span,
             text: &source[trivia.span.start..trivia.span.end],
-            token: None,
+            body: ItemBody::Comment(trivia.kind),
         });
     }
     items.sort_by_key(|item| item.span.start);
@@ -475,15 +526,15 @@ fn format_tokens(source: &str, lexed: &Lexed, marks: &TypeMarks) -> String {
                     out.push('\n');
                 }
                 if let Some(pos) = gap.rfind('\n') {
-                    out.push_str(&gap[pos + 1..]);
+                    out.push_str(&normalize_layout(&gap[pos + 1..]));
                 }
-            } else if prev.token.is_none() || item.token.is_none() {
-                // Keep comments and their immediately surrounding spacing
-                // verbatim; comment text itself is always preserved.
-                out.push_str(gap);
+            } else if prev.token_index().is_none() || item.token_index().is_none() {
+                // Keep comments and their immediately surrounding spacing,
+                // normalizing only layout line endings in the gap.
+                out.push_str(&normalize_layout(gap));
             } else {
-                let prev_idx = prev.token.expect("checked above");
-                let curr_idx = item.token.expect("checked above");
+                let prev_idx = prev.token_index().expect("checked above");
+                let curr_idx = item.token_index().expect("checked above");
                 let space = needs_space(
                     &lexed.tokens[prev_idx].kind,
                     roles[prev_idx],
@@ -497,19 +548,20 @@ fn format_tokens(source: &str, lexed: &Lexed, marks: &TypeMarks) -> String {
         } else {
             let prefix = &source[..item.span.start];
             if let Some(pos) = prefix.rfind('\n') {
-                out.push_str(&prefix[pos + 1..]);
+                out.push_str(&normalize_layout(&prefix[pos + 1..]));
             } else {
-                out.push_str(prefix);
+                out.push_str(&normalize_layout(prefix));
             }
         }
-        if let Some(token_idx) = item.token {
-            if roles[token_idx] == TokenRole::SplitGtEq {
-                out.push_str("> =");
-            } else {
-                out.push_str(item.text);
+        match item.body {
+            ItemBody::Token(token_idx) => {
+                if roles[token_idx] == TokenRole::SplitGtEq {
+                    out.push_str("> =");
+                } else {
+                    out.push_str(item.text);
+                }
             }
-        } else {
-            out.push_str(item.text);
+            ItemBody::Comment(kind) => out.push_str(&normalize_comment(kind, item.text)),
         }
         prev = Some(item);
     }
@@ -769,5 +821,100 @@ mod tests {
         assert!(formatted.contains("x[1:2]"), "{formatted}");
         assert!(formatted.contains("\"k\": 1"), "{formatted}");
         assert_eq!(format_source(&formatted).expect("format again"), formatted);
+    }
+
+    #[test]
+    fn preserves_raw_cr_inside_string_and_formatted_string_literals() {
+        for source in [
+            "x = \"a\rb\"\n",
+            "x = 'a\rb'\n",
+            "x = \"a\r\"\n",
+            "x = f\"a\rb\"\n",
+            "x = f\"{'a\rb'}\"\n",
+        ] {
+            let formatted = format_source(source).unwrap_or_else(|e| panic!("format {source:?}: {e:?}"));
+            assert_eq!(
+                formatted, source,
+                "raw CR inside a string literal must be preserved verbatim: {source:?}"
+            );
+            assert_eq!(
+                format_source(&formatted).expect("format again"),
+                formatted,
+                "not idempotent for {source:?}"
+            );
+            // A raw CR turned into a newline would terminate the string and
+            // make the formatted output invalid.
+            levitas_syntax::parse_source(&formatted)
+                .unwrap_or_else(|e| panic!("formatted output invalid for {source:?}: {e}"));
+        }
+        // Exact issue example without a trailing source newline.
+        assert_eq!(
+            format_source("x = \"a\rb\"").expect("format"),
+            "x = \"a\rb\"\n"
+        );
+    }
+
+    #[test]
+    fn preserves_raw_cr_inside_line_comments() {
+        // From issue #244: the CR inside the comment is content to the lexer;
+        // turning it into a newline would expose `print(2)` as a statement.
+        for source in [
+            "_x = 1 // c\rprint(2)\n",
+            "x = 1 // c\r\rprint(2)\n",
+            "// trailing\r   \n",
+        ] {
+            let formatted = format_source(source).expect("format");
+            assert_eq!(formatted, source, "raw CR inside a line comment must be preserved: {source:?}");
+            assert_eq!(
+                format_source(&formatted).expect("format again"),
+                formatted,
+                "not idempotent for {source:?}"
+            );
+            levitas_syntax::parse_source(&formatted)
+                .unwrap_or_else(|e| panic!("formatted output invalid for {source:?}: {e}"));
+        }
+        // Exact issue example without a trailing source newline.
+        assert_eq!(
+            format_source("_x = 1 // c\rprint(2)").expect("format"),
+            "_x = 1 // c\rprint(2)\n"
+        );
+    }
+
+    #[test]
+    fn preserves_raw_cr_inside_block_comments() {
+        let source = "/* a\rb */\nx = 1\n";
+        let formatted = format_source(source).expect("format");
+        assert_eq!(formatted, source);
+        assert_eq!(format_source(&formatted).expect("format again"), formatted);
+        levitas_syntax::parse_source(&formatted).expect("formatted output parses");
+    }
+
+    #[test]
+    fn normalizes_actual_crlf_line_endings_but_not_raw_cr_content() {
+        let cases = [
+            ("x = 1 // note\r\ny = 2\r\n", "x = 1 // note\ny = 2\n"),
+            ("// note\r\n", "// note\n"),
+            ("// note\r\r\n", "// note\n"),
+            ("/* a\r\nb */\nx = 1\r\n", "/* a\nb */\nx = 1\n"),
+            ("x = \"a\rb\" // c\r\n", "x = \"a\rb\" // c\n"),
+        ];
+        for (input, expected) in cases {
+            let formatted = format_source(input).expect("format");
+            assert_eq!(formatted, expected, "input: {input:?}");
+            assert_eq!(
+                format_source(&formatted).expect("format again"),
+                formatted,
+                "not idempotent for {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lone_cr_in_layout_is_whitespace_not_a_line_break() {
+        let source = "x = 1\r/* c */ + 2\n";
+        let formatted = format_source(source).expect("format");
+        assert_eq!(formatted, "x = 1 /* c */ + 2\n");
+        assert_eq!(format_source(&formatted).expect("format again"), formatted);
+        levitas_syntax::parse_source(&formatted).expect("formatted output parses");
     }
 }

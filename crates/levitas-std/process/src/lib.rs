@@ -426,6 +426,125 @@ mod tests {
         assert!(contains(stderr, b"err"), "stderr was {:?}", stderr.as_slice());
     }
 
+    fn quick_command() -> (String, Vec<String>) {
+        #[cfg(windows)]
+        {
+            (
+                "cmd.exe".to_string(),
+                vec!["/C".to_string(), "exit 0".to_string()],
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            (
+                "/bin/sh".to_string(),
+                vec!["-c".to_string(), "exit 0".to_string()],
+            )
+        }
+    }
+
+    /// Regression (issue #243): `which` environment reads and `run`, `shell`,
+    /// `spawn` child-process startup must serialize on the same process-wide
+    /// environment lock that `std.env` mutations take.
+    #[test]
+    fn process_environment_reads_and_spawns_take_shared_environment_lock() {
+        use std::collections::BTreeMap;
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        use std::sync::{Arc, Barrier};
+        use std::time::Duration;
+
+        let (program, args) = quick_command();
+        let guard = levitas_std_util::lock_environment();
+        let barrier = Arc::new(Barrier::new(5));
+        let (done_tx, done_rx) = channel::<(&'static str, Result<(), String>)>();
+
+        let mut workers = Vec::new();
+        {
+            let barrier = barrier.clone();
+            let done = done_tx.clone();
+            let program = program.clone();
+            let args = args.clone();
+            workers.push(std::thread::spawn(move || {
+                barrier.wait();
+                let mut ctx = MinimalHost;
+                let arg_values =
+                    Value::list(args.iter().map(|arg| Value::str(arg)).collect());
+                let result = run_fn(&mut ctx, &[Value::str_owned(program), arg_values])
+                    .map(|_| ())
+                    .map_err(|e| format!("{}: {}", e.kind(), e.message()));
+                let _ = done.send(("run", result));
+            }));
+        }
+        {
+            let barrier = barrier.clone();
+            let done = done_tx.clone();
+            workers.push(std::thread::spawn(move || {
+                barrier.wait();
+                let mut ctx = MinimalHost;
+                let result = shell_fn(&mut ctx, &[Value::str("exit 0")])
+                    .map(|_| ())
+                    .map_err(|e| format!("{}: {}", e.kind(), e.message()));
+                let _ = done.send(("shell", result));
+            }));
+        }
+        {
+            let barrier = barrier.clone();
+            let done = done_tx.clone();
+            let program = program.clone();
+            let args = args.clone();
+            workers.push(std::thread::spawn(move || {
+                barrier.wait();
+                let mut ctx = MinimalHost;
+                let arg_values =
+                    Value::list(args.iter().map(|arg| Value::str(arg)).collect());
+                let result = spawn_fn(&mut ctx, &[Value::str_owned(program), arg_values])
+                    .map(|_| ())
+                    .map_err(|e| format!("{}: {}", e.kind(), e.message()));
+                let _ = done.send(("spawn", result));
+            }));
+        }
+        {
+            let barrier = barrier.clone();
+            let done = done_tx.clone();
+            workers.push(std::thread::spawn(move || {
+                barrier.wait();
+                let result = match find_executable("levitas-env-lock-no-such-program-7f3a") {
+                    None => Ok(()),
+                    Some(path) => Err(format!("unexpected executable {}", path.display())),
+                };
+                let _ = done.send(("which", result));
+            }));
+        }
+        drop(done_tx);
+
+        barrier.wait();
+        match done_rx.recv_timeout(Duration::from_millis(300)) {
+            Err(RecvTimeoutError::Timeout) => {}
+            Ok((label, result)) => panic!(
+                "{label} completed while the shared environment lock was held: {result:?}"
+            ),
+            Err(RecvTimeoutError::Disconnected) => {
+                panic!("process workers exited while the shared environment lock was held")
+            }
+        }
+        drop(guard);
+
+        let mut results = BTreeMap::new();
+        for _ in 0..4 {
+            let (label, result) = done_rx
+                .recv_timeout(Duration::from_secs(15))
+                .expect("process operation must resume after the shared lock is released");
+            results.insert(label, result);
+        }
+        for worker in workers {
+            worker.join().expect("process lock worker thread");
+        }
+        assert_eq!(results.len(), 4);
+        for (label, result) in results {
+            assert!(result.is_ok(), "{label} failed after lock release: {result:?}");
+        }
+    }
+
     fn contains(haystack: &[u8], needle: &[u8]) -> bool {
         haystack.windows(needle.len()).any(|window| window == needle)
     }

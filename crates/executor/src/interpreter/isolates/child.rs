@@ -80,7 +80,15 @@ impl SharedNativeDescriptor {
     fn into_native_module(self) -> Result<NativeModule, HostError> {
         let mut module = NativeModule::new(self.name);
         for descriptor in &self.host_types {
-            module = module.host_type(Rc::new((**descriptor).clone()));
+            let descriptor = Rc::new((**descriptor).clone());
+            // Preserve the descriptor kind across isolates: built-in
+            // type-name-only descriptors stay module-less, while nominal
+            // module host types keep their defining module identity.
+            module = if descriptor.module().is_some() {
+                module.host_type(descriptor)
+            } else {
+                module.host_type_builtin(descriptor)
+            };
         }
         if let Some(hook) = self.init {
             return Ok(module.init(hook));
@@ -106,6 +114,35 @@ impl SharedNativeDescriptor {
             };
         }
         Ok(module)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use levitas_core::host::{HostType, NativeModule};
+
+    #[test]
+    fn shared_native_descriptor_preserves_builtin_host_type_identity() {
+        let builtin = HostType::<u8>::new("process").build().expect("builtin descriptor");
+        let nominal = HostType::<u8>::new("handle").build().expect("nominal descriptor");
+        let module = NativeModule::new("myapp.mixed")
+            .host_type_builtin(builtin)
+            .host_type(nominal);
+        let rebuilt = SharedNativeDescriptor::from_native(&module)
+            .into_native_module()
+            .expect("rebuild native module");
+        assert_eq!(
+            rebuilt.host_types()[0].module(),
+            None,
+            "built-in descriptor must remain module-less in child isolates"
+        );
+        assert_eq!(
+            rebuilt.host_types()[1].module(),
+            Some("myapp.mixed"),
+            "nominal host type must keep its defining module identity"
+        );
+        rebuilt.validate().expect("rebuilt module validates");
     }
 }
 
@@ -171,10 +208,32 @@ impl Interpreter {
         dest.set_channel_graph(config.channel_graph);
         for shared in config.native_modules {
             let module = shared.into_native_module()?;
+            // Constant exports were freshly materialized from the
+            // parent's transfer snapshots: each channel wrapper is a
+            // new local handle sharing the parent's core, but snapshot
+            // materialization never charges an external reference.
+            // Adopt them deeply NOW, while the wrapper is still
+            // untracked: lazy module installation notes exports
+            // without charging, and first tracking wins, so charging
+            // later would be ignored. Without this charge the child's
+            // teardown release would steal the parent's creation
+            // reference and sweep a live parent channel.
+            let constants: Vec<Value> = module
+                .exports()
+                .iter()
+                .filter_map(|export| match export {
+                    NativeExport::Constant { value, .. } => Some(value.clone()),
+                    _ => None,
+                })
+                .collect();
             if module.name().starts_with("std.") {
                 dest.register_bundled_module(module).map_err(HostError::host)?;
             } else {
                 dest.register_native_module(module).map_err(HostError::host)?;
+            }
+            if !constants.is_empty() {
+                let roots: Vec<&Value> = constants.iter().collect();
+                dest.adopt_values_deep_roots(&roots);
             }
         }
         Ok(())

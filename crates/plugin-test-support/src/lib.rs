@@ -129,6 +129,15 @@ pub fn fixture_library() -> Result<PathBuf, String> {
     ARTIFACT.get_or_init(build_fixture).clone()
 }
 
+/// Build (once per process) and return the arity-metadata fixture cdylib
+/// (module name `lvbadarity`) whose export declares `range(0, Some(usize::MAX))`.
+pub fn arity_fixture_library() -> Result<PathBuf, String> {
+    static ARTIFACT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    ARTIFACT
+        .get_or_init(|| build_named_fixture("levitas-plugin-arity-fixture", "lvbadarity"))
+        .clone()
+}
+
 /// Build (once per process) and return the workspace collision fixture cdylib
 /// (module name `lvcollide`) whose value export and host type share a name.
 pub fn collision_fixture_library() -> Result<PathBuf, String> {
@@ -158,6 +167,45 @@ pub fn protocol_close_fixture_library() -> Result<PathBuf, String> {
     ARTIFACT
         .get_or_init(|| {
             build_named_fixture("levitas-plugin-protocol-close-fixture", "lvprotocolclose")
+        })
+        .clone()
+}
+
+/// Build (once per process) and return the reserved-builtin-host-type fixture
+/// cdylib (module name `lvreservedhost`) whose declared host type reuses the
+/// reserved built-in host type name `file`.
+pub fn reserved_host_type_fixture_library() -> Result<PathBuf, String> {
+    static ARTIFACT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    ARTIFACT
+        .get_or_init(|| {
+            build_named_fixture(
+                "levitas-plugin-reserved-host-type-fixture",
+                "lvreservedhost",
+            )
+        })
+        .clone()
+}
+
+/// Build (once per process) and return the entry-panic fixture cdylib
+/// (module name `lvpanicentry`) whose host-type factory panics during module
+/// entry setup.
+pub fn entry_panic_fixture_library() -> Result<PathBuf, String> {
+    static ARTIFACT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    ARTIFACT
+        .get_or_init(|| {
+            build_named_fixture("levitas-plugin-panic-entry-fixture", "lvpanicentry")
+        })
+        .clone()
+}
+
+/// Build (once per process) and return the signature-panic fixture cdylib
+/// (module name `lvpanicsig`) whose signature expression panics during module
+/// entry setup.
+pub fn signature_panic_fixture_library() -> Result<PathBuf, String> {
+    static ARTIFACT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    ARTIFACT
+        .get_or_init(|| {
+            build_named_fixture("levitas-plugin-panic-signature-fixture", "lvpanicsig")
         })
         .clone()
 }

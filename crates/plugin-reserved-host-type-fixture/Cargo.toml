@@ -1,0 +1,14 @@
+[package]
+name = "levitas-plugin-reserved-host-type-fixture"
+version.workspace = true
+edition.workspace = true
+description = "Test fixture plugin declaring a host type with a reserved built-in name"
+publish = false
+
+[lib]
+name = "lvreservedhost"
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+levitas-plugin.workspace = true

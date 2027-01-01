@@ -21,7 +21,7 @@ fn module_context(stmts: &[Stmt]) -> ModuleContext {
     let globals = names
         .into_iter()
         .enumerate()
-        .map(|(index, name)| (name, index as u16))
+        .map(|(index, name)| (name, index as u32))
         .collect();
     ModuleContext {
         globals,

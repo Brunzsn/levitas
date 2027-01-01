@@ -194,26 +194,6 @@ impl ChannelGraph {
         Self::mark_reachable_from(&self.live_channels())
     }
 
-    /// Guarded-sweep revalidation for one candidate, evaluated
-    /// under all candidate locks from counters captured at the
-    /// start of the locked epoch (and, for worklist dependents,
-    /// predicted counters after subtracting the swept
-    /// predecessors' recorded edges from both sides).
-    pub(crate) fn candidate_still_unreachable(
-        state: &ChannelState,
-        external_refs: u64,
-        in_flight_edges: u64,
-        internal_refs: i64,
-        expected_internal_from_candidates: i64,
-    ) -> bool {
-        !state.swept
-            && external_refs == 0
-            && in_flight_edges == 0
-            && state.senders.is_empty()
-            && state.receivers.is_empty()
-            && internal_refs == expected_internal_from_candidates
-    }
-
     pub fn is_reachable(&self, shared: &Arc<ChannelShared>) -> bool {
         self.mark_reachable().contains(&Self::key(shared))
     }
@@ -224,30 +204,41 @@ impl ChannelGraph {
     /// entry holds an external reference, so such channels mark.
     ///
     /// One mark over one live-channel list, then one locked epoch:
-    /// all candidates are locked simultaneously (fixed
-    /// inner-address order, the same order multi-endpoint
-    /// registration uses). Candidate-to-candidate edge counts are
-    /// computed in a single pass over every candidate queued and
-    /// waiting snapshot (distinct handles per snapshot, looked up
-    /// in O(1) by allocation identity, recorded as outgoing
-    /// edges), instead of rescanning every snapshot once per
-    /// candidate. Every candidate is revalidated under all of
-    /// those locks (external refs zero, no waiters, no delivery
-    /// in flight, internal-ref count exactly the edges enumerated
-    /// from the candidate set), and the still-unreachable ones
-    /// are cleared before any lock is released, through a
-    /// worklist seeded in lock order: sweeping a candidate
-    /// subtracts its recorded edges from each dependent predicted
-    /// internal and expected counts and revalidates that dependent
-    /// under the same locks, so cascade releases are processed in
-    /// place, one recorded edge per dependent visit, instead of
-    /// restarting a full mark-and-scan pass per layer. No waiter
-    /// registration, delivery pop, or edge conversion on any
-    /// candidate can interleave with the check-and-clear, so a
-    /// channel that became live after the mark is never swept.
-    /// Deferred edge releases, snapshot drops, and unregistering
-    /// run after all candidate locks are released, in the
-    /// original clear order.
+    /// all candidates are locked simultaneously (fixed inner-address
+    /// order, the same order multi-endpoint registration uses).
+    /// Candidate-to-candidate edges are enumerated once over every
+    /// candidate queued and waiting snapshot (distinct handles per
+    /// snapshot, looked up in O(1) by allocation identity), recording
+    /// each source's outgoing targets for fixed-point refusal and
+    /// cascade accounting.
+    ///
+    /// A candidate is sweepable only if it is not already swept, has
+    /// no external references, no waiters, no in-flight edge claims,
+    /// and its internal-reference count equals the number of internal
+    /// edges from the *sweepable* sources alone. The sweepable set is
+    /// therefore computed as the greatest fixed point: a source that
+    /// is refused (became externally referenced, has waiters, has an
+    /// in-flight claim, or itself failed the count check) keeps its
+    /// outgoing snapshots alive, so its targets cannot be swept
+    /// either; their incoming count no longer matches the edges from
+    /// remaining sweepable sources and they are refused in turn.
+    ///
+    /// The still-sweepable candidates are then atomically reserved
+    /// for sweeping through `ChannelInner::reserve_for_sweep`, which
+    /// only succeeds from an exactly-zero edge-state word. A
+    /// concurrent lock-free claim (registration entry, deferred
+    /// materialize/release) either lands before the reservation and
+    /// makes the CAS fail, refusing that candidate and propagating to
+    /// its targets, or observes the reservation and waits for the
+    /// commit/abort decision. Reservations on candidates that fail
+    /// (or are refused by a failed predecessor) are aborted, so every
+    /// candidate is either cleared while reserved-and-committed or
+    /// left fully claimable; no claim can be lost between the check
+    /// and the clear. After all surviving candidates transition to
+    /// the committed swept marker, their state is cleared under the
+    /// same still-held locks. Deferred edge releases, snapshot drops,
+    /// and unregistering run after all candidate locks are released,
+    /// in the original clear order.
     pub fn sweep_unreachable(&self) -> ChannelGraphSweepReport {
         let mut report = ChannelGraphSweepReport::default();
         let live = self.live_channels();
@@ -273,13 +264,8 @@ impl ChannelGraph {
                 .collect();
             // One pass over all candidate snapshots: count distinct
             // candidate-to-candidate edges per target and record
-            // each source candidate outgoing target indexes (one
-            // entry per (snapshot, target) incidence) for the
-            // worklist. i64 counters let a dependent predicted
-            // internal and expected counts move together when a
-            // predecessor is swept, preserving the equality check
-            // exactly without saturation artifacts.
-            let mut expected: Vec<i64> = vec![0; candidate_count];
+            // each source candidate's outgoing target indexes (one
+            // entry per (snapshot, target) incidence).
             let mut outgoing: Vec<Vec<usize>> = vec![Vec::new(); candidate_count];
             for (source, state) in guards.iter().enumerate() {
                 let snapshots = state
@@ -291,7 +277,6 @@ impl ChannelGraph {
                         if let Some(&target_index) =
                             candidate_index_by_key.get(&(Arc::as_ptr(target) as usize))
                         {
-                            expected[target_index] += 1;
                             outgoing[source].push(target_index);
                         }
                     }
@@ -299,38 +284,115 @@ impl ChannelGraph {
             }
             // Counter snapshot for this locked epoch. External,
             // internal, waiter, and swept state can only change
-            // under these locks (all held), so only lock-free
-            // in-flight claims can move concurrently.
-            let mut external_refs: Vec<u64> = Vec::with_capacity(candidate_count);
-            let mut in_flight: Vec<u64> = Vec::with_capacity(candidate_count);
-            let mut internal_refs: Vec<i64> = Vec::with_capacity(candidate_count);
-            for channel in &candidates {
-                external_refs.push(channel.inner.external_refs.load(SeqCst));
-                in_flight.push(channel.inner.in_flight_edges.load(SeqCst));
-                internal_refs.push(channel.inner.internal_refs.load(SeqCst) as i64);
+            // under these locks (all held); lock-free in-flight
+            // claims are synchronized through the reservation CAS
+            // below (and rechecked there).
+            let internal_refs: Vec<i64> = candidates
+                .iter()
+                .map(|channel| channel.inner.internal_refs.load(SeqCst) as i64)
+                .collect();
+            // Base eligibility: a source that fails any of these
+            // conditions cannot be swept, so its outgoing snapshots
+            // survive and it contributes no edges to its targets.
+            let mut active: Vec<bool> = (0..candidate_count)
+                .map(|index| {
+                    !guards[index].swept
+                        && candidates[index].inner.external_refs.load(SeqCst) == 0
+                        && candidates[index].inner.in_flight_edges.load(SeqCst) == 0
+                        && guards[index].senders.is_empty()
+                        && guards[index].receivers.is_empty()
+                })
+                .collect();
+            // Greatest fixed point: count expected incoming edges from
+            // active sources, then remove any active candidate whose
+            // actual internal count differs from that prediction
+            // (outside edge, refused source's surviving edge, or a
+            // removed sweepable source). Removing a source subtracts
+            // its outgoing edges from its targets' expected counts and
+            // can refuse those targets in turn.
+            let mut expected: Vec<i64> = vec![0; candidate_count];
+            for source in 0..candidate_count {
+                if active[source] {
+                    for &target in &outgoing[source] {
+                        expected[target] += 1;
+                    }
+                }
+            }
+            let mut refused_worklist: VecDeque<usize> = VecDeque::new();
+            for index in 0..candidate_count {
+                if active[index] && internal_refs[index] != expected[index] {
+                    active[index] = false;
+                    refused_worklist.push_back(index);
+                }
+            }
+            while let Some(source) = refused_worklist.pop_front() {
+                for &target in &outgoing[source] {
+                    expected[target] -= 1;
+                    if active[target] && internal_refs[target] != expected[target] {
+                        active[target] = false;
+                        refused_worklist.push_back(target);
+                    }
+                }
+            }
+            // Test-only hook at the point where the old sweep had
+            // finished sampling counters and was about to clear:
+            // raising a claim here must still prevent the sweep.
+            #[cfg(test)]
+            run_sweep_post_classify_hook();
+            // Atomically reserve the active candidates for sweeping.
+            // A failed reservation (a concurrent claim landed after
+            // classification) refuses that candidate and everything
+            // forward-reachable from it, because its surviving
+            // snapshots keep those targets referenced; unfreeze any
+            // descendant already reserved. Already-reserved sources
+            // that point at a newly refused target remain sweepable:
+            // clearing them drops their edge to the refused target.
+            let mut in_sweep = active;
+            let mut reserved: Vec<bool> = vec![false; candidate_count];
+            let remove_forward =
+                |start: usize, in_sweep: &mut [bool], reserved: &mut [bool]| {
+                    let mut stack = vec![start];
+                    while let Some(index) = stack.pop() {
+                        if !in_sweep[index] {
+                            continue;
+                        }
+                        in_sweep[index] = false;
+                        if reserved[index] {
+                            reserved[index] = false;
+                            candidates[index].inner.abort_sweep_reservation();
+                        }
+                        for &target in &outgoing[index] {
+                            if in_sweep[target] {
+                                stack.push(target);
+                            }
+                        }
+                    }
+                };
+            for index in 0..candidate_count {
+                if !in_sweep[index] || reserved[index] {
+                    continue;
+                }
+                if candidates[index].inner.reserve_for_sweep() {
+                    reserved[index] = true;
+                } else {
+                    remove_forward(index, &mut in_sweep, &mut reserved);
+                }
+            }
+            // Every remaining candidate holds its reservation (no
+            // claim can be raised while reserved), so committing all
+            // of them cannot fail. Commit before clearing so clear-time
+            // deferred releases targeting another swept candidate see
+            // the committed marker instead of an aborted reservation.
+            let sweep_indexes: Vec<usize> = (0..candidate_count)
+                .filter(|&index| in_sweep[index])
+                .collect();
+            for &index in &sweep_indexes {
+                debug_assert!(reserved[index]);
+                candidates[index].inner.commit_sweep();
             }
             let mut effects = Effects::default();
             let mut swept_arcs: Vec<Arc<ChannelShared>> = Vec::new();
-            let mut swept_flag: Vec<bool> = vec![false; candidate_count];
-            let mut enqueued: Vec<bool> = vec![false; candidate_count];
-            let mut worklist: VecDeque<usize> = VecDeque::new();
-            for index in 0..candidate_count {
-                if Self::candidate_still_unreachable(
-                    &guards[index],
-                    external_refs[index],
-                    in_flight[index],
-                    internal_refs[index],
-                    expected[index],
-                ) {
-                    enqueued[index] = true;
-                    worklist.push_back(index);
-                }
-            }
-            while let Some(index) = worklist.pop_front() {
-                if swept_flag[index] {
-                    continue;
-                }
-                swept_flag[index] = true;
+            for &index in &sweep_indexes {
                 let swept_one =
                     clear_locked(&candidates[index].inner, &mut guards[index], &mut effects);
                 report.channels_swept += 1;
@@ -340,33 +402,6 @@ impl ChannelGraph {
                 report.internal_edges_released += swept_one.internal_edges_released;
                 candidates[index].inner.changed.notify_all();
                 swept_arcs.push(candidates[index].clone());
-                // Cascade: this candidate queued and waiting
-                // snapshots are being dropped, so each dependent
-                // actual internal count will fall by its recorded
-                // edges from here (deferred release, applied
-                // after the locks drop) and its expected count
-                // falls by the same amount. Revalidate dependents
-                // in place under the still-held locks instead of
-                // restarting the scan.
-                for target_index in std::mem::take(&mut outgoing[index]) {
-                    if swept_flag[target_index] {
-                        continue;
-                    }
-                    internal_refs[target_index] -= 1;
-                    expected[target_index] -= 1;
-                    if !enqueued[target_index]
-                        && Self::candidate_still_unreachable(
-                            &guards[target_index],
-                            external_refs[target_index],
-                            in_flight[target_index],
-                            internal_refs[target_index],
-                            expected[target_index],
-                        )
-                    {
-                        enqueued[target_index] = true;
-                        worklist.push_back(target_index);
-                    }
-                }
             }
             if swept_arcs.is_empty() {
                 Vec::new()
@@ -383,3 +418,26 @@ impl ChannelGraph {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static SWEEP_POST_CLASSIFY_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+/// Install a one-shot hook invoked by `sweep_unreachable` on the
+/// current thread after candidate classification and before sweep
+/// reservations (test-only deterministic race cover).
+#[cfg(test)]
+pub(super) fn set_sweep_post_classify_hook(hook: impl FnOnce() + 'static) {
+    SWEEP_POST_CLASSIFY_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+}
+
+#[cfg(test)]
+fn run_sweep_post_classify_hook() {
+    let hook = SWEEP_POST_CLASSIFY_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}

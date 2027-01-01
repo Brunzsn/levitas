@@ -1215,7 +1215,7 @@ fn large_duplicate_scans_parse_all_items() {
 }
 
 fn parser_for(tokens: Vec<Token>) -> Parser {
-    Parser { tokens, pos: 0, header_start: false, allow_construct: true, guard_no_lambda: false, line_strict: false, suppress_newlines: 0, await_context: AwaitContext::Allowed, paren_matches: std::cell::OnceCell::new() }
+    Parser { tokens, pos: 0, header_start: false, allow_construct: true, guard_no_lambda: false, line_strict: false, suppress_newlines: 0, await_context: AwaitContext::Allowed, paren_matches: std::cell::OnceCell::new(), nesting_cost: 0 }
 }
 
 #[test]
@@ -1462,6 +1462,102 @@ fn deeply_nested_parens_parse_to_matching_depth() {
     let src = format!("f = {}a{} => a\n", "(".repeat(depth), ")".repeat(depth));
     let err = parse_err(&src);
     assert!(err.msg.contains("expected parameter name, found '('"), "{err}");
+}
+
+#[test]
+fn deeply_nested_expressions_report_a_normal_parse_error() {
+    let depth = 5_000;
+    let expected = "nesting is too deep";
+    let cases = [
+        ("parens", format!("x = {}a{}\n", "(".repeat(depth), ")".repeat(depth))),
+        ("lists", format!("x = {}a{}\n", "[".repeat(depth), "]".repeat(depth))),
+        ("unary minus", format!("x = {}1\n", "-".repeat(depth))),
+        ("unary bit-not", format!("x = {}1\n", "~".repeat(depth))),
+        ("unary not", format!("x = {}true\n", "not ".repeat(depth))),
+        ("power chain", format!("x = 1{}\n", " ** 1".repeat(depth))),
+        ("lambda chain", format!("f = {}0\n", "x => ".repeat(depth))),
+    ];
+    for (label, source) in cases {
+        let err = parse_err(&source);
+        assert_eq!(err.msg, expected, "{label}");
+        assert!(!err.is_eof, "{label}");
+    }
+}
+
+#[test]
+fn deeply_nested_types_and_patterns_report_a_normal_parse_error() {
+    let depth = 5_000;
+    let expected = "nesting is too deep";
+    let cases = [
+        (
+            "generic type",
+            format!("x: {}int{} = 0\n", "list<".repeat(depth), ">".repeat(depth)),
+        ),
+        (
+            "function type",
+            format!("x: {}int = f\n", "(a: int) -> ".repeat(depth)),
+        ),
+        (
+            "variant pattern",
+            format!(
+                "match x {{ {}value{} => 0 }}\n",
+                "E.V { field: ".repeat(depth),
+                " }".repeat(depth)
+            ),
+        ),
+    ];
+    for (label, source) in cases {
+        let err = parse_err(&source);
+        assert_eq!(err.msg, expected, "{label}");
+        assert!(!err.is_eof, "{label}");
+    }
+}
+
+#[test]
+fn deeply_nested_statements_and_elif_chains_report_a_normal_parse_error() {
+    let depth = 5_000;
+    let expected = "nesting is too deep";
+    let cases = [
+        (
+            "nested blocks",
+            format!("{}x = 0{}", "if true { ".repeat(depth), " }".repeat(depth)),
+        ),
+        (
+            "nested functions",
+            format!("{}x = 0\n{}", "function f() {\n".repeat(depth), "}\n".repeat(depth)),
+        ),
+        (
+            "elif statement",
+            format!("if false {{ x = 0 }}{}\n", " elif false { x = 0 }".repeat(depth)),
+        ),
+        (
+            "elif expression",
+            format!("x = if false {{ 0 }}{}\n", " elif false { 0 }".repeat(depth)),
+        ),
+    ];
+    for (label, source) in cases {
+        let err = parse_err(&source);
+        assert_eq!(err.msg, expected, "{label}");
+        assert!(!err.is_eof, "{label}");
+    }
+}
+
+#[test]
+fn formatted_string_interpolation_shares_parser_depth_budget() {
+    // Half the lexer's formatted-string budget plus parens that bring the
+    // parser's shared expression cost over the limit: lexing succeeds, and
+    // the interpolation sub-parsers must inherit the enclosing cost.
+    let max_expr_entries = MAX_NESTING_BUDGET / EXPR_NESTING_COST;
+    let fstring_depth = crate::MAX_FORMATTED_STRING_DEPTH / 2;
+    let paren_depth = max_expr_entries - fstring_depth;
+    let mut expr = format!("{}value{}", "(".repeat(paren_depth), ")".repeat(paren_depth));
+    for _ in 0..fstring_depth {
+        expr = format!("f\"{{{}}}\"", expr);
+    }
+    let source = format!("x = {}\n", expr);
+    let err = parse_err(&source);
+    assert_eq!(err.msg, "nesting is too deep");
+    assert!(!err.is_eof);
 }
 
 #[test]

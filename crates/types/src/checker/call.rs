@@ -8,6 +8,11 @@ use crate::ty::{
 use levitas_syntax::ast::{CallArg, Expr, ExprKind};
 use std::collections::HashSet;
 
+/// Missing variadic placeholders are enumerated up to this many entries in a
+/// diagnostic; larger declared minimums summarize the remainder so metadata
+/// cannot force unbounded message construction.
+const MAX_ENUMERATED_VARIADIC_MISSING: usize = 8;
+
 impl<'w> Checker<'w> {
     pub(crate) fn check_call_expr(
         &mut self,
@@ -314,32 +319,41 @@ impl<'w> Checker<'w> {
                 missing.push(p.name.clone().unwrap_or_else(|| format!("#{}", idx + 1)));
             }
         }
+        let mut extra_variadic_missing = 0usize;
         if let Some(rest) = &sig.variadic {
             if extra_variadic < rest.min {
                 let need = rest.min - extra_variadic;
-                for i in 0..need {
+                let shown = need.min(MAX_ENUMERATED_VARIADIC_MISSING);
+                for i in 0..shown {
                     missing.push(format!("...{}", i + 1));
                 }
+                extra_variadic_missing = need - shown;
             }
         }
         if !missing.is_empty() {
             let path = self.path_string();
+            let suffix = if extra_variadic_missing > 0 {
+                format!(" (and {} more variadic argument(s))", extra_variadic_missing)
+            } else {
+                String::new()
+            };
             let mut d = TypeDiagnostic::error(
                 path,
                 site.line,
                 site.col,
                 site.span,
                 format!(
-                    "function '{}' missing required argument(s): {}",
+                    "function '{}' missing required argument(s): {}{}",
                     display,
                     missing
                         .iter()
                         .map(|m| format!("'{}'", m))
                         .collect::<Vec<_>>()
-                        .join(", ")
+                        .join(", "),
+                    suffix
                 ),
             );
-            d.notes.push(format!("missing: {}", missing.join(", ")));
+            d.notes.push(format!("missing: {}{}", missing.join(", "), suffix));
             self.diagnostics.push(d);
         }
         self.call_result_type(sig)

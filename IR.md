@@ -104,8 +104,13 @@ All IR objects are arena-indexed, not pointer graphs:
   as well; mutable locals are environment operations until promoted).
 - `BlockId(u32)` — basic block in a function.
 - `InstId` / instruction index within a block for local editing.
-- `LocalId(u16)`, `CaptureIdx(u16)`, `GlobalSlot(u16)`, `ImportSlot(u16)`,
-  `ConstId(u32)`, `NameId(u32)`, `CleanupId(u32)`.
+- `LocalId(u16)`, `CaptureIdx(u16)`, `ConstId(u32)`, `NameId(u32)`,
+  `CleanupId(u32)`.
+- Module slot IDs are 32-bit dense indices: `GlobalSlot(u32)`,
+  `ImportSlot(u32)`, and `ExportSlot(u32)`. `ImportSlot(u32::MAX)` is the
+  `IMPORT_SLOT_NONE` sentinel used when no compile-time slot map is
+  available; module contexts and the loader reject modules that would exceed
+  the 32-bit slot space instead of truncating.
 - Slots are resolved to dense module/import/export slot maps by the existing
   `ModuleContext`; unresolved dynamic lookups use explicit name-based ops.
 

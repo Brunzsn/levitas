@@ -180,7 +180,8 @@ impl LvTypeDesc {
 }
 
 /// Arity metadata for a plugin export. `kind` is one of the
-/// `LV_ARITY_*` constants; the host loader validates the metadata before use.
+/// `LV_ARITY_*` constants; the host loader validates the metadata before use,
+/// including rejecting malformed or unreasonably large ranges.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LvArity {

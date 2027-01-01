@@ -5,7 +5,17 @@
 //! checked interface a native module, host type, or plugin exports to the
 //! compile gate. Untyped declarations omit the metadata and surface as any.
 
-use super::Arity;
+use super::{Arity, MAX_ARITY};
+
+/// True when `name` is one of the built-in host value types exposed
+/// unqualified by the language (`file`, `process`, `process_input`,
+/// `process_output`; SPEC §10.3, §10.5). Nominal host types declared by
+/// native modules and dynamic plugins may not reuse these names: a moduleless
+/// [`NativeType::Host`] reference would otherwise be ambiguous between the
+/// declaring module's host type and the built-in host type.
+pub fn is_builtin_host_type_name(name: &str) -> bool {
+    matches!(name, "file" | "process" | "process_input" | "process_output")
+}
 
 /// Static type of a native/plugin export, host method parameter/result,
 /// property, iterator item, or callback parameter.
@@ -187,6 +197,12 @@ impl NativeFunctionType {
             param.ty.validate_depth(depth + 1)?;
         }
         if let Some(variadic) = &self.variadic {
+            if variadic.min > MAX_ARITY {
+                return Err(format!(
+                    "variadic minimum {} exceeds maximum supported arity {}",
+                    variadic.min, MAX_ARITY
+                ));
+            }
             variadic.ty.validate_depth(depth + 1)?;
         }
         self.ret.validate_depth(depth + 1)
@@ -238,8 +254,9 @@ impl NativeCallableSig {
         }
         self.ret.validate()
     }
-    /// Check that the signature shape matches arity.
+    /// Check that arity is valid and the signature shape matches it.
     pub fn validate_for_arity(&self, arity: Arity) -> Result<(), String> {
+        arity.validate().map_err(|e| e.message().to_string())?;
         self.validate()?;
         match arity {
             Arity::Exact(n) => {

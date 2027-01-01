@@ -5,7 +5,13 @@ use super::*;
 
 impl Interpreter {
     pub fn run(&mut self, stmts: &[Stmt]) -> IResult<()> {
-        let result = self.vm_run_stmts(stmts);
+        self.run_with_snapshot(stmts, &ModuleSnapshot::default())
+    }
+
+    /// Run statements as a fresh REPL-style entry using the compile gate's
+    /// module snapshot for imports instead of re-reading disk.
+    pub fn run_with_snapshot(&mut self, stmts: &[Stmt], snapshot: &ModuleSnapshot) -> IResult<()> {
+        let result = self.vm_run_stmts(stmts, snapshot);
         self.collect_scoped_cycles();
         result
     }
@@ -16,7 +22,17 @@ impl Interpreter {
     /// cycles abandoned by a failing REPL batch are not left for
     /// the next batch to discover.
     pub fn run_repl(&mut self, stmts: &[Stmt]) -> IResult<Option<Value>> {
-        match self.vm_run_repl(stmts) {
+        self.run_repl_with_snapshot(stmts, &ModuleSnapshot::default())
+    }
+
+    /// REPL execution using the compile gate's module snapshot for imports
+    /// instead of re-reading disk.
+    pub fn run_repl_with_snapshot(
+        &mut self,
+        stmts: &[Stmt],
+        snapshot: &ModuleSnapshot,
+    ) -> IResult<Option<Value>> {
+        match self.vm_run_repl(stmts, snapshot) {
             Ok(value) => {
                 self.maybe_collect_scoped_cycles();
                 Ok(value)
@@ -50,17 +66,17 @@ impl Interpreter {
     /// statically linked namespace call: uses the direct slot after the
     /// same local-interpreter/identity check as module attribute reads and
     /// falls back to the exact method-call export diagnostics on any miss.
-    pub(crate) fn call_module_export_value_slot_slice(&mut self, receiver: &Value, slot: u16, name: &str, args: &[Value], line: usize) -> IResult<Value> {
+    pub(crate) fn call_module_export_value_slot_slice(&mut self, receiver: &Value, slot: u32, name: &str, args: &[Value], line: usize) -> IResult<Value> {
         let v = self.module_export_call_slot_target(receiver, slot, name, line)?;
         self.call_value_slice(&v, args, line)
     }
 
-    pub(crate) fn call_module_export_value_slot_args(&mut self, receiver: &Value, slot: u16, name: &str, args: EvaluatedArgs, line: usize) -> IResult<Value> {
+    pub(crate) fn call_module_export_value_slot_args(&mut self, receiver: &Value, slot: u32, name: &str, args: EvaluatedArgs, line: usize) -> IResult<Value> {
         let v = self.module_export_call_slot_target(receiver, slot, name, line)?;
         self.call_value_with_args(&v, args, line)
     }
 
-    fn module_export_call_slot_target(&self, receiver: &Value, slot: u16, name: &str, line: usize) -> IResult<Value> {
+    fn module_export_call_slot_target(&self, receiver: &Value, slot: u32, name: &str, line: usize) -> IResult<Value> {
         if let Value::Module(mv) = receiver {
             if mv.interpreter_id == self.id {
                 if let Some(env) = self.loader.modules.get(mv.id) {
@@ -316,6 +332,17 @@ impl Interpreter {
     }
 
     pub fn run_parsed_entry(&mut self, entry_path: &Path, stmts: &[Stmt]) -> IResult<()> {
+        self.run_parsed_entry_with_snapshot(entry_path, stmts, &ModuleSnapshot::default())
+    }
+
+    /// Run an already-parsed entry file whose dependency sources come from
+    /// the compile gate's snapshot instead of re-reading the disk.
+    pub fn run_parsed_entry_with_snapshot(
+        &mut self,
+        entry_path: &Path,
+        stmts: &[Stmt],
+        snapshot: &ModuleSnapshot,
+    ) -> IResult<()> {
         let entry_abs = absolutize_path(entry_path);
         let canonical = std::fs::canonicalize(&entry_abs).unwrap_or_else(|_| entry_abs.clone());
         let entry_dir = canonical.parent().map(|p| strip_verbatim_prefix(p)).unwrap_or_else(|| PathBuf::from("."));
@@ -330,7 +357,7 @@ impl Interpreter {
             find_project_root_from(&entry_dir)
         };
         let identity = canonical_identity(&canonical);
-        self.run_entry_inner(stmts, stem, identity, root)
+        self.run_entry_inner(stmts, stem, identity, root, snapshot)
     }
 
     /// Run already-parsed source text as the entry module in the current
@@ -339,12 +366,30 @@ impl Interpreter {
     /// interpreter's current project root; 'display_name' names the
     /// source in diagnostics and module identity.
     pub fn run_parsed_source(&mut self, stmts: &[Stmt], display_name: &str) -> IResult<()> {
-        let root = self.loader.project_root_override.clone().unwrap_or_else(|| self.loader.project_root.clone());
-        let identity = format!("source:{}", display_name);
-        self.run_entry_inner(stmts, display_name.to_string(), identity, root)
+        self.run_parsed_source_with_snapshot(stmts, display_name, &ModuleSnapshot::default())
     }
 
-    pub(crate) fn run_entry_inner(&mut self, stmts: &[Stmt], stem: String, identity: String, root: PathBuf) -> IResult<()> {
+    /// Run already-parsed source text whose dependency sources come from the
+    /// compile gate's snapshot instead of re-reading the disk.
+    pub fn run_parsed_source_with_snapshot(
+        &mut self,
+        stmts: &[Stmt],
+        display_name: &str,
+        snapshot: &ModuleSnapshot,
+    ) -> IResult<()> {
+        let root = self.loader.project_root_override.clone().unwrap_or_else(|| self.loader.project_root.clone());
+        let identity = format!("source:{}", display_name);
+        self.run_entry_inner(stmts, display_name.to_string(), identity, root, snapshot)
+    }
+
+    pub(crate) fn run_entry_inner(
+        &mut self,
+        stmts: &[Stmt],
+        stem: String,
+        identity: String,
+        root: PathBuf,
+        snapshot: &ModuleSnapshot,
+    ) -> IResult<()> {
         let decls = extract_import_decls(stmts);
         self.loader.project_root = root.clone();
         {
@@ -366,7 +411,7 @@ impl Interpreter {
         let result = (|| -> IResult<()> {
             for i in 0..loaded[0].decls.len() {
                 let dotted = loaded[0].decls[i].dotted.clone();
-                let dep_id = self.load_module_graph(&mut loaded, &mut stack, &dotted, &root)?;
+                let dep_id = self.load_module_graph(&mut loaded, &mut stack, &dotted, &root, snapshot)?;
                 loaded[0].decls[i].dep_id = Some(dep_id);
             }
             for lm in loaded.iter() {
@@ -393,6 +438,17 @@ impl Interpreter {
     /// first, then the project-root file mapping, initialize it (and its
     /// dependencies) once, and return its namespace value.
     pub fn load_module_by_name(&mut self, dotted: &str) -> IResult<Value> {
+        self.load_module_by_name_with_snapshot(dotted, &ModuleSnapshot::default())
+    }
+
+    /// Load a module by dotted name using the compile gate's snapshot for
+    /// its source files and transitive dependencies instead of re-reading
+    /// disk.
+    pub fn load_module_by_name_with_snapshot(
+        &mut self,
+        dotted: &str,
+        snapshot: &ModuleSnapshot,
+    ) -> IResult<Value> {
         if dotted.is_empty() || dotted.split('.').any(|seg| seg.is_empty() || !seg.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') || !seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')) {
             return Err(err_kind(0, "value", format!("invalid module name '{}'", dotted)));
         }
@@ -404,7 +460,7 @@ impl Interpreter {
         // an earlier load/validate failure by the still-owned table.
         let mut loaded_ids: Vec<usize> = Vec::new();
         let result = (|| -> IResult<usize> {
-            let id = self.load_module_graph(&mut loaded, &mut stack, dotted, &root)?;
+            let id = self.load_module_graph(&mut loaded, &mut stack, dotted, &root, snapshot)?;
             loaded_ids = loaded.iter().map(|m| m.id).collect();
             if self.loader.modules[id].initialized {
                 return Ok(id);

@@ -12,7 +12,9 @@ use levitas_core::value::{
     contains_nan, map_get, map_insert, EnumTypeVal, EnumVal, EnumVariantVal, RecordTypeVal, RecordVal,
 };
 use levitas_core::{Number, TransferSnapshot, Value};
-use levitas_executor::vm::ir::{compile_program, ModuleContext, RootOptions};
+use levitas_executor::vm::ir::{
+    compile_program, module_slot_from_index, ModuleContext, RootOptions,
+};
 use levitas_stdlib::{call_builtin, call_method_on_value, is_builtin, parse_json, stringify_json};
 use levitas_syntax::{lexer, parse_source, parse_tool, parser};
 use std::collections::HashMap;
@@ -31,7 +33,7 @@ fn criterion_config() -> Criterion {
 fn module_context_for(stmts: &[levitas_syntax::ast::Stmt]) -> ModuleContext {
     let mut globals = HashMap::new();
     for (index, name) in collect_bindings(stmts).into_iter().enumerate() {
-        if let Ok(slot) = u16::try_from(index) {
+        if let Some(slot) = module_slot_from_index(index) {
             globals.insert(name, slot);
         }
     }

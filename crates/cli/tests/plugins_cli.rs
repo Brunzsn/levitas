@@ -7,20 +7,25 @@ mod common;
 use common::{run_cli_in, stderr, stdout, TempProject};
 use levitas_plugin_loader::{library_filename, PluginModule};
 use levitas_plugin_test_support::{
-    collision_fixture_library, fixture_library, protocol_close_fixture_library,
-    protocol_next_fixture_library,
+    arity_fixture_library, collision_fixture_library, entry_panic_fixture_library, fixture_library,
+    protocol_close_fixture_library, protocol_next_fixture_library, reserved_host_type_fixture_library,
+    signature_panic_fixture_library,
 };
 
 fn install_fixture(project: &TempProject, module_name: &str) {
+    install_library(
+        project,
+        module_name,
+        &fixture_library().expect("build lvtestplugin fixture"),
+    );
+}
+
+fn install_library(project: &TempProject, module_name: &str, library: &std::path::Path) {
     let dest = project.dir.join("src").join(library_filename(module_name));
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).expect("create src");
     }
-    std::fs::copy(
-        fixture_library().expect("build lvtestplugin fixture"),
-        dest,
-    )
-    .expect("copy fixture plugin");
+    std::fs::copy(library, dest).expect("copy fixture plugin");
 }
 
 fn write_fixture_bytes(project: &TempProject, rel: &str) {
@@ -516,6 +521,56 @@ fn cli_rejects_plugin_host_type_and_value_export_name_collision() {
 }
 
 #[test]
+fn cli_rejects_plugin_host_type_reserved_builtin_name() {
+    let project = TempProject::new("plugin_reserved_host_type");
+    project.write("levitas.toml", "");
+    project.write(
+        "main.lv",
+        "import lvreservedhost\n\
+         function main() -> none {\n\
+             f = lvreservedhost.make_file()\n\
+             s = f.read_text()\n\
+             print(s)\n\
+         }\n\
+         main()\n",
+    );
+    let dest = project.dir.join("src").join(library_filename("lvreservedhost"));
+    std::fs::create_dir_all(dest.parent().expect("src dir")).expect("create src");
+    std::fs::copy(
+        reserved_host_type_fixture_library().expect("build lvreservedhost fixture"),
+        &dest,
+    )
+    .expect("copy reserved host type fixture");
+
+    // Before reserved-name validation, the typed export's unqualified
+    // `ty::host("file")` resolved to the built-in std.fs `file` type and this
+    // check accepted `read_text` on the plugin host value.
+    let out = run_cli_in(
+        &["check", "--root", project.dir.to_str().expect("root"), "main.lv"],
+        &project.dir,
+        None,
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(
+        err.contains("lvreservedhost")
+            && err.contains("host type 'file'")
+            && err.contains("reserved for a built-in host type"),
+        "check must reject reserved plugin host type metadata: {err}"
+    );
+
+    let out = run_cli_in(&["run", "main.lv"], &project.dir, None);
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(
+        err.contains("lvreservedhost")
+            && err.contains("host type 'file'")
+            && err.contains("reserved for a built-in host type"),
+        "run must reject reserved plugin host type metadata: {err}"
+    );
+}
+
+#[test]
 fn repl_plugin_and_source_identity_eviction_stays_distinct() {
     let project = TempProject::new("repl_plugin_source_identity");
     install_fixture(&project, "lvtestplugin");
@@ -567,6 +622,46 @@ fn plugin_loader_rejects_host_type_protocol_method_collisions() {
 }
 
 #[test]
+fn plugin_loader_rejects_unbounded_arity_metadata_before_typecheck_or_call() {
+    let path = arity_fixture_library().expect("build lvbadarity fixture");
+    let err = match PluginModule::load(&path, "lvbadarity") {
+        Ok(_) => panic!("unbounded arity metadata must be rejected by PluginModule::load"),
+        Err(err) => err,
+    };
+    assert_eq!(err.kind(), "host");
+    assert!(
+        err.message().contains("invalid arity for export 'huge'")
+            && err.message().contains("exceeds maximum supported arity"),
+        "{}",
+        err.message()
+    );
+
+    // The static check gate and runtime import path reject the plugin at load
+    // time instead of materializing an unbounded callable signature.
+    let project = TempProject::new("plugin_bad_arity");
+    project.write("levitas.toml", "");
+    project.write("main.lv", "print(\"before\")\nimport lvbadarity\n");
+    let dest = project.dir.join("src").join(library_filename("lvbadarity"));
+    std::fs::create_dir_all(dest.parent().expect("src dir")).expect("create src");
+    std::fs::copy(&path, &dest).expect("copy lvbadarity fixture");
+
+    for args in [
+        vec!["check", "--root", project.dir.to_str().expect("root"), "main.lv"],
+        vec!["run", "main.lv"],
+    ] {
+        let out = run_cli_in(&args, &project.dir, None);
+        assert_eq!(out.status.code(), Some(1), "args={args:?} stderr={}", stderr(&out));
+        assert_eq!(stdout(&out), "", "args={args:?}");
+        let err = stderr(&out);
+        assert!(
+            err.contains("invalid arity for export 'huge'")
+                && err.contains("exceeds maximum supported arity"),
+            "args={args:?} stderr={err}"
+        );
+    }
+}
+
+#[test]
 fn cli_disasm_typechecks_plugin_import_from_project_src() {
     let project = TempProject::new("disasm_plugin");
     install_fixture(&project, "lvtestplugin");
@@ -578,4 +673,109 @@ fn cli_disasm_typechecks_plugin_import_from_project_src() {
     assert!(out.status.success(), "stderr={}", stderr(&out));
     let text = stdout(&out);
     assert!(text.contains("=== core proto"), "{text}");
+}
+
+#[test]
+fn cli_plugin_entry_setup_panics_become_load_errors() {
+    for (package, module, library) in [
+        (
+            "host-type factory",
+            "lvpanicentry",
+            entry_panic_fixture_library().expect("build lvpanicentry fixture"),
+        ),
+        (
+            "signature expression",
+            "lvpanicsig",
+            signature_panic_fixture_library().expect("build lvpanicsig fixture"),
+        ),
+    ] {
+        let project = TempProject::new(&format!("panic_entry_{module}"));
+        project.write("levitas.toml", "");
+        project.write("main.lv", &format!("import {module}\n"));
+        install_library(&project, module, &library);
+
+        let out = run_cli_in(&["run", "main.lv"], &project.dir, None);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{package} panic must become a load error: stderr={}",
+            stderr(&out)
+        );
+        assert_eq!(stdout(&out), "");
+        let err = stderr(&out);
+        assert!(
+            err.contains(&format!("native module '{module}' entry point failed"))
+                || err.contains(&format!("native module '{module}' entry point panicked")),
+            "{package} panic must surface as a host load error: {err}"
+        );
+
+        let out = run_cli_in(
+            &["check", "--root", project.dir.to_str().expect("root"), "main.lv"],
+            &project.dir,
+            None,
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "check must report {package} panic as a load error: stderr={}",
+            stderr(&out)
+        );
+        assert_eq!(stdout(&out), "");
+        assert!(stderr(&out).contains(module), "{}", stderr(&out));
+    }
+}
+
+#[test]
+fn cli_plugin_host_state_drop_panic_is_contained() {
+    let project = TempProject::new("panic_state_drop");
+    install_fixture(&project, "lvtestplugin");
+    project.write(
+        "main.lv",
+        r#"import lvtestplugin
+function make_and_drop() -> none {
+    state = lvtestplugin.make_boom_state()
+    if state is lvtestplugin.boom_state {
+        print(state.value())
+    }
+}
+function main() -> none {
+    make_and_drop()
+    print(lvtestplugin.boom_state_drops())
+}
+main()
+"#,
+    );
+    let out = run_cli_in(&["run", "main.lv"], &project.dir, None);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(stdout(&out), "1\n1\n");
+    assert!(
+        stderr(&out).contains("fixture host state drop panic"),
+        "destructor panic must have run: {}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn cli_plugin_async_op_drop_panic_is_contained() {
+    let project = TempProject::new("panic_op_drop");
+    install_fixture(&project, "lvtestplugin");
+    project.write(
+        "main.lv",
+        r#"import lvtestplugin
+async function main() -> none {
+    r = await lvtestplugin.async_boom_drop()
+    if r is int { print(r) }
+    print(lvtestplugin.boom_op_drops())
+}
+await main()
+"#,
+    );
+    let out = run_cli_in(&["run", "main.lv"], &project.dir, None);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(stdout(&out), "13\n1\n");
+    assert!(
+        stderr(&out).contains("fixture host op drop panic"),
+        "operation destructor panic must have run: {}",
+        stderr(&out)
+    );
 }

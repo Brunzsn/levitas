@@ -14,7 +14,7 @@ pub(in crate::interpreter) use loading::{
 pub(in crate::interpreter) use paths::{
     absolutize_path, canonical_identity, find_project_root_from, strip_verbatim_prefix,
 };
-pub(in crate::interpreter) use registry::{ModuleEnv, ModuleInitCheckpoint};
+pub(in crate::interpreter) use registry::{ModuleEnv, ModuleInitCheckpoint, ModuleSlotOverflow};
 
 use crate::interpreter::Interpreter;
 use levitas_core::error::{err_kind, IResult};
@@ -235,7 +235,7 @@ impl ModuleLoader {
     /// validates interpreter/identity exactly like `module_export_value`
     /// and returns the slot value on a hit, falling back to the name-keyed
     /// path for stale slots and exact private/missing diagnostics.
-    pub(in crate::interpreter) fn module_export_slot(&self, mv: &ModuleVal, slot: u16, name: &str, line: usize, interpreter_id: u64) -> IResult<Value> {
+    pub(in crate::interpreter) fn module_export_slot(&self, mv: &ModuleVal, slot: u32, name: &str, line: usize, interpreter_id: u64) -> IResult<Value> {
         if mv.interpreter_id != interpreter_id {
             return Err(err_kind(line, "host", "module belongs to a different interpreter"));
         }
@@ -262,7 +262,10 @@ impl ModuleLoader {
         }))
     }
 
-    pub(in crate::interpreter) fn freeze_exports(&mut self, module_id: usize) {
+    pub(in crate::interpreter) fn freeze_exports(
+        &mut self,
+        module_id: usize,
+    ) -> Result<(), ModuleSlotOverflow> {
         let env = &mut self.modules[module_id];
         let mut exports: Vec<(String, Value)> = Vec::new();
         for (idx, name) in env.global_names.iter().enumerate() {
@@ -273,8 +276,9 @@ impl ModuleLoader {
                 exports.push((name.clone(), value.clone()));
             }
         }
-        env.set_exports(exports);
+        env.set_exports(exports)?;
         env.initialized = true;
+        Ok(())
     }
 
     pub(in crate::interpreter) fn bind_import_decl(&mut self, importer_id: usize, decl: &ImportDeclInfo, interpreter_id: u64) -> IResult<()> {
@@ -282,7 +286,10 @@ impl ModuleLoader {
         match &decl.kind {
             ImportKind::Import { binding } => {
                 let value = self.namespace_value(dep_id, interpreter_id);
-                self.modules[importer_id].import_bind(binding.clone(), value);
+                if let Err(err) = self.modules[importer_id].import_bind(binding.clone(), value) {
+                    let display = self.modules[importer_id].display.clone();
+                    return Err(err_kind(0, "value", format!("module '{}': {}", display, err)));
+                }
                 self.modules[importer_id].import_sources.insert(binding.clone(), (dep_id, None));
                 Ok(())
             }
@@ -298,7 +305,10 @@ impl ModuleLoader {
                             return Err(err_kind(0, "key", format!("module '{}' has no exported name '{}'", dep_display, export_name)));
                         }
                     };
-                    self.modules[importer_id].import_bind(binding.clone(), value);
+                    if let Err(err) = self.modules[importer_id].import_bind(binding.clone(), value) {
+                        let display = self.modules[importer_id].display.clone();
+                        return Err(err_kind(0, "value", format!("module '{}': {}", display, err)));
+                    }
                     self.modules[importer_id].import_sources.insert(binding.clone(), (dep_id, Some(export_name.clone())));
                 }
                 Ok(())
@@ -437,28 +447,37 @@ impl Interpreter {
     }
 
     /// Register a freshly materialized native module environment and its
-    /// cache entry, registering any returned cells deeply first.
+    /// cache entry, registering any returned cells/channels deeply first.
+    /// Forced noting (no charge) is required for constants that hold a
+    /// channel nested inside a container: the epoch-gated boundary scan
+    /// may skip a compound value on a fresh isolate, and the descriptor
+    /// value's producer charge (creation or child adoption) then still
+    /// needs its exactly-once release at interpreter teardown.
     pub(in crate::interpreter) fn install_native_module_env(
         &mut self,
         dotted: &str,
         identity: String,
         exports: levitas_core::fast_hash::FastHashMap<String, Value>,
-    ) -> usize {
+    ) -> Result<usize, ModuleSlotOverflow> {
+        if exports.len() > levitas_ir::MAX_MODULE_SLOTS {
+            return Err(ModuleSlotOverflow::new("export"));
+        }
         for value in exports.values() {
-            self.register_cells_deep(value);
+            self.note_values_deep(value);
         }
         let id = self
             .loader
             .alloc_module_env(dotted.to_string(), Rc::from(identity.as_str()));
-        let env = &mut self.loader.modules[id];
-        env.set_exports(
-            exports
-                .into_iter()
-                .filter(|(name, _)| !name.starts_with('_'))
-                .collect(),
-        );
-        env.initialized = true;
+        let entries: Vec<(String, Value)> = exports
+            .into_iter()
+            .filter(|(name, _)| !name.starts_with('_'))
+            .collect();
+        if let Err(err) = self.loader.modules[id].set_exports(entries) {
+            self.loader.release_module_env_slot(id);
+            return Err(err);
+        }
+        self.loader.modules[id].initialized = true;
         self.loader.module_cache.insert(identity, id);
-        id
+        Ok(id)
     }
 }

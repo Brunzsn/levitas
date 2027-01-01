@@ -550,6 +550,46 @@ if _iso_task is task<int> {
 }
 
 #[test]
+fn embedder_plugin_transfer_payload_drop_panic_is_contained() {
+    let project = TempProject::new("payload-drop-panic");
+    install_fixture(&project, "lvtestplugin");
+    let mut interp = Interpreter::builder()
+        .project_root(&project.dir)
+        .plugin_search_dir("src")
+        .enable_bundled_module("std.isolate")
+        .thread_safe_stdio(Box::new(levitas::ProcessStdio::new()))
+        .build()
+        .expect("build isolate-enabled interpreter");
+    interp
+        .run_source(
+            r#"import lvtestplugin
+from std.isolate import spawn
+async function _child(v: lvtestplugin.boom_tag) -> string {
+    r = v.text()
+    if r is string { return r }
+    return ""
+}
+async function _run() -> int {
+    t = lvtestplugin.make_boom_tag("payload")
+    r = await spawn(_child, t)
+    if r is string {
+        if r == "payload" {
+            return lvtestplugin.boom_payload_drops()
+        }
+    }
+    return -1
+}
+payload_drops: int = await _run()
+"#,
+        )
+        .expect("transfer payload drop panic must be contained");
+    assert_eq!(
+        interp.get_global("payload_drops").expect("payload_drops").repr(),
+        "1"
+    );
+}
+
+#[test]
 fn public_check_apis_use_plugin_policy_and_search_dirs() {
     let project = TempProject::new("check-plugin-api");
     let dest = project.dir.join("plugins").join(library_filename("lvtestplugin"));

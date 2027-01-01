@@ -496,21 +496,16 @@ impl<'a> Checker<'a> {
                     out_of_range(self, "local slot must be < local_count");
                 }
             }
-            OperandKind::GlobalSlot => {
-                if value > u16::MAX as u32 {
-                    out_of_range(self, "global slot must fit u16");
-                }
-            }
+            // Global and import slots use the full 32-bit operand space
+            // (including IMPORT_SLOT_NONE); module-slot bounds are enforced
+            // by the loader/compiler that builds the slot maps.
+            OperandKind::GlobalSlot => {}
             OperandKind::CaptureIndex => {
                 if value >= proto.capture_names.len() as u32 {
                     out_of_range(self, "capture index must be < capture count");
                 }
             }
-            OperandKind::ImportSlot => {
-                if value > u16::MAX as u32 {
-                    out_of_range(self, "import slot must fit u16");
-                }
-            }
+            OperandKind::ImportSlot => {}
             OperandKind::NameIndex => {
                 if value >= proto.names.len() as u32 {
                     out_of_range(self, "name index must be < names.len()");

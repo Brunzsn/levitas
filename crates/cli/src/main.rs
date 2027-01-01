@@ -324,6 +324,24 @@ fn cmd_check(rest: &[String]) -> i32 {
     if result.has_errors() { 1 } else { 0 }
 }
 
+fn checked_module_slot_map(
+    names: &[String],
+    table: &str,
+    module: &levitas_types::CheckedModule,
+) -> Result<std::collections::HashMap<String, u32>, String> {
+    let mut slots = std::collections::HashMap::with_capacity(names.len());
+    for (i, name) in names.iter().enumerate() {
+        let Some(slot) = levitas_executor::vm::ir::module_slot_from_index(i) else {
+            return Err(format!(
+                "module '{}' has too many {} bindings to encode (32-bit module slot limit exceeded)",
+                module.dotted, table
+            ));
+        };
+        slots.insert(name.clone(), slot);
+    }
+    Ok(slots)
+}
+
 fn cmd_build(rest: &[String]) -> i32 {
     let parsed = match parse_command_args(Command::Build, rest) {
         Ok(parsed) => parsed,
@@ -357,18 +375,26 @@ fn cmd_build(rest: &[String]) -> i32 {
         if module.kind != levitas_types::ModuleKind::Source {
             continue;
         }
-        let globals: std::collections::HashMap<String, u16> = module
-            .own_bindings
-            .iter()
-            .enumerate()
-            .map(|(i, n)| (n.clone(), i as u16))
-            .collect();
-        let import_slots: std::collections::HashMap<String, u16> = module
-            .import_bindings
-            .iter()
-            .enumerate()
-            .map(|(i, n)| (n.clone(), i as u16))
-            .collect();
+        let display = module
+            .path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "<source>".to_string());
+        let globals = match checked_module_slot_map(&module.own_bindings, "global", module) {
+            Ok(slots) => slots,
+            Err(message) => {
+                eprintln!("{}:1:1: error: {}", display, message);
+                return 1;
+            }
+        };
+        let import_slots =
+            match checked_module_slot_map(&module.import_bindings, "import", module) {
+                Ok(slots) => slots,
+                Err(message) => {
+                    eprintln!("{}:1:1: error: {}", display, message);
+                    return 1;
+                }
+            };
         let imports: std::collections::HashSet<String> =
             module.import_bindings.iter().cloned().collect();
         let mut namespace_imports: std::collections::HashMap<String, usize> =
@@ -376,16 +402,21 @@ fn cmd_build(rest: &[String]) -> i32 {
         for (binding, dep) in &module.namespace_imports {
             namespace_imports.insert(binding.clone(), *dep);
         }
-        let mut module_export_slots: std::collections::HashMap<usize, std::collections::HashMap<String, u16>> =
+        let mut module_export_slots: std::collections::HashMap<usize, std::collections::HashMap<String, u32>> =
             std::collections::HashMap::new();
         for (_, dep) in &module.namespace_imports {
             if let Some(dep_module) = result.modules.get(*dep) {
-                let slots: std::collections::HashMap<String, u16> = dep_module
-                    .export_names
-                    .iter()
-                    .enumerate()
-                    .map(|(i, n)| (n.clone(), i as u16))
-                    .collect();
+                let slots = match checked_module_slot_map(
+                    &dep_module.export_names,
+                    "export",
+                    dep_module,
+                ) {
+                    Ok(slots) => slots,
+                    Err(message) => {
+                        eprintln!("{}:1:1: error: {}", display, message);
+                        return 1;
+                    }
+                };
                 module_export_slots.insert(*dep, slots);
             }
         }
@@ -406,11 +437,6 @@ fn cmd_build(rest: &[String]) -> i32 {
             options,
             0,
         ) {
-            let display = module
-                .path
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "<source>".to_string());
             eprintln!(
                 "{}:1:1: error: internal compile error: {}",
                 display,
@@ -733,4 +759,23 @@ fn cmd_fmt(rest: &[String]) -> i32 {
         }
     }
     if failed || (parsed.check_only && would_change) { 1 } else { 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checked_module_slot_map_preserves_slots_beyond_u16() {
+        let result = levitas_types::check_source(
+            "function f() -> none { print(1) }\n",
+            &levitas_types::CheckOptions::new(),
+        );
+        assert!(!result.has_errors());
+        let module = &result.modules[0];
+        let names: Vec<String> = (0..=65_536usize).map(|i| format!("g{i:06}")).collect();
+        let slots = checked_module_slot_map(&names, "global", module).expect("slot map");
+        assert_eq!(slots.get("g000000"), Some(&0));
+        assert_eq!(slots.get("g065536"), Some(&65_536));
+    }
 }

@@ -11,6 +11,32 @@ use levitas_core::value::Value;
 use std::cell::RefCell;
 use std::io::Read;
 use std::rc::Rc;
+use std::sync::{Mutex, MutexGuard};
+
+/// Process-wide lock serializing script-visible access to the process
+/// environment across bundled native modules.
+///
+/// `std.env` reads and mutates the environment (`setenv`/`remove_var`), while
+/// `std.process` reads it for executable lookup and shell selection and
+/// snapshots it when spawning a child process. Isolates run on separate OS
+/// threads in the same process, and on Unix mutating the environment while
+/// another thread reads it — directly or through `Command::spawn` — is a data
+/// race. Every script-level environment read/mutation and every child spawn
+/// must therefore hold this one lock.
+///
+/// The lock is not reentrant: callers must not acquire it again while holding
+/// a guard.
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+/// Acquire the process-wide environment lock.
+///
+/// Poisoning is ignored because the lock guards OS-owned environment state
+/// rather than a Rust value that could be left partially updated.
+pub fn lock_environment() -> MutexGuard<'static, ()> {
+    ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 pub fn string_arg<'a>(value: &'a Value, func: &str, what: &str) -> Result<&'a str, HostError> {
     match value {
