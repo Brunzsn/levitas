@@ -50,6 +50,10 @@ pub struct HostType<T> {
 }
 
 impl<T> HostType<T> {
+    /// Create a plugin host type descriptor. The name must be a valid
+    /// identifier and may not reuse a built-in host type name (`file`,
+    /// `process`, `process_input`, `process_output`); the loader rejects
+    /// reserved names when validating metadata.
     pub fn new(name: impl Into<String>) -> Self {
         HostType {
             name: name.into(),

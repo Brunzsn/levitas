@@ -534,4 +534,39 @@ mod tests {
         let e = host.check_async_method_call_if_async(&last_async, 0).unwrap_err();
         assert_eq!(e.message(), "host value of type 'many' is closed");
     }
+
+    #[test]
+    fn builtin_host_type_names_are_reserved_for_builtin_descriptors() {
+        for name in ["file", "process", "process_input", "process_output"] {
+            assert!(is_builtin_host_type_name(name), "{name}");
+        }
+        for name in ["counter", "handle", "File", "file_like", ""] {
+            assert!(!is_builtin_host_type_name(name), "{name}");
+        }
+
+        for name in ["file", "process", "process_input", "process_output"] {
+            let descriptor = HostType::<u8>::new(name).build().expect("descriptor");
+            let module = NativeModule::new("myapp.reserved").host_type(descriptor);
+            let err = module
+                .validate()
+                .expect_err("nominal host type reusing a built-in name must be rejected");
+            assert!(
+                err.contains("myapp.reserved")
+                    && err.contains(name)
+                    && err.contains("reserved for a built-in host type"),
+                "{err}"
+            );
+        }
+
+        // A type-name-only built-in descriptor is the built-in host type and
+        // stays valid for bundled std modules.
+        let builtin = HostType::<u8>::new("file").build().expect("descriptor");
+        let module = NativeModule::new("std.example").host_type_builtin(builtin);
+        module.validate().expect("builtin descriptor remains valid");
+
+        // Non-reserved nominal host types keep working.
+        let handle = HostType::<u8>::new("handle").build().expect("descriptor");
+        let module = NativeModule::new("myapp.handle").host_type(handle);
+        module.validate().expect("non-reserved host type is valid");
+    }
 }

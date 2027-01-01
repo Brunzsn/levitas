@@ -2132,6 +2132,16 @@ fn native_module_interface(world: &mut World, module: &NativeModule) -> ModuleIn
             return interface.clone();
         }
     }
+    // Unqualified NativeType::Host metadata resolves to the declaring
+    // module's host type when that module declares one, matching the
+    // NativeType contract; built-in host names are only used when the module
+    // does not declare a host type with the same name.
+    let mut host_scope = HostTypeScope::new(dotted);
+    for descriptor in module.host_types() {
+        if descriptor.module() == Some(dotted) {
+            host_scope.declare(descriptor.name());
+        }
+    }
     let mut types = BTreeMap::new();
     for descriptor in module.host_types() {
         let host_name = descriptor.name().to_string();
@@ -2156,7 +2166,7 @@ fn native_module_interface(world: &mut World, module: &NativeModule) -> ModuleIn
                 };
                 let is_async = method.kind == MethodKind::Async;
                 let sig = method.sig.as_ref().and_then(|sig| {
-                    host_method_func_type(dotted, &method.name, arity.clone(), is_async, sig)
+                    host_method_func_type(&host_scope, &method.name, arity.clone(), is_async, sig)
                 });
                 Some(HostMethodDecl {
                     name: method.name,
@@ -2172,12 +2182,12 @@ fn native_module_interface(world: &mut World, module: &NativeModule) -> ModuleIn
             .filter_map(|property| {
                 descriptor
                     .property_type(property)
-                    .map(|ty| (property.clone(), native_type_to_ty(dotted, ty)))
+                    .map(|ty| (property.clone(), native_type_to_ty(&host_scope, ty)))
             })
             .collect();
         let iterator_item = descriptor
             .iterator_item()
-            .map(|ty| native_type_to_ty(dotted, ty));
+            .map(|ty| native_type_to_ty(&host_scope, ty));
         world.register_host_type(HostTypeDecl {
             module: dotted.to_string(),
             name: host_name.clone(),
@@ -2204,7 +2214,7 @@ fn native_module_interface(world: &mut World, module: &NativeModule) -> ModuleIn
         }
         let ty = match export {
             NativeExport::Function { arity, params, .. } => Ty::function(native_callable_signature(
-                dotted,
+                &host_scope,
                 name,
                 *arity,
                 params,
@@ -2212,7 +2222,7 @@ fn native_module_interface(world: &mut World, module: &NativeModule) -> ModuleIn
                 export.signature(),
             )),
             NativeExport::AsyncFunction { arity, params, .. } => Ty::function(native_callable_signature(
-                dotted,
+                &host_scope,
                 name,
                 *arity,
                 params,
@@ -2221,7 +2231,7 @@ fn native_module_interface(world: &mut World, module: &NativeModule) -> ModuleIn
             )),
             NativeExport::Constant { .. } => export
                 .constant_type()
-                .map(|ty| native_type_to_ty(dotted, ty))
+                .map(|ty| native_type_to_ty(&host_scope, ty))
                 .unwrap_or(Ty::Any),
         };
         exports.insert(name.to_string(), ty);
@@ -2237,7 +2247,51 @@ fn native_module_interface(world: &mut World, module: &NativeModule) -> ModuleIn
     }
 }
 
-fn native_type_to_ty(module: &str, ty: &levitas_core::host::NativeType) -> Ty {
+/// Declaring module and nominal host types exposed by one native/plugin
+/// module while its typed metadata is translated to checker types.
+struct HostTypeScope<'a> {
+    module: &'a str,
+    declared: HashSet<String>,
+}
+
+impl<'a> HostTypeScope<'a> {
+    fn new(module: &'a str) -> Self {
+        HostTypeScope { module, declared: HashSet::new() }
+    }
+
+    fn declare(&mut self, name: &str) {
+        self.declared.insert(name.to_string());
+    }
+
+    /// Resolve a host type reference from this module's metadata. An explicit
+    /// defining module always wins; an unqualified name resolves to the
+    /// declaring module's host type when present, otherwise to a built-in
+    /// host type, and finally to the declaring module (matching the
+    /// NativeType::Host contract).
+    fn resolve_host(&self, host_module: Option<&str>, name: &str) -> HostKind {
+        if let Some(host_module) = host_module {
+            return HostKind::Plugin {
+                module: host_module.to_string(),
+                name: name.to_string(),
+            };
+        }
+        if self.declared.contains(name) {
+            return HostKind::Plugin {
+                module: self.module.to_string(),
+                name: name.to_string(),
+            };
+        }
+        if let Some(kind) = HostKind::from_name(name) {
+            return kind;
+        }
+        HostKind::Plugin {
+            module: self.module.to_string(),
+            name: name.to_string(),
+        }
+    }
+}
+
+fn native_type_to_ty(scope: &HostTypeScope<'_>, ty: &levitas_core::host::NativeType) -> Ty {
     use levitas_core::host::NativeType;
     match ty {
         NativeType::None => Ty::None,
@@ -2249,36 +2303,24 @@ fn native_type_to_ty(module: &str, ty: &levitas_core::host::NativeType) -> Ty {
         NativeType::Error => Ty::Error,
         NativeType::Never => Ty::Never,
         NativeType::Any => Ty::Any,
-        NativeType::List(inner) => Ty::list(native_type_to_ty(module, inner)),
+        NativeType::List(inner) => Ty::list(native_type_to_ty(scope, inner)),
         NativeType::Map(key, value) => {
-            Ty::map(native_type_to_ty(module, key), native_type_to_ty(module, value))
+            Ty::map(native_type_to_ty(scope, key), native_type_to_ty(scope, value))
         }
-        NativeType::Task(inner) => Ty::task(native_type_to_ty(module, inner)),
-        NativeType::Channel(inner) => Ty::channel(native_type_to_ty(module, inner)),
-        NativeType::Cell(inner) => Ty::cell(native_type_to_ty(module, inner)),
-        NativeType::Iterator(inner) => Ty::iterator(native_type_to_ty(module, inner)),
-        NativeType::Optional(inner) => Ty::optional(native_type_to_ty(module, inner)),
+        NativeType::Task(inner) => Ty::task(native_type_to_ty(scope, inner)),
+        NativeType::Channel(inner) => Ty::channel(native_type_to_ty(scope, inner)),
+        NativeType::Cell(inner) => Ty::cell(native_type_to_ty(scope, inner)),
+        NativeType::Iterator(inner) => Ty::iterator(native_type_to_ty(scope, inner)),
+        NativeType::Optional(inner) => Ty::optional(native_type_to_ty(scope, inner)),
         NativeType::Host { module: host_module, name } => {
-            if let Some(host_module) = host_module {
-                Ty::Host(HostKind::Plugin {
-                    module: host_module.clone(),
-                    name: name.clone(),
-                })
-            } else if let Some(kind) = HostKind::from_name(name) {
-                Ty::Host(kind)
-            } else {
-                Ty::Host(HostKind::Plugin {
-                    module: module.to_string(),
-                    name: name.clone(),
-                })
-            }
+            Ty::Host(scope.resolve_host(host_module.as_deref(), name))
         }
-        NativeType::Function(ft) => Ty::function(native_function_type_to_func(module, ft)),
+        NativeType::Function(ft) => Ty::function(native_function_type_to_func(scope, ft)),
     }
 }
 
 fn native_function_type_to_func(
-    module: &str,
+    scope: &HostTypeScope<'_>,
     ft: &levitas_core::host::NativeFunctionType,
 ) -> FuncType {
     FuncType {
@@ -2287,15 +2329,15 @@ fn native_function_type_to_func(
             .iter()
             .map(|param| ParamSig {
                 name: param.name.clone(),
-                ty: native_type_to_ty(module, &param.ty),
+                ty: native_type_to_ty(scope, &param.ty),
                 optional: param.optional,
             })
             .collect(),
-        ret: native_type_to_ty(module, &ft.ret),
+        ret: native_type_to_ty(scope, &ft.ret),
         is_async: ft.is_async,
         variadic: ft.variadic.as_ref().map(|variadic| VariadicParam {
             name: variadic.name.clone(),
-            ty: native_type_to_ty(module, &variadic.ty),
+            ty: native_type_to_ty(scope, &variadic.ty),
             min: variadic.min,
         }),
         allow_keywords: ft.allow_keywords,
@@ -2304,7 +2346,7 @@ fn native_function_type_to_func(
 }
 
 fn callable_sig_func_type(
-    module: &str,
+    scope: &HostTypeScope<'_>,
     name: &str,
     arity: Arity,
     param_names: &[String],
@@ -2318,7 +2360,7 @@ fn callable_sig_func_type(
     };
     let mut func = FuncType {
         params: Vec::new(),
-        ret: native_type_to_ty(module, &sig.ret),
+        ret: native_type_to_ty(scope, &sig.ret),
         is_async,
         variadic: None,
         allow_keywords: !param_names.is_empty(),
@@ -2329,7 +2371,7 @@ fn callable_sig_func_type(
             let variadic_ty = sig
                 .variadic
                 .as_ref()
-                .map(|ty| native_type_to_ty(module, ty))
+                .map(|ty| native_type_to_ty(scope, ty))
                 .unwrap_or(Ty::Any);
             func.variadic = Some(VariadicParam {
                 name: None,
@@ -2341,7 +2383,7 @@ fn callable_sig_func_type(
             for (index, ty) in sig.params.iter().enumerate() {
                 func.params.push(ParamSig {
                     name: param_names.get(index).cloned(),
-                    ty: native_type_to_ty(module, ty),
+                    ty: native_type_to_ty(scope, ty),
                     optional: index >= min,
                 });
             }
@@ -2351,7 +2393,7 @@ fn callable_sig_func_type(
 }
 
 fn native_callable_signature(
-    module: &str,
+    scope: &HostTypeScope<'_>,
     name: &str,
     arity: Arity,
     params: &[String],
@@ -2360,7 +2402,7 @@ fn native_callable_signature(
 ) -> FuncType {
     if let Some(sig) = sig {
         if sig.validate_for_arity(arity).is_ok() {
-            return callable_sig_func_type(module, name, arity, params, is_async, sig);
+            return callable_sig_func_type(scope, name, arity, params, is_async, sig);
         }
     }
     let min = match arity {
@@ -2443,7 +2485,7 @@ fn native_callable_signature(
 }
 
 fn host_method_func_type(
-    module: &str,
+    scope: &HostTypeScope<'_>,
     name: &str,
     arity: HostMethodArity,
     is_async: bool,
@@ -2458,7 +2500,7 @@ fn host_method_func_type(
     if sig.validate_for_arity(core_arity).is_err() {
         return None;
     }
-    let mut func = callable_sig_func_type(module, name, core_arity, &[], is_async, sig);
+    let mut func = callable_sig_func_type(scope, name, core_arity, &[], is_async, sig);
     func.allow_keywords = false;
     Some(func)
 }
@@ -2468,8 +2510,13 @@ fn plugin_module_interface(
     dotted: &str,
     plugin: &PluginModule,
 ) -> ModuleInterface {
+    let host_types = plugin.host_types();
+    let mut host_scope = HostTypeScope::new(dotted);
+    for host in &host_types {
+        host_scope.declare(&host.name);
+    }
     let mut types = std::collections::BTreeMap::new();
-    for host in plugin.host_types() {
+    for host in &host_types {
         if host.name.starts_with('_') {
             continue;
         }
@@ -2484,7 +2531,7 @@ fn plugin_module_interface(
                 };
                 let is_async = method.kind == levitas_plugin_loader::PluginHostMethodKind::Async;
                 let sig = method.sig.as_ref().and_then(|sig| {
-                    host_method_func_type(dotted, &method.name, arity.clone(), is_async, sig)
+                    host_method_func_type(&host_scope, &method.name, arity.clone(), is_async, sig)
                 });
                 crate::ty::HostMethodDecl {
                     name: method.name.clone(),
@@ -2497,12 +2544,12 @@ fn plugin_module_interface(
         let property_types = host
             .property_types
             .iter()
-            .map(|(name, ty)| (name.clone(), native_type_to_ty(dotted, ty)))
+            .map(|(name, ty)| (name.clone(), native_type_to_ty(&host_scope, ty)))
             .collect();
         let iterator_item = host
             .iterator_item
             .as_ref()
-            .map(|ty| native_type_to_ty(dotted, ty));
+            .map(|ty| native_type_to_ty(&host_scope, ty));
         world.register_host_type(crate::ty::HostTypeDecl {
             module: dotted.to_string(),
             name: host.name.clone(),
@@ -2517,7 +2564,7 @@ fn plugin_module_interface(
             host.name.clone(),
             TypeExport::Host {
                 module: dotted.to_string(),
-                name: host.name,
+                name: host.name.clone(),
             },
         );
     }
@@ -2530,7 +2577,7 @@ fn plugin_module_interface(
             PluginExportKind::Function | PluginExportKind::AsyncFunction => {
                 let is_async = info.kind == PluginExportKind::AsyncFunction;
                 Ty::function(native_callable_signature(
-                    dotted,
+                    &host_scope,
                     &info.name,
                     info.arity,
                     &info.params,
@@ -2541,7 +2588,7 @@ fn plugin_module_interface(
             PluginExportKind::Constant => info
                 .ty
                 .as_ref()
-                .map(|ty| native_type_to_ty(dotted, ty))
+                .map(|ty| native_type_to_ty(&host_scope, ty))
                 .unwrap_or(Ty::Any),
         };
         exports.insert(info.name, ty);

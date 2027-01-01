@@ -7,6 +7,16 @@
 
 use super::{Arity, MAX_ARITY};
 
+/// True when `name` is one of the built-in host value types exposed
+/// unqualified by the language (`file`, `process`, `process_input`,
+/// `process_output`; SPEC §10.3, §10.5). Nominal host types declared by
+/// native modules and dynamic plugins may not reuse these names: a moduleless
+/// [`NativeType::Host`] reference would otherwise be ambiguous between the
+/// declaring module's host type and the built-in host type.
+pub fn is_builtin_host_type_name(name: &str) -> bool {
+    matches!(name, "file" | "process" | "process_input" | "process_output")
+}
+
 /// Static type of a native/plugin export, host method parameter/result,
 /// property, iterator item, or callback parameter.
 #[derive(Debug, Clone, PartialEq, Eq)]

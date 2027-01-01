@@ -20,6 +20,7 @@ members = [
     "crates/plugin-collision-fixture",
     "crates/plugin-protocol-next-fixture",
     "crates/plugin-protocol-close-fixture",
+    "crates/plugin-reserved-host-type-fixture",
     "crates/plugin-panic-entry-fixture",
     "crates/plugin-panic-signature-fixture",
     "crates/plugin-loader",

@@ -233,3 +233,79 @@ main()
     );
     assert!(!bad.diagnostics.is_empty(), "callback mismatch must be rejected");
 }
+
+fn shadow_file_module() -> NativeModule {
+    let descriptor = HostType::<Counter>::new("file")
+        .read_only_method_typed(
+            "owner_only",
+            Arity::exact(0),
+            NativeCallableSig::new([], NativeType::Int),
+            counter_get,
+        )
+        .build()
+        .expect("shadow file descriptor");
+    NativeModule::new("myapp.shadow_file")
+        .function_typed(
+            "make",
+            Arity::exact(0),
+            NativeCallableSig::new([], NativeType::host("file")),
+            make_counter,
+        )
+        .host_type(descriptor)
+}
+
+#[test]
+fn unqualified_host_type_metadata_prefers_declaring_module_host_type() {
+    // CheckOptions accepts module descriptors directly; the metadata resolver
+    // must prefer the declaring module's host type over a built-in name even
+    // when a descriptor bypassed NativeModule::validate.
+    let result = check_source(
+        r#"
+import myapp.shadow_file
+function main() -> none {
+    x = shadow_file.make()
+    if x is shadow_file.file {
+        v = x.owner_only()
+        print(v)
+    }
+    x.read()
+}
+main()
+"#,
+        &CheckOptions::new().native_module(shadow_file_module()),
+    );
+    let text = errors(&result);
+    assert!(
+        text.contains("read") && text.contains("no method"),
+        "built-in file method must not be available on the plugin host type: {text}"
+    );
+    assert!(
+        !text.contains("owner_only"),
+        "declared module host type method must remain available: {text}"
+    );
+}
+
+#[test]
+fn unqualified_host_type_metadata_falls_back_to_builtin_host_type() {
+    let module = NativeModule::new("myapp.facade")
+        .function_typed(
+            "open_builtin",
+            Arity::exact(0),
+            NativeCallableSig::new([], NativeType::host("file")),
+            make_counter,
+        );
+    module.validate().expect("module without nominal file host type is valid");
+    let result = check_source(
+        r#"
+import myapp.facade
+function main() -> none {
+    f = facade.open_builtin()
+    s = f.read_text()
+    print(s)
+}
+main()
+"#,
+        &CheckOptions::new().native_module(module),
+    );
+    assert!(result.diagnostics.is_empty(), "{}", errors(&result));
+}
