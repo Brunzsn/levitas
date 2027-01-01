@@ -809,6 +809,29 @@ fn verifier_rejects_invalid_register_label_exception_and_clear_temps() {
 }
 
 #[test]
+fn verifier_checks_function_return_type_test_descriptor() {
+    let base = minimal_lir();
+    let mut good = base.clone();
+    good.return_type_test = Some(levitas_ir::TypeTestDesc::Int);
+    verify_lir_function(&good).expect("valid return type descriptor");
+
+    let mut bad = base.clone();
+    bad.return_type_test = Some(levitas_ir::TypeTestDesc::Host(levitas_ir::NameId(7)));
+    assert!(
+        verify_lir_function(&bad)
+            .expect_err("out-of-range return type descriptor name")
+            .iter()
+            .any(|error| matches!(
+                error,
+                LirVerifyError::InvalidName {
+                    context: "LFunction.return_type_test",
+                    ..
+                }
+            ))
+    );
+}
+
+#[test]
 fn verifier_checks_finally_dispatch_metadata() {
     let mut base = minimal_lir();
     base.try_states.push(TryStateMeta {
@@ -906,6 +929,7 @@ fn peephole_lir(
         name: name.to_string(),
         is_function: true,
         is_async: false,
+        return_type_test: None,
         flow_line_zero: false,
         repl_result: false,
         params: Vec::new(),

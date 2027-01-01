@@ -327,6 +327,231 @@ fn check_rejects_generic_runtime_type_tests_and_run_reports_lowering_error() {
 }
 
 #[test]
+fn run_type_tests_reject_erased_generic_and_function_signature_checks() {
+    let project = TempProject::new("dynamic_type_test_reject");
+    project.write("levitas.toml", "");
+    let repro = project.write(
+        "box.lv",
+        r#"
+record Box<T> { value: T }
+function read_as_int<T>(x: T) -> int {
+    if x is Box<int> { return x.value }
+    return 0
+}
+function main() -> none {
+    b: Box<string> = Box { value: "hello" }
+    print(read_as_int(b))
+}
+main()
+"#,
+    );
+    let out = run_cli(&["check", repro.to_str().unwrap()], None);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("cannot verify runtime type test"), "{}", stderr(&out));
+    let out = run_cli(&["run", repro.to_str().unwrap()], None);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("cannot verify runtime type test"), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "", "the repro must not execute or print hello");
+
+    let signature = project.write(
+        "signature.lv",
+        r#"
+function probe<T>(x: T) -> bool {
+    return x is (a: int) -> int
+}
+function main() -> none {
+    f = function(a: string) -> string { return a }
+    print(probe(f))
+}
+main()
+"#,
+    );
+    let out = run_cli(&["run", signature.to_str().unwrap()], None);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("cannot verify runtime type test"), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "");
+}
+
+#[test]
+fn run_type_tests_cell_is_boundary_only_and_task_result_type_is_precise() {
+    let project = TempProject::new("precise_type_tests");
+    project.write("levitas.toml", "");
+    let cell_dynamic = project.write(
+        "cell_dynamic.lv",
+        r#"
+from std.cell import cell
+function is_int_cell<T>(x: T) -> bool { return x is cell<int> }
+function main() -> none {
+    c: cell<int> = cell(7)
+    print(is_int_cell(c))
+}
+main()
+"#,
+    );
+    let out = run_cli(&["run", cell_dynamic.to_str().unwrap()], None);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("cannot verify runtime type test"), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "");
+
+    for (name, source) in [
+        (
+            "cell_any_dynamic.lv",
+            r#"
+from std.cell import cell
+function is_any_cell<T>(x: T) -> bool { return x is cell<any> }
+function main() -> none {
+    c: cell<int> = cell(7)
+    print(is_any_cell(c))
+}
+main()
+"#,
+        ),
+        (
+            "channel_any_dynamic.lv",
+            r#"
+from std.channel import channel
+function is_any_channel<T>(x: T) -> bool { return x is channel<any> }
+async function main() -> none {
+    ch: channel<int> = channel(1)
+    print(is_any_channel(ch))
+}
+await main()
+"#,
+        ),
+    ] {
+        let file = project.write(name, source);
+        let out = run_cli(&["run", file.to_str().unwrap()], None);
+        assert_eq!(out.status.code(), Some(1), "{name}: {}", stderr(&out));
+        assert!(
+            stderr(&out).contains("cannot verify runtime type test"),
+            "{name}: {}",
+            stderr(&out)
+        );
+        assert_eq!(stdout(&out), "", "{name}");
+    }
+
+    let cell_static = project.write(
+        "cell_static.lv",
+        r#"
+from std.cell import cell
+function main() -> none {
+    c: cell<int> = cell(7)
+    print(c is cell<int>, c is cell<any>)
+}
+main()
+"#,
+    );
+    let out = run_cli(&["run", cell_static.to_str().unwrap()], None);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(stdout(&out), "true true\n");
+
+    let file = project.write(
+        "main.lv",
+        r#"
+async function int_task() -> int { return 1 }
+async function string_task() -> string { return "x" }
+record Marker { value: int }
+record Other { value: int }
+async function marker_task() -> Marker { return Marker { value: 1 } }
+async function other_task() -> Other { return Other { value: 2 } }
+function is_int_task<T>(x: T) -> bool { return x is task<int> }
+function is_marker_task<T>(x: T) -> bool { return x is task<Marker> }
+async function main() -> none {
+    t1 = int_task()
+    t2 = string_task()
+    print(is_int_task(t1), is_int_task(t2))
+    await t1
+    await t2
+    print(is_int_task(t1), is_int_task(t2))
+    m = marker_task()
+    o = other_task()
+    print(is_marker_task(m), is_marker_task(o))
+    await m
+    await o
+}
+await main()
+"#,
+    );
+    let out = run_cli(&["run", file.to_str().unwrap()], None);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        "true false\ntrue false\ntrue false\n"
+    );
+}
+
+#[test]
+fn run_type_tests_distinguish_callable_asyncness_for_scope_and_shield() {
+    let project = TempProject::new("scope_callable_asyncness");
+    project.write("levitas.toml", "");
+    let file = project.write(
+        "main.lv",
+        r#"
+from std.task import scope, shield
+async function inner() -> int { return 5 }
+async function outer() -> task<int> { return inner() }
+function wrap() -> task<int> { return inner() }
+function is_int_task<T>(x: T) -> bool { return x is task<int> }
+function is_nested_int_task<T>(x: T) -> bool { return x is task<task<int>> }
+function is_none_task<T>(x: T) -> bool { return x is task<none> }
+async function main() -> none {
+    sa = scope(outer)
+    sb = shield(outer)
+    sc = scope(wrap)
+    sd = shield(wrap)
+    print(is_int_task(sa), is_nested_int_task(sa), is_int_task(sb), is_nested_int_task(sb))
+    print(is_int_task(sc), is_nested_int_task(sc), is_int_task(sd), is_nested_int_task(sd))
+    print(is_none_task(sa), is_none_task(sc))
+    na = await sa
+    nb = await sb
+    print(await na, await nb)
+    print(await sc, await sd)
+}
+await main()
+"#,
+    );
+    let out = run_cli(&["run", file.to_str().unwrap()], None);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        "false true false true\ntrue false true false\nfalse false\n5 5\n5 5\n"
+    );
+}
+
+#[test]
+fn run_type_tests_resolve_task_result_nominal_identity_across_modules() {
+    let project = TempProject::new("task_nominal_modules");
+    project.write("levitas.toml", "");
+    project.write(
+        "a.lv",
+        "record Marker { value: int }\nasync function make_a() -> Marker { return Marker { value: 1 } }\n",
+    );
+    project.write(
+        "b.lv",
+        "record Marker { value: string }\nasync function make_b() -> Marker { return Marker { value: \"x\" } }\n",
+    );
+    project.write(
+        "main.lv",
+        r#"
+import a
+import b
+function is_a_marker_task<T>(x: T) -> bool { return x is task<a.Marker> }
+async function main() -> none {
+    ta = a.make_a()
+    tb = b.make_b()
+    print(is_a_marker_task(ta), is_a_marker_task(tb))
+    await ta
+    await tb
+}
+await main()
+"#,
+    );
+    let out = run_cli_in(&["run", "main.lv"], &project.dir, None);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(stdout(&out), "true false\n");
+}
+
+#[test]
 fn run_type_test_nominal_identity_across_channels() {
     let project = TempProject::new("nominal_transfer");
     project.write("levitas.toml", "");

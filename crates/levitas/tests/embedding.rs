@@ -6,7 +6,8 @@ use levitas::{
     Arity, AsyncNativeStart, BoxedStdio, Callback, DedicatedThreadIsolateSpawner, ErrorReport,
     HostAsyncDriver, HostContext, HostDescriptor, HostError, HostOp, HostOpContext, HostType,
     HostWaker, Interpreter, InterpreterBuilder, IsolateJoinHandle, IsolateSpawner, LazyTimerDriver,
-    MethodKind, NativeModule, NativeResult, Number, Poll, ScriptStdio, Value,
+    MethodKind, NativeFunctionType, NativeModule, NativeResult, NativeType, Number, Poll,
+    ScriptStdio, Value,
 };
 use std::cell::{Cell, RefCell};
 use std::io::{self, Cursor, Read, Write};
@@ -958,7 +959,11 @@ fn script_calling_foreign_function_is_catchable_host_error() {
     let foreign = a.get_global("foreign").expect("foreign");
 
     let (builder_b, out_b) = captured();
-    let holder = NativeModule::new("myapp.holder").constant("foreign", foreign);
+    let holder = NativeModule::new("myapp.holder").constant_typed(
+        "foreign",
+        NativeType::function(NativeFunctionType::new(Vec::new(), NativeType::Int)),
+        foreign,
+    );
     let mut b = builder_b.native_module(holder).build().expect("build b");
     b.run_source(
         "import myapp.holder\nfunction main() -> none {\n    f = holder.foreign\n    if f is () -> int {\n        try { f() } catch e { print(e.kind); print(e.message) }\n    }\n}\nmain()\n",
@@ -1658,6 +1663,46 @@ fn builder_spawner_driver_and_thread_safe_stdio_compose_in_child_isolate() {
     assert_eq!(calls.load(Ordering::SeqCst), 1, "exactly one isolate thread created");
     assert!(driver.thread_started(), "child sleep used the inherited lazy timer driver");
     assert_eq!(driver.pending_wakes(), 0);
+}
+
+#[test]
+fn isolate_spawn_task_type_tests_respect_callable_asyncness_before_completion() {
+    let mut interp = Interpreter::builder()
+        .enable_bundled_module("std.task")
+        .enable_bundled_module("std.isolate")
+        .thread_safe_stdio(Box::new(levitas::ProcessStdio::new()))
+        .build()
+        .expect("build isolate task type-test interpreter");
+    interp
+        .run_source(
+            r#"
+from std.isolate import spawn
+async function inner() -> int { return 5 }
+async function outer() -> task<int> { return inner() }
+function wrap() -> task<int> { return inner() }
+function is_int_task<T>(x: T) -> bool { return x is task<int> }
+function is_nested_int_task<T>(x: T) -> bool { return x is task<task<int>> }
+async function main() -> list<bool> {
+    ea = spawn(outer)
+    sa = spawn(wrap)
+    flags = [
+        is_int_task(ea),
+        is_nested_int_task(ea),
+        is_int_task(sa),
+        is_nested_int_task(sa),
+    ]
+    try { await ea } catch e { }
+    await sa
+    return flags
+}
+result: list<bool> = await main()
+"#,
+        )
+        .expect("run isolate callable asyncness script");
+    assert_eq!(
+        interp.get_global("result").expect("result").repr(),
+        "[false, true, true, false]"
+    );
 }
 
 #[test]

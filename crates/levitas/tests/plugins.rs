@@ -378,7 +378,7 @@ async function main() -> none {
         hi = h.invoke(41)
         if hi is int { print(hi) }
     }
-    cell = lvtestplugin.make_cell(10)
+    cell = lvtestplugin.make_cell_int(10)
     if cell is cell<int> {
         ca = lvtestplugin.cell_add(cell, 5)
         if ca is int { print(ca, cell) }
@@ -403,7 +403,7 @@ async function main() -> none {
         shr = await sh
         if shr is int { print(shr) }
     }
-    ch = lvtestplugin.make_channel(1)
+    ch = lvtestplugin.make_channel_int(1)
     if ch is channel<int> {
         await ch.send(9)
         recv = await ch.receive()
@@ -587,6 +587,57 @@ payload_drops: int = await _run()
         interp.get_global("payload_drops").expect("payload_drops").repr(),
         "1"
     );
+}
+
+#[test]
+fn plugin_typed_async_tasks_verify_result_types_and_untyped_generic_tests_reject() {
+    let project = TempProject::new("typed-task-results");
+    install_fixture(&project, "lvtestplugin");
+    let out = CaptureWriter::default();
+    let mut interp = Interpreter::builder()
+        .project_root(&project.dir)
+        .plugin_search_dir("src")
+        .output(out.clone())
+        .build()
+        .expect("build interpreter");
+    interp
+        .run_source(
+            r#"import lvtestplugin
+function is_int_task<T>(x: T) -> bool { return x is task<int> }
+function is_string_task<T>(x: T) -> bool { return x is task<string> }
+async function main() -> none {
+    t = lvtestplugin.typed_async_double(21)
+    print(is_int_task(t), is_string_task(t))
+    print(await t)
+    c = lvtestplugin.new_typed_counter(1)
+    if c is lvtestplugin.typed_counter {
+        later = c.later()
+        print(is_int_task(later), is_string_task(later))
+        print(await later)
+    }
+}
+await main()
+"#,
+        )
+        .expect("run typed async task type-test script");
+    assert_eq!(out.text(), "true false\n42\ntrue false\n2\n");
+
+    for source in [
+        "import lvtestplugin\nfunction main() -> none {\n    ch = lvtestplugin.make_channel(1)\n    if ch is channel<int> { print(1) }\n}\nmain()\n",
+        "import lvtestplugin\nfunction main() -> none {\n    ch = lvtestplugin.make_channel(1)\n    if ch is channel<any> { print(1) }\n}\nmain()\n",
+        "import lvtestplugin\nfunction main() -> none {\n    c = lvtestplugin.make_cell(1)\n    if c is cell<int> { print(1) }\n}\nmain()\n",
+        "import lvtestplugin\nfunction main() -> none {\n    c = lvtestplugin.make_cell(1)\n    if c is cell<any> { print(1) }\n}\nmain()\n",
+    ] {
+        let err = interp
+            .run_source(source)
+            .expect_err("untyped shared-handle generic argument test must be rejected");
+        assert_eq!(err.kind(), "compile");
+        assert!(
+            err.message().contains("cannot verify runtime type test"),
+            "{}",
+            err.message()
+        );
+    }
 }
 
 #[test]

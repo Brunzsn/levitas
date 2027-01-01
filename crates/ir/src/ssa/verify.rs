@@ -225,6 +225,9 @@ fn validate_tables(function: &CFunction, errors: &mut Vec<VerifyError>) {
     for pattern in &function.patterns {
         validate_pattern(pattern, function, errors);
     }
+    if let Some(desc) = &function.return_type_test {
+        validate_type_test_desc(desc, function, errors);
+    }
 }
 
 fn validate_type_test_desc(

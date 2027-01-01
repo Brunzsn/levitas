@@ -148,6 +148,7 @@ pub fn build_function(hir: &HirFunction) -> Result<CFunction, BuildError> {
     let mut function = CFunction::new(hir.name.clone());
     function.is_function = hir.is_function;
     function.is_async = hir.is_async;
+    function.return_type_test = hir.return_type_test.clone();
     function.locals = hir.local_decls.clone();
     function.captured_locals = parent_captured_locals(hir);
     function.captures = hir.capture_sources.clone();
@@ -170,6 +171,7 @@ pub fn build_function_owned(hir: HirFunction) -> Result<CFunction, BuildError> {
     let mut function = CFunction::new(std::mem::take(&mut hir.name));
     function.is_function = hir.is_function;
     function.is_async = hir.is_async;
+    function.return_type_test = hir.return_type_test.take();
     function.locals = std::mem::take(&mut hir.local_decls);
     function.captured_locals = captured_locals;
     function.captures = std::mem::take(&mut hir.capture_sources);

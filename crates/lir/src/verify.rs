@@ -621,6 +621,9 @@ impl<'a> Checker<'a> {
         for pattern in &function.patterns {
             self.check_pattern("PatternDesc", pattern);
         }
+        if let Some(desc) = &function.return_type_test {
+            self.check_type_test_desc("LFunction.return_type_test", desc);
+        }
         for desc in &function.constructs {
             match desc {
                 ConstructDesc::CheckHead { head } => self.check_value("CheckHead", *head),

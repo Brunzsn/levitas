@@ -59,6 +59,16 @@ impl<'w> Checker<'w> {
             );
             return false;
         }
+        if self.type_test_scrutinee_is_dynamic(&s) && !self.runtime_type_test_precise(&t) {
+            self.error_at(
+                site,
+                format!(
+                    "cannot verify runtime type test against '{}'; generic type arguments/function signatures are erased and writable shared handles cannot be refined from a dynamic value",
+                    t
+                ),
+            );
+            return false;
+        }
         if matches!(s, Ty::Any) || matches!(s, Ty::Var(_)) {
             return true;
         }
@@ -151,6 +161,62 @@ impl<'w> Checker<'w> {
                 self.generic_type_param_name(&sig.ret)
             }
             _ => None,
+        }
+    }
+
+    /// Whether a type test's scrutinee has no static shape that could make
+    /// the tested target statically known: `any`, an unresolved variable, a
+    /// generic parameter, or an optional wrapping one of those. Only such
+    /// dynamic scrutinees rely on the runtime descriptor to verify erased
+    /// generic arguments and function signatures.
+    fn type_test_scrutinee_is_dynamic(&self, ty: &Ty) -> bool {
+        match self.resolve(ty) {
+            Ty::Any | Ty::Var(_) | Ty::GenericParam { .. } => true,
+            Ty::Optional(inner) => self.type_test_scrutinee_is_dynamic(&inner),
+            Ty::Module { boundary: true, .. } => true,
+            _ => false,
+        }
+    }
+
+    /// Whether the runtime type-test descriptor can verify every claim made
+    /// by `ty`. Primitive values and `list`/`map`/`optional` elements are
+    /// checked recursively at runtime, and `task` checks its result type, so
+    /// those are precise when their inner descriptor is precise.
+    /// `iterator` only verifies the outer handle shape, so it is precise only
+    /// for the boundary-shape `any` argument. `cell` and `channel` are
+    /// writable shared handles: a write through an `any`-parameterized alias
+    /// mutates the same concrete handle visible through another alias, so no
+    /// dynamic `cell`/`channel` test is a safe refinement target. Non-generic
+    /// records/enums and host types verify their nominal identity; generic
+    /// record/enum arguments and function signatures are erased and cannot be
+    /// verified from a dynamic value.
+    fn runtime_type_test_precise(&self, ty: &Ty) -> bool {
+        match self.resolve(ty) {
+            Ty::Any
+            | Ty::None
+            | Ty::Bool
+            | Ty::Int
+            | Ty::Float
+            | Ty::String
+            | Ty::Bytes
+            | Ty::Error
+            | Ty::Never
+            | Ty::Host(_) => true,
+            Ty::List(inner) | Ty::Task(inner) | Ty::Optional(inner) => {
+                self.runtime_type_test_precise(&inner)
+            }
+            Ty::Map(key, value) => {
+                self.runtime_type_test_precise(&key) && self.runtime_type_test_precise(&value)
+            }
+            Ty::Iterator(inner) => matches!(self.resolve(&inner), Ty::Any),
+            Ty::Cell(_) | Ty::Channel(_) => false,
+            Ty::Record(_, _, args) | Ty::Enum(_, _, args) => args.is_empty(),
+            Ty::Function(_)
+            | Ty::GenericParam { .. }
+            | Ty::Var(_)
+            | Ty::Module { .. }
+            | Ty::GenericFn(_)
+            | Ty::Overload(_) => false,
         }
     }
 

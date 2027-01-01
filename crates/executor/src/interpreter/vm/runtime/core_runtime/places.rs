@@ -6,7 +6,7 @@
 use super::*;
 use crate::interpreter::vm::bytecode::core::CoreSlotRef;
 use crate::interpreter::vm::bytecode::IMPORT_SLOT_NONE;
-use levitas_core::value::EnumTypeVal;
+use levitas_core::value::{EnumTypeVal, TaskVal};
 use levitas_core::Number;
 
 /// Compact reference to a root binding's diagnostic name, resolved lazily on
@@ -1010,7 +1010,11 @@ pub(in crate::interpreter) fn core_fast_type_test_matches(
             }
             _ => false,
         }),
-        CoreTypeTestDesc::Task(_) => Some(matches!(value, Value::Task(_))),
+        CoreTypeTestDesc::Task(inner) => match value {
+            Value::Task(_) if !matches!(**inner, CoreTypeTestDesc::Any) => None,
+            Value::Task(_) => Some(true),
+            _ => Some(false),
+        },
         CoreTypeTestDesc::Channel(_) => Some(matches!(value, Value::Channel(_))),
         CoreTypeTestDesc::Cell(_) => Some(matches!(value, Value::Cell(_))),
         CoreTypeTestDesc::Iterator(_) => Some(match value {
@@ -1085,7 +1089,16 @@ pub(in crate::interpreter) fn core_fast_type_test_matches(
                 }
                 _ => Ok(false),
             },
-            CoreTypeTestDesc::Task(_) => Ok(matches!(value, Value::Task(_))),
+            CoreTypeTestDesc::Task(inner) => match value {
+                Value::Task(task) => {
+                    if matches!(**inner, CoreTypeTestDesc::Any) {
+                        Ok(true)
+                    } else {
+                        self.core_task_type_matches(fi, proto, inner, task, line)
+                    }
+                }
+                _ => Ok(false),
+            },
             CoreTypeTestDesc::Channel(_) => Ok(matches!(value, Value::Channel(_))),
             CoreTypeTestDesc::Cell(_) => Ok(matches!(value, Value::Cell(_))),
             CoreTypeTestDesc::Iterator(_) => Ok(match value {
@@ -1139,6 +1152,264 @@ pub(in crate::interpreter) fn core_fast_type_test_matches(
                     )),
                 }
             }
+        }
+    }
+
+    /// Verify a dynamic `task<T>` test without losing precision: a completed
+    /// task's cached outcome is checked directly; otherwise the task's
+    /// source-derived result descriptor is compared structurally with the
+    /// expected inner descriptor. Unknown result shapes fail conservatively
+    /// instead of matching indiscriminately.
+    fn core_task_type_matches(
+        &mut self,
+        fi: usize,
+        proto: &CoreProto,
+        expected: &CoreTypeTestDesc,
+        task: &Rc<TaskVal>,
+        line: usize,
+    ) -> IResult<bool> {
+        let key = Rc::as_ptr(task) as usize;
+        let Some(runtime) = self.vm_task_runtime_opt(key) else {
+            // A bare task shell completes with `none`.
+            return self.core_type_test_matches(fi, proto, expected, &Value::None, line);
+        };
+        let (completed, actual_type, actual_proto_id, actual_module_id) = {
+            let runtime = runtime.borrow();
+            let completed = if matches!(runtime.state, crate::interpreter::vm::TaskState::Completed)
+            {
+                match &runtime.outcome {
+                    Some(Ok(value)) => Some(value.clone()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            (
+                completed,
+                runtime.result_type.clone(),
+                runtime.result_type_proto,
+                runtime.result_type_module_id,
+            )
+        };
+        if let Some(value) = completed {
+            return self.core_type_test_matches(fi, proto, expected, &value, line);
+        }
+        let Some(actual) = actual_type else {
+            return Ok(false);
+        };
+        let actual_proto = actual_proto_id
+            .and_then(|id| self.vm_core_protos.get(id))
+            .cloned();
+        self.core_type_desc_matches(
+            fi,
+            proto,
+            line,
+            expected,
+            &actual,
+            actual_proto.as_deref(),
+            actual_module_id,
+        )
+    }
+
+    /// Resolve a nominal type-path descriptor outside a live frame, using the
+    /// defining module environment (type paths never refer to locals or
+    /// captures).
+    fn core_desc_path_value_no_frame(
+        &mut self,
+        proto: &CoreProto,
+        module_id: usize,
+        root: &CorePatternHeadRoot,
+        head: &[u32],
+        line: usize,
+    ) -> Option<Value> {
+        let mut current = match root {
+            CorePatternHeadRoot::Slot(slot) => match slot {
+                CoreSlotRef::Global(slot) => self
+                    .loader
+                    .modules
+                    .get(module_id)?
+                    .global_slots
+                    .get(*slot as usize)?
+                    .clone()?,
+                CoreSlotRef::Import { slot, name } => {
+                    let name_str = proto.names.get(*name as usize)?.as_str();
+                    let slot_opt = if *slot == IMPORT_SLOT_NONE {
+                        None
+                    } else {
+                        Some(*slot)
+                    };
+                    self.vm_import_value(module_id, slot_opt, name_str, line).ok()?
+                }
+                CoreSlotRef::Name(name_idx) => {
+                    let name = proto.names.get(*name_idx as usize)?;
+                    let env = self.loader.modules.get(module_id)?;
+                    if let Some(value) = env.global_get(name) {
+                        value.clone()
+                    } else if let Some(value) = env.import_get(name) {
+                        value.clone()
+                    } else {
+                        return None;
+                    }
+                }
+                CoreSlotRef::Local(_) | CoreSlotRef::Capture(_) => return None,
+            },
+            CorePatternHeadRoot::Const(id) => core_const(proto, *id, line).ok()?.clone(),
+            CorePatternHeadRoot::Undefined(_) => return None,
+        };
+        for &segment in head.iter().skip(1) {
+            let name = proto.names.get(segment as usize)?.as_str();
+            current = self.vm_attr_lookup(current, name, line).ok()?;
+        }
+        Some(current)
+    }
+
+    /// Structural compatibility between an expected runtime type-test
+    /// descriptor and a task's actual result descriptor. Optional targets
+    /// accept `none` and their inner type, matching runtime value-test
+    /// semantics; unknown (`any`) actual descriptors never satisfy a
+    /// concrete expectation. Nominal declarations are resolved to their
+    /// runtime type descriptors so identity is exact across modules.
+    fn core_type_desc_matches(
+        &mut self,
+        fi: usize,
+        proto: &CoreProto,
+        line: usize,
+        expected: &CoreTypeTestDesc,
+        actual: &CoreTypeTestDesc,
+        actual_proto: Option<&CoreProto>,
+        actual_module_id: Option<usize>,
+    ) -> IResult<bool> {
+        if matches!(expected, CoreTypeTestDesc::Any) {
+            return Ok(true);
+        }
+        if matches!(actual, CoreTypeTestDesc::Any) {
+            return Ok(false);
+        }
+        if let CoreTypeTestDesc::Optional(expected_inner) = expected {
+            return match actual {
+                CoreTypeTestDesc::None => Ok(true),
+                CoreTypeTestDesc::Optional(actual_inner) => self.core_type_desc_matches(
+                    fi,
+                    proto,
+                    line,
+                    expected_inner,
+                    actual_inner,
+                    actual_proto,
+                    actual_module_id,
+                ),
+                other => self.core_type_desc_matches(
+                    fi,
+                    proto,
+                    line,
+                    expected_inner,
+                    other,
+                    actual_proto,
+                    actual_module_id,
+                ),
+            };
+        }
+        if matches!(actual, CoreTypeTestDesc::Optional(_)) {
+            return Ok(false);
+        }
+        match (expected, actual) {
+            (CoreTypeTestDesc::None, CoreTypeTestDesc::None)
+            | (CoreTypeTestDesc::Never, CoreTypeTestDesc::Never)
+            | (CoreTypeTestDesc::Bool, CoreTypeTestDesc::Bool)
+            | (CoreTypeTestDesc::Int, CoreTypeTestDesc::Int)
+            | (CoreTypeTestDesc::Float, CoreTypeTestDesc::Float)
+            | (CoreTypeTestDesc::String, CoreTypeTestDesc::String)
+            | (CoreTypeTestDesc::Bytes, CoreTypeTestDesc::Bytes)
+            | (CoreTypeTestDesc::Error, CoreTypeTestDesc::Error) => Ok(true),
+            (CoreTypeTestDesc::List(e), CoreTypeTestDesc::List(a))
+            | (CoreTypeTestDesc::Task(e), CoreTypeTestDesc::Task(a))
+            | (CoreTypeTestDesc::Channel(e), CoreTypeTestDesc::Channel(a))
+            | (CoreTypeTestDesc::Cell(e), CoreTypeTestDesc::Cell(a))
+            | (CoreTypeTestDesc::Iterator(e), CoreTypeTestDesc::Iterator(a)) => self
+                .core_type_desc_matches(
+                    fi,
+                    proto,
+                    line,
+                    e,
+                    a,
+                    actual_proto,
+                    actual_module_id,
+                ),
+            (CoreTypeTestDesc::Map(ek, ev), CoreTypeTestDesc::Map(ak, av)) => {
+                let keys = self.core_type_desc_matches(
+                    fi,
+                    proto,
+                    line,
+                    ek,
+                    ak,
+                    actual_proto,
+                    actual_module_id,
+                )?;
+                if !keys {
+                    return Ok(false);
+                }
+                self.core_type_desc_matches(
+                    fi,
+                    proto,
+                    line,
+                    ev,
+                    av,
+                    actual_proto,
+                    actual_module_id,
+                )
+            }
+            (
+                CoreTypeTestDesc::Function { is_async: e },
+                CoreTypeTestDesc::Function { is_async: a },
+            ) => Ok(e == a),
+            (CoreTypeTestDesc::Host(e), CoreTypeTestDesc::Host(a)) => {
+                let Some(actual_proto) = actual_proto else {
+                    return Ok(false);
+                };
+                Ok(proto.names.get(*e as usize).map(String::as_str)
+                    == actual_proto.names.get(*a as usize).map(String::as_str)
+                    && proto.names.get(*e as usize).is_some())
+            }
+            (
+                CoreTypeTestDesc::Nominal {
+                    root: expected_root,
+                    head: expected_head,
+                },
+                CoreTypeTestDesc::Nominal {
+                    root: actual_root,
+                    head: actual_head,
+                },
+            ) => {
+                let Some(actual_proto) = actual_proto else {
+                    return Ok(false);
+                };
+                let Some(actual_module_id) = actual_module_id else {
+                    return Ok(false);
+                };
+                let expected_decl =
+                    self.core_pattern_path_value(fi, proto, expected_root, expected_head, line)?;
+                let Some(actual_decl) = self.core_desc_path_value_no_frame(
+                    actual_proto,
+                    actual_module_id,
+                    actual_root,
+                    actual_head,
+                    line,
+                ) else {
+                    return Ok(false);
+                };
+                Ok(match (expected_decl, actual_decl) {
+                    (Value::RecordType(expected), Value::RecordType(actual)) => {
+                        Rc::ptr_eq(&expected, &actual)
+                    }
+                    (Value::EnumType(expected), Value::EnumType(actual)) => {
+                        Rc::ptr_eq(&expected, &actual)
+                    }
+                    (Value::HostType(expected), Value::HostType(actual)) => {
+                        expected.module == actual.module && expected.name == actual.name
+                    }
+                    _ => false,
+                })
+            }
+            _ => Ok(false),
         }
     }
 

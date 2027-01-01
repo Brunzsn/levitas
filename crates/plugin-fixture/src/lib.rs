@@ -466,6 +466,10 @@ fn make_cell(ctx: &mut Context, args: &[Value]) -> NativeResult {
     ctx.cell(args[0].clone())
 }
 
+fn make_cell_int(ctx: &mut Context, args: &[Value]) -> NativeResult {
+    make_cell(ctx, args)
+}
+
 fn cell_add(ctx: &mut Context, args: &[Value]) -> NativeResult {
     let current = ctx.cell_get(&args[0])?.as_int()?;
     let delta = args[1].as_int()?;
@@ -493,6 +497,10 @@ fn cancel_task(ctx: &mut Context, args: &[Value]) -> NativeResult {
 fn make_channel(ctx: &mut Context, args: &[Value]) -> NativeResult {
     let capacity = if args.is_empty() { 0 } else { args[0].as_int()? as usize };
     ctx.channel_new(capacity)
+}
+
+fn make_channel_int(ctx: &mut Context, args: &[Value]) -> NativeResult {
+    make_channel(ctx, args)
 }
 
 fn make_scope(ctx: &mut Context, args: &[Value]) -> NativeResult {
@@ -645,11 +653,13 @@ export_module! {
         "make_callback_holder" => arity::exact(1) => make_callback_holder,
         "make_point" => arity::exact(2) => make_point,
         "make_cell" => arity::exact(1) => make_cell,
+        "make_cell_int" => arity::exact(1) => make_cell_int,
         "cell_add" => arity::exact(2) => cell_add,
         "yield_now" => arity::any() => yield_now,
         "spawn_worker" => arity::range(1, None) => spawn_worker,
         "cancel_task" => arity::exact(1) => cancel_task,
         "make_channel" => arity::range(0, Some(1)) => make_channel,
+        "make_channel_int" => arity::exact(1) => make_channel_int,
         "make_scope" => arity::range(1, None) => make_scope,
         "make_shield" => arity::range(1, None) => make_shield,
         "make_isolate" => arity::range(1, None) => make_isolate,
@@ -688,6 +698,8 @@ export_module! {
         ),
         "new_typed_counter" => sig([ty::INT], ty::host("typed_counter")),
         "make_typed_seq" => sig([ty::list(ty::INT)], ty::host("typed_seq")),
+        "make_channel_int" => sig([ty::INT], ty::channel(ty::INT)),
+        "make_cell_int" => sig([ty::INT], ty::cell(ty::INT)),
         "typed_async_double" => sig([ty::INT], ty::INT),
         "make_boom_state" => sig([], ty::host("boom_state")),
         "boom_state_drops" => sig([], ty::INT),

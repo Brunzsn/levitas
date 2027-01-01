@@ -670,6 +670,10 @@ impl<'a> Encoder<'a> {
             name: function.name.clone(),
             is_function: function.is_function,
             is_async: function.is_async,
+            return_type_test: function
+                .return_type_test
+                .as_ref()
+                .map(map_type_test_desc),
             flow_line_zero: function.flow_line_zero,
             repl_result: function.repl_result,
             entry: label_word(function.entry)?,
