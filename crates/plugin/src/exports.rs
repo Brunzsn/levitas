@@ -18,6 +18,21 @@ pub struct __PluginParams(pub &'static [LvParamDesc]);
 unsafe impl Sync for __PluginParams {}
 unsafe impl Send for __PluginParams {}
 
+/// Hidden helper wrapping the macro-generated entry point so panics while
+/// evaluating plugin setup code (arity/signature/type expressions, host-type
+/// factories) become a host-visible load status instead of unwinding across
+/// the C ABI boundary and aborting the host process.
+#[doc(hidden)]
+pub fn __catch_entry<F>(entry: F) -> LvStatus
+where
+    F: FnOnce() -> LvStatus,
+{
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(entry)) {
+        Ok(status) => status,
+        Err(_) => LV_ERR_PLUGIN,
+    }
+}
+
 /// Hidden ABI entry implementation used by export_module!.
 #[doc(hidden)]
 pub fn __plugin_entry(
@@ -172,73 +187,87 @@ macro_rules! export_module {
                 host: *const $crate::abi::LvHostApi,
                 out: *mut $crate::abi::LvModuleDesc,
             ) -> $crate::abi::LvStatus {
-                let __lv_sig_for = |name: &str| -> Option<$crate::CallableSig> {
-                    let _ = name;
-                    $($(
-                        if name == $sname { return Some($sig); }
-                    )*)?
-                    None
-                };
-                let __lv_const_ty_for = |name: &str| -> Option<$crate::Type> {
-                    let _ = name;
-                    $($(
-                        if name == $ctname { return Some($cty); }
-                    )*)?
-                    None
-                };
-                let __lv_exports: Vec<$crate::abi::LvExportDesc> = vec![
-                    $(
-                        $crate::abi::LvExportDesc {
-                            name_ptr: $fname.as_ptr(),
-                            name_len: $fname.len(),
-                            kind: $crate::abi::LV_EXPORT_FUNCTION,
-                            arity: $arity,
-                            func: Some($func::__lv_export),
-                            async_func: None,
-                            make_constant: None,
-                            params_ptr: $func::__LV_PARAMS.0.as_ptr(),
-                            params_len: $func::__LV_PARAMS.0.len(),
-                            ty: $crate::__encode_callable_opt(__lv_sig_for($fname)),
-                        },
-                    )*
-                    $($(
-                        $crate::abi::LvExportDesc {
-                            name_ptr: $aname.as_ptr(),
-                            name_len: $aname.len(),
-                            kind: $crate::abi::LV_EXPORT_ASYNC_FUNCTION,
-                            arity: $aarity,
-                            func: None,
-                            async_func: Some($afunc::__lv_export_async),
-                            make_constant: None,
-                            params_ptr: $afunc::__LV_PARAMS.0.as_ptr(),
-                            params_len: $afunc::__LV_PARAMS.0.len(),
-                            ty: $crate::__encode_callable_opt(__lv_sig_for($aname)),
-                        },
-                    )*)?
-                    $($(
-                        $crate::abi::LvExportDesc {
-                            name_ptr: $cname.as_ptr(),
-                            name_len: $cname.len(),
-                            kind: $crate::abi::LV_EXPORT_CONSTANT,
-                            arity: $crate::arity::any(),
-                            func: None,
-                            async_func: None,
-                            make_constant: Some($cfn::__lv_export_const),
-                            params_ptr: ::core::ptr::null(),
-                            params_len: 0,
-                            ty: $crate::__encode_type_opt(__lv_const_ty_for($cname)),
-                        },
-                    )*)?
-                ];
-                let __lv_exports: &'static [$crate::abi::LvExportDesc] =
-                    Box::leak(__lv_exports.into_boxed_slice());
-                let __lv_host_types: Vec<$crate::abi::LvHostTypeDesc> = vec![
-                    $( $( $crate::__register_host_type($ht()), )* )?
-                ];
-                let __lv_host_types: &'static [$crate::abi::LvHostTypeDesc] =
-                    Box::leak(__lv_host_types.into_boxed_slice());
-                $crate::__plugin_entry(host, out, $name, __lv_exports, __lv_host_types)
+                $crate::__catch_entry(|| {
+                    let __lv_sig_for = |name: &str| -> Option<$crate::CallableSig> {
+                        let _ = name;
+                        $($(
+                            if name == $sname { return Some($sig); }
+                        )*)?
+                        None
+                    };
+                    let __lv_const_ty_for = |name: &str| -> Option<$crate::Type> {
+                        let _ = name;
+                        $($(
+                            if name == $ctname { return Some($cty); }
+                        )*)?
+                        None
+                    };
+                    let __lv_exports: Vec<$crate::abi::LvExportDesc> = vec![
+                        $(
+                            $crate::abi::LvExportDesc {
+                                name_ptr: $fname.as_ptr(),
+                                name_len: $fname.len(),
+                                kind: $crate::abi::LV_EXPORT_FUNCTION,
+                                arity: $arity,
+                                func: Some($func::__lv_export),
+                                async_func: None,
+                                make_constant: None,
+                                params_ptr: $func::__LV_PARAMS.0.as_ptr(),
+                                params_len: $func::__LV_PARAMS.0.len(),
+                                ty: $crate::__encode_callable_opt(__lv_sig_for($fname)),
+                            },
+                        )*
+                        $($(
+                            $crate::abi::LvExportDesc {
+                                name_ptr: $aname.as_ptr(),
+                                name_len: $aname.len(),
+                                kind: $crate::abi::LV_EXPORT_ASYNC_FUNCTION,
+                                arity: $aarity,
+                                func: None,
+                                async_func: Some($afunc::__lv_export_async),
+                                make_constant: None,
+                                params_ptr: $afunc::__LV_PARAMS.0.as_ptr(),
+                                params_len: $afunc::__LV_PARAMS.0.len(),
+                                ty: $crate::__encode_callable_opt(__lv_sig_for($aname)),
+                            },
+                        )*)?
+                        $($(
+                            $crate::abi::LvExportDesc {
+                                name_ptr: $cname.as_ptr(),
+                                name_len: $cname.len(),
+                                kind: $crate::abi::LV_EXPORT_CONSTANT,
+                                arity: $crate::arity::any(),
+                                func: None,
+                                async_func: None,
+                                make_constant: Some($cfn::__lv_export_const),
+                                params_ptr: ::core::ptr::null(),
+                                params_len: 0,
+                                ty: $crate::__encode_type_opt(__lv_const_ty_for($cname)),
+                            },
+                        )*)?
+                    ];
+                    let __lv_exports: &'static [$crate::abi::LvExportDesc] =
+                        Box::leak(__lv_exports.into_boxed_slice());
+                    let __lv_host_types: Vec<$crate::abi::LvHostTypeDesc> = vec![
+                        $( $( $crate::__register_host_type($ht()), )* )?
+                    ];
+                    let __lv_host_types: &'static [$crate::abi::LvHostTypeDesc] =
+                        Box::leak(__lv_host_types.into_boxed_slice());
+                    $crate::__plugin_entry(host, out, $name, __lv_exports, __lv_host_types)
+                })
             }
         };
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catch_entry_converts_setup_panics_to_plugin_error_status() {
+        assert_eq!(__catch_entry(|| LV_OK), LV_OK);
+        let status = __catch_entry(|| panic!("entry setup panic"));
+        assert_eq!(status, LV_ERR_PLUGIN);
+    }
 }

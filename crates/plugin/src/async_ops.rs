@@ -264,7 +264,13 @@ extern "C" fn sdk_op_drop(op: *mut LvHostOp) {
     unsafe {
         let state = (*op).state;
         if !state.is_null() {
-            drop(Box::from_raw(state as *mut ErasedOp));
+            // Dropping the erased operation runs the plugin's HostOp Drop
+            // impl, which may panic; contain it so it cannot unwind across
+            // the C ABI boundary and abort the host. The outer LvHostOp box
+            // is still released below even when the state destructor panics.
+            let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                drop(Box::from_raw(state as *mut ErasedOp));
+            }));
         }
         drop(Box::from_raw(op));
     }
@@ -476,3 +482,40 @@ where
 // ---------------------------------------------------------------------------
 // Host context and value utilities
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static OP_DROPS: AtomicUsize = AtomicUsize::new(0);
+
+    struct PanicOnDropOp;
+
+    impl HostOp for PanicOnDropOp {
+        fn poll(&mut self, _context: &mut HostOpContext) -> Poll<NativeResult> {
+            Poll::Pending
+        }
+        fn cancel(&mut self) {}
+    }
+
+    impl Drop for PanicOnDropOp {
+        fn drop(&mut self) {
+            OP_DROPS.fetch_add(1, Ordering::SeqCst);
+            panic!("plugin host operation drop panic");
+        }
+    }
+
+    #[test]
+    fn sdk_op_drop_contains_panicking_operation_destructors() {
+        OP_DROPS.store(0, Ordering::SeqCst);
+        let raw = box_sdk_op(Box::new(PanicOnDropOp));
+        sdk_op_drop(raw);
+        assert_eq!(OP_DROPS.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn sdk_op_drop_ignores_null_operation() {
+        sdk_op_drop(std::ptr::null_mut());
+    }
+}
