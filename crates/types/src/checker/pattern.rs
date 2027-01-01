@@ -180,13 +180,15 @@ impl<'w> Checker<'w> {
 
     /// Whether the runtime type-test descriptor can verify every claim made
     /// by `ty`. Primitive values and `list`/`map`/`optional` elements are
-    /// checked recursively at runtime. `cell` inspects its interior value and
-    /// `task` checks the task's result type, so both are precise when their
-    /// inner descriptor is precise. `channel` and `iterator` only verify the
-    /// outer handle shape, so they are precise only for the boundary-shape
-    /// `any` argument. Non-generic records/enums and host types verify their
-    /// nominal identity; generic record/enum arguments and function
-    /// signatures are erased and cannot be verified from a dynamic value.
+    /// checked recursively at runtime, and `task` checks its result type, so
+    /// those are precise when their inner descriptor is precise.
+    /// `cell`/`channel`/`iterator` only verify the outer handle shape:
+    /// cells are shared mutable handles whose interior can change through
+    /// aliases after a test, so concrete element types cannot be trusted from
+    /// a dynamic value; these allow only the boundary-shape `any` argument.
+    /// Non-generic records/enums and host types verify their nominal identity;
+    /// generic record/enum arguments and function signatures are erased and
+    /// cannot be verified from a dynamic value.
     fn runtime_type_test_precise(&self, ty: &Ty) -> bool {
         match self.resolve(ty) {
             Ty::Any
@@ -199,13 +201,13 @@ impl<'w> Checker<'w> {
             | Ty::Error
             | Ty::Never
             | Ty::Host(_) => true,
-            Ty::List(inner) | Ty::Cell(inner) | Ty::Task(inner) | Ty::Optional(inner) => {
+            Ty::List(inner) | Ty::Task(inner) | Ty::Optional(inner) => {
                 self.runtime_type_test_precise(&inner)
             }
             Ty::Map(key, value) => {
                 self.runtime_type_test_precise(&key) && self.runtime_type_test_precise(&value)
             }
-            Ty::Channel(inner) | Ty::Iterator(inner) => {
+            Ty::Cell(inner) | Ty::Channel(inner) | Ty::Iterator(inner) => {
                 matches!(self.resolve(&inner), Ty::Any)
             }
             Ty::Record(_, _, args) | Ty::Enum(_, _, args) => args.is_empty(),

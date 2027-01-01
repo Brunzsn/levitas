@@ -373,26 +373,54 @@ main()
 }
 
 #[test]
-fn run_type_tests_check_cell_interior_and_task_result_type_precisely() {
+fn run_type_tests_cell_is_boundary_only_and_task_result_type_is_precise() {
     let project = TempProject::new("precise_type_tests");
     project.write("levitas.toml", "");
+    let cell_dynamic = project.write(
+        "cell_dynamic.lv",
+        r#"
+from std.cell import cell
+function is_int_cell<T>(x: T) -> bool { return x is cell<int> }
+function main() -> none {
+    c: cell<int> = cell(7)
+    print(is_int_cell(c))
+}
+main()
+"#,
+    );
+    let out = run_cli(&["run", cell_dynamic.to_str().unwrap()], None);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("cannot verify runtime type test"), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "");
+
+    let cell_static = project.write(
+        "cell_static.lv",
+        r#"
+from std.cell import cell
+function is_any_cell<T>(x: T) -> bool { return x is cell<any> }
+function main() -> none {
+    c: cell<int> = cell(7)
+    print(c is cell<int>, is_any_cell(c))
+}
+main()
+"#,
+    );
+    let out = run_cli(&["run", cell_static.to_str().unwrap()], None);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(stdout(&out), "true true\n");
+
     let file = project.write(
         "main.lv",
         r#"
-from std.cell import cell
 async function int_task() -> int { return 1 }
 async function string_task() -> string { return "x" }
 record Marker { value: int }
 record Other { value: int }
 async function marker_task() -> Marker { return Marker { value: 1 } }
 async function other_task() -> Other { return Other { value: 2 } }
-function is_int_cell<T>(x: T) -> bool { return x is cell<int> }
 function is_int_task<T>(x: T) -> bool { return x is task<int> }
 function is_marker_task<T>(x: T) -> bool { return x is task<Marker> }
 async function main() -> none {
-    a: cell<string> = cell("hi")
-    b: cell<int> = cell(7)
-    print(is_int_cell(a), is_int_cell(b))
     t1 = int_task()
     t2 = string_task()
     print(is_int_task(t1), is_int_task(t2))
@@ -412,7 +440,45 @@ await main()
     assert!(out.status.success(), "stderr={}", stderr(&out));
     assert_eq!(
         stdout(&out),
-        "false true\ntrue false\ntrue false\ntrue false\n"
+        "true false\ntrue false\ntrue false\n"
+    );
+}
+
+#[test]
+fn run_type_tests_distinguish_callable_asyncness_for_scope_and_shield() {
+    let project = TempProject::new("scope_callable_asyncness");
+    project.write("levitas.toml", "");
+    let file = project.write(
+        "main.lv",
+        r#"
+from std.task import scope, shield
+async function inner() -> int { return 5 }
+async function outer() -> task<int> { return inner() }
+function wrap() -> task<int> { return inner() }
+function is_int_task<T>(x: T) -> bool { return x is task<int> }
+function is_nested_int_task<T>(x: T) -> bool { return x is task<task<int>> }
+function is_none_task<T>(x: T) -> bool { return x is task<none> }
+async function main() -> none {
+    sa = scope(outer)
+    sb = shield(outer)
+    sc = scope(wrap)
+    sd = shield(wrap)
+    print(is_int_task(sa), is_nested_int_task(sa), is_int_task(sb), is_nested_int_task(sb))
+    print(is_int_task(sc), is_nested_int_task(sc), is_int_task(sd), is_nested_int_task(sd))
+    print(is_none_task(sa), is_none_task(sc))
+    na = await sa
+    nb = await sb
+    print(await na, await nb)
+    print(await sc, await sd)
+}
+await main()
+"#,
+    );
+    let out = run_cli(&["run", file.to_str().unwrap()], None);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        "false true false true\ntrue false true false\nfalse false\n5 5\n5 5\n"
     );
 }
 

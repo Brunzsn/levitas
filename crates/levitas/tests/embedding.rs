@@ -1666,6 +1666,46 @@ fn builder_spawner_driver_and_thread_safe_stdio_compose_in_child_isolate() {
 }
 
 #[test]
+fn isolate_spawn_task_type_tests_respect_callable_asyncness_before_completion() {
+    let mut interp = Interpreter::builder()
+        .enable_bundled_module("std.task")
+        .enable_bundled_module("std.isolate")
+        .thread_safe_stdio(Box::new(levitas::ProcessStdio::new()))
+        .build()
+        .expect("build isolate task type-test interpreter");
+    interp
+        .run_source(
+            r#"
+from std.isolate import spawn
+async function inner() -> int { return 5 }
+async function outer() -> task<int> { return inner() }
+function wrap() -> task<int> { return inner() }
+function is_int_task<T>(x: T) -> bool { return x is task<int> }
+function is_nested_int_task<T>(x: T) -> bool { return x is task<task<int>> }
+async function main() -> list<bool> {
+    ea = spawn(outer)
+    sa = spawn(wrap)
+    flags = [
+        is_int_task(ea),
+        is_nested_int_task(ea),
+        is_int_task(sa),
+        is_nested_int_task(sa),
+    ]
+    try { await ea } catch e { }
+    await sa
+    return flags
+}
+result: list<bool> = await main()
+"#,
+        )
+        .expect("run isolate callable asyncness script");
+    assert_eq!(
+        interp.get_global("result").expect("result").repr(),
+        "[false, true, true, false]"
+    );
+}
+
+#[test]
 fn foreign_async_native_call_function_is_host_error_and_producer_never_runs() {
     static FOREIGN_PROD: AtomicUsize = AtomicUsize::new(0);
     fn foreign_later(_ctx: &mut dyn HostContext, args: &[Value]) -> Result<AsyncNativeStart, HostError> {

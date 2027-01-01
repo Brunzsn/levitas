@@ -1695,12 +1695,14 @@ compiler-known; v1 has no user-defined traits or interfaces.
   or function signatures at runtime are compile errors when the scrutinee is
   dynamic (`any`, an unresolved type variable, or a generic parameter):
   generic record/enum instantiations with type arguments, function signatures
-  (only asyncness is observable), and `channel<T>` / `iterator<T>` with a
-  concrete inner type. Boundary-shape tests with `any` arguments
-  (`list<any>`, `map<string, any>`, `channel<any>`, `iterator<any>`) and
+  (only asyncness is observable), and `cell<T>` / `channel<T>` /
+  `iterator<T>` with a concrete inner type (cells are shared mutable handles,
+  so their interior cannot be trusted as a type witness after the test).
+  Boundary-shape tests with `any` arguments (`list<any>`,
+  `map<string, any>`, `cell<any>`, `channel<any>`, `iterator<any>`) and
   runtime-checkable descriptors (primitives, recursive containers,
-  non-generic nominal types, host types, `cell<T>` checking the interior
-  value, and `task<T>` checking the result type when known) remain allowed.
+  non-generic nominal types, host types, and `task<T>` checking the result
+  type when known) remain allowed.
 - All conditions/guards are `bool`; there is no implicit truthiness.
 
 #### 4.13.5 Definite assignment and mutation rules

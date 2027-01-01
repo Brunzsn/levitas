@@ -631,6 +631,11 @@ impl Interpreter {
     ) -> Option<(Option<usize>, Option<usize>, CoreTypeTestDesc)> {
         match value {
             Value::VmFunction(func) => self.vm_function_result_type(func),
+            Value::NativeFunction(func) => func
+                .result_type
+                .as_ref()
+                .and_then(Self::native_type_result_desc)
+                .map(|desc| (None, None, desc)),
             Value::Task(task) => {
                 let key = Rc::as_ptr(task) as usize;
                 self.vm_task_runtime_opt(key).and_then(|runtime| {
@@ -643,6 +648,46 @@ impl Interpreter {
             }
             _ => None,
         }
+    }
+
+    /// Whether invoking this callable produces a lazy `task<T>`.
+    fn callable_is_async(&self, value: &Value) -> bool {
+        match value {
+            Value::VmFunction(func) => {
+                func.interpreter_id == self.id
+                    && self
+                        .vm_core_protos
+                        .get(func.proto_id)
+                        .is_some_and(|proto| proto.is_async)
+            }
+            Value::NativeFunction(func) => func.is_async(),
+            _ => false,
+        }
+    }
+
+    /// Result-type descriptor of invoking `callable` when scope/shield or
+    /// isolate spawn adopt its outcome.
+    ///
+    /// An async callable's `return_type_test` already describes its awaited
+    /// result `T`: an async `-> task<int>` callable has descriptor
+    /// `Task(Int)`, matching the static `task<task<int>>` result of adopting
+    /// it once, so it must not be unwrapped again. A synchronous callable
+    /// returning a `task<T>` value is adopted once, so its `Task(T)`
+    /// descriptor unwraps to `T`.
+    pub(in crate::interpreter) fn invoked_callable_result_type(
+        &self,
+        callable: &Value,
+    ) -> Option<(Option<usize>, Option<usize>, CoreTypeTestDesc)> {
+        let (proto, module, desc) = self.value_result_type(callable)?;
+        let desc = if self.callable_is_async(callable) {
+            desc
+        } else {
+            match desc {
+                CoreTypeTestDesc::Task(inner) => *inner,
+                other => other,
+            }
+        };
+        Some((proto, module, desc))
     }
 
     /// Result-type descriptor implied by a task kind at creation time.
@@ -663,15 +708,7 @@ impl Interpreter {
                     )
                 }),
             TaskKind::Invoke { callable, .. } => {
-                self.value_result_type(callable).map(|(proto, module, desc)| {
-                    // scope/shield adopt the result of a callable that returns a
-                    // task, so a `task<T>` callable result descriptor means T.
-                    let desc = match desc {
-                        CoreTypeTestDesc::Task(inner) => *inner,
-                        other => other,
-                    };
-                    (proto, module, desc)
-                })
+                self.invoked_callable_result_type(callable)
             }
             TaskKind::AwaitTask(target) => self.value_result_type(target),
             TaskKind::YieldNow

@@ -145,7 +145,7 @@ impl Interpreter {
     /// failure (non-transferable value, host transfer error, spawner
     /// rejection/thread failure) no isolate and no task handle exist.
     pub(crate) fn engine_isolate_spawn(&mut self, callable: &Value, args: &[Value]) -> NativeResult {
-        let result_type = self.value_result_type(callable);
+        let result_type = self.invoked_callable_result_type(callable);
         let mut prepared = self.prepare_module_transfer(callable, args)?;
         // Validate every Transfer host restore before creating any
         // isolate or consulting the spawner (SPEC 10.7 whole-transfer

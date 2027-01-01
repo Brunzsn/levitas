@@ -1016,11 +1016,7 @@ pub(in crate::interpreter) fn core_fast_type_test_matches(
             _ => Some(false),
         },
         CoreTypeTestDesc::Channel(_) => Some(matches!(value, Value::Channel(_))),
-        CoreTypeTestDesc::Cell(inner) => match value {
-            Value::Cell(_) if !matches!(**inner, CoreTypeTestDesc::Any) => None,
-            Value::Cell(_) => Some(true),
-            _ => Some(false),
-        },
+        CoreTypeTestDesc::Cell(_) => Some(matches!(value, Value::Cell(_))),
         CoreTypeTestDesc::Iterator(_) => Some(match value {
             Value::Host(host) => host.descriptor().is_iterator(),
             _ => false,
@@ -1104,13 +1100,7 @@ pub(in crate::interpreter) fn core_fast_type_test_matches(
                 _ => Ok(false),
             },
             CoreTypeTestDesc::Channel(_) => Ok(matches!(value, Value::Channel(_))),
-            CoreTypeTestDesc::Cell(inner) => match value {
-                Value::Cell(cell) => {
-                    let interior = cell.get();
-                    self.core_type_test_matches(fi, proto, inner, &interior, line)
-                }
-                _ => Ok(false),
-            },
+            CoreTypeTestDesc::Cell(_) => Ok(matches!(value, Value::Cell(_))),
             CoreTypeTestDesc::Iterator(_) => Ok(match value {
                 Value::Host(host) => host.descriptor().is_iterator(),
                 _ => false,
