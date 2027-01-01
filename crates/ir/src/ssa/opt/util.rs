@@ -523,9 +523,60 @@ pub(crate) fn substitute_single_operand(
     rewritten
 }
 
+/// Resolve `operand` through `replacements` transitively.
+///
+/// Chains such as `v1 -> v2 -> const` are followed to their terminal operand.
+/// Cycles are left unresolved (the original operand is returned) so malformed
+/// replacement maps cannot cause unbounded traversal.
+pub(crate) fn resolve_operand(
+    operand: Operand,
+    replacements: &HashMap<ValueId, Operand>,
+) -> Operand {
+    let original = operand;
+    let max_steps = replacements.len();
+    let mut current = operand;
+    let mut steps = 0usize;
+    while let Operand::Value(value) = current {
+        let Some(&next) = replacements.get(&value) else {
+            break;
+        };
+        steps += 1;
+        if steps > max_steps || next == original {
+            return original;
+        }
+        current = next;
+    }
+    current
+}
+
+/// Flatten replacement chains so every key maps directly to its final
+/// operand. Callers that delete defining instructions after substitution
+/// need these resolved targets to avoid dangling value references.
+pub(crate) fn resolve_replacements(
+    replacements: &HashMap<ValueId, Operand>,
+) -> HashMap<ValueId, Operand> {
+    replacements
+        .keys()
+        .map(|&source| {
+            (
+                source,
+                resolve_operand(Operand::Value(source), replacements),
+            )
+        })
+        .collect()
+}
+
+fn replacements_have_chains(replacements: &HashMap<ValueId, Operand>) -> bool {
+    replacements.values().any(|operand| {
+        matches!(operand, Operand::Value(value) if replacements.contains_key(value))
+    })
+}
+
 /// Substitute value operands according to `replacements`, visiting every
 /// instruction in every block and every terminator. Pattern table metadata is
-/// intentionally left untouched. Returns the number of rewritten operands.
+/// intentionally left untouched. Replacement chains are resolved transitively
+/// so every use is rewritten to the final target. Returns the number of
+/// rewritten operands.
 pub(crate) fn substitute_operands(
     function: &mut CFunction,
     replacements: &HashMap<ValueId, Operand>,
@@ -533,6 +584,13 @@ pub(crate) fn substitute_operands(
     if replacements.is_empty() {
         return 0;
     }
+    let resolved;
+    let replacements = if replacements_have_chains(replacements) {
+        resolved = resolve_replacements(replacements);
+        &resolved
+    } else {
+        replacements
+    };
     let mut rewritten = 0usize;
     for block in &mut function.blocks {
         for inst in &mut block.insts {
@@ -557,4 +615,64 @@ pub(crate) fn substitute_operands(
         });
     }
     rewritten
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_support::*;
+    use super::*;
+    use crate::ssa::{BlockId, InstKind, Terminator};
+    use crate::{ConstId, Operand, ValueId};
+    use std::collections::HashMap;
+
+    #[test]
+    fn resolves_replacement_chains_transitively() {
+        let mut replacements = HashMap::new();
+        replacements.insert(ValueId(0), Operand::Value(ValueId(1)));
+        replacements.insert(ValueId(1), Operand::Const(ConstId(0)));
+        assert_eq!(
+            resolve_operand(Operand::Value(ValueId(0)), &replacements),
+            Operand::Const(ConstId(0))
+        );
+        assert_eq!(
+            resolve_operand(Operand::Value(ValueId(1)), &replacements),
+            Operand::Const(ConstId(0))
+        );
+
+        let mut f = test_function(vec![]);
+        f.entry = BlockId(0);
+        f.blocks = vec![test_block(
+            vec![],
+            vec![test_inst(
+                InstKind::Truthy(Operand::Value(ValueId(0))),
+                vec![ValueId(2)],
+                1,
+            )],
+            Terminator::Return(Some(Operand::Value(ValueId(1)))),
+        )];
+        assert_eq!(substitute_operands(&mut f, &replacements), 2);
+        assert_eq!(
+            f.blocks[0].insts[0].kind,
+            InstKind::Truthy(Operand::Const(ConstId(0)))
+        );
+        assert_eq!(
+            f.blocks[0].term,
+            Terminator::Return(Some(Operand::Const(ConstId(0))))
+        );
+    }
+
+    #[test]
+    fn leaves_cyclic_replacements_unresolved_without_looping() {
+        let mut replacements = HashMap::new();
+        replacements.insert(ValueId(0), Operand::Value(ValueId(1)));
+        replacements.insert(ValueId(1), Operand::Value(ValueId(0)));
+        assert_eq!(
+            resolve_operand(Operand::Value(ValueId(0)), &replacements),
+            Operand::Value(ValueId(0))
+        );
+        assert_eq!(
+            resolve_operand(Operand::Value(ValueId(1)), &replacements),
+            Operand::Value(ValueId(1))
+        );
+    }
 }

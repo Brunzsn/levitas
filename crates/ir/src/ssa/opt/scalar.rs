@@ -776,20 +776,6 @@ fn avail_meet(current: Avail, incoming: Avail) -> Avail {
     }
 }
 
-fn resolve_operand(operand: Operand, replacements: &HashMap<ValueId, Operand>) -> Operand {
-    let mut current = operand;
-    for _ in 0..64 {
-        match current {
-            Operand::Value(value) => match replacements.get(&value) {
-                Some(&next) => current = next,
-                None => break,
-            },
-            Operand::Const(_) => break,
-        }
-    }
-    current
-}
-
 fn transfer_local_state(
     function: &CFunction,
     kind: &InstKind,
@@ -998,7 +984,7 @@ fn forward_scalar_local_loads(function: &mut CFunction, active: &[bool]) -> Forw
                             value,
                         } => {
                             if let Some(index) = tracked_index.get(local.index()).copied().flatten() {
-                                let resolved = resolve_operand(*value, &replacements);
+                                let resolved = util::resolve_operand(*value, &replacements);
                                 state[index] = if util::operand_is_non_linear(function, resolved) {
                                     Avail::Known(resolved)
                                 } else {
@@ -1011,7 +997,7 @@ fn forward_scalar_local_loads(function: &mut CFunction, active: &[bool]) -> Forw
                                 if let Some(index) =
                                     tracked_index.get(local.index()).copied().flatten()
                                 {
-                                    let resolved = resolve_operand(*value, &replacements);
+                                    let resolved = util::resolve_operand(*value, &replacements);
                                     state[index] = if op.is_none()
                                         && place.segments.is_empty()
                                         && util::operand_is_non_linear(function, resolved)
@@ -1536,10 +1522,10 @@ fn promote_local(function: &mut CFunction, local: LocalId) -> Option<Promotion> 
             for ii in 0..block.insts.len() {
                 let inst = &block.insts[ii];
                 if let Some(value) = is_simple_local_store(&inst.kind, local) {
-                    current = Some(value);
+                    current = Some(util::resolve_operand(value, &replacements));
                     store_count += 1;
                 } else if is_any_local_load(&inst.kind, local) {
-                    let replacement = current?;
+                    let replacement = util::resolve_operand(current?, &replacements);
                     let result = inst.results[0];
                     replacements.insert(result, replacement);
                     load_count += 1;
@@ -1565,7 +1551,7 @@ fn promote_local(function: &mut CFunction, local: LocalId) -> Option<Promotion> 
         }
         let target = BlockId(bi as u32);
         for site in explicit_predecessor_edges(function, target) {
-            let arg = end_value[site.from]?;
+            let arg = util::resolve_operand(end_value[site.from]?, &replacements);
             edge_args.push((site.from, site.kind, arg));
         }
     }
@@ -1658,3 +1644,6 @@ fn instruction_mentions_local(kind: &InstKind, local: LocalId) -> bool {
     }
     found
 }
+
+#[cfg(test)]
+mod tests;
