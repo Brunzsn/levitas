@@ -662,3 +662,428 @@ fn checks_extended_operations_and_param_bound_indices() {
     assert!(errors.contains(&VerifyError::NameOutOfRange(NameId(9))));
     assert!(errors.contains(&VerifyError::DuplicateDefinition(ValueId(0))));
 }
+
+fn throwing_binary(result: ValueId) -> Inst {
+    Inst::new(
+        InstKind::Binary {
+            op: levitas_core::ops::BinaryOp::Add,
+            lhs: Operand::Const(ConstId(0)),
+            rhs: Operand::Const(ConstId(1)),
+        },
+        vec![result],
+        Line::new(1),
+    )
+}
+
+#[test]
+fn rejects_post_throw_definition_used_on_error_edge() {
+    let mut function = func("post_throw_use");
+    function.entry = BlockId(0);
+    for (id, class) in [
+        (0, ValueClass::Scalar),
+        (1, ValueClass::Scalar),
+        (2, ValueClass::Scalar),
+    ] {
+        function.annotate_value(ValueId(id), class);
+    }
+    function.blocks = vec![
+        reachable_block(
+            Vec::new(),
+            vec![
+                throwing_binary(ValueId(0)).with_error_edge(BlockId(1)),
+                Inst::new(
+                    InstKind::Truthy(Operand::Const(ConstId(1))),
+                    vec![ValueId(1)],
+                    Line::new(2),
+                ),
+            ],
+            Terminator::Return(None),
+        ),
+        reachable_block(
+            vec![ValueId(2)],
+            Vec::new(),
+            Terminator::Return(Some(Operand::Value(ValueId(1)))),
+        ),
+    ];
+    let errors = verify_err(&function);
+    assert!(errors.contains(&VerifyError::UseNotDominated {
+        value: ValueId(1),
+        def_block: BlockId(0),
+        use_block: BlockId(1),
+    }));
+}
+
+#[test]
+fn rejects_throwing_inst_result_used_on_own_error_edge() {
+    let mut function = func("throw_result");
+    function.entry = BlockId(0);
+    function.annotate_value(ValueId(0), ValueClass::Scalar);
+    function.annotate_value(ValueId(1), ValueClass::Scalar);
+    function.blocks = vec![
+        reachable_block(
+            Vec::new(),
+            vec![throwing_binary(ValueId(0)).with_error_edge(BlockId(1))],
+            Terminator::Return(None),
+        ),
+        reachable_block(
+            vec![ValueId(1)],
+            Vec::new(),
+            Terminator::Return(Some(Operand::Value(ValueId(0)))),
+        ),
+    ];
+    let errors = verify_err(&function);
+    assert!(errors.contains(&VerifyError::UseNotDominated {
+        value: ValueId(0),
+        def_block: BlockId(0),
+        use_block: BlockId(1),
+    }));
+}
+
+#[test]
+fn accepts_pre_throw_definition_on_error_edge() {
+    let mut function = func("pre_throw_use");
+    function.entry = BlockId(0);
+    for (id, class) in [
+        (0, ValueClass::Scalar),
+        (1, ValueClass::Scalar),
+        (2, ValueClass::Scalar),
+    ] {
+        function.annotate_value(ValueId(id), class);
+    }
+    function.blocks = vec![
+        reachable_block(
+            Vec::new(),
+            vec![
+                Inst::new(InstKind::Const(ConstId(0)), vec![ValueId(0)], Line::new(1)),
+                throwing_binary(ValueId(1)).with_error_edge(BlockId(1)),
+            ],
+            Terminator::Return(None),
+        ),
+        reachable_block(
+            vec![ValueId(2)],
+            Vec::new(),
+            Terminator::Return(Some(Operand::Value(ValueId(0)))),
+        ),
+    ];
+    verify_ok(&function);
+}
+
+#[test]
+fn rejects_linear_value_consumed_only_after_throwing_inst() {
+    let mut function = func("error_leak");
+    function.entry = BlockId(0);
+    function.params = vec![ValueId(0)];
+    function.annotate_value(ValueId(0), ValueClass::Owned);
+    function.annotate_value(ValueId(1), ValueClass::Scalar);
+    function.annotate_value(ValueId(2), ValueClass::Scalar);
+    function.blocks = vec![
+        reachable_block(
+            vec![ValueId(0)],
+            vec![
+                throwing_binary(ValueId(1)).with_error_edge(BlockId(1)),
+                Inst::new(
+                    InstKind::Drop(Operand::Value(ValueId(0))),
+                    Vec::new(),
+                    Line::new(2),
+                ),
+            ],
+            Terminator::Return(None),
+        ),
+        reachable_block(vec![ValueId(2)], Vec::new(), Terminator::Return(None)),
+    ];
+    let errors = verify_err(&function);
+    assert!(errors.contains(&VerifyError::LinearValueUnconsumed {
+        value: ValueId(0),
+        block: BlockId(1),
+    }));
+}
+
+#[test]
+fn accepts_linear_value_consumed_on_error_path_with_normal_drop() {
+    let mut function = func("error_cleanup");
+    function.entry = BlockId(0);
+    function.params = vec![ValueId(0)];
+    for (id, class) in [
+        (0, ValueClass::Owned),
+        (1, ValueClass::Scalar),
+        (2, ValueClass::Scalar),
+        (3, ValueClass::Scalar),
+    ] {
+        function.annotate_value(ValueId(id), class);
+    }
+    function.blocks = vec![
+        reachable_block(
+            vec![ValueId(0)],
+            vec![
+                throwing_binary(ValueId(1)).with_error_edge(BlockId(1)),
+                Inst::new(
+                    InstKind::Drop(Operand::Value(ValueId(0))),
+                    Vec::new(),
+                    Line::new(2),
+                ),
+            ],
+            Terminator::Return(None),
+        ),
+        reachable_block(
+            vec![ValueId(2)],
+            vec![
+                Inst::new(
+                    InstKind::Truthy(Operand::Value(ValueId(0))),
+                    vec![ValueId(3)],
+                    Line::new(3),
+                ),
+                Inst::new(
+                    InstKind::Drop(Operand::Value(ValueId(0))),
+                    Vec::new(),
+                    Line::new(4),
+                ),
+            ],
+            Terminator::Return(Some(Operand::Value(ValueId(3)))),
+        ),
+    ];
+    verify_ok(&function);
+}
+
+#[test]
+fn rejects_post_throw_drop_placed_on_error_path() {
+    let mut function = func("post_throw_drop");
+    function.entry = BlockId(0);
+    for (id, class) in [
+        (0, ValueClass::Scalar),
+        (1, ValueClass::Owned),
+        (2, ValueClass::Scalar),
+    ] {
+        function.annotate_value(ValueId(id), class);
+    }
+    function.blocks = vec![
+        reachable_block(
+            Vec::new(),
+            vec![
+                throwing_binary(ValueId(0)).with_error_edge(BlockId(1)),
+                Inst::new(InstKind::MakeList(Vec::new()), vec![ValueId(1)], Line::new(2)),
+            ],
+            Terminator::Return(None),
+        ),
+        reachable_block(
+            vec![ValueId(2)],
+            vec![Inst::new(
+                InstKind::Drop(Operand::Value(ValueId(1))),
+                Vec::new(),
+                Line::new(3),
+            )],
+            Terminator::Return(None),
+        ),
+    ];
+    let errors = verify_err(&function);
+    assert!(errors.contains(&VerifyError::UseNotDominated {
+        value: ValueId(1),
+        def_block: BlockId(0),
+        use_block: BlockId(1),
+    }));
+    assert!(errors.contains(&VerifyError::LinearUseBeforeDefinition {
+        value: ValueId(1),
+        block: BlockId(1),
+    }));
+    assert!(errors.contains(&VerifyError::LinearValueUnconsumed {
+        value: ValueId(1),
+        block: BlockId(0),
+    }));
+}
+
+#[test]
+fn rejects_linear_value_leaked_on_error_edge_with_indexed_dataflow() {
+    const PAD: usize = 1025;
+    let mut function = func("indexed_error_leak");
+    function.entry = BlockId(0);
+    function.params = vec![ValueId(0)];
+    function.annotate_value(ValueId(0), ValueClass::Owned);
+    for index in 0..PAD {
+        function.annotate_value(ValueId((index + 1) as u32), ValueClass::Scalar);
+    }
+    let throwing_result = ValueId((PAD + 1) as u32);
+    let landing_param = ValueId((PAD + 2) as u32);
+    function.annotate_value(throwing_result, ValueClass::Scalar);
+    function.annotate_value(landing_param, ValueClass::Scalar);
+    let mut insts = Vec::with_capacity(PAD + 2);
+    for index in 0..PAD {
+        insts.push(Inst::new(
+            InstKind::Const(ConstId(0)),
+            vec![ValueId((index + 1) as u32)],
+            Line::new(1),
+        ));
+    }
+    insts.push(throwing_binary(throwing_result).with_error_edge(BlockId(1)));
+    insts.push(Inst::new(
+        InstKind::Drop(Operand::Value(ValueId(0))),
+        Vec::new(),
+        Line::new(2),
+    ));
+    function.blocks = vec![
+        reachable_block(vec![ValueId(0)], insts, Terminator::Return(None)),
+        reachable_block(vec![landing_param], Vec::new(), Terminator::Return(None)),
+    ];
+    assert!(function.blocks.iter().map(|b| b.insts.len()).sum::<usize>() > 1024);
+    let errors = verify_err(&function);
+    assert!(errors.contains(&VerifyError::LinearValueUnconsumed {
+        value: ValueId(0),
+        block: BlockId(1),
+    }));
+}
+
+#[test]
+fn accepts_linear_error_path_cleanup_with_indexed_dataflow() {
+    const PAD: usize = 1025;
+    let mut function = func("indexed_error_cleanup");
+    function.entry = BlockId(0);
+    function.params = vec![ValueId(0)];
+    function.annotate_value(ValueId(0), ValueClass::Owned);
+    let throwing_result = ValueId((PAD + 1) as u32);
+    let landing_param = ValueId((PAD + 2) as u32);
+    let landing_truthy = ValueId((PAD + 3) as u32);
+    function.annotate_value(throwing_result, ValueClass::Scalar);
+    function.annotate_value(landing_param, ValueClass::Scalar);
+    function.annotate_value(landing_truthy, ValueClass::Scalar);
+    for index in 0..PAD {
+        function.annotate_value(ValueId((index + 1) as u32), ValueClass::Scalar);
+    }
+    let mut insts = Vec::with_capacity(PAD + 2);
+    for index in 0..PAD {
+        insts.push(Inst::new(
+            InstKind::Const(ConstId(0)),
+            vec![ValueId((index + 1) as u32)],
+            Line::new(1),
+        ));
+    }
+    insts.push(throwing_binary(throwing_result).with_error_edge(BlockId(1)));
+    insts.push(Inst::new(
+        InstKind::Drop(Operand::Value(ValueId(0))),
+        Vec::new(),
+        Line::new(2),
+    ));
+    function.blocks = vec![
+        reachable_block(vec![ValueId(0)], insts, Terminator::Return(None)),
+        reachable_block(
+            vec![landing_param],
+            vec![
+                Inst::new(
+                    InstKind::Truthy(Operand::Value(ValueId(0))),
+                    vec![landing_truthy],
+                    Line::new(3),
+                ),
+                Inst::new(
+                    InstKind::Drop(Operand::Value(ValueId(0))),
+                    Vec::new(),
+                    Line::new(4),
+                ),
+            ],
+            Terminator::Return(Some(Operand::Value(landing_truthy))),
+        ),
+    ];
+    assert!(function.blocks.iter().map(|b| b.insts.len()).sum::<usize>() > 1024);
+    verify_ok(&function);
+}
+
+#[test]
+fn rejects_value_defined_between_error_exits_used_on_landing() {
+    let mut function = func("between_errors");
+    function.entry = BlockId(0);
+    for (id, class) in [
+        (0, ValueClass::Scalar),
+        (1, ValueClass::Owned),
+        (2, ValueClass::Scalar),
+        (3, ValueClass::Scalar),
+    ] {
+        function.annotate_value(ValueId(id), class);
+    }
+    function.blocks = vec![
+        reachable_block(
+            Vec::new(),
+            vec![
+                throwing_binary(ValueId(0)).with_error_edge(BlockId(1)),
+                Inst::new(InstKind::MakeList(Vec::new()), vec![ValueId(1)], Line::new(2)),
+                throwing_binary(ValueId(2)).with_error_edge(BlockId(1)),
+                Inst::new(
+                    InstKind::Drop(Operand::Value(ValueId(1))),
+                    Vec::new(),
+                    Line::new(3),
+                ),
+            ],
+            Terminator::Return(None),
+        ),
+        reachable_block(
+            vec![ValueId(3)],
+            Vec::new(),
+            Terminator::Return(Some(Operand::Value(ValueId(1)))),
+        ),
+    ];
+    let errors = verify_err(&function);
+    assert!(errors.contains(&VerifyError::UseNotDominated {
+        value: ValueId(1),
+        def_block: BlockId(0),
+        use_block: BlockId(1),
+    }));
+}
+
+#[test]
+fn accepts_linear_value_transferred_through_terminal_error_edge() {
+    let mut function = func("terminal_error_transfer");
+    function.entry = BlockId(0);
+    function.params = vec![ValueId(0)];
+    function.annotate_value(ValueId(0), ValueClass::Owned);
+    function.annotate_value(ValueId(1), ValueClass::Scalar);
+    function.blocks = vec![
+        reachable_block(
+            vec![ValueId(0)],
+            vec![Inst::new(
+                InstKind::Throw(Operand::Const(ConstId(0))),
+                Vec::new(),
+                Line::new(1),
+            )
+            .with_error_edge(BlockId(1))],
+            Terminator::Unreachable,
+        ),
+        reachable_block(
+            vec![ValueId(1)],
+            vec![Inst::new(
+                InstKind::Drop(Operand::Value(ValueId(0))),
+                Vec::new(),
+                Line::new(2),
+            )],
+            Terminator::Return(None),
+        ),
+    ];
+    verify_ok(&function);
+
+    // The error edge still requires cleanup at the landing block.
+    function.blocks[1].insts.clear();
+    let errors = verify_err(&function);
+    assert!(errors.contains(&VerifyError::LinearValueUnconsumed {
+        value: ValueId(0),
+        block: BlockId(1),
+    }));
+}
+
+#[test]
+fn rejects_unconsumed_linear_value_before_terminal_raise_without_error_edge() {
+    let mut function = func("terminal_raise");
+    function.entry = BlockId(0);
+    function.params = vec![ValueId(0)];
+    function.annotate_value(ValueId(0), ValueClass::Owned);
+    function.blocks = vec![reachable_block(
+        vec![ValueId(0)],
+        vec![Inst::new(
+            InstKind::Raise {
+                kind: NameId(0),
+                message: NameId(1),
+            },
+            Vec::new(),
+            Line::new(1),
+        )],
+        Terminator::Unreachable,
+    )];
+    let errors = verify_err(&function);
+    assert!(errors.contains(&VerifyError::LinearValueUnconsumed {
+        value: ValueId(0),
+        block: BlockId(0),
+    }));
+}

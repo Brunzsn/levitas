@@ -752,6 +752,11 @@ pub fn optimize_scalars(function: &mut CFunction) -> ScalarStats {
 
     stats.loads_eliminated += merge_repeated_scalar_local_loads(function);
 
+    // Removing a repeated, forwarded, or promoted LoadSlot instruction can
+    // orphan a dedicated error-edge cleanup bridge. Prune unreachable targets
+    // so the driver verifies a closed CFG after this pass.
+    super::cfg::prune_unreachable(function);
+
     stats
 }
 
@@ -1657,4 +1662,63 @@ fn instruction_mentions_local(kind: &InstKind, local: LocalId) -> bool {
         _ => {}
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_support::*;
+    use super::*;
+
+    #[test]
+    fn pruning_removes_error_bridge_orphaned_by_removed_load() {
+        let mut function = test_function(vec![Value::int(1)]);
+        function.locals = vec![crate::LocalDecl {
+            name: "x".into(),
+        }];
+        function.annotate_value(ValueId(0), ValueClass::Scalar);
+        function.annotate_value(ValueId(1), ValueClass::Scalar);
+        function.annotate_value(ValueId(2), ValueClass::Scalar);
+        function.annotate_value(ValueId(3), ValueClass::Scalar);
+        let mut duplicate_load = test_inst(
+            InstKind::LoadSlot(SlotRef::Local(LocalId(0))),
+            vec![ValueId(2)],
+            2,
+        );
+        duplicate_load.error_edge = Some(BlockId(1));
+        function.blocks = vec![
+            test_block(
+                Vec::new(),
+                vec![
+                    test_inst(
+                        InstKind::StoreSlot {
+                            slot: SlotRef::Local(LocalId(0)),
+                            value: Operand::Const(ConstId(0)),
+                        },
+                        Vec::new(),
+                        1,
+                    ),
+                    test_inst(
+                        InstKind::LoadSlot(SlotRef::Local(LocalId(0))),
+                        vec![ValueId(1)],
+                        2,
+                    ),
+                    duplicate_load,
+                ],
+                Terminator::Return(None),
+            ),
+            test_block(
+                vec![ValueId(3)],
+                Vec::new(),
+                Terminator::Return(None),
+            ),
+        ];
+        let stats = optimize_scalars(&mut function);
+        assert!(stats.loads_eliminated >= 1);
+        assert_eq!(
+            function.blocks.len(),
+            1,
+            "orphaned error bridge should be pruned"
+        );
+        verify_ok(&function);
+    }
 }
