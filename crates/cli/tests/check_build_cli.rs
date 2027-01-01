@@ -66,6 +66,37 @@ fn check_reports_diagnostics_with_location_and_notes_and_exits_1() {
 }
 
 #[test]
+fn check_deeply_nested_sources_report_errors_without_crashing() {
+    let project = TempProject::new("check_depth");
+    let depth = 5_000;
+    let cases = [
+        ("parens", format!("x = {}a{}\n", "(".repeat(depth), ")".repeat(depth))),
+        ("unary", format!("x = {}1\n", "-".repeat(depth))),
+        (
+            "types",
+            format!("x: {}int{} = 0\n", "list<".repeat(depth), ">".repeat(depth)),
+        ),
+        (
+            "fstrings",
+            format!("x = {}0{}\n", "f\"{".repeat(depth), "}\"".repeat(depth)),
+        ),
+        (
+            "functions",
+            format!("{}x = 0\n{}", "function f() {\n".repeat(depth), "}\n".repeat(depth)),
+        ),
+    ];
+    for (name, source) in cases {
+        let path = project.write(&format!("{name}.lv"), &source);
+        let out = run_cli(&["check", path.to_str().unwrap()], None);
+        assert_eq!(out.status.code(), Some(1), "{name}: stderr={}", stderr(&out));
+        assert_eq!(stdout(&out), "", "{name}");
+        let err = stderr(&out);
+        assert!(err.contains("nesting is too deep"), "{name}: {err}");
+        assert!(!err.contains("overflow"), "{name}: {err}");
+    }
+}
+
+#[test]
 fn check_scan_directory_skips_hidden_and_target() {
     let project = TempProject::new("check_scan");
     project.write("levitas.toml", "");

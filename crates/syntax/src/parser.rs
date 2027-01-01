@@ -1,5 +1,6 @@
 use crate::ast::*;
 use crate::lexer::{describe, FStrPart, Token, TokenKind};
+use crate::{EXPR_NESTING_COST, MAX_NESTING_BUDGET};
 use levitas_core::Number;
 use levitas_core::ops::{BinaryOp, UnaryOp};
 use levitas_diagnostics::Span;
@@ -100,10 +101,15 @@ pub struct Parser {
     // query. Programs without parenthesized expressions never pay for
     // it; when built it costs one i32 per token.
     paren_matches: std::cell::OnceCell<Vec<i32>>,
+    // Shared stack-cost budget for recursive parse paths. Expression/type/
+    // pattern nesting costs more than statement nesting because those frames
+    // are larger; sub-parsers inherit the current cost so nested formatted
+    // string interpolations share the same budget.
+    nesting_cost: usize,
 }
 
 pub fn parse(tokens: Vec<Token>) -> PResult<Vec<Stmt>> {
-    let mut parser = Parser { tokens, pos: 0, header_start: false, allow_construct: true, guard_no_lambda: false, line_strict: false, suppress_newlines: 0, await_context: AwaitContext::Allowed, paren_matches: std::cell::OnceCell::new() };
+    let mut parser = Parser { tokens, pos: 0, header_start: false, allow_construct: true, guard_no_lambda: false, line_strict: false, suppress_newlines: 0, await_context: AwaitContext::Allowed, paren_matches: std::cell::OnceCell::new(), nesting_cost: 0 };
     parser.parse_program()
 }
 
@@ -204,6 +210,30 @@ impl Parser {
             span: tok.span,
             is_eof: matches!(tok.kind, TokenKind::Eof),
         }
+    }
+    /// Charge `cost` units against the shared nesting budget, failing with a
+    /// normal parse error when exceeded.
+    fn enter_nesting(&mut self, cost: usize) -> PResult<()> {
+        if self.nesting_cost + cost > MAX_NESTING_BUDGET {
+            return Err(self.error("nesting is too deep"));
+        }
+        self.nesting_cost += cost;
+        Ok(())
+    }
+    fn with_nesting<T>(&mut self, cost: usize, f: impl FnOnce(&mut Self) -> PResult<T>) -> PResult<T> {
+        self.enter_nesting(cost)?;
+        let result = f(self);
+        self.nesting_cost -= cost;
+        result
+    }
+    /// Run a recursive expression step one nesting level deeper. Formatted-
+    /// string sub-parsers start from the enclosing parser's cost so nested
+    /// interpolations share the same budget.
+    fn with_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> PResult<T>) -> PResult<T> {
+        self.with_nesting(EXPR_NESTING_COST, f)
+    }
+    fn with_statement_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> PResult<T>) -> PResult<T> {
+        self.with_nesting(1, f)
     }
     fn prev_span(&self) -> Span {
         if self.pos == 0 {
@@ -319,7 +349,7 @@ impl Parser {
         let cond = self.parse_block_header_expr()?;
         let then_body = self.parse_braced_block()?;
         let else_body = if self.probe_after_newlines(&TokenKind::Elif) {
-            vec![self.parse_if_statement(top_level)?]
+            vec![self.with_statement_depth(|p| p.parse_if_statement(top_level))?]
         } else if self.eat_else() {
             self.skip_newlines();
 
@@ -335,6 +365,13 @@ impl Parser {
     }
 
     fn parse_statement(&mut self, top_level: bool) -> PResult<Stmt> {
+        self.enter_nesting(1)?;
+        let result = self.parse_statement_inner(top_level);
+        self.nesting_cost -= 1;
+        result
+    }
+
+    fn parse_statement_inner(&mut self, top_level: bool) -> PResult<Stmt> {
         let line = self.peek().line;
         match self.peek_tag() {
             TokTag::FunctionKw if self.is_named_function_start() => self.parse_fn_def(line, false),
@@ -352,119 +389,133 @@ impl Parser {
                 self.parse_enum_decl(line)
             }
             TokTag::If => self.parse_if_statement(top_level),
-            TokTag::While => {
-                self.bump();
-                self.skip_newlines();
-                let cond = self.parse_block_header_expr()?;
-                let body = self.parse_braced_block()?;
-                Ok(Stmt { line, kind: StmtKind::While { cond, body } })
-            }
-            TokTag::For => {
-                self.bump();
-                self.skip_newlines();
-                let pat_line = self.peek().line;
-                let pattern = if self.check(&TokenKind::LBracket) {
-                    // Parse just the list literal: a full expression would swallow the loop's `in` as membership.
-                    let parsed = self.parse_primary()?;
-                    if !Self::valid_pattern(&parsed) {
-                        return Err(ParseError {
-                            msg: "invalid loop pattern (expected a name or [names])".to_string(),
-                            line: pat_line,
-                            col: 1,
-                            span: self.prev_span(),
-                            is_eof: false,
-                        });
-                    }
-                    Box::new(parsed)
-                } else {
-                    let name = match self.advance().kind {
-                        TokenKind::Ident(name) => name,
-                        other => return Err(self.error(format!("expected loop variable after 'for', found {}", describe(&other)))),
-                    };
-                    Box::new(Expr { line: pat_line, kind: ExprKind::Var(name) })
-                };
-                self.skip_newlines();
-                self.expect(&TokenKind::In, "'in'")?;
-                self.skip_newlines();
-                let iter = self.parse_block_header_expr()?;
-                let body = self.parse_braced_block()?;
-                Ok(Stmt { line, kind: StmtKind::For { pattern, iter, body } })
-            }
-            TokTag::ImportKw => {
-                if !top_level {
-                    return Err(self.error_at(&self.tokens[self.pos], "'import' is only allowed at the top level"));
-                }
-                self.bump();
-                let module = self.parse_dotted_name()?;
-                let alias = if self.eat(&TokenKind::AsKw) { Some(self.parse_import_ident("alias")?) } else { None };
-                if self.check(&TokenKind::Comma) {
-                    return Err(self.error_at(&self.tokens[self.pos], "expected end of import declaration, found ','"));
-                }
-                Ok(Stmt { line, kind: StmtKind::Import { module, alias } })
-            }
-            TokTag::FromKw => {
-                if !top_level {
-                    return Err(self.error_at(&self.tokens[self.pos], "'from' is only allowed at the top level"));
-                }
-                self.bump();
-                let module = self.parse_dotted_name()?;
-                // The import clause is required: a newline here does not end
-                // the (still incomplete) declaration.
-                self.skip_newlines();
-                self.expect(&TokenKind::ImportKw, "'import'")?;
-                let mut items = Vec::new();
-                loop {
-                    let name = self.parse_import_ident("imported name")?;
-                    let alias = if self.eat(&TokenKind::AsKw) { Some(self.parse_import_ident("alias")?) } else { None };
-                    items.push((name, alias));
-                    if !self.eat(&TokenKind::Comma) { break; }
-                    if !self.import_item_continues() { break; }
-                }
-                Ok(Stmt { line, kind: StmtKind::FromImport { module, items } })
-            }
-            TokTag::Return => {
-                self.bump();
-                // A value only counts when no real newline intervenes (same logical
-                // line; newlines inside block comments emitted no token) and the
-                // next token can start an expression.
-                let value = if !self.at_newline() && self.can_start_expr() { Some(self.parse_expr()?) } else { None };
-                Ok(Stmt { line, kind: StmtKind::Return(value) })
-            }
+            TokTag::While => self.parse_while_statement(line),
+            TokTag::For => self.parse_for_statement(line),
+            TokTag::ImportKw => self.parse_import_statement(line, top_level),
+            TokTag::FromKw => self.parse_from_import_statement(line, top_level),
+            TokTag::Return => self.parse_return_statement(line),
             TokTag::Break => { self.bump(); Ok(Stmt { line, kind: StmtKind::Break }) }
             TokTag::Continue => { self.bump(); Ok(Stmt { line, kind: StmtKind::Continue }) }
-            TokTag::Try => {
-                self.bump();
-                let try_body = self.parse_braced_block()?;
-                let mut catch_binding = None;
-                let mut catch_body = None;
-                let mut finally_body = None;
-                if self.eat_after_newlines(&TokenKind::Catch) {
-                    self.skip_newlines();
-                    if matches!(self.peek().kind, TokenKind::Ident(_)) {
-                        let tok = self.advance();
-                        if let TokenKind::Ident(name) = tok.kind {
-                            catch_binding = Some(name);
-                        }
-                    }
-                    catch_body = Some(self.parse_braced_block()?);
-                }
-                if self.eat_after_newlines(&TokenKind::Finally) {
-                    finally_body = Some(self.parse_braced_block()?);
-                }
-                if catch_body.is_none() && finally_body.is_none() {
-                    return Err(self.error("expected 'catch' or 'finally' after try block"));
-                }
-                Ok(Stmt { line, kind: StmtKind::Try { try_body, catch_binding, catch_body, finally_body } })
-            }
-            TokTag::Throw => {
-                self.bump();
-                self.skip_newlines();
-                let expr = self.parse_expr()?;
-                Ok(Stmt { line, kind: StmtKind::Throw(expr) })
-            }
+            TokTag::Try => self.parse_try_statement(line),
+            TokTag::Throw => self.parse_throw_statement(line),
             TokTag::Ident if self.is_typed_binding_ahead() => self.parse_typed_binding(line),
             _ => self.parse_expr_or_assign_stmt(line),
         }
+    }
+
+    fn parse_while_statement(&mut self, line: usize) -> PResult<Stmt> {
+        self.bump();
+        self.skip_newlines();
+        let cond = self.parse_block_header_expr()?;
+        let body = self.parse_braced_block()?;
+        Ok(Stmt { line, kind: StmtKind::While { cond, body } })
+    }
+
+    fn parse_for_statement(&mut self, line: usize) -> PResult<Stmt> {
+        self.bump();
+        self.skip_newlines();
+        let pat_line = self.peek().line;
+        let pattern = if self.check(&TokenKind::LBracket) {
+            // Parse just the list literal: a full expression would swallow the loop's `in` as membership.
+            let parsed = self.parse_primary()?;
+            if !Self::valid_pattern(&parsed) {
+                return Err(ParseError {
+                    msg: "invalid loop pattern (expected a name or [names])".to_string(),
+                    line: pat_line,
+                    col: 1,
+                    span: self.prev_span(),
+                    is_eof: false,
+                });
+            }
+            Box::new(parsed)
+        } else {
+            let name = match self.advance().kind {
+                TokenKind::Ident(name) => name,
+                other => return Err(self.error(format!("expected loop variable after 'for', found {}", describe(&other)))),
+            };
+            Box::new(Expr { line: pat_line, kind: ExprKind::Var(name) })
+        };
+        self.skip_newlines();
+        self.expect(&TokenKind::In, "'in'")?;
+        self.skip_newlines();
+        let iter = self.parse_block_header_expr()?;
+        let body = self.parse_braced_block()?;
+        Ok(Stmt { line, kind: StmtKind::For { pattern, iter, body } })
+    }
+
+    fn parse_import_statement(&mut self, line: usize, top_level: bool) -> PResult<Stmt> {
+        if !top_level {
+            return Err(self.error_at(&self.tokens[self.pos], "'import' is only allowed at the top level"));
+        }
+        self.bump();
+        let module = self.parse_dotted_name()?;
+        let alias = if self.eat(&TokenKind::AsKw) { Some(self.parse_import_ident("alias")?) } else { None };
+        if self.check(&TokenKind::Comma) {
+            return Err(self.error_at(&self.tokens[self.pos], "expected end of import declaration, found ','"));
+        }
+        Ok(Stmt { line, kind: StmtKind::Import { module, alias } })
+    }
+
+    fn parse_from_import_statement(&mut self, line: usize, top_level: bool) -> PResult<Stmt> {
+        if !top_level {
+            return Err(self.error_at(&self.tokens[self.pos], "'from' is only allowed at the top level"));
+        }
+        self.bump();
+        let module = self.parse_dotted_name()?;
+        // The import clause is required: a newline here does not end
+        // the (still incomplete) declaration.
+        self.skip_newlines();
+        self.expect(&TokenKind::ImportKw, "'import'")?;
+        let mut items = Vec::new();
+        loop {
+            let name = self.parse_import_ident("imported name")?;
+            let alias = if self.eat(&TokenKind::AsKw) { Some(self.parse_import_ident("alias")?) } else { None };
+            items.push((name, alias));
+            if !self.eat(&TokenKind::Comma) { break; }
+            if !self.import_item_continues() { break; }
+        }
+        Ok(Stmt { line, kind: StmtKind::FromImport { module, items } })
+    }
+
+    fn parse_return_statement(&mut self, line: usize) -> PResult<Stmt> {
+        self.bump();
+        // A value only counts when no real newline intervenes (same logical
+        // line; newlines inside block comments emitted no token) and the
+        // next token can start an expression.
+        let value = if !self.at_newline() && self.can_start_expr() { Some(self.parse_expr()?) } else { None };
+        Ok(Stmt { line, kind: StmtKind::Return(value) })
+    }
+
+    fn parse_try_statement(&mut self, line: usize) -> PResult<Stmt> {
+        self.bump();
+        let try_body = self.parse_braced_block()?;
+        let mut catch_binding = None;
+        let mut catch_body = None;
+        let mut finally_body = None;
+        if self.eat_after_newlines(&TokenKind::Catch) {
+            self.skip_newlines();
+            if matches!(self.peek().kind, TokenKind::Ident(_)) {
+                let tok = self.advance();
+                if let TokenKind::Ident(name) = tok.kind {
+                    catch_binding = Some(name);
+                }
+            }
+            catch_body = Some(self.parse_braced_block()?);
+        }
+        if self.eat_after_newlines(&TokenKind::Finally) {
+            finally_body = Some(self.parse_braced_block()?);
+        }
+        if catch_body.is_none() && finally_body.is_none() {
+            return Err(self.error("expected 'catch' or 'finally' after try block"));
+        }
+        Ok(Stmt { line, kind: StmtKind::Try { try_body, catch_binding, catch_body, finally_body } })
+    }
+
+    fn parse_throw_statement(&mut self, line: usize) -> PResult<Stmt> {
+        self.bump();
+        self.skip_newlines();
+        let expr = self.parse_expr()?;
+        Ok(Stmt { line, kind: StmtKind::Throw(expr) })
     }
 
     fn type_can_start_at(&self, mut i: usize) -> bool {
@@ -544,6 +595,13 @@ impl Parser {
     /// `type := type_atom '?'?` (SPEC §3). Type positions keep spans because
     /// the formatter uses them to tell generic angle brackets from comparisons.
     fn parse_type(&mut self) -> PResult<Type> {
+        self.enter_nesting(EXPR_NESTING_COST)?;
+        let result = self.parse_type_inner();
+        self.nesting_cost -= EXPR_NESTING_COST;
+        result
+    }
+
+    fn parse_type_inner(&mut self) -> PResult<Type> {
         self.skip_newlines();
         let start_line = self.peek().line;
         let start = self.peek().span.start;
@@ -1421,8 +1479,11 @@ impl Parser {
     }
 
     pub fn parse_expr(&mut self) -> PResult<Expr> {
+        self.enter_nesting(EXPR_NESTING_COST)?;
         self.skip_ignored_newlines();
-        self.parse_or()
+        let result = self.parse_or();
+        self.nesting_cost -= EXPR_NESTING_COST;
+        result
     }
 
     fn binary<F>(&mut self, ops: &[(TokenKind, BinaryOp)], next: F) -> PResult<Expr>
@@ -1462,7 +1523,7 @@ impl Parser {
             let line = self.peek().line;
             self.bump();
             self.skip_newlines();
-            let operand = self.parse_not()?;
+            let operand = self.with_depth(|p| p.parse_not())?;
             return Ok(Expr { line, kind: ExprKind::Unary(UnaryOp::Not, Box::new(operand)) });
         }
         self.parse_comparison()
@@ -1568,14 +1629,14 @@ impl Parser {
                 let line = self.peek().line;
                 self.bump();
                 self.skip_newlines();
-                let operand = self.parse_unary()?;
+                let operand = self.with_depth(|p| p.parse_unary())?;
                 Ok(Expr { line, kind: ExprKind::Unary(UnaryOp::Neg, Box::new(operand)) })
             }
             TokenKind::Tilde => {
                 let line = self.peek().line;
                 self.bump();
                 self.skip_newlines();
-                let operand = self.parse_unary()?;
+                let operand = self.with_depth(|p| p.parse_unary())?;
                 Ok(Expr { line, kind: ExprKind::Unary(UnaryOp::BitNot, Box::new(operand)) })
             }
             TokenKind::AwaitKw => {
@@ -1592,7 +1653,7 @@ impl Parser {
                 self.bump();
                 // A trailing 'await' continues onto the next line, like 'not'.
                 self.skip_newlines();
-                let operand = self.parse_unary()?;
+                let operand = self.with_depth(|p| p.parse_unary())?;
                 Ok(Expr { line, kind: ExprKind::Unary(UnaryOp::Await, Box::new(operand)) })
             }
 
@@ -1612,7 +1673,7 @@ impl Parser {
             self.bump();
             self.skip_newlines();
             // Right-associative; parse_unary on the right allows `2 ** -1`.
-            let right = self.parse_unary()?;
+            let right = self.with_depth(|p| p.parse_unary())?;
             return Ok(Expr { line, kind: ExprKind::Binary(BinaryOp::Pow, Box::new(left), Box::new(right)) });
         }
         Ok(left)
@@ -1643,90 +1704,10 @@ impl Parser {
             }
             match self.peek_tag() {
                 TokTag::LParen => {
-                    self.bump();
-                    let saved = self.allow_construct;
-                    self.allow_construct = true;
-                    self.suppress_newlines += 1;
-                    self.skip_newlines();
-                    let mut args: Vec<CallArg> = Vec::new();
-                    let mut keyword_names: HashSet<String> = HashSet::new();
-                    let mut seen_keyword = false;
-                    if !self.check(&TokenKind::RParen) {
-                        loop {
-                            // Keyword argument: IDENT '=' expr. Only the single
-                            // '=' token counts, so `f(a == 1)` stays positional.
-                            let is_keyword = if matches!(self.peek().kind, TokenKind::Ident(_)) {
-                                let mut next = self.pos + 1;
-                                while matches!(self.tokens.get(next).map(|t| &t.kind), Some(TokenKind::Newline)) { next += 1; }
-                                matches!(self.tokens.get(next).map(|t| &t.kind), Some(TokenKind::Assign))
-                            } else {
-                                false
-                            };
-                            if is_keyword {
-                                let name_line = self.peek().line;
-                                let name_col = self.peek().col;
-                                let name_span = self.peek().span;
-                                let name = match self.advance().kind {
-                                    TokenKind::Ident(name) => name,
-                                    _ => unreachable!(),
-                                };
-                                self.skip_newlines();
-                                self.bump(); // '='
-                                self.skip_newlines();
-                                if !keyword_names.insert(name.clone()) {
-                                    return Err(ParseError {
-                                        msg: format!("duplicate keyword argument '{}'", name),
-                                        line: name_line,
-                                        col: name_col,
-                                        span: name_span,
-                                        is_eof: false,
-                                    });
-                                }
-                                seen_keyword = true;
-                                let value = self.parse_delimited_expr()?;
-                                args.push(CallArg { keyword: Some(name), expr: value });
-                            } else {
-                                if seen_keyword {
-                                    return Err(self.error("positional argument follows keyword argument"));
-                                }
-                                let value = self.parse_delimited_expr()?;
-                                args.push(CallArg { keyword: None, expr: value });
-                            }
-                            if !self.eat(&TokenKind::Comma) { break; }
-                            self.skip_newlines();
-                            if self.check(&TokenKind::RParen) { break; }
-                        }
-                    }
-                    self.expect(&TokenKind::RParen, "')'")?;
-                    self.allow_construct = saved;
-                    self.suppress_newlines -= 1;
-                    expr = Expr { line, kind: ExprKind::Call(Box::new(expr), args) };
+                    expr = self.parse_call_postfix(line, expr)?;
                 }
                 TokTag::LBracket => {
-                    self.bump();
-                    let saved = self.allow_construct;
-                    self.allow_construct = true;
-                    self.suppress_newlines += 1;
-                    self.skip_newlines();
-                    let start = if self.check(&TokenKind::Colon) { None } else { Some(Box::new(self.parse_delimited_expr()?)) };
-                    if self.eat(&TokenKind::Colon) {
-                        self.skip_newlines();
-                        let stop = if self.check(&TokenKind::Colon) || self.check(&TokenKind::RBracket) { None } else { Some(Box::new(self.parse_delimited_expr()?)) };
-                        let step = if self.eat(&TokenKind::Colon) {
-                            self.skip_newlines();
-                            if self.check(&TokenKind::RBracket) { None } else { Some(Box::new(self.parse_delimited_expr()?)) }
-                        } else { None };
-                        self.expect(&TokenKind::RBracket, "']'")?;
-                        self.allow_construct = saved;
-                        self.suppress_newlines -= 1;
-                        expr = Expr { line, kind: ExprKind::Slice { object: Box::new(expr), start, stop, step } };
-                    } else {
-                        self.expect(&TokenKind::RBracket, "']'")?;
-                        self.allow_construct = saved;
-                        self.suppress_newlines -= 1;
-                        let index = start.expect("index checked above");
-                        expr = Expr { line, kind: ExprKind::Index(Box::new(expr), index) };
-                    }
+                    expr = self.parse_index_or_slice_postfix(line, expr)?;
                 }
                 TokTag::Other if self.check(&TokenKind::Dot) => {
                     self.bump();
@@ -1738,6 +1719,94 @@ impl Parser {
                 }
                 _ => return Ok(expr),
             }
+        }
+    }
+
+    fn parse_call_postfix(&mut self, line: usize, callee: Expr) -> PResult<Expr> {
+        self.bump();
+        let saved = self.allow_construct;
+        self.allow_construct = true;
+        self.suppress_newlines += 1;
+        self.skip_newlines();
+        let mut args: Vec<CallArg> = Vec::new();
+        let mut keyword_names: HashSet<String> = HashSet::new();
+        let mut seen_keyword = false;
+        if !self.check(&TokenKind::RParen) {
+            loop {
+                // Keyword argument: IDENT '=' expr. Only the single
+                // '=' token counts, so `f(a == 1)` stays positional.
+                let is_keyword = if matches!(self.peek().kind, TokenKind::Ident(_)) {
+                    let mut next = self.pos + 1;
+                    while matches!(self.tokens.get(next).map(|t| &t.kind), Some(TokenKind::Newline)) { next += 1; }
+                    matches!(self.tokens.get(next).map(|t| &t.kind), Some(TokenKind::Assign))
+                } else {
+                    false
+                };
+                if is_keyword {
+                    let name_line = self.peek().line;
+                    let name_col = self.peek().col;
+                    let name_span = self.peek().span;
+                    let name = match self.advance().kind {
+                        TokenKind::Ident(name) => name,
+                        _ => unreachable!(),
+                    };
+                    self.skip_newlines();
+                    self.bump(); // '='
+                    self.skip_newlines();
+                    if !keyword_names.insert(name.clone()) {
+                        return Err(ParseError {
+                            msg: format!("duplicate keyword argument '{}'", name),
+                            line: name_line,
+                            col: name_col,
+                            span: name_span,
+                            is_eof: false,
+                        });
+                    }
+                    seen_keyword = true;
+                    let value = self.parse_delimited_expr()?;
+                    args.push(CallArg { keyword: Some(name), expr: value });
+                } else {
+                    if seen_keyword {
+                        return Err(self.error("positional argument follows keyword argument"));
+                    }
+                    let value = self.parse_delimited_expr()?;
+                    args.push(CallArg { keyword: None, expr: value });
+                }
+                if !self.eat(&TokenKind::Comma) { break; }
+                self.skip_newlines();
+                if self.check(&TokenKind::RParen) { break; }
+            }
+        }
+        self.expect(&TokenKind::RParen, "')'")?;
+        self.allow_construct = saved;
+        self.suppress_newlines -= 1;
+        Ok(Expr { line, kind: ExprKind::Call(Box::new(callee), args) })
+    }
+
+    fn parse_index_or_slice_postfix(&mut self, line: usize, object: Expr) -> PResult<Expr> {
+        self.bump();
+        let saved = self.allow_construct;
+        self.allow_construct = true;
+        self.suppress_newlines += 1;
+        self.skip_newlines();
+        let start = if self.check(&TokenKind::Colon) { None } else { Some(Box::new(self.parse_delimited_expr()?)) };
+        if self.eat(&TokenKind::Colon) {
+            self.skip_newlines();
+            let stop = if self.check(&TokenKind::Colon) || self.check(&TokenKind::RBracket) { None } else { Some(Box::new(self.parse_delimited_expr()?)) };
+            let step = if self.eat(&TokenKind::Colon) {
+                self.skip_newlines();
+                if self.check(&TokenKind::RBracket) { None } else { Some(Box::new(self.parse_delimited_expr()?)) }
+            } else { None };
+            self.expect(&TokenKind::RBracket, "']'")?;
+            self.allow_construct = saved;
+            self.suppress_newlines -= 1;
+            Ok(Expr { line, kind: ExprKind::Slice { object: Box::new(object), start, stop, step } })
+        } else {
+            self.expect(&TokenKind::RBracket, "']'")?;
+            self.allow_construct = saved;
+            self.suppress_newlines -= 1;
+            let index = start.expect("index checked above");
+            Ok(Expr { line, kind: ExprKind::Index(Box::new(object), index) })
         }
     }
     /// if-expression: `if cond { expr } (elif cond { expr })* (else if_expr | else { expr })?`
@@ -1768,11 +1837,13 @@ impl Parser {
         self.suppress_newlines = saved;
         then_end?;
         let else_expr = if self.probe_after_newlines(&TokenKind::Elif) {
-            self.parse_if_expr(self.peek().line)?
+            let elif_line = self.peek().line;
+            self.with_depth(|p| p.parse_if_expr(elif_line))?
         } else if self.eat_else() {
             self.skip_newlines();
             if self.check(&TokenKind::If) {
-                self.parse_if_expr(self.peek().line)?
+                let if_line = self.peek().line;
+                self.with_depth(|p| p.parse_if_expr(if_line))?
             } else {
                 self.skip_newlines();
                 self.expect(&TokenKind::LBrace, "'{'")?;
@@ -1850,6 +1921,13 @@ impl Parser {
     }
 
     fn parse_pattern(&mut self, bindings: &mut HashSet<String>) -> PResult<Pattern> {
+        self.enter_nesting(EXPR_NESTING_COST)?;
+        let result = self.parse_pattern_inner(bindings);
+        self.nesting_cost -= EXPR_NESTING_COST;
+        result
+    }
+
+    fn parse_pattern_inner(&mut self, bindings: &mut HashSet<String>) -> PResult<Pattern> {
         match self.peek_tag() {
             TokTag::Ident => {
                 let first = match self.advance().kind {
@@ -2014,7 +2092,7 @@ impl Parser {
                     let mut sub_tokens = tokens;
                     let eof_span = sub_tokens.last().map(|t| Span::point(t.span.end)).unwrap_or(span);
                     sub_tokens.push(Token { kind: TokenKind::Eof, line: end_line, col: end_col, span: eof_span });
-                    let mut sub = Parser { tokens: sub_tokens, pos: 0, header_start: false, allow_construct: true, guard_no_lambda: false, line_strict: false, suppress_newlines: 0, await_context: self.await_context, paren_matches: std::cell::OnceCell::new() };
+                    let mut sub = Parser { tokens: sub_tokens, pos: 0, header_start: false, allow_construct: true, guard_no_lambda: false, line_strict: false, suppress_newlines: 0, await_context: self.await_context, paren_matches: std::cell::OnceCell::new(), nesting_cost: self.nesting_cost };
                     // The interpolation is closed by the lexer, so any parse
                     // error here is definite even if it points at the
                     // synthetic EOF token: it must not ask the REPL to keep
@@ -2083,81 +2161,88 @@ impl Parser {
                 }
             }
             TokTag::MatchKw => self.parse_match_expr(line),
-            TokTag::LParen => {
-                // In a guard, a parenthesized expression followed by the
-                // arm's arrow is not a lambda parameter list (D1).
-                if !self.guard_no_lambda && self.is_arrow_ahead() {
-                    let params = self.parse_params()?;
-                    self.expect_arrow()?;
-                    self.parse_arrow_function(line, params, false)
-                } else {
-                    self.bump();
-                    let saved = self.allow_construct;
-                    self.allow_construct = true;
-                    self.suppress_newlines += 1;
-                    let inner = self.parse_delimited_expr()?;
-                    self.expect(&TokenKind::RParen, "')'")?;
-                    self.allow_construct = saved;
-                    self.suppress_newlines -= 1;
-                    Ok(Expr { line, kind: ExprKind::Paren(Box::new(inner)) })
-                }
-            }
-            TokTag::LBracket => {
-                self.bump();
-                let saved = self.allow_construct;
-                self.allow_construct = true;
-                self.suppress_newlines += 1;
-                self.skip_newlines();
-                let mut items = Vec::new();
-                if !self.check(&TokenKind::RBracket) {
-                    loop {
-                        items.push(self.parse_delimited_expr()?);
-                        if !self.eat(&TokenKind::Comma) { break; }
-                        self.skip_newlines();
-                        if self.check(&TokenKind::RBracket) { break; }
-                    }
-                }
-                self.expect(&TokenKind::RBracket, "']'")?;
-                self.allow_construct = saved;
-                self.suppress_newlines -= 1;
-                Ok(Expr { line, kind: ExprKind::List(items) })
-            }
-            TokTag::LBrace => {
-                // A map literal at the very start of a block-header
-                // expression opens the block instead; parenthesize it.
-                if at_header_start {
-                    return Err(self.error("expected expression, found '{'"));
-                }
-                self.bump();
-                let saved = self.allow_construct;
-                self.allow_construct = true;
-                self.suppress_newlines += 1;
-                self.skip_newlines();
-                let mut pairs = Vec::new();
-                if !self.check(&TokenKind::RBrace) {
-                    loop {
-                        let key = self.parse_delimited_expr()?;
-                        self.expect(&TokenKind::Colon, "':'")?;
-                        self.skip_newlines();
-                        let value = self.parse_delimited_expr()?;
-                        pairs.push((key, value));
-                        if !self.eat(&TokenKind::Comma) { break; }
-                        self.skip_newlines();
-                        if self.check(&TokenKind::RBrace) { break; }
-                    }
-                }
-                self.expect(&TokenKind::RBrace, "'}'")?;
-                self.allow_construct = saved;
-                self.suppress_newlines -= 1;
-                Ok(Expr { line, kind: ExprKind::Map(pairs) })
-            }
+            TokTag::LParen => self.parse_paren_primary(line),
+            TokTag::LBracket => self.parse_list_primary(line),
+            TokTag::LBrace => self.parse_map_primary(line, at_header_start),
             TokTag::If => self.parse_if_expr(line),
             _ => {
                 let msg = format!("expected expression, found {}", describe(&self.peek().kind));
                 Err(self.error(msg))
             }
         }
-    }}
+    }
+
+    fn parse_paren_primary(&mut self, line: usize) -> PResult<Expr> {
+        // In a guard, a parenthesized expression followed by the
+        // arm's arrow is not a lambda parameter list (D1).
+        if !self.guard_no_lambda && self.is_arrow_ahead() {
+            let params = self.parse_params()?;
+            self.expect_arrow()?;
+            self.parse_arrow_function(line, params, false)
+        } else {
+            self.bump();
+            let saved = self.allow_construct;
+            self.allow_construct = true;
+            self.suppress_newlines += 1;
+            let inner = self.parse_delimited_expr()?;
+            self.expect(&TokenKind::RParen, "')'")?;
+            self.allow_construct = saved;
+            self.suppress_newlines -= 1;
+            Ok(Expr { line, kind: ExprKind::Paren(Box::new(inner)) })
+        }
+    }
+
+    fn parse_list_primary(&mut self, line: usize) -> PResult<Expr> {
+        self.bump();
+        let saved = self.allow_construct;
+        self.allow_construct = true;
+        self.suppress_newlines += 1;
+        self.skip_newlines();
+        let mut items = Vec::new();
+        if !self.check(&TokenKind::RBracket) {
+            loop {
+                items.push(self.parse_delimited_expr()?);
+                if !self.eat(&TokenKind::Comma) { break; }
+                self.skip_newlines();
+                if self.check(&TokenKind::RBracket) { break; }
+            }
+        }
+        self.expect(&TokenKind::RBracket, "']'")?;
+        self.allow_construct = saved;
+        self.suppress_newlines -= 1;
+        Ok(Expr { line, kind: ExprKind::List(items) })
+    }
+
+    fn parse_map_primary(&mut self, line: usize, at_header_start: bool) -> PResult<Expr> {
+        // A map literal at the very start of a block-header
+        // expression opens the block instead; parenthesize it.
+        if at_header_start {
+            return Err(self.error("expected expression, found '{'"));
+        }
+        self.bump();
+        let saved = self.allow_construct;
+        self.allow_construct = true;
+        self.suppress_newlines += 1;
+        self.skip_newlines();
+        let mut pairs = Vec::new();
+        if !self.check(&TokenKind::RBrace) {
+            loop {
+                let key = self.parse_delimited_expr()?;
+                self.expect(&TokenKind::Colon, "':'")?;
+                self.skip_newlines();
+                let value = self.parse_delimited_expr()?;
+                pairs.push((key, value));
+                if !self.eat(&TokenKind::Comma) { break; }
+                self.skip_newlines();
+                if self.check(&TokenKind::RBrace) { break; }
+            }
+        }
+        self.expect(&TokenKind::RBrace, "'}'")?;
+        self.allow_construct = saved;
+        self.suppress_newlines -= 1;
+        Ok(Expr { line, kind: ExprKind::Map(pairs) })
+    }
+}
 #[cfg(test)]
 mod tests;
 
