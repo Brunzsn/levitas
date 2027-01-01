@@ -2017,16 +2017,16 @@ impl<'w> Checker<'w> {
             let pre_covered = !scrutinee_never
                 && !total_covered
                 && pattern_pre_covered(&shape, &coverage, &arm.pattern);
-            let use_original_scrutinee = ((total_covered || pre_covered)
+            let use_original_scrutinee = (total_covered || pre_covered)
                 && matches!(
                     &arm.pattern,
                     AstPattern::NoneLit
                         | AstPattern::BoolLit(_)
                         | AstPattern::Variant { .. }
-                ))
-                || (matches!(&arm.pattern, AstPattern::TypedBinding { .. }) && remaining != s);
+                        | AstPattern::TypedBinding { .. }
+                );
             let bind_scrutinee = if use_original_scrutinee {
-                // Unreachable arms still get their patterns checked for
+                // Already-covered arms still get their patterns checked for
                 // diagnostics, but validate them against the original
                 // scrutinee type rather than a narrowed remainder.
                 s.clone()
@@ -2090,7 +2090,11 @@ impl<'w> Checker<'w> {
             let arm_type_resolved = self.resolve(&arm_ty);
             results.push(arm_type_resolved);
             arm_checks.push(ArmCheck { summary, guarded, arm_line });
-            if !unreachable_arm {
+            if !unreachable_arm || scrutinee_never {
+                // A never scrutinee marks every arm unreachable, but the
+                // existing flow assignments still have to survive into the
+                // unreachable continuation (mark_flow_unreachable preserves
+                // assigned variables).
                 arm_exits.push(exit_flow);
             }
         }

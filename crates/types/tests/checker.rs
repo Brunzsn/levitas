@@ -2556,6 +2556,47 @@ function guarded_duplicate_after_coverage(b: bool, c: bool) -> int {
 }
 
 #[test]
+fn never_match_preserves_assigned_flow_for_dead_code() {
+    check_ok(
+        r#"
+function die() -> never { throw "x" }
+function assigned_before(before: int) -> none {
+    x = before
+    match die() { _ => {} }
+    print(x)
+}
+function assigned_in_arm() -> none {
+    match die() { _ => { x = 1 } }
+    print(x)
+}
+"#,
+    );
+}
+
+#[test]
+fn typed_match_arm_after_optional_narrowing_uses_narrowed_type() {
+    check_ok(
+        r#"
+function nested_optional(m: map<string, int?>) -> int {
+    return match m.get("k") {
+        none => 0
+        v: int? => 1
+    }
+}
+function nested_optional_uses_binding(m: map<string, int?>) -> int {
+    return match m.get("k") {
+        none => 0
+        v: int? => match v {
+            none => 1
+            n: int => n
+        }
+    }
+}
+"#,
+    );
+}
+
+#[test]
 fn native_module_options_gate_resolution_precedence_and_std_subset() {
     use levitas_core::host::{Arity, HostContext, NativeModule, NativeResult};
     use levitas_core::Value;
