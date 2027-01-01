@@ -2015,8 +2015,18 @@ impl Parser {
                     let eof_span = sub_tokens.last().map(|t| Span::point(t.span.end)).unwrap_or(span);
                     sub_tokens.push(Token { kind: TokenKind::Eof, line: end_line, col: end_col, span: eof_span });
                     let mut sub = Parser { tokens: sub_tokens, pos: 0, header_start: false, allow_construct: true, guard_no_lambda: false, line_strict: false, suppress_newlines: 0, await_context: self.await_context, paren_matches: std::cell::OnceCell::new() };
-                    let expr = sub.parse_expr()?;
-                    sub.expect(&TokenKind::Eof, "end of input")?;
+                    // The interpolation is closed by the lexer, so any parse
+                    // error here is definite even if it points at the
+                    // synthetic EOF token: it must not ask the REPL to keep
+                    // reading continuation lines for a completed f-string.
+                    let expr = sub.parse_expr().map_err(|mut error| {
+                        error.is_eof = false;
+                        error
+                    })?;
+                    sub.expect(&TokenKind::Eof, "end of input").map_err(|mut error| {
+                        error.is_eof = false;
+                        error
+                    })?;
                     out.push(FormattedPart::Expr(expr));
                 }
             }
