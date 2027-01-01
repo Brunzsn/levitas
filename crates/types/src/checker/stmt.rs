@@ -203,6 +203,13 @@ impl<'w> Checker<'w> {
                     flow.assigned.clear();
                 }
                 self.set_current_flow(flow.clone());
+                if pattern_is_destructuring(pattern) {
+                    // Loop destructuring binds each element with a runtime
+                    // shape/type/length check that can throw before the body
+                    // or later statements run; record the flow entering the
+                    // binding operation.
+                    self.record_throw_completion(flow.clone());
+                }
                 self.enter_loop();
                 self.bind_expr_pattern(pattern, &elem, &mut flow, Site::line(stmt.line), BindingOrigin::Loop);
                 self.set_current_flow(flow);
@@ -260,8 +267,12 @@ impl<'w> Checker<'w> {
                         );
                     }
                     self.flow_mark_assigned(name);
+                } else {
+                    // Top-level function bodies are checked in the pending
+                    // pass, but the module-global binding itself is initialized
+                    // when this definition statement executes.
+                    self.flow_mark_assigned(name);
                 }
-                // Top-level function bodies are checked in the pending pass.
             }
             StmtKind::EnumDecl { name, .. } => {
                 if self.in_function() {
@@ -605,11 +616,10 @@ impl<'w> Checker<'w> {
                     self.mark_flow_unreachable();
                 } else if !info.readonly_error {
                     match &info.root {
-                        RootKind::Local { name, simple } if *simple => {
+                        RootKind::Local { name, simple } | RootKind::GlobalOwn { name, simple }
+                            if *simple =>
+                        {
                             self.flow_mark_assigned(name);
-                        }
-                        RootKind::GlobalOwn { name, simple } if *simple => {
-                            self.flow_clear_refined(name);
                         }
                         _ => {}
                     }
@@ -742,6 +752,19 @@ impl<'w> Checker<'w> {
             match binding.kind {
                 GlobalKind::OwnValue | GlobalKind::OwnFunction | GlobalKind::OwnInferred => {
                     root_kind = RootKind::GlobalOwn { name: root_name.clone(), simple };
+                    if !in_func
+                        && !(is_set && simple)
+                        && !self.top_flow.assigned.contains(&root_name)
+                    {
+                        self.error_at(
+                            site,
+                            format!(
+                                "global variable '{}' is used before assignment",
+                                root_name
+                            ),
+                        );
+                        readonly_error = true;
+                    }
                     let ty = if simple {
                         self.resolve(&binding.ty)
                     } else {
@@ -1173,6 +1196,14 @@ fn decompose_place(expr: &Expr, segs: &mut Vec<PlaceSeg>) -> Option<String> {
             Some(root)
         }
         _ => None,
+    }
+}
+
+fn pattern_is_destructuring(pattern: &Expr) -> bool {
+    match &pattern.kind {
+        ExprKind::Paren(inner) => pattern_is_destructuring(inner),
+        ExprKind::List(_) => true,
+        _ => false,
     }
 }
 

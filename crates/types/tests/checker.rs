@@ -467,6 +467,140 @@ function main() -> none {
     check_ok("function main() -> none { xs: list<string> = [\"a\"]\n xs.sort()\n }");
 }
 
+#[test]
+fn constraint_checks_distinguish_generic_instantiations() {
+    // Issue #229: Q<int> and Q<(x: int) -> int> are distinct instantiations of
+    // the same nominal record. Checking the good field first must not mark the
+    // nominal id as satisfied for every argument list.
+    err_contains(
+        r#"
+record Q<T> { v: T }
+record R { good: Q<int>, bad: Q<(x: int) -> int> }
+function main() -> none {
+    m: map<R, int> = {}
+}
+"#,
+        "does not satisfy Key",
+    );
+    // Reversing declaration order rejects the bad field directly as a control.
+    err_contains(
+        "record Q<T> { v: T }\nrecord R { bad: Q<(x: int) -> int>, good: Q<int> }\nfunction main() -> none { m: map<R, int> = {} }",
+        "does not satisfy Key",
+    );
+    // Good-only control must still be accepted.
+    check_ok(
+        "record Q<T> { v: T }\nrecord R { good: Q<int> }\nfunction main() -> none { m: map<R, int> = {} }",
+    );
+    // Enum variant payloads share the same visited-key issue.
+    err_contains(
+        "record Q<T> { v: T }\nenum E { Ok { good: Q<int>, bad: Q<(x: int) -> int> }, Empty }\nfunction main() -> none { m: map<E, int> = {} }",
+        "does not satisfy Key",
+    );
+    check_ok(
+        "record Q<T> { v: T }\nenum E { Ok { good: Q<int> }, Empty }\nfunction main() -> none { m: map<E, int> = {} }",
+    );
+    // Eq uses the same structural walk: Q<int> satisfies Eq but Q<U> with an
+    // unconstrained generic parameter does not.
+    err_contains(
+        r#"
+record Q<T> { v: T }
+record R<U> { good: Q<int>, bad: Q<U> }
+function f<U>(a: R<U>, b: R<U>) -> bool {
+    return a == b
+}
+"#,
+        "does not satisfy Eq",
+    );
+    check_ok(
+        r#"
+record Q<T> { v: T }
+record R<U> { good: Q<int> }
+function f<U>(a: R<U>, b: R<U>) -> bool {
+    return a == b
+}
+"#,
+    );
+}
+
+#[test]
+fn recursive_generic_constraint_checks_terminate_and_respect_arguments() {
+    // Regular recursive generic nominal types still terminate.
+    check_ok(
+        r#"
+enum Tree<T> {
+    Leaf { value: T },
+    Node { left: Tree<T>, right: Tree<T> },
+}
+function main() -> none {
+    m: map<Tree<int>, int> = {}
+}
+"#,
+    );
+    err_contains(
+        r#"
+enum Tree<T> {
+    Leaf { value: T },
+    Node { left: Tree<T>, right: Tree<T> },
+}
+function main() -> none {
+    m: map<Tree<(x: int) -> int>, int> = {}
+}
+"#,
+        "does not satisfy Key",
+    );
+    check_ok(
+        r#"
+record Node<T> { value: T, next: Node<T>? }
+function main() -> none {
+    m: map<Node<int>, int> = {}
+}
+"#,
+    );
+    err_contains(
+        r#"
+record Node<T> { value: T, next: Node<T>? }
+function main() -> none {
+    m: map<Node<(x: int) -> int>, int> = {}
+}
+"#,
+        "does not satisfy Key",
+    );
+    // Non-regular recursive instantiation growth must also terminate: the
+    // constraint-relevant identity of the instantiation repeats even though
+    // the syntactic argument type grows.
+    check_ok(
+        r#"
+record Grow<T> { next: Grow<list<T>> }
+function main() -> none {
+    m: map<Grow<int>, int> = {}
+}
+"#,
+    );
+    err_contains(
+        r#"
+record Grow<T> { next: Grow<list<T>>, value: T }
+function main() -> none {
+    m: map<Grow<(x: int) -> int>, int> = {}
+}
+"#,
+        "does not satisfy Key",
+    );
+    // Open solver-variable arguments (empty list element type) must also
+    // collapse growing recursive instantiation to a finite key while still
+    // preserving variable side effects and unresolved-variable diagnostics.
+    err_contains(
+        r#"
+record Grow<T> { value: T, next: Grow<list<T>>? }
+function main() -> none {
+    g = Grow { value: [], next: none }
+    m = {g: 1}
+    print(m)
+}
+"#,
+        "cannot infer",
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Optionals, narrowing, type tests, any
 // ---------------------------------------------------------------------------
@@ -706,6 +840,80 @@ function g(c: bool) -> int {
     err_contains("function f(c: bool) -> int { while c { y = x\n x = 1 }\n return 0 }", "used before assignment");
     err_contains("function f(xs: list<int>) -> int { for z in xs {}\n return z }", "used before assignment");
     err_contains("function f() -> int { x: int? = none\n return x + 1 }", "cannot be applied");
+}
+
+#[test]
+fn definite_assignment_checked_for_top_level_module_globals() {
+    // Predeclared typed globals are not readable before initialization.
+    err_contains(
+        "print(x)\nx: int = 1",
+        "global variable 'x' is used before assignment",
+    );
+    err_contains(
+        "_y = x\nx: int = 1",
+        "global variable 'x' is used before assignment",
+    );
+    // Place reads also require initialization.
+    err_contains(
+        "x += 1\nx: int = 0",
+        "global variable 'x' is used before assignment",
+    );
+    err_contains(
+        "x[0] = 1\nx: list<int> = [0]",
+        "global variable 'x' is used before assignment",
+    );
+    err_contains(
+        "x.append(1)\nx: list<int> = []",
+        "global variable 'x' is used before assignment",
+    );
+    // Conditional, loop, and catch bindings are not definite after the construct.
+    err_contains(
+        "function _flag() -> bool { return false }\nif _flag() { x: int = 1 }\nprint(x)",
+        "global variable 'x' is used before assignment",
+    );
+    err_contains(
+        "function _flag() -> bool { return false }\nwhile _flag() { x: int = 1 }\nprint(x)",
+        "global variable 'x' is used before assignment",
+    );
+    err_contains(
+        "function _flag() -> bool { return false }\nif _flag() { _x = 1 }\nprint(_x)",
+        "global variable '_x' is used before assignment",
+    );
+    err_contains(
+        "for _i in [1] { }\nprint(_i)",
+        "global variable '_i' is used before assignment",
+    );
+    err_contains(
+        "function _may() -> int { return 1 }\ntry { _may() } catch _e { }\nprint(_e)",
+        "global variable '_e' is used before assignment",
+    );
+    // A top-level function name is initialized when its definition runs.
+    err_contains(
+        "print(f())\nfunction f() -> int { return 1 }",
+        "global variable 'f' is used before assignment",
+    );
+    // Definite assignment accepts fully initialized paths.
+    check_ok(
+        r#"
+if true { x: int = 1 }
+print(x)
+function _flag() -> bool { return false }
+if _flag() { y: int = 1 } else { y: int = 2 }
+print(y)
+while true { z: int = 1; break }
+print(z)
+for _i in [1] { print(_i) }
+function f() -> int { return 1 }
+print(f())
+function later() -> int { return w }
+w: int = 1
+print(later())
+"#,
+    );
+    // A simple assignment initializes a predeclared global even when the
+    // typed binding appears later textually.
+    check_ok("_x = 1\nprint(_x)\n_x: int = 2\nprint(_x)");
+    check_ok("[_a, _b] = [1, 2]\nprint(_a, _b)");
 }
 
 #[test]
@@ -1701,6 +1909,138 @@ function f(lib: list<int>) -> none {
 }
 
 #[test]
+fn local_and_captured_value_bindings_shadow_type_paths() {
+    check_ok(
+        r#"
+enum E { A }
+record R { A: int }
+record Q { first: int }
+Pair: Q = Q { first: 7 }
+function by_param(E: R) -> int { return E.A }
+function by_local(r: R) -> int {
+    E = r
+    return E.A
+}
+function by_capture(E: R) -> int {
+    f = () => E.A
+    return f()
+}
+function map_value_shadow(R: map<string, int>) -> int { return R.A }
+function global_prelude_shadow() -> int { return Pair.first }
+function main() -> none {
+    print(by_param(R { A: 41 }), by_local(R { A: 42 }), by_capture(R { A: 43 }))
+}
+"#,
+    );
+    // A local value binding shadows the prelude record name too, while the
+    // caller can still construct the unshadowed prelude record.
+    check_ok(
+        r#"
+function prelude_param(Pair: Pair<int, int>) -> int { return Pair.first }
+function make_pair() -> Pair<int, int> { return Pair { first: 44, second: 45 } }
+function main() -> none { print(prelude_param(make_pair())) }
+"#,
+    );
+    err_contains(
+        "enum E { A }\nrecord R { A: int }\nfunction f(E: R) -> E { return E.A }",
+        "type mismatch",
+    );
+    err_contains(
+        "enum E { A }\nfunction f(E: E) -> int { return E.A }",
+        "cannot access '.A' on enum E",
+    );
+}
+
+#[test]
+fn local_value_bindings_shadow_construction_heads() {
+    err_contains(
+        "enum E { A }\nfunction f(E: int) -> E { return E.A {} }",
+        "unknown record or enum type in construction",
+    );
+    err_contains(
+        "record R { x: int }\nfunction f(R: int) -> R { return R { x: 1 } }",
+        "construction head must name a record or enum type",
+    );
+    err_contains(
+        "function f(Pair: Pair<int, int>) -> Pair<int, int> { return Pair { first: 1, second: 2 } }",
+        "construction head must name a record or enum type",
+    );
+    err_contains(
+        r#"
+record R { x: int }
+function f(R: int) -> int {
+    g = function() -> R { return R { x: 1 } }
+    return 0
+}
+"#,
+        "construction head must name a record or enum type",
+    );
+}
+
+#[test]
+fn local_and_captured_value_bindings_shadow_pattern_enum_heads() {
+    err_contains(
+        "enum E { A }\nrecord R { A: int }\nfunction f(x: E, E: R) -> int { return match x { E.A => 1 } }",
+        "variant pattern head 'E' is shadowed by a local binding, not an enum type",
+    );
+    err_contains(
+        r#"
+enum E { A }
+function outer(E: int) -> int {
+    function g(x: E) -> int { return match x { E.A => 1 } }
+    return 0
+}
+"#,
+        "variant pattern head 'E' is shadowed by a captured binding, not an enum type",
+    );
+}
+
+#[test]
+fn shadowed_imported_types_and_namespace_pattern_paths() {
+    let project = TempProject::new("type_path_shadow");
+    project.write("levitas.toml", "");
+    project.write(
+        "lib.lv",
+        "enum E { A }\nrecord R { A: int }\nrecord Q { first: int }\nPair: Q = Q { first: 5 }\n",
+    );
+    let ok_import_type = project.write(
+        "ok_import_type.lv",
+        r#"
+from lib import E, R
+function f(E: R) -> int { return E.A }
+function main() -> none { print(f(R { A: 41 })) }
+"#,
+    );
+    project_check_ok(&project, &ok_import_type);
+    let ok_prelude = project.write(
+        "ok_prelude.lv",
+        r#"
+from lib import Pair
+function f() -> int { return Pair.first }
+"#,
+    );
+    project_check_ok(&project, &ok_prelude);
+    let err_ns_pattern = project.write(
+        "err_ns_pattern.lv",
+        r#"
+import lib
+function f(x: lib.E, lib: int) -> int {
+    return match x { lib.E.A => 1 }
+}
+"#,
+    );
+    let result = project_check_err(&project, &err_ns_pattern);
+    assert!(
+        result.diagnostics.iter().any(|d| d
+            .message
+            .contains("variant pattern head 'lib' is shadowed by a local binding, not a module namespace")),
+        "{:?}",
+        result.diagnostics
+    );
+}
+
+
+#[test]
 fn inferred_never_functions_propagate_bottom() {
     check_ok(
         r#"
@@ -1721,6 +2061,137 @@ function value() -> int { return _die() }
     err_contains(
         "function _spin() { while true { } }\nfunction f(c: bool) -> int { if c { _spin() } }",
         "missing return",
+    );
+}
+
+#[test]
+fn inferred_return_not_widened_after_caller_constrains_it() {
+    // Issue #224: a caller checked before the unannotated callee body binds
+    // the fresh return variable to int. Falling off the end must report a
+    // missing return rather than silently rebinding the variable to int?.
+    err_contains(
+        r#"
+function main() -> none {
+    x: int = _f()
+    print(x + 1)
+}
+function _f() {
+}
+main()
+"#,
+        "missing return",
+    );
+    // The same applies when the body itself returns a value on some paths.
+    err_contains(
+        r#"
+function main() -> none {
+    x: int = _f(true)
+    print(x + 1)
+}
+function _f(c: bool) {
+    if c { return 1 }
+}
+main()
+"#,
+        "missing return",
+    );
+    // Reverse declaration order still rejects the none mismatch.
+    err_contains(
+        r#"
+function _f() {
+}
+function main() -> none {
+    x: int = _f()
+    print(x + 1)
+}
+main()
+"#,
+        "type mismatch",
+    );
+    // An optional expected type admits none and remains valid.
+    check_ok(
+        r#"
+function main() -> none {
+    x: int? = _f()
+    if x != none { print(x) }
+}
+function _f() {
+}
+main()
+"#,
+    );
+    // A concrete never constraint is not silently overwritten by none either.
+    err_contains(
+        r#"
+function main() -> none {
+    x: never = _f()
+    print(x)
+}
+function _f() {
+}
+main()
+"#,
+        "missing return",
+    );
+    // Async calls constrain the unannotated return variable the same way.
+    err_contains(
+        r#"
+async function main() -> none {
+    t: task<int> = _f()
+    print(await t)
+}
+async function _f() {
+}
+"#,
+        "missing return",
+    );
+}
+
+#[test]
+fn unconstrained_inferred_return_still_widens_to_optional() {
+    // Without an earlier non-optional constraint, falling off the end still
+    // infers T? from the returned value.
+    check_ok(
+        r#"
+function _f(c: bool) {
+    if c { return 1 }
+}
+function main() -> none {
+    x: int? = _f(true)
+    if x != none { print(x) }
+}
+main()
+"#,
+    );
+    // A later caller that requires int rejects the inferred optional type.
+    err_contains(
+        r#"
+function _f(c: bool) {
+    if c { return 1 }
+}
+function main() -> none {
+    x: int = _f(true)
+    print(x + 1)
+}
+main()
+"#,
+        "type mismatch",
+    );
+    // Widening must reach the representative variable of a generic alias, so
+    // later uses of the earlier call result see int? instead of stale int.
+    err_contains(
+        r#"
+function _id<T>(x: T) -> T { return x }
+function _f(c: bool) {
+    if c { return 1 }
+}
+_y = _id(_f())
+function _later() -> none {
+    print(_y + 1)
+}
+_later()
+"#,
+        "cannot be applied",
     );
 }
 
@@ -2374,6 +2845,303 @@ function f() -> int {
         "enum E { A }\nfunction may() -> int { throw \"x\" }\nfunction f(e: E) -> int { try { match e { E.A => 0 }\n x = 1\n may() } catch err { return x }\n return 0 }",
         "used before assignment",
     );
+}
+
+#[test]
+fn for_loop_destructuring_records_throw_entry_flow() {
+    err_contains(
+        r#"
+function may() -> int { return 1 }
+function f() -> int {
+    try {
+        for [a] in [[1], [2, 3]] { }
+        x = 1
+        may()
+    } catch e { return x }
+    return 0
+}
+"#,
+        "used before assignment",
+    );
+    err_contains(
+        r#"
+function may() -> int { return 1 }
+function f(items: list<list<int>>) -> int {
+    try {
+        for [a, b] in items { }
+        x = 1
+        may()
+    } catch e { return x }
+    return 0
+}
+"#,
+        "used before assignment",
+    );
+    check_ok(
+        r#"
+function may() -> int { return 1 }
+function f() -> int {
+    try {
+        x = 1
+        for [a] in [[1], [2, 3]] { }
+        may()
+    } catch e { return x }
+    return 0
+}
+"#,
+    );
+    // A simple loop binding cannot fail on element shape, so it must not
+    // manufacture a pre-assignment throw snapshot.
+    check_ok(
+        r#"
+function may() -> int { return 1 }
+function f() -> int {
+    try {
+        for a in [[1], [2, 3]] { }
+        x = 1
+        may()
+    } catch e { return x }
+    return 0
+}
+"#,
+    );
+}
+
+#[test]
+fn duplicate_match_arms_after_bool_and_enum_coverage_are_unreachable() {
+    let bool_result = check_ok(
+        r#"
+function may() -> int { return 1 }
+function unreachable_throw_pollution(b: bool) -> int {
+    try {
+        match b {
+            true => {}
+            false => {}
+            true => { may() }
+        }
+        x = 1
+        may()
+    } catch e { return x }
+    return 0
+}
+function duplicate_arm_does_not_pollute_flow(b: bool) -> int {
+    match b {
+        true => { x = 1 }
+        false => { x = 2 }
+        true => { }
+    }
+    return x
+}
+function reachable_arm_throw_snapshot(b: bool) -> int {
+    try {
+        match b {
+            true => { x = 1; may() }
+            false => { x = 2 }
+        }
+    } catch e { return x }
+    return 0
+}
+"#,
+    );
+    let bool_warnings = bool_result
+        .diagnostics
+        .iter()
+        .filter(|d| d.message.contains("unreachable match arm"))
+        .count();
+    assert_eq!(bool_warnings, 2, "{:?}", bool_result.diagnostics);
+
+    let enum_result = check_ok(
+        r#"
+enum E { A, B }
+function may() -> int { return 1 }
+function unreachable_enum_throw_pollution(e: E) -> int {
+    try {
+        x = 1
+        match e {
+            E.A => {}
+            E.B => {}
+            E.A => { may() }
+        }
+        may()
+    } catch err { return x }
+    return 0
+}
+function duplicate_enum_arm_does_not_pollute_flow(e: E) -> int {
+    match e {
+        E.A => { x = 1 }
+        E.B => { x = 2 }
+        E.A => { }
+    }
+    return x
+}
+"#,
+    );
+    let enum_warnings = enum_result
+        .diagnostics
+        .iter()
+        .filter(|d| d.message.contains("unreachable match arm"))
+        .count();
+    assert_eq!(enum_warnings, 2, "{:?}", enum_result.diagnostics);
+
+    let optional_result = check_ok(
+        r#"
+enum E { A, B }
+function optional_bool(x: bool?) -> int {
+    match x {
+        none => { y = 1 }
+        true => { y = 2 }
+        false => { y = 3 }
+        true => { }
+    }
+    return y
+}
+function optional_enum(e: E?) -> int {
+    match e {
+        none => { y = 1 }
+        E.A => { y = 2 }
+        E.B => { y = 3 }
+        E.A => { }
+    }
+    return y
+}
+"#,
+    );
+    let optional_warnings = optional_result
+        .diagnostics
+        .iter()
+        .filter(|d| d.message.contains("unreachable match arm"))
+        .count();
+    assert_eq!(optional_warnings, 2, "{:?}", optional_result.diagnostics);
+
+    let typed_optional = check_ok(
+        r#"
+function optional_typed_after_none(x: int?) -> int {
+    return match x {
+        none => 0
+        v: int => v + 1
+    }
+}
+function optional_typed_duplicate_after_coverage(x: bool?) -> int {
+    return match x {
+        b: bool => 1
+        none => 0
+        c: bool => 2
+    }
+}
+"#,
+    );
+    let typed_warnings = typed_optional
+        .diagnostics
+        .iter()
+        .filter(|d| d.message.contains("unreachable match arm"))
+        .count();
+    assert_eq!(typed_warnings, 1, "{:?}", typed_optional.diagnostics);
+
+    err_contains(
+        r#"
+function may() -> int { return 1 }
+function f(b: bool) -> int {
+    try {
+        match b {
+            true => {}
+            false => {}
+            true => { x = 1; throw "dup" }
+        }
+        for [a] in [[1], [2, 3]] { }
+        may()
+    } catch e { return x }
+    return 0
+}
+"#,
+        "used before assignment",
+    );
+
+    let guarded = check_ok(
+        r#"
+function guarded_arms_are_reachable(b: bool, c: bool) -> int {
+    match b {
+        true if c => { x = 1 }
+        true => { x = 2 }
+        false => { x = 3 }
+    }
+    return x
+}
+function guarded_duplicate_after_coverage(b: bool, c: bool) -> int {
+    return match b {
+        true => 1
+        false => 2
+        true if c => 3
+    }
+}
+"#,
+    );
+    let guarded_warnings: Vec<_> = guarded
+        .diagnostics
+        .iter()
+        .filter(|d| d.message.contains("unreachable match arm"))
+        .collect();
+    assert_eq!(guarded_warnings.len(), 1, "{:?}", guarded.diagnostics);
+}
+
+#[test]
+fn never_match_preserves_assigned_flow_for_dead_code() {
+    check_ok(
+        r#"
+function die() -> never { throw "x" }
+function assigned_before(before: int) -> none {
+    x = before
+    match die() { _ => {} }
+    print(x)
+}
+function assigned_in_arm() -> none {
+    match die() { _ => { x = 1 } }
+    print(x)
+}
+"#,
+    );
+}
+
+#[test]
+fn typed_match_arm_after_optional_narrowing_uses_narrowed_type() {
+    let result = check_ok(
+        r#"
+function nested_optional(m: map<string, int?>) -> int {
+    return match m.get("k") {
+        none => 0
+        v: int? => 1
+    }
+}
+function nested_optional_uses_binding(m: map<string, int?>) -> int {
+    return match m.get("k") {
+        none => 0
+        v: int? => match v {
+            none => 1
+            n: int => n
+        }
+    }
+}
+function nested_optional_duplicate_arm(m: map<string, int?>) -> int {
+    return match m.get("k") {
+        none => 0
+        v: int? => 1
+        w: int? => 2
+    }
+}
+function covered_typed_arm_before_none(x: int?) -> int {
+    return match x {
+        v: int => 0
+        w: int => 1
+        none => 0
+    }
+}
+"#,
+    );
+    let warnings = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.message.contains("unreachable match arm"))
+        .count();
+    assert_eq!(warnings, 2, "{:?}", result.diagnostics);
 }
 
 #[test]

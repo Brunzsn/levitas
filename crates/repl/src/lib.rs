@@ -123,7 +123,7 @@ pub fn run_io<R: BufRead, W: Write, E: Write>(
                         (name, value)
                     })
                     .collect();
-                let result = interp.run_repl(&stmts);
+                let result = interp.run_repl_with_snapshot(&stmts, checked.source_snapshot());
                 match result {
                     Ok(value) => {
                         checker.reconcile_after_execution(

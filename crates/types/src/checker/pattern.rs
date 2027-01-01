@@ -1,4 +1,4 @@
-use super::{Checker, FlowState, Site};
+use super::{Checker, FlowState, GlobalKind, Site};
 use crate::ty::{
     Constraints, HostKind, Ty, TypeExport,
 };
@@ -445,27 +445,7 @@ impl<'w> Checker<'w> {
             }
             Pattern::TypedBinding { name, ty } => {
                 let target = self.resolve_type(ty, super::types::TypeMode::Boundary);
-                let site_t = self.site_type(ty);
-                self.validate_type_test(&s, &target, site_t);
-                summary.narrow = Some(target.clone());
-                // Coverage relative to the scrutinee type. A typed binding is
-                // only exhaustive when the runtime type test is guaranteed to
-                // succeed for every value of that type; mere compatibility
-                // (a test that could succeed) is not coverage.
-                if let Ty::Optional(inner) = &s {
-                    summary.covers_none = self.type_always_matches(&Ty::None, &target);
-                    summary.covers_present = self.type_always_matches(inner, &target);
-                    summary.is_irrefutable =
-                        summary.covers_none && summary.covers_present;
-                } else if self.type_always_matches(&s, &target) {
-                    summary.is_irrefutable = true;
-                    summary.covers_none = true;
-                    summary.covers_present = true;
-                }
-                if name != "_" {
-                    self.bind_pattern_name(name, &target, flow, site, BindingOrigin::MatchTyped);
-                    flow.refined.insert(name.clone(), target.clone());
-                }
+                return self.bind_typed_match_pattern(name, ty, &target, &s, flow, site);
             }
             Pattern::NoneLit => {
                 let compatible = match &s {
@@ -631,6 +611,60 @@ impl<'w> Checker<'w> {
         summary
     }
 
+    /// Coverage summary a typed binding with resolved `target` would have
+    /// against `scrutinee_ty`, without emitting diagnostics or bindings.
+    pub(crate) fn typed_binding_summary(
+        &mut self,
+        scrutinee_ty: &Ty,
+        target: &Ty,
+    ) -> PatternSummary {
+        let s = self.resolve(scrutinee_ty);
+        let mut summary = PatternSummary::default();
+        summary.narrow = Some(target.clone());
+        // A typed binding only covers a case when the runtime type test is
+        // guaranteed to succeed for every value of the scrutinee type; mere
+        // compatibility (a test that could succeed) is not coverage.
+        if let Ty::Optional(inner) = &s {
+            summary.covers_none = self.type_always_matches(&Ty::None, target);
+            summary.covers_present = self.type_always_matches(inner, target);
+            summary.is_irrefutable = summary.covers_none && summary.covers_present;
+        } else if self.type_always_matches(&s, target) {
+            summary.is_irrefutable = true;
+            summary.covers_none = true;
+            summary.covers_present = true;
+        }
+        summary
+    }
+
+    pub(crate) fn bind_typed_match_pattern(
+        &mut self,
+        name: &str,
+        ty: &levitas_syntax::ast::Type,
+        target: &Ty,
+        scrutinee_ty: &Ty,
+        flow: &mut FlowState,
+        site: Site,
+    ) -> PatternSummary {
+        let s = self.resolve(scrutinee_ty);
+        let site_t = self.site_type(ty);
+        self.validate_type_test(&s, target, site_t);
+        let summary = self.typed_binding_summary(&s, target);
+        if name != "_" {
+            self.bind_pattern_name(name, target, flow, site, BindingOrigin::MatchTyped);
+            flow.refined.insert(name.to_string(), target.clone());
+        }
+        summary
+    }
+
+    /// Test whether a runtime type test would be accepted without committing
+    /// any diagnostics.
+    pub(crate) fn type_test_valid(&mut self, scrutinee: &Ty, target: &Ty, site: Site) -> bool {
+        let before = self.diagnostics.len();
+        let ok = self.validate_type_test(scrutinee, target, site);
+        self.diagnostics.truncate(before);
+        ok
+    }
+
     fn fresh_enum_args(
         &mut self,
         params: &[crate::ty::TypeParamDef],
@@ -664,6 +698,21 @@ impl<'w> Checker<'w> {
                 self.error_at(site, format!("type parameter '{}' is not an enum declaration", name));
                 return None;
             }
+            if let Some(shadow) = self.value_binding_shadow(name) {
+                let type_exists = self.module.own_types.contains_key(name)
+                    || self.module.imported_types.contains_key(name)
+                    || self.world.prelude_type(name).is_some();
+                if type_exists {
+                    self.error_at(
+                        site,
+                        format!(
+                            "variant pattern head '{}' is shadowed by a {} binding, not an enum type",
+                            name, shadow
+                        ),
+                    );
+                    return None;
+                }
+            }
             self.module
                 .own_types
                 .get(name)
@@ -673,7 +722,24 @@ impl<'w> Checker<'w> {
         } else if head.len() == 2 {
             let ns_name = &head[0];
             let type_name = &head[1];
-            let Some(ns) = self.module.namespaces.get(ns_name).cloned() else {
+            let Some(ns) = self.visible_namespace(ns_name) else {
+                if let Some(shadow) = self.value_binding_shadow(ns_name) {
+                    let shadows_import = self
+                        .module
+                        .globals
+                        .get(ns_name)
+                        .is_some_and(|b| b.kind == GlobalKind::ImportNamespace);
+                    if shadows_import {
+                        self.error_at(
+                            site,
+                            format!(
+                                "variant pattern head '{}' is shadowed by a {} binding, not a module namespace",
+                                ns_name, shadow
+                            ),
+                        );
+                        return None;
+                    }
+                }
                 self.error_at(site, format!("unknown type namespace '{}'", ns_name));
                 return None;
             };

@@ -11,22 +11,71 @@ pub(in crate::interpreter) enum ChannelStart {
     Waiting(WaitToken),
 }
 
+/// One task-held external reference to a shared channel core (SPEC
+/// 10.7). Lazy std.channel operation kinds and suspended channel
+/// waits hold the core directly (not through a heap `Value::Channel`
+/// wrapper, whose single external reference is charged when the
+/// wrapper is created), so the holder itself must charge one external
+/// reference and release it exactly once when that holder goes away.
+/// Without the charge the creating wrapper could die and the channel
+/// graph sweep would close/sweep the channel out from under a live
+/// task before the lazy operation starts or while a completed wait's
+/// outcome still needs the core for a front-requeue.
+pub(crate) struct ChargedChannel {
+    shared: Option<Arc<ChannelShared>>,
+}
+
+impl ChargedChannel {
+    /// Charge one external reference for a task-held channel core.
+    pub(in crate::interpreter) fn new(shared: Arc<ChannelShared>) -> Self {
+        shared.add_external_ref();
+        ChargedChannel { shared: Some(shared) }
+    }
+
+    /// The held channel core. The holder's charge keeps it alive until
+    /// `release` (or drop) runs.
+    pub(in crate::interpreter) fn shared(&self) -> &Arc<ChannelShared> {
+        self.shared.as_ref().expect("charged channel not yet released")
+    }
+
+    /// Release the charge exactly once, returning true when it reached
+    /// external zero (the caller's signal to sweep the channel graph).
+    pub(in crate::interpreter) fn release(&mut self) -> bool {
+        match self.shared.take() {
+            Some(shared) => shared.release_external_ref().reached_zero,
+            None => false,
+        }
+    }
+}
+
+impl Drop for ChargedChannel {
+    fn drop(&mut self) {
+        // Backstop for teardown paths that drop a holder without
+        // reporting the sweep signal: release the charge exactly once.
+        if let Some(shared) = self.shared.take() {
+            let _ = shared.release_external_ref();
+        }
+    }
+}
+
 /// A task suspended on a std.channel operation (SPEC 10.7): the core
 /// `WaitToken` for the registered single-endpoint wait. Holding the
-/// token keeps the core waiter entry live (and its external channel
-/// reference); dropping the last token cancels the wait without
-/// consuming a message. `line` is the method-call line, used for
-/// cancellation and send-on-closed errors at resumption.
+/// token keeps the core waiter entry live; dropping the last token
+/// cancels the wait without consuming a message. The channel core is
+/// held with its own charged external reference for the whole wait so
+/// a wake resumption that fails to materialize a received snapshot can
+/// front-requeue it with exact edge rollback (SPEC 10.7 atomic
+/// transfer) instead of losing the message, even if the creating
+/// wrapper died and every core waiter entry has already been removed.
+/// `line` is the method-call line, used for cancellation and
+/// send-on-closed errors at resumption.
 pub(crate) struct ChannelWait {
     pub token: WaitToken,
     pub line: usize,
     /// True for a send wait (completes with none), false for receive.
     pub send: bool,
-    /// The waited-on channel core: held so a wake resumption that
-    /// fails to materialize a received snapshot can front-requeue
-    /// it with exact edge rollback (SPEC 10.7 atomic transfer)
-    /// instead of losing the message.
-    pub channel: Arc<ChannelShared>,
+    /// The waited-on channel core with a charged external reference.
+    pub channel: ChargedChannel,
 }
 
 impl Interpreter {
@@ -178,11 +227,11 @@ impl Interpreter {
         match id {
             MethodId::Send => {
                 arity("send()", args, &[1], line)?;
-                Ok(self.vm_make_task(TaskKind::ChannelSend { channel: shared, value: args[0].clone(), line }, false))
+                Ok(self.vm_make_task(TaskKind::ChannelSend { channel: ChargedChannel::new(shared), value: args[0].clone(), line }, false))
             }
             MethodId::Receive => {
                 arity("receive()", args, &[0], line)?;
-                Ok(self.vm_make_task(TaskKind::ChannelReceive { channel: shared, line }, false))
+                Ok(self.vm_make_task(TaskKind::ChannelReceive { channel: ChargedChannel::new(shared), line }, false))
             }
             MethodId::Close => {
                 arity("close()", args, &[0], line)?;

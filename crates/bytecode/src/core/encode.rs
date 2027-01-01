@@ -747,7 +747,7 @@ fn operand_to_raw(
             _ => Err(mismatch()),
         },
         OperandKind::GlobalSlot => match operand {
-            O::Global(global) => Ok(global.0 as u32),
+            O::Global(global) => Ok(global.0),
             _ => Err(mismatch()),
         },
         OperandKind::CaptureIndex => match operand {
@@ -755,7 +755,7 @@ fn operand_to_raw(
             _ => Err(mismatch()),
         },
         OperandKind::ImportSlot => match operand {
-            O::ImportSlot(slot) => Ok(slot.0 as u32),
+            O::ImportSlot(slot) => Ok(slot.0),
             _ => Err(mismatch()),
         },
         OperandKind::NameIndex => match operand {

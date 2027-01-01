@@ -32,9 +32,14 @@
 //! Cycles: by the language invariant every source cycle passes through
 //! a cell (tasks, the other shared handle, are rejected; channels are
 //! leaves). The builder memoizes a cell (or function/container) node
-//! before walking its interior, and the materializer memoizes a fresh
-//! destination cell before resolving its interior, so cycles through
-//! cells/closures/records/enums/containers round-trip.
+//! before walking its interior. The materializer memoizes a fresh
+//! destination cell before resolving its interior; for a cell on a cycle
+//! that also contains a non-cell node, it defers the interior until the
+//! reachable non-cell graph is fully materialized. Otherwise re-entering
+//! an unmemoized container/closure node through the cell would build a
+//! duplicate object and break internal identity, so cycles rooted
+//! outside a cell through containers, records, enums, or closures
+//! round-trip with the same single destination object per source node.
 
 use crate::host::{HostDescriptor, HostError, HostValue, NativeFn, NativeFnVal, SharedHostHandle, TransferPolicy};
 use crate::number::Number;
@@ -746,6 +751,7 @@ impl TransferSnapshot {
         for root in &self.roots {
             out.push(materializer.materialize_node(*root)?);
         }
+        materializer.finish_deferred_cells()?;
         Ok(out)
     }
 
@@ -759,7 +765,9 @@ impl TransferSnapshot {
             )));
         }
         let mut materializer = Materializer::new(resolver, &self.nodes);
-        materializer.materialize_node(self.roots[0])
+        let value = materializer.materialize_node(self.roots[0])?;
+        materializer.finish_deferred_cells()?;
+        Ok(value)
     }
 
     /// Materialize a single-root snapshot with the default resolver.
@@ -1026,12 +1034,147 @@ fn materialize_type<'n, K: 'n, T>(
     Ok(typ)
 }
 
+const TARJAN_UNVISITED: u32 = u32::MAX;
+
+struct TarjanState {
+    indices: Vec<u32>,
+    low: Vec<u32>,
+    on_stack: Vec<bool>,
+    stack: Vec<usize>,
+    next_index: u32,
+    comp: Vec<usize>,
+    comp_sizes: Vec<usize>,
+    comp_has_non_cell: Vec<bool>,
+}
+
+impl TarjanState {
+    fn new(len: usize) -> Self {
+        TarjanState {
+            indices: vec![TARJAN_UNVISITED; len],
+            low: vec![0; len],
+            on_stack: vec![false; len],
+            stack: Vec::new(),
+            next_index: 0,
+            comp: vec![usize::MAX; len],
+            comp_sizes: Vec::new(),
+            comp_has_non_cell: Vec::new(),
+        }
+    }
+}
+
+fn tarjan_connect(v: usize, nodes: &[TransferNode], state: &mut TarjanState) {
+    state.indices[v] = state.next_index;
+    state.low[v] = state.next_index;
+    state.next_index += 1;
+    state.on_stack[v] = true;
+    state.stack.push(v);
+
+    match &nodes[v] {
+        TransferNode::List(children) => {
+            for &child in children {
+                tarjan_edge(v, child.0, nodes, state);
+            }
+        }
+        TransferNode::Map(pairs) => {
+            for &(key, value) in pairs {
+                tarjan_edge(v, key.0, nodes, state);
+                tarjan_edge(v, value.0, nodes, state);
+            }
+        }
+        TransferNode::Record { fields, .. } => {
+            for &field in fields {
+                tarjan_edge(v, field.0, nodes, state);
+            }
+        }
+        TransferNode::Enum { fields, .. } => {
+            for &(_, field) in fields {
+                tarjan_edge(v, field.0, nodes, state);
+            }
+        }
+        TransferNode::Cell { value } => {
+            if let Some(child) = value {
+                tarjan_edge(v, child.0, nodes, state);
+            }
+        }
+        TransferNode::VmFunction { captures, .. } => {
+            for capture in captures {
+                if let Some(child) = capture {
+                    tarjan_edge(v, child.0, nodes, state);
+                }
+            }
+        }
+        _ => {}
+    }
+
+    if state.low[v] == state.indices[v] {
+        let component = state.comp_sizes.len();
+        let mut size = 0;
+        let mut has_non_cell = false;
+        loop {
+            let member = state.stack.pop().expect("tarjan stack holds component members");
+            state.on_stack[member] = false;
+            state.comp[member] = component;
+            size += 1;
+            if !matches!(nodes[member], TransferNode::Cell { .. }) {
+                has_non_cell = true;
+            }
+            if member == v {
+                break;
+            }
+        }
+        state.comp_sizes.push(size);
+        state.comp_has_non_cell.push(has_non_cell);
+    }
+}
+
+fn tarjan_edge(v: usize, w: usize, nodes: &[TransferNode], state: &mut TarjanState) {
+    if state.indices[w] == TARJAN_UNVISITED {
+        tarjan_connect(w, nodes, state);
+        state.low[v] = state.low[v].min(state.low[w]);
+    } else if state.on_stack[w] {
+        state.low[v] = state.low[v].min(state.indices[w]);
+    }
+}
+
+/// Marks snapshot cells whose interiors must be materialized only after
+/// the rest of the reachable graph: cells in a strongly connected
+/// component that also contains a non-cell node. A cell-only cycle is
+/// already safe because every destination cell is memoized before its
+/// interior is visited; a mixed cycle is not, because materializing the
+/// cell interior eagerly could re-enter a container/closure/record/enum
+/// node that is still being built and duplicate it. Every cycle in a
+/// snapshot passes through a cell (the source API only mutates cell
+/// interiors), so deferring these cells breaks every cycle before its
+/// non-cell nodes are re-entered.
+fn deferred_cell_nodes(nodes: &[TransferNode]) -> Vec<bool> {
+    let mut deferred = vec![false; nodes.len()];
+    if !nodes.iter().any(|node| matches!(node, TransferNode::Cell { .. })) {
+        return deferred;
+    }
+    let mut state = TarjanState::new(nodes.len());
+    for start in 0..nodes.len() {
+        if state.indices[start] == TARJAN_UNVISITED {
+            tarjan_connect(start, nodes, &mut state);
+        }
+    }
+    let TarjanState { comp, comp_sizes, comp_has_non_cell, .. } = state;
+    for (index, node) in nodes.iter().enumerate() {
+        if matches!(node, TransferNode::Cell { .. }) {
+            let component = comp[index];
+            deferred[index] = comp_sizes[component] > 1 && comp_has_non_cell[component];
+        }
+    }
+    deferred
+}
+
 struct Materializer<'a> {
     resolver: &'a dyn TransferResolver,
     nodes: &'a [TransferNode],
     values: HashMap<NodeId, Value>,
     record_types: HashMap<NodeId, Rc<RecordTypeVal>>,
     enum_types: HashMap<NodeId, Rc<EnumTypeVal>>,
+    deferred_cells: Vec<bool>,
+    pending_cells: Vec<(Rc<CellVal>, NodeId)>,
 }
 
 impl<'a> Materializer<'a> {
@@ -1042,12 +1185,28 @@ impl<'a> Materializer<'a> {
             values: HashMap::new(),
             record_types: HashMap::new(),
             enum_types: HashMap::new(),
+            deferred_cells: deferred_cell_nodes(nodes),
+            pending_cells: Vec::new(),
         }
     }
 
     fn remember(&mut self, id: NodeId, value: Value) -> Value {
         self.values.insert(id, value.clone());
         value
+    }
+
+    fn finish_deferred_cells(&mut self) -> Result<(), HostError> {
+        let mut index = 0;
+        while index < self.pending_cells.len() {
+            let (cell, interior_id) = {
+                let (cell, interior_id) = &self.pending_cells[index];
+                (cell.clone(), *interior_id)
+            };
+            let interior = self.materialize_node(interior_id)?;
+            cell.set(interior);
+            index += 1;
+        }
+        Ok(())
     }
 
     fn record_type(&mut self, id: NodeId) -> Result<Rc<RecordTypeVal>, HostError> {
@@ -1203,11 +1362,22 @@ impl<'a> Materializer<'a> {
                 // Memoize the fresh cell before resolving its interior so
                 // cycles through this cell resolve to this same cell.
                 self.values.insert(id, dest_value.clone());
-                let interior = match interior_id {
-                    Some(child) => self.materialize_node(child)?,
-                    None => Value::None,
-                };
-                dest_cell.set(interior);
+                if self.deferred_cells[id.0] {
+                    // This cell closes a cycle that also contains a
+                    // non-cell node. Resolve its interior after the
+                    // reachable non-cell graph is complete so the cycle
+                    // resolves to that graph's already-memoized node
+                    // instead of duplicating an in-progress container.
+                    if let Some(child) = interior_id {
+                        self.pending_cells.push((dest_cell, child));
+                    }
+                } else {
+                    let interior = match interior_id {
+                        Some(child) => self.materialize_node(child)?,
+                        None => Value::None,
+                    };
+                    dest_cell.set(interior);
+                }
                 Ok(dest_value)
             }
             TransferNode::VmFunction { identity, captures } => {

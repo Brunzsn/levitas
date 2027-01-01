@@ -501,6 +501,136 @@ fn cycles_through_record_enum_and_closure_round_trip() {
 }
 
 #[test]
+fn cycles_rooted_outside_cells_preserve_identity_for_all_node_kinds() {
+    // List root: list -> cell -> same list.
+    let cell = Value::cell(Value::None);
+    let list = Value::list(vec![cell.clone()]);
+    cell_rc(&cell).set(list.clone());
+    let dest = roundtrip(&list);
+    let dest_list = match &dest {
+        Value::List(rc) => rc.clone(),
+        other => panic!("expected list, got {}", other.repr()),
+    };
+    let list_interior = cell_rc(&dest_list[0]).get();
+    assert!(
+        matches!(&list_interior, Value::List(inner) if Rc::ptr_eq(inner, &dest_list)),
+        "list root must close the cycle through the same destination list"
+    );
+    assert!(!Rc::ptr_eq(&dest_list, match &list { Value::List(rc) => rc, _ => unreachable!() }));
+
+    // Map root: map -> cell -> same map.
+    let cell = Value::cell(Value::None);
+    let map = Value::map(vec![(Value::str("self"), cell.clone())]).expect("map");
+    cell_rc(&cell).set(map.clone());
+    let dest = roundtrip(&map);
+    let dest_map = match &dest {
+        Value::Map(rc) => rc.clone(),
+        other => panic!("expected map, got {}", other.repr()),
+    };
+    let map_entry = map_get(dest_map.pairs(), &Value::str("self")).expect("self entry");
+    let map_interior = cell_rc(map_entry).get();
+    assert!(
+        matches!(&map_interior, Value::Map(inner) if Rc::ptr_eq(inner, &dest_map)),
+        "map root must close the cycle through the same destination map"
+    );
+
+    // Record root: record -> field cell -> same record.
+    let rect = record_type("Node", &["next"]);
+    let cell = Value::cell(Value::None);
+    let rec = record_value(&rect, vec![cell.clone()]);
+    cell_rc(&cell).set(rec.clone());
+    let dest = roundtrip(&rec);
+    let dest_rec = match &dest {
+        Value::Record(rc) => rc.clone(),
+        other => panic!("expected record, got {}", other.repr()),
+    };
+    let rec_interior = cell_rc(&dest_rec.fields[0]).get();
+    assert!(
+        matches!(&rec_interior, Value::Record(inner) if Rc::ptr_eq(inner, &dest_rec)),
+        "record root must close the cycle through the same destination record"
+    );
+
+    // Enum root: enum -> field cell -> same enum.
+    let et = enum_type("Box", vec![("Wrap", vec!["v"])]);
+    let cell = Value::cell(Value::None);
+    let en = enum_value(&et, "Wrap", vec![("v", cell.clone())]);
+    cell_rc(&cell).set(en.clone());
+    let dest = roundtrip(&en);
+    let dest_en = match &dest {
+        Value::EnumValue(rc) => rc.clone(),
+        other => panic!("expected enum, got {}", other.repr()),
+    };
+    let en_interior = cell_rc(dest_en.field_value("v").expect("v field")).get();
+    assert!(
+        matches!(&en_interior, Value::EnumValue(inner) if Rc::ptr_eq(inner, &dest_en)),
+        "enum root must close the cycle through the same destination enum"
+    );
+
+    // Closure root: closure -> capture cell -> same closure.
+    let cell = Value::cell(Value::None);
+    let closure = vm_function(Some("self"), 8, 0, 3, vec![Some(cell.clone())]);
+    cell_rc(&cell).set(closure.clone());
+    let dest = roundtrip(&closure);
+    let dest_closure = vm_rc(&dest);
+    let captured = dest_closure.captures[0].as_ref().expect("capture cell");
+    let closure_interior = cell_rc(captured).get();
+    let inner_closure = vm_rc(&closure_interior);
+    assert!(
+        Rc::ptr_eq(&inner_closure, &dest_closure),
+        "closure root must close the cycle through the same destination closure"
+    );
+}
+
+#[test]
+fn nested_non_cell_cycles_and_cross_root_aliases_round_trip() {
+    // outer_map -> cell_a -> inner_list -> cell_b -> outer_map, with the
+    // root also aliasing outer_map, inner_list, and cell_a directly.
+    let cell_a = Value::cell(Value::None);
+    let cell_b = Value::cell(Value::None);
+    let inner_list = Value::list(vec![cell_b.clone()]);
+    let outer_map = Value::map(vec![(Value::str("a"), cell_a.clone())]).expect("map");
+    cell_rc(&cell_a).set(inner_list.clone());
+    cell_rc(&cell_b).set(outer_map.clone());
+    let root = Value::list(vec![outer_map.clone(), inner_list.clone(), cell_a.clone()]);
+
+    let dest = roundtrip(&root);
+    let dest_root = match &dest {
+        Value::List(rc) => rc.clone(),
+        other => panic!("expected root list, got {}", other.repr()),
+    };
+    assert_eq!(dest_root.len(), 3);
+
+    let dest_map = match &dest_root[0] {
+        Value::Map(rc) => rc.clone(),
+        other => panic!("expected map root item, got {}", other.repr()),
+    };
+    let dest_cell_a = cell_rc(
+        map_get(dest_map.pairs(), &Value::str("a")).expect("a entry"),
+    );
+    let dest_inner = match dest_cell_a.get() {
+        Value::List(rc) => rc,
+        other => panic!("expected inner list, got {}", other.repr()),
+    };
+    assert!(
+        matches!(&dest_root[1], Value::List(rc) if Rc::ptr_eq(rc, &dest_inner)),
+        "direct inner-list root must alias the cell interior's inner list"
+    );
+    assert!(
+        Rc::ptr_eq(&cell_rc(&dest_root[2]), &dest_cell_a),
+        "direct cell root must alias the map's cell"
+    );
+    let dest_cell_b = cell_rc(&dest_inner[0]);
+    let dest_outer = match dest_cell_b.get() {
+        Value::Map(rc) => rc,
+        other => panic!("expected outer map, got {}", other.repr()),
+    };
+    assert!(
+        Rc::ptr_eq(&dest_outer, &dest_map),
+        "the nested cycle must close back onto the same destination map"
+    );
+}
+
+#[test]
 fn closure_captures_round_trip_and_function_aliasing_is_preserved() {
     let cell = Value::cell(Value::str("shared"));
     let func = vm_function(

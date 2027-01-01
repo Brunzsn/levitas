@@ -12,7 +12,7 @@ pub use levitas_core::ops::{MethodFlags, MethodId};
 
 /// Sentinel import slot used when a compile-time slot map is absent; the
 /// runtime resolves the binding by its name descriptor instead.
-pub const IMPORT_SLOT_NONE: u16 = u16::MAX;
+pub use levitas_ir::IMPORT_SLOT_NONE;
 
 /// Send mirror of one compiled core proto constant (SPEC 10.7 program
 /// sharing): compiled constants are simple literals, recursively all-literal

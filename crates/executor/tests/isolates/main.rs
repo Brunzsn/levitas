@@ -30,7 +30,7 @@ use std::cell::RefCell;
 
 use std::rc::Rc;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -253,6 +253,64 @@ fn panicker_fn(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
     panic!("child boom");
 }
 
+
+// ---- panic-on-drop teardown fixture -----------------------------------------
+
+struct TeardownPayload {
+    restores: Arc<AtomicUsize>,
+}
+
+struct TeardownPanicker {
+    restores: Arc<AtomicUsize>,
+    armed: bool,
+}
+
+impl Drop for TeardownPanicker {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // Panic once even if unwinding drops another armed copy; a
+        // second panic during unwind would abort the test process.
+        static PANICKED: AtomicBool = AtomicBool::new(false);
+        if !PANICKED.swap(true, Ordering::SeqCst) {
+            panic!("child teardown boom");
+        }
+    }
+}
+
+fn teardown_transfer(value: &TeardownPanicker) -> Result<Arc<dyn Any + Send + Sync>, HostError> {
+    Ok(Arc::new(TeardownPayload { restores: value.restores.clone() }))
+}
+
+fn teardown_restore(payload: &dyn Any) -> Result<TeardownPanicker, HostError> {
+    let payload = payload
+        .downcast_ref::<TeardownPayload>()
+        .ok_or_else(|| HostError::host("bad teardown payload"))?;
+    let restore_index = payload.restores.fetch_add(1, Ordering::SeqCst);
+    Ok(TeardownPanicker {
+        restores: payload.restores.clone(),
+        // Spawn validation probe-materializes and drops one copy before
+        // creating the child; only the real child restore is armed to
+        // panic during child teardown (after real completion delivery).
+        armed: restore_index > 0,
+    })
+}
+
+fn teardown_descriptor() -> Result<Rc<HostDescriptor>, HostError> {
+    HostType::<TeardownPanicker>::new("teardownpanicker")
+        .display(|_| "<teardownpanicker>".to_string())
+        .transfer(teardown_transfer, teardown_restore)
+        .build()
+}
+
+fn make_teardown_panicker(_ctx: &mut dyn HostContext, _args: &[Value]) -> NativeResult {
+    teardown_descriptor()?.wrap(TeardownPanicker {
+        restores: Arc::new(AtomicUsize::new(0)),
+        armed: false,
+    })
+}
+
 fn async_inc_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> Result<AsyncNativeStart, HostError> {
     Ok(AsyncNativeStart::Ready(Ok(Value::int(args[0].as_i64()? + 1))))
 }
@@ -304,12 +362,14 @@ fn iso_module() -> NativeModule {
         .function("make_failing_transfer", Arity::exact(0), make_failing_transfer)
         .function("make_restorefail_counter", Arity::Range(0, Some(1)), make_restorefail_counter)
         .function("panicker", Arity::exact(0), panicker_fn)
+        .function("make_teardown_panicker", Arity::exact(0), make_teardown_panicker)
         .async_function("async_inc", Arity::exact(1), async_inc_fn)
         .function("make_channel", Arity::exact(0), make_channel_fn)
         .function("make_callback_holder", Arity::exact(0), make_callback_holder)
         .host_type(local_descriptor().expect("local descriptor"))
         .host_type(transfer_descriptor().expect("transfer descriptor"))
         .host_type(restorefail_descriptor().expect("restorefail descriptor"))
+        .host_type(teardown_descriptor().expect("teardown descriptor"))
 }
 
 
@@ -479,3 +539,4 @@ function cell_set(v) { cellbox.set(v) }\n";
 
 mod spawn_transfer;
 mod cancel_errors;
+mod env_process;

@@ -68,15 +68,9 @@ pub(in crate::interpreter) fn fast_binary_value(
                             Some(Value::int(a % b))
                         }
                     }
-                    // `**` always produces a float (SPEC 5.2), even int/int.
-                    CoreOp::Pow => {
-                        let base = a as f64;
-                        Some(Value::float(if (0..=i32::MAX as i64).contains(&b) {
-                            base.powi(b as i32)
-                        } else {
-                            base.powf(b as f64)
-                        }))
-                    }
+                    // `**` always produces a float via `powf` (SPEC 5.2),
+                    // even int/int; must match `apply_binary`.
+                    CoreOp::Pow => Some(Value::float((a as f64).powf(b as f64))),
                     CoreOp::BitAnd => Some(Value::int(a & b)),
                     CoreOp::BitOr => Some(Value::int(a | b)),
                     CoreOp::BitXor => Some(Value::int(a ^ b)),
@@ -118,7 +112,7 @@ pub(in crate::interpreter) fn fast_binary_value(
                             Some(Value::float(a % b))
                         }
                     }
-                    CoreOp::Pow => Some(Value::float(if b == 2.0 { a * a } else { a.powf(b) })),
+                    CoreOp::Pow => Some(Value::float(a.powf(b))),
                     CoreOp::Lt | CoreOp::LtEq | CoreOp::Gt | CoreOp::GtEq => {
                         let ord = a.partial_cmp(&b)?;
                         Some(Value::Bool(match op {
@@ -2061,5 +2055,66 @@ pub(in crate::interpreter) fn try_core_fast_step(
             true
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use levitas_core::ops::{apply_binary, BinaryOp};
+
+    fn fast_pow(l: Value, r: Value) -> f64 {
+        match fast_binary_value(CoreOp::Pow, &l, &r).expect("fast pow") {
+            Value::Number(Number::Float(f)) => f,
+            other => panic!("expected float result, got {}", other.repr()),
+        }
+    }
+
+    #[test]
+    fn fast_pow_matches_spec_powf_and_apply_binary() {
+        let int_cases = [
+            (0i64, 0i64), (0, 3), (0, -1), (1, 100), (-1, 101), (2, 0), (2, 1),
+            (2, 2), (2, 10), (-2, 3), (-2, 2), (3, 2), (10, 398), (7, 31),
+            (9007199254740993, 2), (i64::MAX, 2), (i64::MIN, 1),
+            (i64::MIN, 2), (2, i32::MAX as i64), (2, i32::MAX as i64 + 1),
+            (2, i64::MAX), (-1, i64::MIN), (10, -3),
+        ];
+        for &(a, b) in &int_cases {
+            let l = Value::int(a);
+            let r = Value::int(b);
+            let got = fast_pow(l.clone(), r.clone());
+            let want = (a as f64).powf(b as f64);
+            assert_eq!(got.to_bits(), want.to_bits(), "int {a} ** {b}");
+            let generic = apply_binary(BinaryOp::Pow, &l, &r, 1).expect("generic pow");
+            let Value::Number(Number::Float(generic)) = generic else {
+                panic!("generic pow must return float");
+            };
+            assert_eq!(
+                got.to_bits(), generic.to_bits(),
+                "fast/generic mismatch int {a} ** {b}"
+            );
+        }
+        let float_cases = [
+            (2.0f64, 2.0f64), (-2.0, 2.0), (-0.0, 2.0), (0.0, 2.0), (1.5, 2.0),
+            (-1.5, 2.0), (1e200, 2.0), (f64::from_bits(1), 2.0),
+            (f64::MIN_POSITIVE, 2.0), (f64::NAN, 2.0), (-f64::NAN, 2.0),
+            (f64::INFINITY, 2.0), (f64::NEG_INFINITY, 2.0), (2.0, 0.5),
+            (4.0, 0.5), (2.0, 10.0), (-2.0, 3.5), (10.0, -3.0),
+        ];
+        for &(a, b) in &float_cases {
+            let l = Value::float(a);
+            let r = Value::float(b);
+            let got = fast_pow(l.clone(), r.clone());
+            let want = a.powf(b);
+            assert_eq!(got.to_bits(), want.to_bits(), "float {a:?} ** {b:?}");
+            let generic = apply_binary(BinaryOp::Pow, &l, &r, 1).expect("generic pow");
+            let Value::Number(Number::Float(generic)) = generic else {
+                panic!("generic pow must return float");
+            };
+            assert_eq!(
+                got.to_bits(), generic.to_bits(),
+                "fast/generic mismatch float {a:?} ** {b:?}"
+            );
+        }
     }
 }

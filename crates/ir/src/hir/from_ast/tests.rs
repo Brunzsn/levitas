@@ -9,7 +9,7 @@ fn context_from_stmts(stmts: &[Stmt]) -> ModuleContext {
     let globals = names
         .iter()
         .enumerate()
-        .map(|(index, name)| (name.clone(), index as u16))
+        .map(|(index, name)| (name.clone(), index as u32))
         .collect();
     ModuleContext {
         globals,
@@ -526,7 +526,7 @@ fn resolves_static_builtins_imports_globals_and_namespace_exports() {
     let globals = names
         .iter()
         .enumerate()
-        .map(|(index, name)| (name.clone(), index as u16))
+        .map(|(index, name)| (name.clone(), index as u32))
         .collect();
     let mut imports = HashSet::new();
     imports.insert("foo".to_string());
@@ -538,7 +538,7 @@ fn resolves_static_builtins_imports_globals_and_namespace_exports() {
     namespace_imports.insert("ns".to_string(), 7usize);
     let mut module_export_slots = HashMap::new();
     let mut exports = HashMap::new();
-    exports.insert("answer".to_string(), 3u16);
+    exports.insert("answer".to_string(), 3u32);
     module_export_slots.insert(7usize, exports);
     let module = ModuleContext {
         module_identity: String::new(),

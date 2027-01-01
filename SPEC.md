@@ -1698,6 +1698,11 @@ compiler-known; v1 has no user-defined traits or interfaces.
 - Reading a local before assignment on any path from function entry to the
   read is a compile error (including loop-carried and branch paths); `T?`
   does not replace definite assignment.
+- Reading a module-global binding in top-level code before its initializing
+  assignment or top-level function definition, when that initialization does
+  not definitely execute on every path to the read, is a compile error; `T?`
+  does not replace definite assignment. Module globals and top-level functions
+  are initialized in statement order (§6.4, §9.5).
 - Assigning a captured or imported binding, or invoking a COW-mutating method
   or place assignment whose root binding is captured/imported, is a compile
   error. `cell`, channel, and host shared-handle operations that do not mutate
@@ -2187,7 +2192,9 @@ captures; top-level code uses the defining module's top-level bindings.
   **compile-time error** (including loop-carried reads and reads in parameter
   defaults of later parameters); runtime never falls back to a captured
   variable, module global, or builtin. `T?` does not replace definite
-  assignment.
+  assignment. Top-level module bindings follow the same rule within top-level
+  code: a read of an own global (variable or top-level function) before its
+  initializing statement on every path is a compile error.
 - **Lookup order (static):** current call's local binding (with type and
   initialization checking), then the call's captured bindings (read-only,
   typed), then the defining module's top-level bindings (own globals and
@@ -4006,10 +4013,12 @@ update the environment raises kind `"host"`.
 - **Concurrency:** environment mutation is process-global; isolates in the
   same process observe each other's changes (this module creates no values
   subject to transfer snapshots). Access made through `std.env` is
-  serialized internally so concurrent script calls do not race; embedders
-  that access the process environment from other native threads while
-  scripts mutate it must synchronize with script execution (on non-Windows
-  platforms C `setenv` is not thread-safe).
+  serialized internally so concurrent script calls do not race; that same
+  process-wide lock also serializes `std.process` environment reads
+  (`which`, `shell` selection) and child-process startup with `std.env`
+  mutations across isolates. Embedders that access the process environment
+  from other native threads while scripts mutate it must synchronize with
+  script execution (on non-Windows platforms C `setenv` is not thread-safe).
 - **Errors:** wrong argument types raise `"type"` (`NAME() ARG must be a
   string, got TYPE`); invalid names and values raise `"value"`; wrong arity
   and keyword arguments follow the uniform rules of §8.
@@ -5308,7 +5317,9 @@ any module body executes. They are not catchable by `try`/`catch`.
 **Flow and declarations**
 
 - definite-assignment error: `local variable 'NAME' is used before
-  assignment` (possibly-uninitialized path);
+  assignment` (possibly-uninitialized path) or `global variable 'NAME' is
+  used before assignment` (top-level module-global read on a
+  possibly-uninitialized path);
 - `'return' outside a function`, `'break' outside a loop`,
   `'continue' outside a loop`;
 - missing return on a path for a non-`none` return type;

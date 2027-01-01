@@ -5,8 +5,9 @@ use crate::host;
 use crate::platform::Library;
 use levitas_abi::*;
 use levitas_core::host::{
-    is_valid_export_name, Arity, HostContext, HostDescriptor, HostError, NativeAsyncClosure,
-    NativeCallableSig, NativeClosure, NativeFunctionType, NativeParam, NativeType, NativeVariadic,
+    is_builtin_host_type_name, is_valid_export_name, Arity, HostContext, HostDescriptor, HostError,
+    NativeAsyncClosure, NativeCallableSig, NativeClosure, NativeFunctionType, NativeParam,
+    NativeType, NativeVariadic,
 };
 use levitas_core::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -296,13 +297,25 @@ fn arity_from_abi(
     if !arity.is_valid() {
         return Err(invalid());
     }
-    match arity.kind {
-        LV_ARITY_EXACT => Ok(Arity::Exact(arity.min)),
-        LV_ARITY_RANGE if arity.unbounded != 0 => Ok(Arity::Range(arity.min, None)),
-        LV_ARITY_RANGE => Ok(Arity::Range(arity.min, Some(arity.max))),
-        LV_ARITY_ANY => Ok(Arity::Any),
-        _ => Err(invalid()),
-    }
+    let parsed = match arity.kind {
+        LV_ARITY_EXACT => Arity::Exact(arity.min),
+        LV_ARITY_RANGE if arity.unbounded != 0 => Arity::Range(arity.min, None),
+        LV_ARITY_RANGE => Arity::Range(arity.min, Some(arity.max)),
+        LV_ARITY_ANY => Arity::Any,
+        _ => return Err(invalid()),
+    };
+    parsed.validate().map_err(|err| {
+        PluginLoadError::new(
+            "host",
+            format!(
+                "native module '{}' has invalid arity for export '{}': {}",
+                module_name,
+                export_name,
+                err.message()
+            ),
+        )
+    })?;
+    Ok(parsed)
 }
 
 fn read_export_params(
@@ -313,6 +326,18 @@ fn read_export_params(
 ) -> Result<Vec<String>, PluginLoadError> {
     if raw.params_len == 0 {
         return Ok(Vec::new());
+    }
+    if raw.params_len > levitas_core::host::MAX_ARITY {
+        return Err(PluginLoadError::new(
+            "host",
+            format!(
+                "native module '{}' export '{}' declares {} parameter name(s) (maximum supported arity {})",
+                module_name,
+                export_name,
+                raw.params_len,
+                levitas_core::host::MAX_ARITY
+            ),
+        ));
     }
     if raw.params_ptr.is_null() {
         return Err(PluginLoadError::new(
@@ -424,6 +449,18 @@ fn read_type_desc(
                 ));
             }
             let mut params = Vec::new();
+            if desc.params_len > levitas_core::host::MAX_ARITY {
+                return Err(PluginLoadError::new(
+                    "host",
+                    format!(
+                        "native module '{}' {} function type declares {} parameter type(s) (maximum supported arity {})",
+                        module_name,
+                        context,
+                        desc.params_len,
+                        levitas_core::host::MAX_ARITY
+                    ),
+                ));
+            }
             if desc.params_len > 0 {
                 if desc.params.is_null() {
                     return Err(PluginLoadError::new(
@@ -472,6 +509,18 @@ fn read_type_desc(
             let variadic = if desc.variadic.is_null() {
                 None
             } else {
+                if desc.variadic_min > levitas_core::host::MAX_ARITY {
+                    return Err(PluginLoadError::new(
+                        "host",
+                        format!(
+                            "native module '{}' {} function type has invalid variadic minimum {} (maximum supported arity {})",
+                            module_name,
+                            context,
+                            desc.variadic_min,
+                            levitas_core::host::MAX_ARITY
+                        ),
+                    ));
+                }
                 let ty = read_type_desc(module_name, context, desc.variadic, depth + 1)?;
                 Some(NativeVariadic {
                     name: None,
@@ -598,6 +647,18 @@ fn read_host_type_def(
             "host",
             format!(
                 "native module '{}' has invalid host type name '{}'",
+                module_name, type_name
+            ),
+        ));
+    }
+    // Built-in host type names are reserved for the language's built-in host
+    // types: a plugin host type reusing one would collide with the built-in
+    // type when unqualified typed metadata resolves `LV_TYPE_HOST` names.
+    if is_builtin_host_type_name(&type_name) {
+        return Err(PluginLoadError::new(
+            "host",
+            format!(
+                "native module '{}' host type '{}' is reserved for a built-in host type",
                 module_name, type_name
             ),
         ));
@@ -854,7 +915,20 @@ impl PluginModule {
         // fields. The plugin entry fills it before returning LV_OK.
         let mut desc: LvModuleDesc = unsafe { std::mem::zeroed() };
         // SAFETY: HOST_API is a static table valid for process lifetime.
-        let status = entry(&host::HOST_API as *const LvHostApi, &mut desc);
+        // Catch any unwind escaping a non-SDK entry implementation so a
+        // plugin setup panic becomes a load error instead of unwinding host
+        // loading code.
+        let status = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            entry(&host::HOST_API as *const LvHostApi, &mut desc)
+        })) {
+            Ok(status) => status,
+            Err(_) => {
+                return Err(PluginLoadError::new(
+                    "host",
+                    format!("native module '{}' entry point panicked", module_name),
+                ));
+            }
+        };
         if status != LV_OK {
             if status == LV_ERR_ABI {
                 let plugin_abi = desc.abi_version;
@@ -1240,6 +1314,99 @@ mod tests {
     use super::*;
 
     #[test]
+    fn arity_metadata_bounds_are_validated() {
+        use levitas_core::host::MAX_ARITY;
+
+        assert_eq!(
+            arity_from_abi("plug", "f", LvArity::exact(2)).expect("valid exact arity"),
+            Arity::Exact(2)
+        );
+        assert_eq!(
+            arity_from_abi("plug", "f", LvArity::range(0, Some(1))).expect("valid bounded range"),
+            Arity::Range(0, Some(1))
+        );
+        assert_eq!(
+            arity_from_abi("plug", "f", LvArity::range(1, None)).expect("valid open range"),
+            Arity::Range(1, None)
+        );
+        assert_eq!(
+            arity_from_abi("plug", "f", LvArity::any()).expect("valid variadic arity"),
+            Arity::Any
+        );
+        assert_eq!(
+            arity_from_abi("plug", "f", LvArity::exact(MAX_ARITY)).expect("boundary exact arity"),
+            Arity::Exact(MAX_ARITY)
+        );
+
+        let oversized = [
+            LvArity::exact(1_000_000_000),
+            LvArity::range(0, Some(usize::MAX)),
+            LvArity::range(MAX_ARITY + 1, None),
+        ];
+        for arity in oversized {
+            let err = arity_from_abi("plug", "huge", arity).expect_err("oversized arity must fail");
+            assert_eq!(err.kind(), "host");
+            assert!(err.message().contains("invalid arity for export 'huge'"), "{}", err.message());
+            assert!(err.message().contains("exceeds maximum supported arity"), "{}", err.message());
+        }
+
+        // Host type methods go through the same arity validation.
+        let mut method = raw_method(b"bad", 1);
+        method.arity = LvArity::range(0, Some(usize::MAX));
+        let methods = [method];
+        let raw = raw_type(b"thing", &methods, LV_OP_NONE, LV_OP_NONE);
+        let err = match read_host_type_def("plug", &raw) {
+            Ok(_) => panic!("oversized method arity must fail"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), "host");
+        assert!(err.message().contains("thing.bad"), "{}", err.message());
+        assert!(err.message().contains("exceeds maximum supported arity"), "{}", err.message());
+
+        // Variadic minimum metadata in function type descriptors is bounded too.
+        let int_ty = LvTypeDesc::leaf(LV_TYPE_INT);
+        let mut fn_ty = LvTypeDesc::leaf(LV_TYPE_FUNCTION);
+        fn_ty.variadic = &int_ty;
+        fn_ty.variadic_min = MAX_ARITY + 1;
+        fn_ty.ret = &int_ty;
+        let err = read_type_desc("plug", "callback", &fn_ty, 0)
+            .expect_err("oversized variadic minimum must fail");
+        assert_eq!(err.kind(), "host");
+        assert!(err.message().contains("variadic minimum"), "{}", err.message());
+        assert!(err.message().contains("maximum supported arity"), "{}", err.message());
+        fn_ty.variadic_min = MAX_ARITY;
+        assert!(read_type_desc("plug", "callback", &fn_ty, 0).is_ok());
+
+        // Parameter-name/type counts are bounded by the same arity limit.
+        let mut fn_ty = LvTypeDesc::leaf(LV_TYPE_FUNCTION);
+        fn_ty.params_len = MAX_ARITY + 1;
+        fn_ty.ret = &int_ty;
+        let err = read_type_desc("plug", "callback", &fn_ty, 0)
+            .expect_err("oversized parameter type table must fail");
+        assert_eq!(err.kind(), "host");
+        assert!(err.message().contains("parameter type(s)"), "{}", err.message());
+        assert!(err.message().contains("maximum supported arity"), "{}", err.message());
+
+        let raw = LvExportDesc {
+            name_ptr: b"huge".as_ptr(),
+            name_len: 4,
+            kind: LV_EXPORT_FUNCTION,
+            arity: LvArity::any(),
+            func: None,
+            async_func: None,
+            make_constant: None,
+            params_ptr: std::ptr::null(),
+            params_len: MAX_ARITY + 1,
+            ty: std::ptr::null(),
+        };
+        let err = read_export_params("plug", "huge", Arity::Any, &raw)
+            .expect_err("oversized parameter name table must fail");
+        assert_eq!(err.kind(), "host");
+        assert!(err.message().contains("parameter name(s)"), "{}", err.message());
+        assert!(err.message().contains("maximum supported arity"), "{}", err.message());
+    }
+
+    #[test]
     fn host_type_and_value_export_names_must_not_collide() {
         let err = validate_plugin_type_namespaces(
             "plug",
@@ -1335,5 +1502,29 @@ mod tests {
         assert_eq!(err.kind(), "host");
         assert!(err.message().contains("method 'close'"), "{}", err.message());
         assert!(err.message().contains("close hook"), "{}", err.message());
+    }
+
+    #[test]
+    fn host_type_reserved_builtin_names_are_rejected_by_metadata_validation() {
+        let names: [&'static [u8]; 4] =
+            [b"file", b"process", b"process_input", b"process_output"];
+        for name in names {
+            let raw = raw_type(name, &[], LV_OP_NONE, LV_OP_NONE);
+            let err = match read_host_type_def("plug", &raw) {
+                Ok(_) => panic!("reserved built-in host type name must be rejected"),
+                Err(err) => err,
+            };
+            let name = std::str::from_utf8(name).expect("utf8 name");
+            assert_eq!(err.kind(), "host");
+            assert!(
+                err.message().contains("plug")
+                    && err.message().contains(&format!("host type '{name}'"))
+                    && err.message().contains("reserved for a built-in host type"),
+                "{}",
+                err.message()
+            );
+        }
+        let raw = raw_type(b"counter", &[], LV_OP_NONE, LV_OP_NONE);
+        read_host_type_def("plug", &raw).expect("non-reserved host type name is accepted");
     }
 }

@@ -13,6 +13,15 @@ use std::rc::Rc;
 impl<'w> Checker<'w> {
     pub(crate) fn check_pending_function(&mut self, p: &PendingFn) {
         let never_saved = self.never_results;
+        // Call sites checked before this body may already have constrained
+        // the fresh inferred return variable to a concrete (non-optional)
+        // type. Remember that so finish_function_return cannot silently widen
+        // it to `T?` after earlier callers were checked against `T`.
+        let return_pinned = !p.ret_annotated
+            && !matches!(
+                self.resolve(&p.ret_ty),
+                Ty::Var(_) | Ty::None | Ty::Optional(_) | Ty::Any
+            );
         let locals = collect_function_locals(Some(&p.name), &p.params, &p.body);
         let mut local_map: HashMap<String, LocalInfo> = HashMap::new();
         for name in locals {
@@ -68,6 +77,7 @@ impl<'w> Checker<'w> {
                 Ty::Var(id) => Some(id),
                 _ => None,
             },
+            return_pinned,
             locals: local_map,
             captures: Vec::new(),
             flow: FlowState::new(),
@@ -298,6 +308,7 @@ impl<'w> Checker<'w> {
                 Ty::Var(id) => Some(id),
                 _ => None,
             },
+            return_pinned: false,
             locals: local_map,
             captures: capture_frames,
             flow: FlowState::new(),
@@ -348,6 +359,7 @@ impl<'w> Checker<'w> {
         let return_ty = f.return_ty.clone();
         let return_inferred = f.return_inferred;
         let return_var_id = f.return_var_id;
+        let return_pinned = f.return_pinned;
         let has_return = f.has_return;
         let fname = f.name.clone();
         let Some(end_line) = self.function_end_line() else { return };
@@ -369,17 +381,11 @@ impl<'w> Checker<'w> {
                 let _ = self.require_assign(&Ty::None, &return_ty, site);
             }
             Ty::Never => {
-                if let Some(id) = return_var_id {
-                    if return_inferred {
+                if return_inferred && !return_pinned {
+                    if let Some(id) = return_var_id {
                         let _ = self.rebind_var_checked(id, &Ty::None, site);
                     } else {
-                        self.error_at(
-                            site,
-                            format!(
-                                "missing return on a path in function '{}' (expected never)",
-                                fname.as_deref().unwrap_or("<function>")
-                            ),
-                        );
+                        let _ = self.require_assign(&Ty::None, &return_ty, site);
                     }
                 } else {
                     self.error_at(
@@ -392,7 +398,7 @@ impl<'w> Checker<'w> {
                 }
             }
             _ => {
-                if return_inferred {
+                if return_inferred && !return_pinned {
                     if let Some(id) = return_var_id {
                         let _ = self.rebind_var_checked(
                             id,

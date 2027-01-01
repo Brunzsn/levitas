@@ -10,7 +10,7 @@ use crate::*;
 use crate::analysis::lower_const_is_scalar;
 use crate::core_isa::{CoreOp, OperandKind, OperandRole, OperandSlot};
 use levitas_core::value::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 mod control;
 mod local_folding;
@@ -62,6 +62,34 @@ impl UseIndex {
         let end = self.clears.partition_point(|&(r, _)| r <= reg);
         self.clears[start..end].iter().map(|&(_, index)| index)
     }
+}
+
+/// Register ranges cleared implicitly on an exceptional control transfer:
+/// handler waterlines clear from the waterline to the frame end, and active
+/// inline cleanup ranges clear their watermark and optional result register.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EdgeClear {
+    Range(Watermark),
+    Register(Register),
+}
+
+/// One control-flow edge plus any implicit register clears performed before
+/// control reaches the destination.
+#[derive(Clone)]
+struct CfgEdge {
+    to: usize,
+    clears: Vec<EdgeClear>,
+}
+
+/// Control-flow graph over the currently kept instructions, indexed by their
+/// original positions. Edges follow fallthrough, branch targets, loop/iteration
+/// metadata, finally dispatch targets, await resume/error targets, and
+/// exception-table handler ranges. Peephole rules use this to reason about
+/// paths that are not visible in linear instruction order.
+struct InstGraph {
+    succ: Vec<Vec<CfgEdge>>,
+    pred: Vec<Vec<usize>>,
+    entry: Option<usize>,
 }
 
 /// Optimize an assembled function in place. Labels, block spans, inline
@@ -414,6 +442,13 @@ impl<'a> Peephole<'a> {
                     }
                 }
             }
+            CoreOp::BindPattern | CoreOp::TestPattern => {
+                if let LirOperand::PatternDesc(idx) = inst.a {
+                    if let Some(pattern) = self.function.patterns.get(idx as usize) {
+                        visit_pattern_write_regs(pattern, visit);
+                    }
+                }
+            }
             CoreOp::Construct => {
                 if let LirOperand::ConstructDesc(idx) = inst.b {
                     if let Some(ConstructDesc::PrepareHead {
@@ -424,21 +459,73 @@ impl<'a> Peephole<'a> {
                     }
                 }
             }
-            CoreOp::ForNext => {
-                if let LirOperand::ForDesc(idx) = inst.b {
-                    match self.function.for_descs.get(idx as usize) {
-                        Some(ForDesc::IterNext { item, .. }) => visit(*item),
-                        Some(ForDesc::RangeNext {
-                            item, next_state, ..
-                        }) => {
-                            visit(*item);
-                            visit(*next_state);
+            CoreOp::ClearTemps => {
+                if let LirOperand::Register(base) = inst.a {
+                    let end = match inst.b {
+                        LirOperand::Register(end) if end != 0 => end,
+                        _ => self.function.max_registers,
+                    };
+                    if base < end {
+                        for reg in base..end {
+                            visit(reg);
                         }
-                        _ => {}
+                    }
+                }
+            }
+            CoreOp::ForPrepare | CoreOp::ForNext => {
+                if let LirOperand::Register(base) = inst.a {
+                    if let Some(limit) = base.checked_add(4) {
+                        for reg in base..limit {
+                            visit(reg);
+                        }
+                    }
+                }
+                if inst.op == CoreOp::ForNext {
+                    if let LirOperand::ForDesc(idx) = inst.b {
+                        match self.function.for_descs.get(idx as usize) {
+                            Some(ForDesc::IterNext { item, clear, .. }) => {
+                                visit(*item);
+                                if let Some(watermark) = clear {
+                                    self.visit_watermark_write_regs(*watermark, visit);
+                                }
+                            }
+                            Some(ForDesc::RangeNext {
+                                item,
+                                next_state,
+                                clear,
+                                ..
+                            }) => {
+                                visit(*item);
+                                visit(*next_state);
+                                if let Some(watermark) = clear {
+                                    self.visit_watermark_write_regs(*watermark, visit);
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
             _ => {}
+        }
+    }
+
+    fn visit_watermark_write_regs(
+        &self,
+        watermark: Watermark,
+        visit: &mut impl FnMut(Register),
+    ) {
+        let max = self.function.max_registers as u32;
+        let start = watermark.base.min(max) as Register;
+        let end = if watermark.end == 0 {
+            self.function.max_registers
+        } else {
+            watermark.end.min(max) as Register
+        };
+        if start < end {
+            for reg in start..end {
+                visit(reg);
+            }
         }
     }
 
@@ -668,6 +755,15 @@ impl<'a> Peephole<'a> {
                     false
                 }
             }
+            CoreOp::BindPattern | CoreOp::TestPattern => {
+                if let LirOperand::PatternDesc(idx) = inst.a {
+                    self.function.patterns
+                        .get(idx as usize)
+                        .is_some_and(|pattern| pattern_binds_register(pattern, reg))
+                } else {
+                    false
+                }
+            }
             CoreOp::Construct => {
                 if let LirOperand::ConstructDesc(idx) = inst.b {
                     matches!(
@@ -679,37 +775,59 @@ impl<'a> Peephole<'a> {
                     false
                 }
             }
-            CoreOp::ForNext => {
-                if let LirOperand::ForDesc(idx) = inst.b {
-                    match self.function.for_descs.get(idx as usize) {
-                        Some(ForDesc::IterNext { item, .. }) => *item == reg,
-                        Some(ForDesc::RangeNext {
-                            item, next_state, ..
-                        }) => *item == reg || *next_state == reg,
-                        _ => false,
-                    }
+            CoreOp::ClearTemps => {
+                if let LirOperand::Register(base) = inst.a {
+                    let end = match inst.b {
+                        LirOperand::Register(end) if end != 0 => end,
+                        _ => self.function.max_registers,
+                    };
+                    base <= reg && reg < end
                 } else {
                     false
                 }
+            }
+            CoreOp::ForPrepare | CoreOp::ForNext => {
+                let mut hit = if let LirOperand::Register(base) = inst.a {
+                    let base = base as u32;
+                    base <= reg as u32 && (reg as u32) < base + 4
+                } else {
+                    false
+                };
+                if inst.op == CoreOp::ForNext {
+                    if let LirOperand::ForDesc(idx) = inst.b {
+                        if let Some(desc) = self.function.for_descs.get(idx as usize) {
+                            match desc {
+                                ForDesc::IterNext { item, clear, .. } => {
+                                    hit |= *item == reg;
+                                    if let Some(watermark) = clear {
+                                        hit |= self.watermark_clobbers_register(*watermark, reg);
+                                    }
+                                }
+                                ForDesc::RangeNext {
+                                    item,
+                                    next_state,
+                                    clear,
+                                    ..
+                                } => {
+                                    hit |= *item == reg || *next_state == reg;
+                                    if let Some(watermark) = clear {
+                                        hit |= self.watermark_clobbers_register(*watermark, reg);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                hit
             }
             _ => false,
         }
     }
 
     fn inst_clobbers_local(&self, inst: &LirInst, local: u16) -> bool {
-        for desc in inst.op.meta().operands {
-            if !matches!(desc.role, OperandRole::Write | OperandRole::ReadWrite) {
-                continue;
-            }
-            let operand = match desc.slot {
-                OperandSlot::A => inst.a,
-                OperandSlot::B => inst.b,
-                OperandSlot::C => inst.c,
-                OperandSlot::Extra => continue,
-            };
-            if operand == LirOperand::Register(local) {
-                return true;
-            }
+        if self.inst_writes_reg(inst, local) {
+            return true;
         }
         match inst.op {
             CoreOp::StoreLocal => inst.a == LirOperand::Local(LocalId(local)),
@@ -732,27 +850,403 @@ impl<'a> Peephole<'a> {
                     false
                 }
             }
-            CoreOp::BindPattern => {
-                if let LirOperand::PatternDesc(idx) = inst.a {
-                    self.function.patterns
-                        .get(idx as usize)
-                        .is_some_and(|pattern| pattern_binds_register(pattern, local))
-                } else {
+            CoreOp::GetIndex | CoreOp::GetAttr => {
+                if inst.b != LirOperand::Register(local) {
                     false
+                } else {
+                    match (inst.op, inst.c) {
+                        (CoreOp::GetIndex, LirOperand::IndexDesc(idx)) => self
+                            .function
+                            .index_descs
+                            .get(idx as usize)
+                            .is_some_and(|desc| desc.consume_base),
+                        (CoreOp::GetAttr, LirOperand::AttrDesc(idx)) => self
+                            .function
+                            .attr_descs
+                            .get(idx as usize)
+                            .is_some_and(|desc| desc.consume_base),
+                        _ => false,
+                    }
                 }
             }
-            CoreOp::BindCaught => {
-                if let LirOperand::BindingTargetDesc(idx) = inst.a {
-                    matches!(
-                        self.function.binding_targets.get(idx as usize),
-                        Some(LirBindingTarget::Register(reg)) if *reg == local
-                    )
-                } else {
-                    false
-                }
+            CoreOp::MoveReg | CoreOp::StoreGlobal => {
+                inst.b == LirOperand::Register(local)
             }
             _ => false,
         }
+    }
+
+    fn watermark_clobbers_register(&self, watermark: Watermark, reg: Register) -> bool {
+        let end = if watermark.end == 0 {
+            self.function.max_registers as u32
+        } else {
+            watermark.end
+        };
+        watermark.base <= reg as u32 && (reg as u32) < end
+    }
+
+    /// True when no kept instruction writes `local` and no implicit
+    /// exception-transfer cleanup (handler waterline, inline range clear or
+    /// result register, await error handler waterline) can clear it.
+    fn local_is_globally_clobber_free(&self, local: u16) -> bool {
+        for (idx, &keep) in self.keep.iter().enumerate() {
+            if keep && self.inst_clobbers_local(&self.function.insts[idx], local) {
+                return false;
+            }
+        }
+        for range in &self.function.inline_ranges {
+            if self.watermark_clobbers_register(range.clear, local)
+                || range.result_register == Some(local)
+            {
+                return false;
+            }
+        }
+        for handler in &self.function.exception_table {
+            if self.watermark_clobbers_register(
+                Watermark {
+                    base: handler.waterline as u32,
+                    end: 0,
+                },
+                local,
+            ) {
+                return false;
+            }
+        }
+        for meta in &self.function.awaits {
+            let Some(handler) = meta.error_handler else {
+                continue;
+            };
+            if let Some(try_id) = meta.error_try_id {
+                if self
+                    .function
+                    .try_states
+                    .get(try_id.index())
+                    .is_some_and(|state| {
+                        self.watermark_clobbers_register(
+                            Watermark {
+                                base: state.waterline as u32,
+                                end: 0,
+                            },
+                            local,
+                        )
+                    })
+                {
+                    return false;
+                }
+            }
+            if self.function.try_states.iter().any(|state| {
+                state.handler == handler
+                    && self.watermark_clobbers_register(
+                        Watermark {
+                            base: state.waterline as u32,
+                            end: 0,
+                        },
+                        local,
+                    )
+            }) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn edge_clear_clobbers_local(&self, clear: EdgeClear, local: u16) -> bool {
+        match clear {
+            EdgeClear::Range(watermark) => self.watermark_clobbers_register(watermark, local),
+            EdgeClear::Register(register) => register == local,
+        }
+    }
+
+    /// Resolve a label to the first kept instruction at or after its target.
+    fn label_position(&self, label: LabelId) -> Option<usize> {
+        let target = self.labels.get(label.index()).copied().flatten()? as usize;
+        next_kept_at_or_after(&self.keep, target).filter(|&position| position < self.len)
+    }
+
+    fn build_control_flow_graph(&self) -> InstGraph {
+        let n = self.len;
+        let mut succ: Vec<Vec<CfgEdge>> = vec![Vec::new(); n];
+        // Inline cleanup ranges clear on error propagation from any protected
+        // instruction in the range, before dispatch to a handler.
+        let mut inline_clears: Vec<Vec<EdgeClear>> = vec![Vec::new(); n];
+        for range in &self.function.inline_ranges {
+            let start = (range.start as usize).min(n);
+            let end = (range.end as usize).min(n);
+            if start >= end {
+                continue;
+            }
+            let mut clears = vec![EdgeClear::Range(range.clear)];
+            if let Some(register) = range.result_register {
+                clears.push(EdgeClear::Register(register));
+            }
+            for idx in start..end {
+                for &clear in &clears {
+                    if !inline_clears[idx].contains(&clear) {
+                        inline_clears[idx].push(clear);
+                    }
+                }
+            }
+        }
+        for idx in 0..n {
+            if !self.keep[idx] {
+                continue;
+            }
+            let inst = &self.function.insts[idx];
+            if let Some(label) = inst.target {
+                if let Some(to) = self.label_position(label) {
+                    add_cfg_edge(&mut succ, idx, to);
+                }
+            }
+            let falls_through = !matches!(
+                inst.op,
+                CoreOp::Jump
+                    | CoreOp::LoopJump
+                    | CoreOp::Return
+                    | CoreOp::ReturnNone
+                    | CoreOp::Throw
+                    | CoreOp::Raise
+                    | CoreOp::NoMatch
+                    | CoreOp::FlowBreak
+                    | CoreOp::FlowContinue
+                    | CoreOp::FlowReturn
+                    | CoreOp::DispatchFinally
+            );
+            if falls_through {
+                if let Some(next) = next_kept_at_or_after(&self.keep, idx + 1) {
+                    add_cfg_edge(&mut succ, idx, next);
+                }
+            }
+            match inst.op {
+                CoreOp::ForNext => {
+                    if let LirOperand::ForDesc(desc_idx) = inst.b {
+                        if let Some(desc) = self.function.for_descs.get(desc_idx as usize) {
+                            let done = match desc {
+                                ForDesc::IterNext { done, .. }
+                                | ForDesc::RangeNext { done, .. } => Some(*done),
+                                _ => None,
+                            };
+                            if let Some(label) = done {
+                                if let Some(to) = self.label_position(label) {
+                                    add_cfg_edge(&mut succ, idx, to);
+                                }
+                            }
+                        }
+                    }
+                }
+                CoreOp::DispatchFinally => {
+                    if let LirOperand::FinallyDesc(desc_idx) = inst.a {
+                        if let Some(desc) = self.function.finally_descs.get(desc_idx as usize) {
+                            let mut targets = vec![Some(desc.after)];
+                            if let Some(outer) = &desc.outer {
+                                targets.push(Some(outer.finally));
+                            }
+                            if let Some(outer) = &desc.outer_jump {
+                                targets.push(Some(outer.finally));
+                            }
+                            targets.push(desc.break_target);
+                            targets.push(desc.continue_target);
+                            for label in targets.into_iter().flatten() {
+                                if let Some(to) = self.label_position(label) {
+                                    add_cfg_edge(&mut succ, idx, to);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for meta in &self.function.awaits {
+            if let Some(from) = self.label_position(meta.await_label) {
+                if let Some(to) = self.label_position(meta.resume) {
+                    add_cfg_edge(&mut succ, from, to);
+                }
+                if let Some(handler) = meta.error_handler {
+                    if let Some(to) = self.label_position(handler) {
+                        // Await error propagation clears active inline cleanup
+                        // ranges covering the await and enters the handler
+                        // through its try-state waterline.
+                        let mut clears = inline_clears[from].clone();
+                        if let Some(try_id) = meta.error_try_id {
+                            if let Some(state) =
+                                self.function.try_states.get(try_id.index())
+                            {
+                                let clear = EdgeClear::Range(Watermark {
+                                    base: state.waterline as u32,
+                                    end: 0,
+                                });
+                                if !clears.contains(&clear) {
+                                    clears.push(clear);
+                                }
+                            }
+                        }
+                        for state in &self.function.try_states {
+                            if state.handler == handler {
+                                let clear = EdgeClear::Range(Watermark {
+                                    base: state.waterline as u32,
+                                    end: 0,
+                                });
+                                if !clears.contains(&clear) {
+                                    clears.push(clear);
+                                }
+                            }
+                        }
+                        add_cfg_edge_with_clears(&mut succ, from, to, clears);
+                    }
+                }
+            }
+        }
+        for handler in &self.function.exception_table {
+            let Some(to) = self.label_position(handler.target) else {
+                continue;
+            };
+            let start = handler.start as usize;
+            let end = (handler.end as usize).min(n);
+            if start >= end {
+                continue;
+            }
+            // Exception dispatch clears inline cleanup ranges active at the
+            // faulting instruction, then clears registers above the handler
+            // waterline on handler entry.
+            let waterline_clear = EdgeClear::Range(Watermark {
+                base: handler.waterline as u32,
+                end: 0,
+            });
+            for idx in start..end {
+                if self.keep.get(idx).copied().unwrap_or(false) {
+                    add_cfg_edge_with_clear(&mut succ, idx, to, waterline_clear);
+                    for &clear in &inline_clears[idx] {
+                        add_cfg_edge_with_clear(&mut succ, idx, to, clear);
+                    }
+                }
+            }
+        }
+        let mut pred: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for from in 0..n {
+            for edge in &succ[from] {
+                pred[edge.to].push(from);
+            }
+        }
+        InstGraph {
+            succ,
+            pred,
+            entry: self.label_position(self.function.entry),
+        }
+    }
+
+    /// True when every control-flow path from the function entry to `site`
+    /// passes through `producer`.
+    fn producer_dominates_site(&self, cfg: &InstGraph, producer: usize, site: usize) -> bool {
+        let Some(entry) = cfg.entry else {
+            return false;
+        };
+        if entry == producer {
+            return true;
+        }
+        let mut seen = vec![false; self.len];
+        seen[entry] = true;
+        let mut stack = vec![entry];
+        while let Some(node) = stack.pop() {
+            if node == site {
+                return false;
+            }
+            for edge in &cfg.succ[node] {
+                let next = edge.to;
+                if next == producer || seen[next] {
+                    continue;
+                }
+                if next == site {
+                    return false;
+                }
+                seen[next] = true;
+                stack.push(next);
+            }
+        }
+        true
+    }
+
+    /// True when the value loaded from `local` at `producer` is guaranteed
+    /// to still equal `local` on every execution that reaches `site`.
+    ///
+    /// This is CFG-aware: a clobber reachable from the producer through a
+    /// branch, loop back-edge, or exception handler rejects the rewrite even
+    /// when the clobbering instruction is laid out outside the linear range
+    /// between the producer and the site. Revisiting the producer reloads the
+    /// local, so a clobber on a path back to the producer is harmless.
+    fn local_unmodified_along_cfg(
+        &self,
+        cfg: &InstGraph,
+        producer: usize,
+        site: usize,
+        local: u16,
+    ) -> bool {
+        if producer >= self.len
+            || site >= self.len
+            || !self.keep[producer]
+            || !self.keep[site]
+            || !self.producer_dominates_site(cfg, producer, site)
+        {
+            return false;
+        }
+        if producer == site {
+            return true;
+        }
+        // Instructions that can reach `site` without passing through the
+        // producer again. The producer is a boundary because executing it
+        // reloads `local` (and the tracked temporary) from the local slot.
+        let mut can_reach_site = vec![false; self.len];
+        can_reach_site[site] = true;
+        let mut queue = VecDeque::from([site]);
+        while let Some(node) = queue.pop_front() {
+            for &pred in &cfg.pred[node] {
+                if can_reach_site[pred] {
+                    continue;
+                }
+                can_reach_site[pred] = true;
+                if pred != producer {
+                    queue.push_back(pred);
+                }
+            }
+        }
+        if !can_reach_site[producer] {
+            return false;
+        }
+        // Walk every instruction reachable from the producer along a path
+        // that can still reach the site. The site itself is not a barrier:
+        // a loop may reach the clone again after clobbering the local.
+        let mut seen = vec![false; self.len];
+        seen[producer] = true;
+        let mut stack = vec![producer];
+        let mut reaches_site = false;
+        while let Some(node) = stack.pop() {
+            if node == site {
+                reaches_site = true;
+            }
+            if node != producer
+                && self.inst_clobbers_local(&self.function.insts[node], local)
+            {
+                return false;
+            }
+            for edge in &cfg.succ[node] {
+                let next = edge.to;
+                if next == producer || !can_reach_site[next] {
+                    continue;
+                }
+                if edge
+                    .clears
+                    .iter()
+                    .any(|&clear| self.edge_clear_clobbers_local(clear, local))
+                {
+                    return false;
+                }
+                if seen[next] {
+                    continue;
+                }
+                seen[next] = true;
+                stack.push(next);
+            }
+        }
+        reaches_site
     }
 
     /// Labels that are actual control-flow targets (or entry/metadata
@@ -799,6 +1293,9 @@ impl<'a> Peephole<'a> {
         for state in &self.function.try_states {
             set.insert(state.handler);
             set.insert(state.landing);
+        }
+        for handler in &self.function.exception_table {
+            set.insert(handler.target);
         }
         set
     }
@@ -1043,6 +1540,49 @@ fn next_kept_at_or_after(keep: &[bool], pos: usize) -> Option<usize> {
     (pos..keep.len()).find(|&index| keep[index])
 }
 
+fn add_cfg_edge(succ: &mut [Vec<CfgEdge>], from: usize, to: usize) {
+    if !succ[from].iter().any(|edge| edge.to == to) {
+        succ[from].push(CfgEdge {
+            to,
+            clears: Vec::new(),
+        });
+    }
+}
+
+fn add_cfg_edge_with_clear(
+    succ: &mut [Vec<CfgEdge>],
+    from: usize,
+    to: usize,
+    clear: EdgeClear,
+) {
+    add_cfg_edge(succ, from, to);
+    let edge = succ[from]
+        .iter_mut()
+        .find(|edge| edge.to == to)
+        .expect("edge was just inserted");
+    if !edge.clears.contains(&clear) {
+        edge.clears.push(clear);
+    }
+}
+
+fn add_cfg_edge_with_clears(
+    succ: &mut [Vec<CfgEdge>],
+    from: usize,
+    to: usize,
+    clears: impl IntoIterator<Item = EdgeClear>,
+) {
+    add_cfg_edge(succ, from, to);
+    let edge = succ[from]
+        .iter_mut()
+        .find(|edge| edge.to == to)
+        .expect("edge was just inserted");
+    for clear in clears {
+        if !edge.clears.contains(&clear) {
+            edge.clears.push(clear);
+        }
+    }
+}
+
 fn inst_direct_read_count(inst: &LirInst, reg: Register) -> usize {
     let mut count = 0usize;
     for desc in inst.op.meta().operands {
@@ -1233,6 +1773,31 @@ fn visit_place_read_regs(place: &PlaceDesc, visit: &mut impl FnMut(Register)) {
         if let PlaceSegmentDesc::Index(value) = segment {
             visit_lir_value_read_reg(*value, visit);
         }
+    }
+}
+
+fn visit_pattern_write_regs(pattern: &PatternDesc, visit: &mut impl FnMut(Register)) {
+    match pattern {
+        PatternDesc::Bind(LirBindingTarget::Register(target))
+        | PatternDesc::TypedBind {
+            target: LirBindingTarget::Register(target),
+            ..
+        } => visit(*target),
+        PatternDesc::List(items) => {
+            for item in items {
+                visit_pattern_write_regs(item, visit);
+            }
+        }
+        PatternDesc::Variant { fields, .. } => {
+            for (_, sub) in fields {
+                visit_pattern_write_regs(sub, visit);
+            }
+        }
+        PatternDesc::Wildcard
+        | PatternDesc::Bind(_)
+        | PatternDesc::TypedBind { .. }
+        | PatternDesc::TypeTest(_)
+        | PatternDesc::Literal(_) => {}
     }
 }
 

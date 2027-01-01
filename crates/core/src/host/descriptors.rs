@@ -746,6 +746,11 @@ pub struct HostType<T> {
 }
 
 impl<T: 'static> HostType<T> {
+    /// Create a host type descriptor with the given type name. Nominal module
+    /// host types (registered with `NativeModule::host_type`) may not reuse
+    /// the built-in host type names (`file`, `process`, `process_input`,
+    /// `process_output`); those are reserved for `host_type_builtin`
+    /// descriptors.
     pub fn new(name: impl Into<String>) -> Self {
         HostType {
             name: name.into(),

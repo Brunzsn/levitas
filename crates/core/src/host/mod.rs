@@ -81,6 +81,58 @@ mod tests {
     }
 
     #[test]
+    fn arity_bounds_reject_unbounded_ranges_and_describe_lazily() {
+        assert!(Arity::Exact(MAX_ARITY).validate().is_ok());
+        assert!(Arity::Range(0, Some(MAX_ARITY)).validate().is_ok());
+        assert!(Arity::Range(MAX_ARITY, None).validate().is_ok());
+        assert!(Arity::Any.validate().is_ok());
+        assert!(Arity::Exact(MAX_ARITY + 1).validate().is_err());
+        assert!(Arity::Range(0, Some(MAX_ARITY + 1)).validate().is_err());
+        assert!(Arity::Range(MAX_ARITY + 1, None).validate().is_err());
+        assert!(Arity::Range(3, Some(1)).validate().is_err());
+
+        // Wide ranges summarize instead of allocating every count.
+        let huge = Arity::Range(0, Some(usize::MAX));
+        assert_eq!(huge.describe(), format!("between 0 and {}", usize::MAX));
+        let err = Arity::Range(1_000_000, Some(usize::MAX)).check("f", 7).unwrap_err();
+        assert_eq!(err.kind(), "arity");
+        assert_eq!(
+            err.message(),
+            format!("f() expects between 1000000 and {} argument(s), got 7", usize::MAX)
+        );
+        assert!(err.message().len() < 128);
+        assert_eq!(
+            Arity::Range(1_000_000, Some(1_000_000_000)).describe(),
+            "between 1000000 and 1000000000"
+        );
+
+        // Signature arity validation must also stay bounded for huge metadata.
+        let fixed = NativeCallableSig::new([], NativeType::Int);
+        let err = fixed
+            .validate_for_arity(Arity::Range(0, Some(MAX_ARITY)))
+            .unwrap_err();
+        assert!(err.contains("between 0 and 1024"), "{err}");
+        assert!(err.len() < 256, "{err}");
+        let err = fixed
+            .validate_for_arity(Arity::Range(0, Some(usize::MAX)))
+            .unwrap_err();
+        assert!(err.contains("maximum supported arity"), "{err}");
+        assert!(err.len() < 256, "{err}");
+        let variadic = NativeCallableSig::variadic(NativeType::Any, NativeType::Int);
+        assert!(variadic.validate_for_arity(Arity::Range(MAX_ARITY + 1, None)).is_err());
+        assert!(variadic.validate_for_arity(Arity::Range(0, None)).is_ok());
+
+        // Callback function types reject oversized variadic minimums.
+        let callback = NativeFunctionType::new(vec![], NativeType::Int).with_variadic(
+            NativeVariadic::with_min(NativeType::Int, MAX_ARITY + 1),
+        );
+        assert!(callback.validate().is_err());
+        let callback_ok = NativeFunctionType::new(vec![], NativeType::Int)
+            .with_variadic(NativeVariadic::with_min(NativeType::Int, MAX_ARITY));
+        assert!(callback_ok.validate().is_ok());
+    }
+
+    #[test]
     fn conversions_are_checked() {
         assert_eq!(Value::int(-5).as_i64().unwrap(), -5);
         let e = Value::float(1.0).as_i64().unwrap_err();
@@ -481,5 +533,40 @@ mod tests {
         assert_eq!(host.check_async_method_call_if_async("m0000", 0), Ok(false));
         let e = host.check_async_method_call_if_async(&last_async, 0).unwrap_err();
         assert_eq!(e.message(), "host value of type 'many' is closed");
+    }
+
+    #[test]
+    fn builtin_host_type_names_are_reserved_for_builtin_descriptors() {
+        for name in ["file", "process", "process_input", "process_output"] {
+            assert!(is_builtin_host_type_name(name), "{name}");
+        }
+        for name in ["counter", "handle", "File", "file_like", ""] {
+            assert!(!is_builtin_host_type_name(name), "{name}");
+        }
+
+        for name in ["file", "process", "process_input", "process_output"] {
+            let descriptor = HostType::<u8>::new(name).build().expect("descriptor");
+            let module = NativeModule::new("myapp.reserved").host_type(descriptor);
+            let err = module
+                .validate()
+                .expect_err("nominal host type reusing a built-in name must be rejected");
+            assert!(
+                err.contains("myapp.reserved")
+                    && err.contains(name)
+                    && err.contains("reserved for a built-in host type"),
+                "{err}"
+            );
+        }
+
+        // A type-name-only built-in descriptor is the built-in host type and
+        // stays valid for bundled std modules.
+        let builtin = HostType::<u8>::new("file").build().expect("descriptor");
+        let module = NativeModule::new("std.example").host_type_builtin(builtin);
+        module.validate().expect("builtin descriptor remains valid");
+
+        // Non-reserved nominal host types keep working.
+        let handle = HostType::<u8>::new("handle").build().expect("descriptor");
+        let module = NativeModule::new("myapp.handle").host_type(handle);
+        module.validate().expect("non-reserved host type is valid");
     }
 }

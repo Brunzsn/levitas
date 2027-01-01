@@ -739,14 +739,14 @@ impl Interpreter {
         let stmts = parse_with_report(source, name)?;
         let root = self.inner.project_root().to_path_buf();
         let result = self.gate_source(name, source, &root, &stmts);
-        reject_compile_result(result)?;
+        reject_compile_result(&result)?;
         // Every run executes as a fresh entry module in the
         // project-root environment, regardless of whether the source
         // contains imports: entry globals from a previous run do not
         // leak into the next one. (Single-module sources still pay no
         // manifest probes; see the executor entry path.)
         self.inner
-            .run_parsed_source(&stmts, name)
+            .run_parsed_source_with_snapshot(&stmts, name, result.source_snapshot())
             .map_err(ErrorReport::from_runtime)
     }
 
@@ -766,14 +766,14 @@ impl Interpreter {
         })?;
         let stmts = parse_with_report(&source, &display)?;
         let root = self.root_for_entry_file(path, &stmts);
-        let result = self.gate_file(path, &root, &stmts);
-        reject_compile_result(result)?;
+        let result = self.gate_file(path, &source, &root, stmts.clone());
+        reject_compile_result(&result)?;
         // Always the entry-module path: the entry file's directory is
         // the project-root fallback for import-free files (no manifest
         // probes, SPEC 9.2), and the result is remembered so follow-up
         // `load_module` calls resolve under the same root.
         self.inner
-            .run_parsed_entry(path, &stmts)
+            .run_parsed_entry_with_snapshot(path, &stmts, result.source_snapshot())
             .map_err(ErrorReport::from_runtime)
     }
 
@@ -786,11 +786,15 @@ impl Interpreter {
         if is_valid_module_name(name) {
             let root = self.inner.project_root().to_path_buf();
             let result = self.gate_module(name, &root);
-            reject_compile_result(result)?;
+            reject_compile_result(&result)?;
+            self.inner
+                .load_module_by_name_with_snapshot(name, result.source_snapshot())
+                .map_err(ErrorReport::from_runtime)
+        } else {
+            self.inner
+                .load_module_by_name_with_snapshot(name, &levitas_types::ModuleSnapshot::default())
+                .map_err(ErrorReport::from_runtime)
         }
-        self.inner
-            .load_module_by_name(name)
-            .map_err(ErrorReport::from_runtime)
     }
 
     /// Typecheck a source string against the interpreter's configured
@@ -819,14 +823,22 @@ impl Interpreter {
     /// executing any code, returning all diagnostics.
     pub fn check_file(&self, path: impl AsRef<Path>) -> CheckResult {
         let path = path.as_ref();
-        let root = match std::fs::read_to_string(path) {
+        match std::fs::read_to_string(path) {
             Ok(source) => match levitas_syntax::parse_source(&source) {
-                Ok(stmts) => self.root_for_entry_file(path, &stmts),
-                Err(_) => self.root_for_entry_file_unparsed(path),
+                Ok(stmts) => {
+                    let root = self.root_for_entry_file(path, &stmts);
+                    self.check_file_parsed_with_root(path, &source, stmts, &root)
+                }
+                Err(_) => {
+                    let root = self.root_for_entry_file_unparsed(path);
+                    self.check_file_source_with_root(path, &source, &root)
+                }
             },
-            Err(_) => self.root_for_entry_file_unparsed(path),
-        };
-        self.check_file_with_root(path, &root)
+            Err(_) => {
+                let root = self.root_for_entry_file_unparsed(path);
+                self.check_file_with_root(path, &root)
+            }
+        }
     }
 
     /// Typecheck a module by dotted name and its reachable dependencies
@@ -877,8 +889,30 @@ impl Interpreter {
         result
     }
 
-    fn gate_file(&self, path: &Path, root: &Path, _stmts: &[Stmt]) -> CheckResult {
-        self.check_file_with_root(path, root)
+    fn gate_file(
+        &self,
+        path: &Path,
+        source: &str,
+        root: &Path,
+        stmts: Vec<Stmt>,
+    ) -> CheckResult {
+        self.check_file_parsed_with_root(path, source, stmts, root)
+    }
+
+    fn check_file_parsed_with_root(
+        &self,
+        path: &Path,
+        source: &str,
+        stmts: Vec<Stmt>,
+        root: &Path,
+    ) -> CheckResult {
+        let options = self.check_options(root);
+        levitas_types::check_file_parsed(path, source, stmts, &options)
+    }
+
+    fn check_file_source_with_root(&self, path: &Path, source: &str, root: &Path) -> CheckResult {
+        let options = self.check_options(root);
+        levitas_types::check_file_source(path, source, &options)
     }
 
     fn check_file_with_root(&self, path: &Path, root: &Path) -> CheckResult {
@@ -1051,7 +1085,38 @@ fn invalid_module_check_result(name: &str) -> CheckResult {
         )],
         modules: Vec::new(),
         entry_ids: Vec::new(),
+        source_snapshot: levitas_types::ModuleSnapshot::default(),
     }
+}
+
+fn checked_module_slot_map(
+    names: &[String],
+    table: &str,
+    module: &CheckedModule,
+) -> Result<std::collections::HashMap<String, u32>, ErrorReport> {
+    let mut slots = std::collections::HashMap::with_capacity(names.len());
+    for (i, name) in names.iter().enumerate() {
+        let Some(slot) = levitas_executor::vm::ir::module_slot_from_index(i) else {
+            let display = module
+                .path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<source>".to_string());
+            let diagnostic = TypeDiagnostic::error(
+                Some(display),
+                1,
+                1,
+                None,
+                format!(
+                    "module '{}' has too many {} bindings to encode (32-bit module slot limit exceeded)",
+                    module.dotted, table
+                ),
+            );
+            return Err(ErrorReport::from_compile_diagnostics(vec![diagnostic]));
+        };
+        slots.insert(name.clone(), slot);
+    }
+    Ok(slots)
 }
 
 fn verify_compiled_program(result: CheckResult) -> Result<CompiledProgram, ErrorReport> {
@@ -1070,18 +1135,9 @@ fn verify_compiled_program(result: CheckResult) -> Result<CompiledProgram, Error
         if module.kind != ModuleKind::Source {
             continue;
         }
-        let globals: std::collections::HashMap<String, u16> = module
-            .own_bindings
-            .iter()
-            .enumerate()
-            .map(|(i, n)| (n.clone(), i as u16))
-            .collect();
-        let import_slots: std::collections::HashMap<String, u16> = module
-            .import_bindings
-            .iter()
-            .enumerate()
-            .map(|(i, n)| (n.clone(), i as u16))
-            .collect();
+        let globals = checked_module_slot_map(&module.own_bindings, "global", module)?;
+        let import_slots =
+            checked_module_slot_map(&module.import_bindings, "import", module)?;
         let imports: std::collections::HashSet<String> =
             module.import_bindings.iter().cloned().collect();
         let mut namespace_imports: std::collections::HashMap<String, usize> =
@@ -1091,16 +1147,12 @@ fn verify_compiled_program(result: CheckResult) -> Result<CompiledProgram, Error
         }
         let mut module_export_slots: std::collections::HashMap<
             usize,
-            std::collections::HashMap<String, u16>,
+            std::collections::HashMap<String, u32>,
         > = std::collections::HashMap::new();
         for (_, dep) in &module.namespace_imports {
             if let Some(dep_module) = result.modules.get(*dep) {
-                let slots: std::collections::HashMap<String, u16> = dep_module
-                    .export_names
-                    .iter()
-                    .enumerate()
-                    .map(|(i, n)| (n.clone(), i as u16))
-                    .collect();
+                let slots =
+                    checked_module_slot_map(&dep_module.export_names, "export", dep_module)?;
                 module_export_slots.insert(*dep, slots);
             }
         }
@@ -1155,11 +1207,12 @@ fn verify_compiled_program(result: CheckResult) -> Result<CompiledProgram, Error
     })
 }
 
-fn reject_compile_result(result: CheckResult) -> Result<(), ErrorReport> {
+fn reject_compile_result(result: &CheckResult) -> Result<(), ErrorReport> {
     let mut errors: Vec<TypeDiagnostic> = result
         .diagnostics
-        .into_iter()
+        .iter()
         .filter(|d| d.is_error())
+        .cloned()
         .collect();
     if errors.is_empty() {
         return Ok(());
@@ -1279,6 +1332,207 @@ mod tests {
         assert!(
             rendered.contains("UnknownType") || rendered.contains("type-test") || rendered.contains("lower"),
             "{rendered}"
+        );
+    }
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "levitas-embed-unit-{}-{}-{}",
+            std::process::id(),
+            name,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn gate_file_uses_supplied_source_and_stmts_not_disk() {
+        let dir = test_dir("gate-file-source");
+        let entry = dir.join("main.lv");
+        std::fs::write(&entry, "value: int = 1\n").expect("write disk version");
+        let interp = Interpreter::builder().build().expect("build");
+
+        let bad_source = "value: int = \"bad\"\n";
+        let bad_stmts = levitas_syntax::parse_source(bad_source).expect("parse");
+        let rejected = interp.gate_file(&entry, bad_source, &dir, bad_stmts);
+        assert!(
+            rejected.has_errors(),
+            "gate must check the supplied parsed source, not re-read disk: {:?}",
+            rejected.diagnostics
+        );
+        assert!(
+            rejected
+                .diagnostics
+                .iter()
+                .any(|d| d.path.as_deref() == Some(entry.display().to_string().as_str())),
+            "{:?}",
+            rejected.diagnostics
+        );
+
+        std::fs::write(&entry, "value: int = \"bad\"\n").expect("overwrite disk version");
+        let good_source = "value: int = 2\n";
+        let good_stmts = levitas_syntax::parse_source(good_source).expect("parse");
+        let accepted = interp.gate_file(&entry, good_source, &dir, good_stmts);
+        assert!(!accepted.has_errors(), "{:?}", accepted.diagnostics);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_file_dependency_snapshot_survives_disk_change() {
+        let dir = test_dir("run-file-deps");
+        let entry = dir.join("main.lv");
+        let util = dir.join("util.lv");
+        let source = "import util\nresult: int = util.value\n";
+        std::fs::write(&entry, source).expect("write entry");
+        std::fs::write(&util, "value: int = 7\n").expect("write util");
+        let stmts = levitas_syntax::parse_source(source).expect("parse");
+        let mut interp = Interpreter::builder()
+            .project_root(&dir)
+            .build()
+            .expect("build");
+
+        let root = interp.root_for_entry_file(&entry, &stmts);
+        let result = interp.gate_file(&entry, source, &root, stmts.clone());
+        assert!(!result.has_errors(), "{:?}", result.diagnostics);
+
+        // Simulate the file changing between the gate and execution.
+        std::fs::write(&util, "value: int = 999\n").expect("overwrite util");
+        interp
+            .inner
+            .run_parsed_entry_with_snapshot(&entry, &stmts, result.source_snapshot())
+            .expect("run checked snapshot");
+        assert_eq!(interp.get_global("result"), Some(Value::int(7)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_source_dependency_snapshot_survives_disk_change() {
+        let dir = test_dir("run-source-deps");
+        let util = dir.join("util.lv");
+        std::fs::write(&util, "value: int = 7\n").expect("write util");
+        let source = "import util\nresult: int = util.value\n";
+        let stmts = levitas_syntax::parse_source(source).expect("parse");
+        let mut interp = Interpreter::builder()
+            .project_root(&dir)
+            .build()
+            .expect("build");
+        let root = interp.inner.project_root().to_path_buf();
+
+        let result = interp.gate_source("unit.lv", source, &root, &stmts);
+        assert!(!result.has_errors(), "{:?}", result.diagnostics);
+        std::fs::write(&util, "value: int = 999\n").expect("overwrite util");
+        interp
+            .inner
+            .run_parsed_source_with_snapshot(&stmts, "unit.lv", result.source_snapshot())
+            .expect("run checked snapshot");
+        assert_eq!(interp.get_global("result"), Some(Value::int(7)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_module_dependency_snapshot_survives_disk_change() {
+        let dir = test_dir("load-module-deps");
+        let util = dir.join("util.lv");
+        std::fs::write(&util, "value: int = 7\n").expect("write util");
+        let mut interp = Interpreter::builder()
+            .project_root(&dir)
+            .build()
+            .expect("build");
+        let root = interp.inner.project_root().to_path_buf();
+        let result = interp.gate_module("util", &root);
+        assert!(!result.has_errors(), "{:?}", result.diagnostics);
+
+        std::fs::write(&util, "value: int = 999\n").expect("overwrite util");
+        let namespace = interp
+            .inner
+            .load_module_by_name_with_snapshot("util", result.source_snapshot())
+            .expect("load checked snapshot");
+        assert_eq!(
+            interp.get_module_export(&namespace, "value").expect("export"),
+            Value::int(7)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compiled_program_preserves_global_import_and_export_slots_beyond_u16() {
+        let mut result = levitas_types::check_source(
+            "function f() -> none { print(1) }\n",
+            &levitas_types::CheckOptions::new(),
+        );
+        assert!(!result.has_errors());
+
+        let mut dep = result.modules[0].clone();
+        dep.id = 1;
+        dep.dotted = "dep".to_string();
+        dep.path = None;
+        dep.stmts = Vec::new();
+        dep.imports = Vec::new();
+        dep.own_bindings = Vec::new();
+        dep.import_bindings = Vec::new();
+        dep.namespace_imports = Vec::new();
+        dep.export_names = (0..=65_536usize).map(|i| format!("e{i:06}")).collect();
+        result.modules.push(dep);
+
+        let module = &mut result.modules[0];
+        module.dotted = "main".to_string();
+        module.path = Some(PathBuf::from("wide_slots.lv"));
+        module.own_bindings = (0..=65_536usize).map(|i| format!("g{i:06}")).collect();
+        let mut import_bindings = Vec::with_capacity(65_537);
+        import_bindings.push("dep".to_string());
+        for i in 1..=65_535usize {
+            import_bindings.push(format!("i{i:06}"));
+        }
+        import_bindings.push("imp".to_string());
+        module.import_bindings = import_bindings;
+        module.namespace_imports = vec![("dep".to_string(), 1usize)];
+        module.stmts = levitas_syntax::parse_source(
+            "import dep\nfrom dep import imp\ng065536 = imp\ndep.e065536\n",
+        )
+        .expect("parse");
+
+        let program = verify_compiled_program(result).expect("wide module slots must compile");
+
+        let mut store_globals = Vec::new();
+        let mut import_operands = Vec::new();
+        let mut attr_exports = Vec::new();
+        for module in program.compiled_modules() {
+            for proto in &module.protos {
+                for inst in levitas_executor::vm::bytecode::core::decode_all(&proto.code)
+                    .expect("decode")
+                {
+                    match inst.op {
+                        levitas_executor::vm::bytecode::core_isa::CoreOp::StoreGlobal => {
+                            store_globals.push(inst.a)
+                        }
+                        levitas_executor::vm::bytecode::core_isa::CoreOp::LoadImport => {
+                            import_operands.push(inst.b)
+                        }
+                        _ => {}
+                    }
+                }
+                for desc in &proto.attr_descs {
+                    attr_exports.push(desc.export);
+                }
+            }
+        }
+        assert_eq!(store_globals, vec![65_536], "global slot must not wrap to 0");
+        assert!(
+            import_operands.contains(&65_536),
+            "import slot must not wrap to 0: {import_operands:?}"
+        );
+        assert!(
+            attr_exports.contains(&Some(65_536)),
+            "export slot must not wrap to 0: {attr_exports:?}"
         );
     }
 }

@@ -10,6 +10,23 @@
 pub mod ast;
 pub mod lexer;
 pub mod parser;
+pub mod snapshot;
+
+/// Stack-cost budget for recursive parser descent.
+///
+/// Unoptimized builds use much larger stack frames for nested expressions
+/// than for nested statements. One nested expression/type/pattern costs
+/// `EXPR_NESTING_COST` units and one nested statement costs 1 unit, so the
+/// worst accepted nesting stays comfortably below the default 1 MiB Windows
+/// main-thread stack while still allowing 32 levels of parenthesized
+/// expressions and 150 nested function definitions.
+pub(crate) const MAX_NESTING_BUDGET: usize = 192;
+pub(crate) const EXPR_NESTING_COST: usize = 5;
+
+/// Maximum nested formatted strings accepted by the lexer; matches the
+/// parser's expression nesting allowance (`MAX_NESTING_BUDGET /
+/// EXPR_NESTING_COST`).
+pub(crate) const MAX_FORMATTED_STRING_DEPTH: usize = MAX_NESTING_BUDGET / EXPR_NESTING_COST;
 
 pub use levitas_diagnostics::Span;
 

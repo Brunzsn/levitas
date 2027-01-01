@@ -95,7 +95,13 @@ impl Interpreter {
                     }
                 }
                 InitStep::Freeze { module_id } => {
-                    self.freeze_exports(module_id);
+                    if let Err(err) = self.freeze_exports(module_id) {
+                        if let Some(env) = self.loader.modules.get_mut(module_id) {
+                            env.body_started = false;
+                            env.init_checkpoint = None;
+                        }
+                        return SliceResult::Failed(err);
+                    }
                     if let Some(env) = self.loader.modules.get_mut(module_id) {
                         env.body_started = false;
                         env.init_checkpoint = None;

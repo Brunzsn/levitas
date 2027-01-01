@@ -148,8 +148,8 @@ pub enum CoreValue {
 pub enum CoreSlotRef {
     Local(u16),
     Capture(u16),
-    Global(u16),
-    Import { slot: u16, name: u32 },
+    Global(u32),
+    Import { slot: u32, name: u32 },
     Name(u32),
 }
 
@@ -159,9 +159,9 @@ pub enum CoreBindingTarget {
     /// Local frame register slot (also used by landing-block caught params).
     Register(u16),
     /// Module-global slot.
-    Global(u16),
+    Global(u32),
     /// Imported binding; errors if immutable propagation is attempted.
-    Import { slot: u16, name: u32 },
+    Import { slot: u32, name: u32 },
 }
 
 /// Scope-resolved pattern head root.
@@ -274,7 +274,7 @@ pub struct CoreMethodDesc {
     pub receiver: CoreMethodReceiver,
     pub args: Vec<CoreValue>,
     pub kwargs: Vec<(u32, CoreValue)>,
-    pub export: Option<u16>,
+    pub export: Option<u32>,
     /// Drop the method result immediately after return.
     pub discard: bool,
 }
@@ -311,7 +311,7 @@ pub struct CoreAssignDesc {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct CoreAttrDesc {
     pub name: u32,
-    pub export: Option<u16>,
+    pub export: Option<u32>,
     /// Clear the temporary base register after a successful read.
     pub consume_base: bool,
 }

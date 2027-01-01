@@ -11,13 +11,158 @@ pub(crate) struct ChannelInner {
     pub(crate) internal_refs: AtomicU64,
     /// Deferred edge adjustments recorded but not yet applied under
     /// this channel's lock (register/release/materialize), plus
-    /// registration-entry claims for send snapshots in flight.
-    /// Raised (lock-free) at record/entry time; decremented inside
-    /// the target lock when the deferred adjustment applies (or via
-    /// rollback). The guarded sweep refuses to sweep a channel with
-    /// a nonzero in-flight count, so an enqueue, delivery, or drop
-    /// racing collection is never swept out from under its operator.
+    /// registration-entry claims for send snapshots in flight, packed
+    /// with two sweep-coordination bits.
+    ///
+    /// Layout: bits 0..62 hold the in-flight claim count, bit 62
+    /// (`SWEEPING_BIT`) is a temporary sweep reservation, and bit 63
+    /// (`SWEPT_BIT`) marks a committed sweep. Claims raise and lower
+    /// the count lock-free (they can be recorded while holding another
+    /// channel lock, including a self-edge on this channel, so they
+    /// must not acquire this channel's state lock). A sweep `reserve`
+    /// CAS moves the word from exactly zero to `SWEEPING_BIT`: it fails
+    /// if any claim is already present, and new claims spin until the
+    /// sweep either commits (`SWEPT_BIT`) or aborts (back to zero).
+    /// The commit CAS only replaces `SWEEPING_BIT` itself, so a claim
+    /// can never be lost between the sweep's decision and its clear.
+    /// Claims raised after a committed sweep increment the count while
+    /// preserving `SWEPT_BIT`; the channel is closed and never swept
+    /// again, but the claim still pairs with its deferred release.
     pub(crate) in_flight_edges: AtomicU64,
+}
+
+/// Sweep reservation bit in `ChannelInner::in_flight_edges`.
+const SWEEPING_BIT: u64 = 1 << 62;
+/// Committed-sweep bit in `ChannelInner::in_flight_edges`.
+const SWEPT_BIT: u64 = 1 << 63;
+/// Mask for the in-flight claim count stored in `in_flight_edges`.
+const IN_FLIGHT_MASK: u64 = SWEEPING_BIT - 1;
+
+impl ChannelInner {
+    /// Number of pending in-flight edge claims on this channel.
+    #[cfg(test)]
+    pub(crate) fn in_flight_claim_count(&self) -> u64 {
+        self.in_flight_edges.load(SeqCst) & IN_FLIGHT_MASK
+    }
+
+    /// Raise one in-flight edge claim (lock-free; may be called while
+    /// holding channel state locks, including this channel's own).
+    /// The increment is atomic against sweep reservation: if a sweep
+    /// has reserved this channel, wait for it to either commit (then
+    /// the target is already swept and the claim pairs with its later
+    /// release) or abort (then retry normally).
+    pub(crate) fn raise_in_flight_claim(&self) {
+        loop {
+            let current = self.in_flight_edges.load(SeqCst);
+            if current & SWEPT_BIT != 0 {
+                // Already swept: no sweep can revisit this channel, so
+                // the count only needs to pair with the release.
+                self.in_flight_edges.fetch_add(1, SeqCst);
+                return;
+            }
+            if current & SWEEPING_BIT != 0 {
+                // The reservation covers only the sweeper's atomic
+                // classification/commit transitions (it acquires no
+                // further channel locks while the bit is held), so
+                // waiting here cannot deadlock with the sweeper even
+                // when the caller already holds a channel lock.
+                std::thread::yield_now();
+                continue;
+            }
+            if self
+                .in_flight_edges
+                .compare_exchange_weak(current, current + 1, SeqCst, SeqCst)
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
+
+    /// Release one in-flight edge claim. Saturating, preserving the
+    /// sweep coordination bits.
+    pub(crate) fn release_in_flight_claim(&self) {
+        loop {
+            let current = self.in_flight_edges.load(SeqCst);
+            let count = current & IN_FLIGHT_MASK;
+            if count == 0 {
+                return;
+            }
+            let next = (current & !IN_FLIGHT_MASK) | (count - 1);
+            if self
+                .in_flight_edges
+                .compare_exchange_weak(current, next, SeqCst, SeqCst)
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
+
+    /// Try to reserve this channel for a sweep. Succeeds only when no
+    /// in-flight claim and no prior sweep state is present. All channel
+    /// state locks for the candidate set are already held by the caller.
+    pub(crate) fn reserve_for_sweep(&self) -> bool {
+        self.in_flight_edges
+            .compare_exchange(0, SWEEPING_BIT, SeqCst, SeqCst)
+            .is_ok()
+    }
+
+    /// Abort an uncommitted sweep reservation, returning the channel to
+    /// the normal claimable state.
+    pub(crate) fn abort_sweep_reservation(&self) {
+        loop {
+            let current = self.in_flight_edges.load(SeqCst);
+            if current & SWEEPING_BIT == 0 {
+                return;
+            }
+            let next = current & !SWEEPING_BIT;
+            if self
+                .in_flight_edges
+                .compare_exchange_weak(current, next, SeqCst, SeqCst)
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
+
+    /// Commit a reserved sweep: no claim could be raised while the
+    /// reservation was held, so the transition is atomic against any
+    /// concurrent claim attempt.
+    pub(crate) fn commit_sweep(&self) {
+        loop {
+            let current = self.in_flight_edges.load(SeqCst);
+            if current & SWEPT_BIT != 0 {
+                return;
+            }
+            let next = (current & !SWEEPING_BIT) | SWEPT_BIT;
+            if self
+                .in_flight_edges
+                .compare_exchange_weak(current, next, SeqCst, SeqCst)
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
+
+    /// Mark the channel swept without requiring a reservation, for the
+    /// explicit unconditional teardown path. Preserves any in-flight
+    /// claim counts so their paired releases remain exact.
+    pub(crate) fn mark_swept_unconditionally(&self) {
+        loop {
+            let current = self.in_flight_edges.load(SeqCst);
+            let next = (current & !SWEEPING_BIT) | SWEPT_BIT;
+            if self
+                .in_flight_edges
+                .compare_exchange_weak(current, next, SeqCst, SeqCst)
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
 }
 
 impl ChannelInner {
@@ -69,6 +214,12 @@ pub(crate) struct Effects {
     /// counter changes with the guarded sweep's revalidation under
     /// that same lock; no channel lock is ever taken nested here.
     pub(crate) deferred_edges: Vec<DeferredEdge>,
+    /// Channels to pump after every current channel lock is released.
+    /// Queued when a Reserved token rolls back to Pending without being
+    /// completed: its entries stay registered on every channel it
+    /// joined and may be blocked behind a closed or Reserved front, so
+    /// each channel is pumped (one lock at a time) by `finish_effects`.
+    pub(crate) repump_channels: Vec<Arc<ChannelInner>>,
 }
 
 pub(crate) enum DeferredEdge {
@@ -88,13 +239,13 @@ pub(crate) enum DeferredEdge {
 /// losing/dead endpoint.
 pub(crate) fn raise_registration_claims(snapshot: &TransferSnapshot) {
     for target in snapshot.channel_handles() {
-        atomic_inc(&target.inner.in_flight_edges);
+        target.inner.raise_in_flight_claim();
     }
 }
 
 pub(crate) fn release_registration_claims(snapshot: &TransferSnapshot) {
     for target in snapshot.channel_handles() {
-        atomic_dec(&target.inner.in_flight_edges);
+        target.inner.release_in_flight_claim();
     }
 }
 
@@ -109,9 +260,20 @@ pub(crate) fn defer_register_edges(effects: &mut Effects, snapshot: &TransferSna
 
 pub(crate) fn defer_release_edges(effects: &mut Effects, snapshot: &TransferSnapshot) {
     for target in snapshot.channel_handles() {
-        atomic_inc(&target.inner.in_flight_edges);
+        target.inner.raise_in_flight_claim();
         effects.deferred_edges.push(DeferredEdge::Release(target));
     }
+}
+
+/// Schedule deferred pumps of every channel the token registered on.
+/// Used when a reservation is rolled back to Pending without
+/// completion, so entries retained on other channels (e.g. a closed
+/// channel's Reserved waiter slot) are reconsidered once the current
+/// channel locks are released.
+pub(crate) fn defer_repump_channels(effects: &mut Effects, token: &Arc<WaitInner>) {
+    effects
+        .repump_channels
+        .extend(token.channels.iter().cloned());
 }
 
 /// Undo deferred edges recorded since `mark` (abandoned-delivery
@@ -125,7 +287,7 @@ pub(crate) fn rollback_deferred(effects: &mut Effects, mark: usize) {
             | DeferredEdge::Release(target)
             | DeferredEdge::Materialize(target) => target,
         };
-        atomic_dec(&target.inner.in_flight_edges);
+        target.inner.release_in_flight_claim();
     }
 }
 
@@ -136,7 +298,7 @@ pub(crate) fn rollback_deferred(effects: &mut Effects, mark: usize) {
 /// itself applies later under the target lock.
 pub(crate) fn defer_materialize_edges(effects: &mut Effects, snapshot: &TransferSnapshot) {
     for target in snapshot.channel_handles() {
-        atomic_inc(&target.inner.in_flight_edges);
+        target.inner.raise_in_flight_claim();
         effects
             .deferred_edges
             .push(DeferredEdge::Materialize(target));
@@ -149,13 +311,13 @@ pub(crate) fn apply_deferred_edges(edges: Vec<DeferredEdge>) {
             DeferredEdge::Register(target) => {
                 let _guard = lock(&target.inner.state);
                 atomic_inc(&target.inner.internal_refs);
-                atomic_dec(&target.inner.in_flight_edges);
+                target.inner.release_in_flight_claim();
                 continue;
             }
             DeferredEdge::Release(target) => {
                 let _guard = lock(&target.inner.state);
                 atomic_dec(&target.inner.internal_refs);
-                atomic_dec(&target.inner.in_flight_edges);
+                target.inner.release_in_flight_claim();
                 continue;
             }
             DeferredEdge::Materialize(target) => target,
@@ -163,8 +325,20 @@ pub(crate) fn apply_deferred_edges(edges: Vec<DeferredEdge>) {
         let _guard = lock(&target.inner.state);
         atomic_dec(&target.inner.internal_refs);
         atomic_inc(&target.inner.external_refs);
-        atomic_dec(&target.inner.in_flight_edges);
+        target.inner.release_in_flight_claim();
     }
+}
+
+/// Pump one channel after every caller lock is released, returning the
+/// pump's deferred effects for `finish_effects` to drain.
+fn pump_channel_effects(inner: &Arc<ChannelInner>) -> Effects {
+    let mut effects = Effects::default();
+    {
+        let mut state = lock(&inner.state);
+        pump_locked(inner, inner.capacity, &mut state, &mut effects);
+        inner.changed.notify_all();
+    }
+    effects
 }
 
 pub(crate) fn finish_effects(mut effects: Effects) {
@@ -175,23 +349,33 @@ pub(crate) fn finish_effects(mut effects: Effects) {
     // strong shared handles deterministically.
     let dropped = std::mem::take(&mut effects.dropped_snapshots);
     drop(dropped);
-    // Remove completed tokens' losing entries on other channels (one
-    // channel lock at a time, snapshots dropped after releasing it),
-    // pumping each cleaned channel so pairs unblocked by the removal
-    // still match. Tokens completed by those pumps join the worklist.
+    // Worklist: remove completed tokens' losing entries on other
+    // channels (one channel lock at a time, snapshots dropped after
+    // releasing it), pumping each cleaned channel so pairs unblocked by
+    // the removal still match; and pump every channel of a token whose
+    // reservation rolled back to Pending without completion. Tokens
+    // completed and channels re-queued by those pumps join the worklist.
     let mut wakes = std::mem::take(&mut effects.wakes);
-    let mut pending: VecDeque<Arc<WaitInner>> = effects.completed_tokens.into();
+    let mut pending_tokens: VecDeque<Arc<WaitInner>> = effects.completed_tokens.into();
+    let mut pending_pumps: VecDeque<Arc<ChannelInner>> = effects.repump_channels.into();
     let mut seen: HashSet<usize> = HashSet::new();
-    while let Some(token) = pending.pop_front() {
-        if !seen.insert(Arc::as_ptr(&token) as usize) {
-            continue;
-        }
-        let mut cleanup_effects = cleanup_token_channels(&token);
-        apply_deferred_edges(std::mem::take(&mut cleanup_effects.deferred_edges));
-        let dropped = std::mem::take(&mut cleanup_effects.dropped_snapshots);
+    loop {
+        let mut work_effects = if let Some(token) = pending_tokens.pop_front() {
+            if !seen.insert(Arc::as_ptr(&token) as usize) {
+                continue;
+            }
+            cleanup_token_channels(&token)
+        } else if let Some(inner) = pending_pumps.pop_front() {
+            pump_channel_effects(&inner)
+        } else {
+            break;
+        };
+        apply_deferred_edges(std::mem::take(&mut work_effects.deferred_edges));
+        let dropped = std::mem::take(&mut work_effects.dropped_snapshots);
         drop(dropped);
-        wakes.append(&mut cleanup_effects.wakes);
-        pending.extend(cleanup_effects.completed_tokens);
+        wakes.append(&mut work_effects.wakes);
+        pending_tokens.extend(work_effects.completed_tokens);
+        pending_pumps.extend(work_effects.repump_channels);
     }
     for waker in wakes {
         waker.wake();
@@ -222,9 +406,80 @@ pub(crate) fn prune_stale_fronts(inner: &ChannelInner, state: &mut ChannelState,
     }
 }
 
+/// Complete waiting receivers of a closed channel with `ClosedEmpty`
+/// once no buffered message remains. Entries whose token is Reserved
+/// (its wait is being completed through another endpoint) or is
+/// racing to Completed stay registered: popping a Reserved entry
+/// without completing it would lose this channel's closed-empty
+/// endpoint if the reservation rolls back, and would drop the
+/// external-reference hold still owned by the waiter. Completion
+/// cleanup removes completed entries and pumps this channel again.
+fn drain_closed_receivers_locked(
+    inner: &ChannelInner,
+    state: &mut ChannelState,
+    effects: &mut Effects,
+) {
+    if state.receivers.is_empty() {
+        return;
+    }
+    let mut kept: VecDeque<ReceiverEntry> = VecDeque::with_capacity(state.receivers.len());
+    while let Some(receiver) = state.receivers.pop_front() {
+        let completed = complete_token(
+            &receiver.token,
+            WaitOutcome::ClosedEmpty {
+                endpoint_index: receiver.endpoint_index,
+            },
+            effects,
+        );
+        if completed || receiver.token.is_completed() {
+            atomic_dec(&inner.external_refs);
+        } else {
+            kept.push_back(receiver);
+        }
+    }
+    state.receivers = kept;
+}
+
+/// Fail waiting senders of a closed channel with `SendClosed` (dropping
+/// their snapshots and internal edges), retaining entries whose token
+/// is Reserved while its reservation resolves through another endpoint.
+/// Popping a Reserved entry without completing it would lose this
+/// channel's closed-send outcome if the reservation rolls back to
+/// Pending and cleanup/deferred pumps this channel again.
+fn drain_closed_senders_locked(
+    inner: &ChannelInner,
+    state: &mut ChannelState,
+    effects: &mut Effects,
+) {
+    if state.senders.is_empty() {
+        return;
+    }
+    let mut kept: VecDeque<SenderEntry> = VecDeque::with_capacity(state.senders.len());
+    while let Some(sender) = state.senders.pop_front() {
+        let completed = complete_token(
+            &sender.token,
+            WaitOutcome::SendClosed {
+                endpoint_index: sender.endpoint_index,
+            },
+            effects,
+        );
+        if completed || sender.token.is_completed() {
+            atomic_dec(&inner.external_refs);
+            defer_release_edges(effects, &sender.snapshot);
+            effects.dropped_snapshots.push(sender.snapshot);
+        } else {
+            kept.push_back(sender);
+        }
+    }
+    state.senders = kept;
+}
+
 /// Match waiting receivers/senders and promote senders into freed
 /// buffer space, FIFO. Caller holds the channel lock. After close,
-/// only buffered-to-receiver delivery runs (no sender commits).
+/// only buffered-to-receiver delivery runs (no sender commits); when
+/// the buffer is empty, waiting receivers complete closed-empty, and
+/// waiting senders fail closed (Reserved entries stay queued until
+/// their reservation resolves and a pump revisits the closed channel).
 pub(crate) fn pump_locked(
     inner: &ChannelInner,
     capacity: usize,
@@ -286,6 +541,14 @@ pub(crate) fn pump_locked(
             continue;
         }
         if state.closed {
+            // No sender commits after close. Once the buffer is empty,
+            // waiting receivers observe closed-empty; while it is not,
+            // delivery stopped at a non-pending front receiver (Reserved
+            // via another endpoint), so keep every waiter queued for the
+            // FIFO drain when that reservation resolves.
+            if state.queue.is_empty() {
+                drain_closed_receivers_locked(inner, state, effects);
+            }
             break;
         }
         // 2. Rendezvous: head sender -> head receiver, never one token
@@ -304,12 +567,11 @@ pub(crate) fn pump_locked(
                 .expect("receiver checked")
                 .token
                 .clone();
-            if !receiver_token.try_reserve() {
-                break;
-            }
             let sender_token = state.senders.front().expect("sender checked").token.clone();
-            if !sender_token.try_reserve() {
-                receiver_token.release_reservation();
+            // Claim both endpoints atomically: a partial claim must not
+            // roll a receiver reservation back to Pending while a
+            // concurrent closer/pruner could observe it.
+            if !WaitInner::try_reserve_pair(&receiver_token, &sender_token) {
                 break;
             }
             let deferred_mark = effects.deferred_edges.len();
@@ -367,7 +629,14 @@ pub(crate) fn pump_locked(
                         let _ =
                             store_reserved_outcome(&sender_token, WaitOutcome::Cancelled, effects);
                     } else {
+                        // Non-completing rollback: the sender token
+                        // returns to Pending with its entries intact,
+                        // including ones retained on closed channels.
+                        // Schedule deferred pumps of every channel it
+                        // joined so those entries are revisited once
+                        // this channel's lock is released.
                         sender_token.release_reservation();
+                        defer_repump_channels(effects, &sender_token);
                     }
                     continue;
                 }
@@ -438,6 +707,9 @@ pub(crate) fn pump_locked(
         }
         break;
     }
+    if state.closed {
+        drain_closed_senders_locked(inner, state, effects);
+    }
 }
 
 pub(crate) fn close_locked(
@@ -450,32 +722,15 @@ pub(crate) fn close_locked(
         return false;
     }
     state.closed = true;
-    // Drain buffered messages FIFO into waiting receivers first…
+    // Drain buffered messages FIFO into waiting receivers first, then
+    // complete receivers that still wait with closed-empty and fail
+    // waiting senders with SendClosed (pump_locked). If a Reserved
+    // front stops the pump with messages still buffered, receivers and
+    // senders whose tokens are Reserved stay queued so buffered
+    // messages are delivered FIFO and closed outcomes are delivered
+    // once that reservation resolves (cleanup/deferred pumps revisit
+    // this closed channel).
     pump_locked(inner, capacity, state, effects);
-    // …receivers still waiting observe closed-empty…
-    while let Some(receiver) = state.receivers.pop_front() {
-        atomic_dec(&inner.external_refs);
-        complete_token(
-            &receiver.token,
-            WaitOutcome::ClosedEmpty {
-                endpoint_index: receiver.endpoint_index,
-            },
-            effects,
-        );
-    }
-    // …and waiting senders fail: closed before commit.
-    while let Some(sender) = state.senders.pop_front() {
-        atomic_dec(&inner.external_refs);
-        defer_release_edges(effects, &sender.snapshot);
-        effects.dropped_snapshots.push(sender.snapshot);
-        complete_token(
-            &sender.token,
-            WaitOutcome::SendClosed {
-                endpoint_index: sender.endpoint_index,
-            },
-            effects,
-        );
-    }
     true
 }
 

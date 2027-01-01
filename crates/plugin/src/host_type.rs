@@ -50,6 +50,10 @@ pub struct HostType<T> {
 }
 
 impl<T> HostType<T> {
+    /// Create a plugin host type descriptor. The name must be a valid
+    /// identifier and may not reuse a built-in host type name (`file`,
+    /// `process`, `process_input`, `process_output`); the loader rejects
+    /// reserved names when validating metadata.
     pub fn new(name: impl Into<String>) -> Self {
         HostType {
             name: name.into(),
@@ -254,21 +258,30 @@ pub(crate) fn publish_hot_registry() {
 
 extern "C" fn __drop_state<T: 'static>(ptr: *mut c_void) {
     if !ptr.is_null() {
-        // SAFETY: ptr was produced by Box::into_raw(Box::new(T)) in this
-        // plugin module and ownership is transferred through the ABI.
-        unsafe {
-            drop(Box::from_raw(ptr as *mut T));
-        }
+        // A plugin type's Drop impl is arbitrary safe plugin code; a panic
+        // there must not unwind across the C ABI boundary and abort the host.
+        let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: ptr was produced by Box::into_raw(Box::new(T)) in this
+            // plugin module and ownership is transferred through the ABI.
+            unsafe {
+                drop(Box::from_raw(ptr as *mut T));
+            }
+        }));
     }
 }
 
 extern "C" fn __sdk_drop_payload(ptr: *mut c_void) {
     if !ptr.is_null() {
-        // SAFETY: payload pointers are Box<Arc<dyn Any + Send + Sync>>
-        // allocated in the transfer dispatch below.
-        unsafe {
-            drop(Box::from_raw(ptr as *mut Arc<dyn Any + Send + Sync>));
-        }
+        // Dropping the last Arc reference runs the payload type's Drop impl,
+        // which is arbitrary safe plugin code; contain any panic at the C ABI
+        // boundary.
+        let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: payload pointers are Box<Arc<dyn Any + Send + Sync>>
+            // allocated in the transfer dispatch below.
+            unsafe {
+                drop(Box::from_raw(ptr as *mut Arc<dyn Any + Send + Sync>));
+            }
+        }));
     }
 }
 
@@ -726,3 +739,47 @@ pub fn __register_host_type<T: 'static>(ht: HostType<T>) -> LvHostTypeDesc {
 // ---------------------------------------------------------------------------
 // Plugin entry and export_module! macro
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static STATE_DROPS: AtomicUsize = AtomicUsize::new(0);
+    static PAYLOAD_DROPS: AtomicUsize = AtomicUsize::new(0);
+
+    struct PanicOnDrop;
+
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            STATE_DROPS.fetch_add(1, Ordering::SeqCst);
+            panic!("plugin state drop panic");
+        }
+    }
+
+    struct PanicPayload;
+
+    impl Drop for PanicPayload {
+        fn drop(&mut self) {
+            PAYLOAD_DROPS.fetch_add(1, Ordering::SeqCst);
+            panic!("plugin transfer payload drop panic");
+        }
+    }
+
+    #[test]
+    fn drop_state_contains_panicking_plugin_destructors() {
+        STATE_DROPS.store(0, Ordering::SeqCst);
+        let ptr = Box::into_raw(Box::new(PanicOnDrop)) as *mut c_void;
+        __drop_state::<PanicOnDrop>(ptr);
+        assert_eq!(STATE_DROPS.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn drop_payload_contains_panicking_transfer_payload_destructors() {
+        PAYLOAD_DROPS.store(0, Ordering::SeqCst);
+        let payload: Arc<dyn Any + Send + Sync> = Arc::new(PanicPayload);
+        let ptr = Box::into_raw(Box::new(payload)) as *mut c_void;
+        __sdk_drop_payload(ptr);
+        assert_eq!(PAYLOAD_DROPS.load(Ordering::SeqCst), 1);
+    }
+}
