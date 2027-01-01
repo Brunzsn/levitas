@@ -1452,6 +1452,7 @@ mod tests {
             name: "parse".to_string(),
             arity: Arity::exact(1),
             params: Vec::new(),
+            result_type: None,
             func: dummy_native,
             closure: None,
             async_func: None,

@@ -948,6 +948,9 @@ impl<'a> Checker<'a> {
             let pattern = proto.patterns[index].clone();
             self.check_pattern("patterns", index, &pattern);
         }
+        if let Some(desc) = proto.return_type_test.clone() {
+            self.check_type_test_desc("return_type_test", 0, &desc);
+        }
         for index in 0..proto.constructs.len() {
             match proto.constructs[index].clone() {
                 CoreConstructDesc::CheckHead { head } => self.check_value("constructs", index, head),

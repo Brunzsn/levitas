@@ -4,6 +4,8 @@
 
 use super::*;
 use crate::interpreter::isolates::IsolateShared;
+use crate::interpreter::vm::bytecode::core::CoreTypeTestDesc;
+use levitas_core::host::NativeType;
 use std::collections::BTreeMap;
 
 /// Outcome of one scheduler slice of a task (SPEC 6.7).
@@ -474,6 +476,15 @@ pub(crate) struct TaskRuntime {
     pub handle: Value,
     pub state: TaskState,
     pub kind: TaskKind,
+    /// Runtime descriptor for the task's result type, derived from the
+    /// source-derived function return descriptor or a known result shape.
+    /// Used to verify dynamic `task<T>` type tests precisely.
+    pub result_type: Option<CoreTypeTestDesc>,
+    /// Proto that owns the names/constants referenced by `result_type` when
+    /// its descriptor contains nominal or host type paths.
+    pub result_type_proto: Option<usize>,
+    /// Defining module environment for resolving nominal result-type paths.
+    pub result_type_module_id: Option<usize>,
     /// Ready-queue membership: true exactly while this task's
     /// key sits in the interpreter's `ready_queue`. No parallel
     /// `HashSet<usize>` is needed: enqueue/pop dedup is one flag read
@@ -597,12 +608,160 @@ impl Interpreter {
         self.tasks.get(&key).cloned()
     }
 
+    /// Runtime result-type descriptor for a VM function value defined by this
+    /// interpreter. Cross-interpreter function values have no local proto to
+    /// consult and therefore expose no result-type claim.
+    pub(in crate::interpreter) fn vm_function_result_type(
+        &self,
+        func: &Rc<VmFunctionVal>,
+    ) -> Option<(Option<usize>, Option<usize>, CoreTypeTestDesc)> {
+        if func.interpreter_id != self.id {
+            return None;
+        }
+        self.vm_core_protos
+            .get(func.proto_id)
+            .and_then(|proto| proto.return_type_test.clone())
+            .map(|desc| (Some(func.proto_id), Some(func.module_id), desc))
+    }
+
+    /// Result-type descriptor of a callable/task value when known.
+    pub(in crate::interpreter) fn value_result_type(
+        &self,
+        value: &Value,
+    ) -> Option<(Option<usize>, Option<usize>, CoreTypeTestDesc)> {
+        match value {
+            Value::VmFunction(func) => self.vm_function_result_type(func),
+            Value::Task(task) => {
+                let key = Rc::as_ptr(task) as usize;
+                self.vm_task_runtime_opt(key).and_then(|runtime| {
+                    runtime.try_borrow().ok().and_then(|t| {
+                        t.result_type.clone().map(|desc| {
+                            (t.result_type_proto, t.result_type_module_id, desc)
+                        })
+                    })
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Result-type descriptor implied by a task kind at creation time.
+    pub(in crate::interpreter) fn task_kind_result_type(
+        &self,
+        kind: &TaskKind,
+    ) -> Option<(Option<usize>, Option<usize>, CoreTypeTestDesc)> {
+        match kind {
+            TaskKind::VmFrame(frame) => self
+                .vm_core_protos
+                .get(frame.proto_id)
+                .and_then(|proto| proto.return_type_test.clone())
+                .map(|desc| {
+                    (
+                        Some(frame.proto_id),
+                        Some(frame.module_id),
+                        desc,
+                    )
+                }),
+            TaskKind::Invoke { callable, .. } => {
+                self.value_result_type(callable).map(|(proto, module, desc)| {
+                    // scope/shield adopt the result of a callable that returns a
+                    // task, so a `task<T>` callable result descriptor means T.
+                    let desc = match desc {
+                        CoreTypeTestDesc::Task(inner) => *inner,
+                        other => other,
+                    };
+                    (proto, module, desc)
+                })
+            }
+            TaskKind::AwaitTask(target) => self.value_result_type(target),
+            TaskKind::YieldNow
+            | TaskKind::Orphan
+            | TaskKind::ModuleInit
+            | TaskKind::ChannelSend { .. } => {
+                Some((None, None, CoreTypeTestDesc::None))
+            }
+            TaskKind::HostOp(start) => self.host_op_result_type(start),
+            TaskKind::ChannelReceive { .. } | TaskKind::External => None,
+        }
+    }
+
+    /// Convert a checked native result type into a runtime type-test
+    /// descriptor. Host types need a resolved module path and are left
+    /// unknown here; primitive/container/optional/function shapes are exact.
+    fn native_type_result_desc(ty: &NativeType) -> Option<CoreTypeTestDesc> {
+        Some(match ty {
+            NativeType::None => CoreTypeTestDesc::None,
+            NativeType::Bool => CoreTypeTestDesc::Bool,
+            NativeType::Int => CoreTypeTestDesc::Int,
+            NativeType::Float => CoreTypeTestDesc::Float,
+            NativeType::String => CoreTypeTestDesc::String,
+            NativeType::Bytes => CoreTypeTestDesc::Bytes,
+            NativeType::Error => CoreTypeTestDesc::Error,
+            NativeType::Never => CoreTypeTestDesc::Never,
+            NativeType::Any => CoreTypeTestDesc::Any,
+            NativeType::List(inner) => {
+                CoreTypeTestDesc::List(Box::new(Self::native_type_result_desc(inner)?))
+            }
+            NativeType::Map(key, value) => CoreTypeTestDesc::Map(
+                Box::new(Self::native_type_result_desc(key)?),
+                Box::new(Self::native_type_result_desc(value)?),
+            ),
+            NativeType::Task(inner) => {
+                CoreTypeTestDesc::Task(Box::new(Self::native_type_result_desc(inner)?))
+            }
+            NativeType::Channel(inner) => {
+                CoreTypeTestDesc::Channel(Box::new(Self::native_type_result_desc(inner)?))
+            }
+            NativeType::Cell(inner) => {
+                CoreTypeTestDesc::Cell(Box::new(Self::native_type_result_desc(inner)?))
+            }
+            NativeType::Iterator(inner) => {
+                CoreTypeTestDesc::Iterator(Box::new(Self::native_type_result_desc(inner)?))
+            }
+            NativeType::Optional(inner) => {
+                CoreTypeTestDesc::Optional(Box::new(Self::native_type_result_desc(inner)?))
+            }
+            NativeType::Function(sig) => CoreTypeTestDesc::Function {
+                is_async: sig.is_async,
+            },
+            NativeType::Host { .. } => return None,
+        })
+    }
+
+    /// Result-type descriptor for an async host operation created from a
+    /// typed native async export or typed async host method.
+    fn host_op_result_type(
+        &self,
+        start: &HostOpStart,
+    ) -> Option<(Option<usize>, Option<usize>, CoreTypeTestDesc)> {
+        let result_type = match start {
+            HostOpStart::Native { func, .. } => func.result_type.clone(),
+            HostOpStart::HostMethod { receiver, method, .. } => match receiver {
+                Value::Host(host) => host
+                    .descriptor()
+                    .method(method)
+                    .and_then(|info| info.sig)
+                    .map(|sig| sig.ret),
+                _ => None,
+            },
+        }?;
+        Self::native_type_result_desc(&result_type).map(|desc| (None, None, desc))
+    }
+
     pub(in crate::interpreter) fn vm_register_task(&mut self, handle: Value, kind: TaskKind, internal: bool) -> usize {
         let key = Self::vm_task_key_of(&handle);
+        let (result_type_proto, result_type_module_id, result_type) =
+            match self.task_kind_result_type(&kind) {
+                Some((proto, module_id, desc)) => (proto, module_id, Some(desc)),
+                None => (None, None, None),
+            };
         let runtime = TaskRuntime {
             handle,
             state: TaskState::Unstarted,
             kind,
+            result_type,
+            result_type_proto,
+            result_type_module_id,
             queued: false,
             frames: Vec::new(),
             owner: None,

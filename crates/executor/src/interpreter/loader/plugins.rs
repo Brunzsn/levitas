@@ -56,21 +56,31 @@ impl Interpreter {
             let mut ctx = self.host_context(0);
             plugin.instantiate(&mut ctx)?
         };
+        let typed_results: std::collections::HashMap<String, levitas_core::host::NativeType> =
+            plugin
+                .exports()
+                .into_iter()
+                .filter_map(|info| info.sig.map(|sig| (info.name, sig.ret)))
+                .collect();
         let mut exports: levitas_core::fast_hash::FastHashMap<String, Value> =
             levitas_core::fast_hash::FastHashMap::default();
         for export in instantiated {
             match export {
                 PluginExport::Function { name, arity, params, closure } => {
+                    let result_type = typed_results.get(&name).cloned();
                     let value = Value::NativeFunction(Rc::new(
                         NativeFnVal::new_sync_closure(dotted.to_string(), name.clone(), arity, closure, self.id)
-                            .with_params(params),
+                            .with_params(params)
+                            .with_result_type(result_type),
                     ));
                     exports.insert(name, value);
                 }
                 PluginExport::AsyncFunction { name, arity, params, closure } => {
+                    let result_type = typed_results.get(&name).cloned();
                     let value = Value::NativeFunction(Rc::new(
                         NativeFnVal::new_async_closure(dotted.to_string(), name.clone(), arity, closure, self.id)
-                            .with_params(params),
+                            .with_params(params)
+                            .with_result_type(result_type),
                     ));
                     exports.insert(name, value);
                 }

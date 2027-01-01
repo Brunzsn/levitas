@@ -79,6 +79,9 @@ pub struct NativeFnVal {
     /// Declared parameter names in positional order (SPEC §6.3, §10.6).
     /// Empty means the callable is positional-only.
     pub params: Vec<String>,
+    /// Declared result type from the checked callable signature, when present.
+    /// Used to verify dynamic `task<T>` type tests on async call results.
+    pub result_type: Option<NativeType>,
     /// Synchronous static producer. For async values it is a stub and
     /// `start_async` uses `async_func`/`async_closure`; for closure-backed
     /// dynamic exports it is a stub and `call`/`start_async` use the closure.
@@ -109,6 +112,7 @@ impl NativeFnVal {
             name: name.into(),
             arity,
             params: Vec::new(),
+            result_type: None,
             func,
             closure: None,
             async_func: None,
@@ -119,6 +123,11 @@ impl NativeFnVal {
     /// Declare parameter names for keyword argument binding (SPEC §6.3).
     pub fn with_params(mut self, params: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.params = params.into_iter().map(Into::into).collect();
+        self
+    }
+    /// Record the checked result type of this callable, when declared.
+    pub fn with_result_type(mut self, result_type: Option<NativeType>) -> Self {
+        self.result_type = result_type;
         self
     }
     /// Synchronous native function backed by an owned closure (SPEC
@@ -135,6 +144,7 @@ impl NativeFnVal {
             name: name.into(),
             arity,
             params: Vec::new(),
+            result_type: None,
             func: closure_not_available,
             closure: Some(closure),
             async_func: None,
@@ -162,6 +172,7 @@ impl NativeFnVal {
             name: name.into(),
             arity,
             params: Vec::new(),
+            result_type: None,
             func: async_native_not_wired,
             closure: None,
             async_func: Some(func),
@@ -183,6 +194,7 @@ impl NativeFnVal {
             name: name.into(),
             arity,
             params: Vec::new(),
+            result_type: None,
             func: async_native_not_wired,
             closure: None,
             async_func: None,

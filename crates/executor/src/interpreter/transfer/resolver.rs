@@ -248,7 +248,8 @@ fn native_function_value(dest_interpreter_id: u64, identity: &NativeFunctionIden
     } else {
         NativeFnVal::new_sync(module, name, identity.arity, identity.func, dest_interpreter_id)
     }
-    .with_params(identity.params.clone());
+    .with_params(identity.params.clone())
+    .with_result_type(identity.result_type.clone());
     Value::NativeFunction(Rc::new(val))
 }
 
@@ -444,6 +445,7 @@ mod tests {
             name: "export".to_string(),
             arity: levitas_core::Arity::exact(0),
             params: Vec::new(),
+            result_type: None,
             func: dummy_sync,
             async_func: None,
             closure,

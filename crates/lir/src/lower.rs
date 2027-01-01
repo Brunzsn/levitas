@@ -986,6 +986,7 @@ impl Lowerer {
             name: self.function.name,
             is_function: self.function.is_function,
             is_async: self.function.is_async,
+            return_type_test: self.function.return_type_test,
             flow_line_zero: false,
             repl_result: false,
             params: self.function.param_decls,

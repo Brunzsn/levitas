@@ -16,6 +16,10 @@ pub struct HirFunction {
     pub name: String,
     pub is_function: bool,
     pub is_async: bool,
+    /// Source-derived runtime type-test descriptor for the explicit result
+    /// annotation of this function (used by `task<T>` refinement); inferred
+    /// or generic results leave it empty.
+    pub return_type_test: Option<TypeTestDesc>,
     pub flow_line_zero: bool,
     pub repl_result: bool,
     pub params: Vec<ParamDecl>,
@@ -40,6 +44,7 @@ impl HirFunction {
             name: name.into(),
             is_function: false,
             is_async: false,
+            return_type_test: None,
             flow_line_zero: false,
             repl_result: false,
             params: Vec::new(),

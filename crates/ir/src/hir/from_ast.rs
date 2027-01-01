@@ -138,6 +138,7 @@ pub fn lower_program(
         &[],
         stmts,
         false,
+        None,
         options.flow_line_zero,
         options.repl_result,
         false,
@@ -176,6 +177,7 @@ pub fn lower_function(
         params,
         body,
         is_async,
+        None,
         false,
         false,
         true,
@@ -219,6 +221,7 @@ fn lower_function_impl(
     params: &[Param],
     body: &[Stmt],
     is_async: bool,
+    return_type: Option<&AstType>,
     flow_line_zero: bool,
     repl_result: bool,
     is_function: bool,
@@ -279,6 +282,16 @@ fn lower_function_impl(
         loop_depth: 0,
         root_stmt_line: 0,
     };
+
+    // Source-derived runtime type-test descriptor for this function's
+    // explicit result annotation, used to verify dynamic `task<T>` type tests
+    // without retaining general static type metadata in the IR. Inferred or
+    // generic result types have no descriptor and therefore do not claim a
+    // runtime result type.
+    if let Some(return_type) = return_type {
+        let desc = lowerer.lower_type_test_desc(return_type).ok();
+        lowerer.function.return_type_test = desc;
+    }
 
     // Default-value expressions evaluate in the callee's own scope at call
     // time; store their regions on the parameter metadata so HIR
@@ -715,6 +728,7 @@ impl<'a> FunctionLowerer<'a> {
                 name,
                 type_params,
                 params,
+                return_type,
                 body,
                 is_async,
                 ..
@@ -725,6 +739,7 @@ impl<'a> FunctionLowerer<'a> {
                     Some(name.as_str()),
                     type_params,
                     params,
+                    return_type.as_deref(),
                     body,
                     *is_async,
                     stmt.line,
@@ -1083,6 +1098,7 @@ impl<'a> FunctionLowerer<'a> {
         name: Option<&str>,
         type_params: &[TypeParam],
         params: &[Param],
+        return_type: Option<&AstType>,
         body: &[Stmt],
         is_async: bool,
         line: usize,
@@ -1103,6 +1119,7 @@ impl<'a> FunctionLowerer<'a> {
             params,
             body,
             is_async,
+            return_type,
             false,
             false,
             true,
@@ -1285,6 +1302,7 @@ impl<'a> FunctionLowerer<'a> {
                 name,
                 type_params,
                 params,
+                return_type,
                 body,
                 is_async,
                 ..
@@ -1295,6 +1313,7 @@ impl<'a> FunctionLowerer<'a> {
                     name.as_deref(),
                     type_params,
                     params,
+                    return_type.as_deref(),
                     body,
                     *is_async,
                     line,

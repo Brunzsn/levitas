@@ -327,6 +327,129 @@ fn check_rejects_generic_runtime_type_tests_and_run_reports_lowering_error() {
 }
 
 #[test]
+fn run_type_tests_reject_erased_generic_and_function_signature_checks() {
+    let project = TempProject::new("dynamic_type_test_reject");
+    project.write("levitas.toml", "");
+    let repro = project.write(
+        "box.lv",
+        r#"
+record Box<T> { value: T }
+function read_as_int<T>(x: T) -> int {
+    if x is Box<int> { return x.value }
+    return 0
+}
+function main() -> none {
+    b: Box<string> = Box { value: "hello" }
+    print(read_as_int(b))
+}
+main()
+"#,
+    );
+    let out = run_cli(&["check", repro.to_str().unwrap()], None);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("cannot verify runtime type test"), "{}", stderr(&out));
+    let out = run_cli(&["run", repro.to_str().unwrap()], None);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("cannot verify runtime type test"), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "", "the repro must not execute or print hello");
+
+    let signature = project.write(
+        "signature.lv",
+        r#"
+function probe<T>(x: T) -> bool {
+    return x is (a: int) -> int
+}
+function main() -> none {
+    f = function(a: string) -> string { return a }
+    print(probe(f))
+}
+main()
+"#,
+    );
+    let out = run_cli(&["run", signature.to_str().unwrap()], None);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("cannot verify runtime type test"), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "");
+}
+
+#[test]
+fn run_type_tests_check_cell_interior_and_task_result_type_precisely() {
+    let project = TempProject::new("precise_type_tests");
+    project.write("levitas.toml", "");
+    let file = project.write(
+        "main.lv",
+        r#"
+from std.cell import cell
+async function int_task() -> int { return 1 }
+async function string_task() -> string { return "x" }
+record Marker { value: int }
+record Other { value: int }
+async function marker_task() -> Marker { return Marker { value: 1 } }
+async function other_task() -> Other { return Other { value: 2 } }
+function is_int_cell<T>(x: T) -> bool { return x is cell<int> }
+function is_int_task<T>(x: T) -> bool { return x is task<int> }
+function is_marker_task<T>(x: T) -> bool { return x is task<Marker> }
+async function main() -> none {
+    a: cell<string> = cell("hi")
+    b: cell<int> = cell(7)
+    print(is_int_cell(a), is_int_cell(b))
+    t1 = int_task()
+    t2 = string_task()
+    print(is_int_task(t1), is_int_task(t2))
+    await t1
+    await t2
+    print(is_int_task(t1), is_int_task(t2))
+    m = marker_task()
+    o = other_task()
+    print(is_marker_task(m), is_marker_task(o))
+    await m
+    await o
+}
+await main()
+"#,
+    );
+    let out = run_cli(&["run", file.to_str().unwrap()], None);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        "false true\ntrue false\ntrue false\ntrue false\n"
+    );
+}
+
+#[test]
+fn run_type_tests_resolve_task_result_nominal_identity_across_modules() {
+    let project = TempProject::new("task_nominal_modules");
+    project.write("levitas.toml", "");
+    project.write(
+        "a.lv",
+        "record Marker { value: int }\nasync function make_a() -> Marker { return Marker { value: 1 } }\n",
+    );
+    project.write(
+        "b.lv",
+        "record Marker { value: string }\nasync function make_b() -> Marker { return Marker { value: \"x\" } }\n",
+    );
+    project.write(
+        "main.lv",
+        r#"
+import a
+import b
+function is_a_marker_task<T>(x: T) -> bool { return x is task<a.Marker> }
+async function main() -> none {
+    ta = a.make_a()
+    tb = b.make_b()
+    print(is_a_marker_task(ta), is_a_marker_task(tb))
+    await ta
+    await tb
+}
+await main()
+"#,
+    );
+    let out = run_cli_in(&["run", "main.lv"], &project.dir, None);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(stdout(&out), "true false\n");
+}
+
+#[test]
 fn run_type_test_nominal_identity_across_channels() {
     let project = TempProject::new("nominal_transfer");
     project.write("levitas.toml", "");

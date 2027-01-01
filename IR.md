@@ -80,8 +80,12 @@ Static typing is a front-end property, not an IR feature. Every source program
 passes the compile gate (SPEC §4.13, §9.5) before HIR lowering; that gate
 resolves modules/interfaces, typechecks/infer generic constraints, checks
 exhaustiveness/definite assignment/read-only mutation, and validates `any`
-narrowing. Type annotations and inferred types are erased before HIR; HIR/SSA/
-LIR/bytecode contain no type metadata and do not perform type inference.
+narrowing. Static type annotations and inferred types are erased before HIR;
+HIR/SSA/LIR/bytecode contain no static type metadata and do not perform type
+inference. Source-derived runtime type-test descriptors are retained for the
+runtime checks (`is` patterns and an explicit function result annotation used
+to verify dynamic `task<T>` tests); they are descriptors for runtime checks,
+not a static type system in the IR.
 
 The split `int`/`float` semantics are represented by the existing
 runtime numeric value tags (`Int` vs `Float`) and updated operator/constant
