@@ -13,7 +13,7 @@ use crate::core::CoreProto;
 use levitas_ir::{ModuleContext, RootOptions};
 use levitas_lir::dump::{dump_c_function, dump_hir, dump_lir_program};
 use levitas_analysis::bindings::collect_bindings;
-use levitas_core::error::IResult;
+use levitas_core::error::{err_kind, IResult};
 use levitas_syntax::ast::{Stmt, StmtKind};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -55,7 +55,7 @@ impl DisasmStage {
     }
 }
 
-fn disassembly_context(stmts: &[Stmt]) -> (ModuleContext, Vec<String>) {
+fn disassembly_context(stmts: &[Stmt]) -> IResult<(ModuleContext, Vec<String>)> {
     let mut imports: HashSet<String> = HashSet::new();
     collect_import_bindings(stmts, &mut imports);
     let bindings = collect_bindings(stmts);
@@ -64,18 +64,38 @@ fn disassembly_context(stmts: &[Stmt]) -> (ModuleContext, Vec<String>) {
         .filter(|n| !imports.contains(n))
         .collect();
     names.sort();
-    let globals: HashMap<String, u16> = names
+    let globals: HashMap<String, u32> = names
         .iter()
         .enumerate()
-        .map(|(i, n)| (n.clone(), i as u16))
-        .collect();
+        .map(|(i, n)| {
+            levitas_ir::module_slot_from_index(i)
+                .map(|slot| (n.clone(), slot))
+                .ok_or_else(|| {
+                    err_kind(
+                        0,
+                        "value",
+                        "too many module global bindings to disassemble (32-bit module slot limit exceeded)",
+                    )
+                })
+        })
+        .collect::<Result<HashMap<_, _>, _>>()?;
     let mut import_names: Vec<String> = imports.iter().cloned().collect();
     import_names.sort();
-    let import_slots: HashMap<String, u16> = import_names
+    let import_slots: HashMap<String, u32> = import_names
         .into_iter()
         .enumerate()
-        .map(|(i, name)| (name, i as u16))
-        .collect();
+        .map(|(i, name)| {
+            levitas_ir::module_slot_from_index(i)
+                .map(|slot| (name, slot))
+                .ok_or_else(|| {
+                    err_kind(
+                        0,
+                        "value",
+                        "too many module import bindings to disassemble (32-bit module slot limit exceeded)",
+                    )
+                })
+        })
+        .collect::<Result<HashMap<_, _>, _>>()?;
     let ctx = ModuleContext {
         globals,
         imports,
@@ -83,7 +103,7 @@ fn disassembly_context(stmts: &[Stmt]) -> (ModuleContext, Vec<String>) {
         dynamic: false,
         ..Default::default()
     };
-    (ctx, names)
+    Ok((ctx, names))
 }
 
 /// Compile a statement list to core protos with a standalone module-global
@@ -91,14 +111,14 @@ fn disassembly_context(stmts: &[Stmt]) -> (ModuleContext, Vec<String>) {
 /// (child functions in pre-order, root module last) and the global names by
 /// slot.
 pub fn compile_for_disassembly(stmts: &[Stmt]) -> IResult<(Vec<Rc<CoreProto>>, Vec<String>)> {
-    let (ctx, names) = disassembly_context(stmts);
+    let (ctx, names) = disassembly_context(stmts)?;
     let protos = compile_program(stmts, &ctx, RootOptions::default())?;
     Ok((protos, names))
 }
 
 /// Compile a statement list and render the requested diagnostic stage.
 pub fn disassemble_for_source(stmts: &[Stmt], stage: DisasmStage) -> IResult<String> {
-    let (ctx, globals) = disassembly_context(stmts);
+    let (ctx, globals) = disassembly_context(stmts)?;
     let compile_stage = match stage {
         DisasmStage::Hir => CompileStage::Hir,
         DisasmStage::Ssa => CompileStage::Ssa,

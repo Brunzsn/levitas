@@ -2,7 +2,41 @@
 
 use levitas_core::fast_hash::FastHashMap;
 use levitas_core::value::Value;
+use levitas_ir::module_slot_from_index;
+use std::fmt;
 use std::rc::Rc;
+
+/// Raised when a module environment would need more slots than the 32-bit
+/// module-slot encoding can represent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::interpreter) struct ModuleSlotOverflow {
+    table: &'static str,
+}
+
+impl ModuleSlotOverflow {
+    pub(in crate::interpreter) const fn new(table: &'static str) -> Self {
+        Self { table }
+    }
+
+    pub(in crate::interpreter) fn message(self) -> String {
+        format!(
+            "too many module {} slots (32-bit module slot encoding exhausted)",
+            self.table
+        )
+    }
+}
+
+impl fmt::Display for ModuleSlotOverflow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message())
+    }
+}
+
+impl std::error::Error for ModuleSlotOverflow {}
+
+fn slot_for_len(len: usize, table: &'static str) -> Result<u32, ModuleSlotOverflow> {
+    module_slot_from_index(len).ok_or_else(|| ModuleSlotOverflow::new(table))
+}
 
 #[derive(Debug, Clone)]
 pub(in crate::interpreter) struct ModuleInitCheckpoint {
@@ -30,7 +64,7 @@ pub(in crate::interpreter) struct ModuleEnv {
     /// Module-owned global storage (SPEC §13.4): each statically known global
     /// has a fixed slot; None means declared but not yet assigned.
     pub(in crate::interpreter) global_names: Vec<String>,
-    pub(in crate::interpreter) global_index: FastHashMap<String, usize>,
+    pub(in crate::interpreter) global_index: FastHashMap<String, u32>,
     pub(in crate::interpreter) global_slots: Vec<Option<Value>>,
     /// Dense immutable import binding storage: binding names are resolved to
     /// slots at compile/bind time, so VM import reads/calls index the slot
@@ -44,7 +78,7 @@ pub(in crate::interpreter) struct ModuleEnv {
     /// back to name resolution (preserving exact diagnostics).
     pub(in crate::interpreter) import_slot_names: Vec<String>,
     /// Binding name -> dense import slot.
-    pub(in crate::interpreter) import_index: FastHashMap<String, u16>,
+    pub(in crate::interpreter) import_index: FastHashMap<String, u32>,
     /// Symbolic import wiring (SPEC 10.7 module-environment transfer):
     /// binding name -> (dependency module id, exported name for
     /// `from ... import` bindings, `None` for namespace imports). The
@@ -60,7 +94,7 @@ pub(in crate::interpreter) struct ModuleEnv {
     /// Export name aligned with `export_slots` for hash-free slot
     /// validation on direct attribute reads.
     pub(in crate::interpreter) export_slot_names: Vec<String>,
-    pub(in crate::interpreter) export_index: FastHashMap<String, u16>,
+    pub(in crate::interpreter) export_index: FastHashMap<String, u32>,
     pub(in crate::interpreter) initialized: bool,
     /// True once this module's body frame has begun execution (or is
     /// suspended at top-level await). Executed-but-uninitialized modules may
@@ -98,19 +132,22 @@ impl ModuleEnv {
         }
     }
 
-    pub(in crate::interpreter) fn ensure_global_slot(&mut self, name: &str) -> u16 {
-        if let Some(idx) = self.global_index.get(name) {
-            return *idx as u16;
+    pub(in crate::interpreter) fn ensure_global_slot(
+        &mut self,
+        name: &str,
+    ) -> Result<u32, ModuleSlotOverflow> {
+        if let Some(&idx) = self.global_index.get(name) {
+            return Ok(idx);
         }
-        let idx = self.global_names.len();
+        let idx = slot_for_len(self.global_names.len(), "global")?;
         self.global_names.push(name.to_string());
         self.global_index.insert(name.to_string(), idx);
         self.global_slots.push(None);
-        idx as u16
+        Ok(idx)
     }
 
     pub(in crate::interpreter) fn global_get(&self, name: &str) -> Option<&Value> {
-        let idx = *self.global_index.get(name)?;
+        let idx = *self.global_index.get(name)? as usize;
         self.global_slots.get(idx).and_then(|v| v.as_ref())
     }
 
@@ -126,13 +163,13 @@ impl ModuleEnv {
 
     #[inline]
     pub(in crate::interpreter) fn import_get(&self, name: &str) -> Option<&Value> {
-        let slot = *self.import_index.get(name)?;
-        self.import_slots.get(slot as usize).and_then(|v| v.as_ref())
+        let slot = *self.import_index.get(name)? as usize;
+        self.import_slots.get(slot).and_then(|v| v.as_ref())
     }
 
     /// Dense import slot hit only when the slot still holds `name`.
     #[inline]
-    pub(in crate::interpreter) fn import_get_slot_named(&self, slot: u16, name: &str) -> Option<&Value> {
+    pub(in crate::interpreter) fn import_get_slot_named(&self, slot: u32, name: &str) -> Option<&Value> {
         if self.import_slot_names.get(slot as usize).map(|n| n == name) != Some(true) {
             return None;
         }
@@ -144,19 +181,23 @@ impl ModuleEnv {
         self.import_index.contains_key(name)
     }
 
-    pub(in crate::interpreter) fn import_bind(&mut self, name: String, value: Value) {
+    pub(in crate::interpreter) fn import_bind(
+        &mut self,
+        name: String,
+        value: Value,
+    ) -> Result<(), ModuleSlotOverflow> {
         if let Some(&slot) = self.import_index.get(&name) {
             let idx = slot as usize;
             if idx < self.import_slots.len() {
                 self.import_slots[idx] = Some(value);
-                return;
+                return Ok(());
             }
         }
-        let slot = self.import_slots.len();
-        debug_assert!(slot < u16::MAX as usize, "import slot overflow");
+        let slot = slot_for_len(self.import_slots.len(), "import")?;
         self.import_slots.push(Some(value));
         self.import_slot_names.push(name.clone());
-        self.import_index.insert(name, slot as u16);
+        self.import_index.insert(name, slot);
+        Ok(())
     }
 
     /// Bind a transfer-reconstructed import at the source module's dense
@@ -165,9 +206,12 @@ impl ModuleEnv {
     pub(in crate::interpreter) fn import_bind_at_slot(
         &mut self,
         name: String,
-        slot: u16,
+        slot: u32,
         value: Value,
-    ) {
+    ) -> Result<(), ModuleSlotOverflow> {
+        if slot == levitas_ir::IMPORT_SLOT_NONE {
+            return Err(ModuleSlotOverflow::new("import"));
+        }
         let idx = slot as usize;
         if idx >= self.import_slots.len() {
             self.import_slots.resize_with(idx + 1, || None);
@@ -176,6 +220,7 @@ impl ModuleEnv {
         self.import_slots[idx] = Some(value);
         self.import_slot_names[idx] = name.clone();
         self.import_index.insert(name, slot);
+        Ok(())
     }
 
     pub(in crate::interpreter) fn imports_clear(&mut self) {
@@ -212,7 +257,13 @@ impl ModuleEnv {
     /// sorted name order (duplicate names keep the last value, matching
     /// repeated map inserts). Deterministic sorted layout lets transfer
     /// materialization rebuild the same slot indices without recompiling.
-    pub(in crate::interpreter) fn set_exports(&mut self, mut entries: Vec<(String, Value)>) {
+    pub(in crate::interpreter) fn set_exports(
+        &mut self,
+        mut entries: Vec<(String, Value)>,
+    ) -> Result<(), ModuleSlotOverflow> {
+        if entries.len() > levitas_ir::MAX_MODULE_SLOTS {
+            return Err(ModuleSlotOverflow::new("export"));
+        }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         self.export_slots.clear();
         self.export_slot_names.clear();
@@ -221,13 +272,13 @@ impl ModuleEnv {
             if let Some(&slot) = self.export_index.get(&name) {
                 self.export_slots[slot as usize] = value;
             } else {
-                let slot = self.export_slots.len();
-                debug_assert!(slot < u16::MAX as usize, "export slot overflow");
+                let slot = slot_for_len(self.export_slots.len(), "export")?;
                 self.export_slots.push(value);
                 self.export_slot_names.push(name.clone());
-                self.export_index.insert(name, slot as u16);
+                self.export_index.insert(name, slot);
             }
         }
+        Ok(())
     }
 
     pub(in crate::interpreter) fn exports_clear(&mut self) {
@@ -250,5 +301,98 @@ impl ModuleEnv {
 
     pub(in crate::interpreter) fn export_names(&self) -> impl Iterator<Item = &String> {
         self.export_index.keys()
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_env() -> ModuleEnv {
+        ModuleEnv::new("test".to_string(), Rc::from("test"))
+    }
+
+    #[test]
+    fn module_registry_preserves_slots_beyond_u16() {
+        let mut env = test_env();
+        for i in 0..=65_536usize {
+            let g = format!("g{i:06}");
+            let slot = env.ensure_global_slot(&g).expect("global slot");
+            assert_eq!(slot as usize, i, "global slot for {g}");
+
+            let import = format!("i{i:06}");
+            env.import_bind(import.clone(), Value::int(i as i64))
+                .expect("import slot");
+            assert_eq!(
+                env.import_index.get(&import),
+                Some(&(i as u32)),
+                "import slot for {import}"
+            );
+        }
+        env.global_slots[0] = Some(Value::int(1));
+        env.global_slots[65_536] = Some(Value::int(2));
+        assert_eq!(env.global_get("g000000").map(|v| v.repr()).as_deref(), Some("1"));
+        assert_eq!(env.global_get("g065536").map(|v| v.repr()).as_deref(), Some("2"));
+        assert_eq!(env.global_index.get("g065536"), Some(&65_536));
+
+        assert_eq!(env.import_slots.len(), 65_537);
+        assert_eq!(env.import_index.get("i000000"), Some(&0));
+        assert_eq!(env.import_index.get("i065536"), Some(&65_536));
+        assert_eq!(
+            env.import_get_slot_named(65_536, "i065536").map(|v| v.repr()).as_deref(),
+            Some("65536")
+        );
+        assert_eq!(
+            env.import_get_slot_named(0, "i000000").map(|v| v.repr()).as_deref(),
+            Some("0")
+        );
+        assert_eq!(
+            env.import_get("i065536").map(|v| v.repr()).as_deref(),
+            Some("65536")
+        );
+
+        let entries: Vec<(String, Value)> = (0..=65_536usize)
+            .map(|i| (format!("e{i:06}"), Value::int(i as i64)))
+            .collect();
+        env.set_exports(entries).expect("export slots");
+        assert_eq!(env.export_slots.len(), 65_537);
+        assert_eq!(env.export_index.get("e000000"), Some(&0));
+        assert_eq!(env.export_index.get("e065536"), Some(&65_536));
+        assert_eq!(
+            env.export_get("e065536").map(|v| v.repr()).as_deref(),
+            Some("65536")
+        );
+        assert_eq!(
+            env.export_get_slot_named(65_536, "e065536").map(|v| v.repr()).as_deref(),
+            Some("65536")
+        );
+        assert_eq!(
+            env.export_get("e000000").map(|v| v.repr()).as_deref(),
+            Some("0")
+        );
+    }
+
+    #[test]
+    fn runtime_global_slot_beyond_u16_does_not_alias_first_slot() {
+        let mut interp = crate::interpreter::Interpreter::new();
+        {
+            let env = &mut interp.loader.modules[0];
+            for i in 0..=65_536usize {
+                env.ensure_global_slot(&format!("g{i:06}"))
+                    .expect("global slot");
+                assert_eq!(env.global_names.len(), i + 1);
+            }
+        }
+        let tokens = levitas_syntax::lexer::lex(
+            "g000000 = 10\ng065536 = 20\n[g000000, g065536]\n",
+        )
+        .expect("lex");
+        let stmts = levitas_syntax::parser::parse(tokens).expect("parse");
+        let value = interp
+            .run_repl(&stmts)
+            .expect("wide global slots should execute")
+            .expect("trailing result");
+        assert_eq!(value.repr(), "[10, 20]");
     }
 }

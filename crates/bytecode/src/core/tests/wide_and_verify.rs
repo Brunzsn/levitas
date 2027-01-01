@@ -36,7 +36,7 @@ fn wide_register_local_const_and_import_operands() {
         LirInst::new(
             CoreOp::LoadImport,
             LirOperand::Register(0),
-            LirOperand::ImportSlot(ImportSlot(u16::MAX)),
+            LirOperand::ImportSlot(ImportSlot(u32::MAX)),
             LirOperand::Name(NameId(0)),
             None,
             Line::new(3),
@@ -85,10 +85,10 @@ fn wide_register_local_const_and_import_operands() {
     assert_eq!(des[1].b, 300);
     assert_eq!((des[1].start, des[1].opcode_word, des[1].word_count), (5, 9, 5));
 
-    // LOAD_IMPORT r0 slot=65535 name=n0: import sentinel is widened.
+    // LOAD_IMPORT r0 slot=u32::MAX name=n0: import sentinel is widened.
     assert_eq!(des[2].op, CoreOp::LoadImport);
     assert_eq!(des[2].a, 0);
-    assert_eq!(des[2].b, u16::MAX as u32);
+    assert_eq!(des[2].b, u32::MAX);
     assert_eq!(des[2].c, 0);
     assert_eq!(des[2].word_count, 3);
     assert_eq!(des[2].wides.len(), 1);

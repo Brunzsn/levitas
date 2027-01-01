@@ -43,7 +43,7 @@ impl Interpreter {
     /// sentinel/stale slot so the cold helper resolves by name with the
     /// exact undefined-variable error.
     #[inline(always)]
-    fn vm_import_slot_value(&self, module_id: usize, slot: u16, name: &str) -> Option<Value> {
+    fn vm_import_slot_value(&self, module_id: usize, slot: u32, name: &str) -> Option<Value> {
         let env = self.loader.modules.get(module_id)?;
         let idx = slot as usize;
         if env.import_slot_names.get(idx).map(|n| n == name) != Some(true) {
@@ -70,7 +70,7 @@ impl Interpreter {
     pub(in crate::interpreter) fn vm_import_value(
         &self,
         module_id: usize,
-        slot: Option<u16>,
+        slot: Option<u32>,
         name: &str,
         line: usize,
     ) -> IResult<Value> {

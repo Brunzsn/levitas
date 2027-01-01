@@ -273,7 +273,7 @@ async function work(x) {\n\
         let globals = names
             .into_iter()
             .enumerate()
-            .map(|(index, name)| (name, index as u16))
+            .map(|(index, name)| (name, index as u32))
             .collect();
         let module = ModuleContext {
             globals,

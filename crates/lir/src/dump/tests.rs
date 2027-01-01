@@ -44,7 +44,7 @@ use levitas_syntax::parse_source;
         let globals = names
             .into_iter()
             .enumerate()
-            .map(|(index, name)| (name, index as u16))
+            .map(|(index, name)| (name, index as u32))
             .collect();
         ModuleContext {
             globals,

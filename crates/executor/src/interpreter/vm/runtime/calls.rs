@@ -10,7 +10,7 @@ impl Interpreter {
     pub(in crate::interpreter) fn vm_call_module_export_slot_args(
         &mut self,
         receiver: &Value,
-        slot: u16,
+        slot: u32,
         name: &str,
         positional: &[Value],
         keywords: &[(String, Value)],

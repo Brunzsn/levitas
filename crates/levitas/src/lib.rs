@@ -1054,6 +1054,36 @@ fn invalid_module_check_result(name: &str) -> CheckResult {
     }
 }
 
+fn checked_module_slot_map(
+    names: &[String],
+    table: &str,
+    module: &CheckedModule,
+) -> Result<std::collections::HashMap<String, u32>, ErrorReport> {
+    let mut slots = std::collections::HashMap::with_capacity(names.len());
+    for (i, name) in names.iter().enumerate() {
+        let Some(slot) = levitas_executor::vm::ir::module_slot_from_index(i) else {
+            let display = module
+                .path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<source>".to_string());
+            let diagnostic = TypeDiagnostic::error(
+                Some(display),
+                1,
+                1,
+                None,
+                format!(
+                    "module '{}' has too many {} bindings to encode (32-bit module slot limit exceeded)",
+                    module.dotted, table
+                ),
+            );
+            return Err(ErrorReport::from_compile_diagnostics(vec![diagnostic]));
+        };
+        slots.insert(name.clone(), slot);
+    }
+    Ok(slots)
+}
+
 fn verify_compiled_program(result: CheckResult) -> Result<CompiledProgram, ErrorReport> {
     let errors: Vec<TypeDiagnostic> = result
         .diagnostics
@@ -1070,18 +1100,9 @@ fn verify_compiled_program(result: CheckResult) -> Result<CompiledProgram, Error
         if module.kind != ModuleKind::Source {
             continue;
         }
-        let globals: std::collections::HashMap<String, u16> = module
-            .own_bindings
-            .iter()
-            .enumerate()
-            .map(|(i, n)| (n.clone(), i as u16))
-            .collect();
-        let import_slots: std::collections::HashMap<String, u16> = module
-            .import_bindings
-            .iter()
-            .enumerate()
-            .map(|(i, n)| (n.clone(), i as u16))
-            .collect();
+        let globals = checked_module_slot_map(&module.own_bindings, "global", module)?;
+        let import_slots =
+            checked_module_slot_map(&module.import_bindings, "import", module)?;
         let imports: std::collections::HashSet<String> =
             module.import_bindings.iter().cloned().collect();
         let mut namespace_imports: std::collections::HashMap<String, usize> =
@@ -1091,16 +1112,12 @@ fn verify_compiled_program(result: CheckResult) -> Result<CompiledProgram, Error
         }
         let mut module_export_slots: std::collections::HashMap<
             usize,
-            std::collections::HashMap<String, u16>,
+            std::collections::HashMap<String, u32>,
         > = std::collections::HashMap::new();
         for (_, dep) in &module.namespace_imports {
             if let Some(dep_module) = result.modules.get(*dep) {
-                let slots: std::collections::HashMap<String, u16> = dep_module
-                    .export_names
-                    .iter()
-                    .enumerate()
-                    .map(|(i, n)| (n.clone(), i as u16))
-                    .collect();
+                let slots =
+                    checked_module_slot_map(&dep_module.export_names, "export", dep_module)?;
                 module_export_slots.insert(*dep, slots);
             }
         }
@@ -1279,6 +1296,79 @@ mod tests {
         assert!(
             rendered.contains("UnknownType") || rendered.contains("type-test") || rendered.contains("lower"),
             "{rendered}"
+        );
+    }
+
+    #[test]
+    fn compiled_program_preserves_global_import_and_export_slots_beyond_u16() {
+        let mut result = levitas_types::check_source(
+            "function f() -> none { print(1) }\n",
+            &levitas_types::CheckOptions::new(),
+        );
+        assert!(!result.has_errors());
+
+        let mut dep = result.modules[0].clone();
+        dep.id = 1;
+        dep.dotted = "dep".to_string();
+        dep.path = None;
+        dep.stmts = Vec::new();
+        dep.imports = Vec::new();
+        dep.own_bindings = Vec::new();
+        dep.import_bindings = Vec::new();
+        dep.namespace_imports = Vec::new();
+        dep.export_names = (0..=65_536usize).map(|i| format!("e{i:06}")).collect();
+        result.modules.push(dep);
+
+        let module = &mut result.modules[0];
+        module.dotted = "main".to_string();
+        module.path = Some(PathBuf::from("wide_slots.lv"));
+        module.own_bindings = (0..=65_536usize).map(|i| format!("g{i:06}")).collect();
+        let mut import_bindings = Vec::with_capacity(65_537);
+        import_bindings.push("dep".to_string());
+        for i in 1..=65_535usize {
+            import_bindings.push(format!("i{i:06}"));
+        }
+        import_bindings.push("imp".to_string());
+        module.import_bindings = import_bindings;
+        module.namespace_imports = vec![("dep".to_string(), 1usize)];
+        module.stmts = levitas_syntax::parse_source(
+            "import dep\nfrom dep import imp\ng065536 = imp\ndep.e065536\n",
+        )
+        .expect("parse");
+
+        let program = verify_compiled_program(result).expect("wide module slots must compile");
+
+        let mut store_globals = Vec::new();
+        let mut import_operands = Vec::new();
+        let mut attr_exports = Vec::new();
+        for module in program.compiled_modules() {
+            for proto in &module.protos {
+                for inst in levitas_executor::vm::bytecode::core::decode_all(&proto.code)
+                    .expect("decode")
+                {
+                    match inst.op {
+                        levitas_executor::vm::bytecode::core_isa::CoreOp::StoreGlobal => {
+                            store_globals.push(inst.a)
+                        }
+                        levitas_executor::vm::bytecode::core_isa::CoreOp::LoadImport => {
+                            import_operands.push(inst.b)
+                        }
+                        _ => {}
+                    }
+                }
+                for desc in &proto.attr_descs {
+                    attr_exports.push(desc.export);
+                }
+            }
+        }
+        assert_eq!(store_globals, vec![65_536], "global slot must not wrap to 0");
+        assert!(
+            import_operands.contains(&65_536),
+            "import slot must not wrap to 0: {import_operands:?}"
+        );
+        assert!(
+            attr_exports.contains(&Some(65_536)),
+            "export slot must not wrap to 0: {attr_exports:?}"
         );
     }
 }

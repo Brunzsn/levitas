@@ -58,7 +58,7 @@ use super::{
     BindTarget, EnumerateBind, HirFunction, HirInst, HirInstKind, HirMatchArm, HirMatchGuard,
     HirStmt, Region,
 };
-use crate::{ModuleContext, RootOptions};
+use crate::{ModuleContext, RootOptions, IMPORT_SLOT_NONE};
 use levitas_analysis::bindings::collect_function_locals_ref_sorted;
 use levitas_core::Number;
 use levitas_core::ops::{BinaryOp, MethodFlags, MethodId, UnaryOp, apply_binary, apply_unary};
@@ -79,8 +79,6 @@ mod constants;
 mod scope;
 use constants::*;
 use scope::*;
-
-const IMPORT_SLOT_NONE: u16 = u16::MAX;
 
 /// Error reported when AST lowering cannot faithfully represent a construct
 /// or hits an internal binding/scope inconsistency.

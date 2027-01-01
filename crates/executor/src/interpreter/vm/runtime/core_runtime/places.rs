@@ -189,6 +189,7 @@ impl Interpreter {
         let module_id = self.vm_frames[fi].module_id;
         let env = &self.loader.modules[module_id];
         if let Some(&slot) = env.global_index.get(name) {
+            let slot = slot as usize;
             if let Some(v) = env.global_slots.get(slot).and_then(|v| v.as_ref()) {
                 return CoreRootInfo {
                     name: CoreRootName::Global(slot),

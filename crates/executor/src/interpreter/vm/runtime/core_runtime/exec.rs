@@ -291,10 +291,10 @@ impl Interpreter {
                     .map(String::as_str)
                     .unwrap_or("<import>");
                 let module_id = self.vm_frames[fi].module_id;
-                let slot = if b == IMPORT_SLOT_NONE as u32 {
+                let slot = if b == IMPORT_SLOT_NONE {
                     None
                 } else {
-                    Some(b as u16)
+                    Some(b)
                 };
                 let value = self.vm_import_value(module_id, slot, name, line)?;
                 self.reg_set(fi, a, value);

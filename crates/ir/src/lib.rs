@@ -15,7 +15,9 @@ pub mod hir;
 pub mod passes;
 pub mod ssa;
 
-pub use context::{ModuleContext, RootOptions};
+pub use context::{
+    module_slot_from_index, ModuleContext, RootOptions, IMPORT_SLOT_NONE, MAX_MODULE_SLOTS,
+};
 
 #[cfg(test)]
 mod pipeline_tests;
@@ -128,15 +130,15 @@ ir_id_u16! {
     /// Closure capture index.
     CaptureIdx
 }
-ir_id_u16! {
+ir_id_u32! {
     /// Module-global slot index.
     GlobalSlot
 }
-ir_id_u16! {
+ir_id_u32! {
     /// Dense import slot index in the module environment.
     ImportSlot
 }
-ir_id_u16! {
+ir_id_u32! {
     /// Dense frozen module-export slot index.
     ExportSlot
 }

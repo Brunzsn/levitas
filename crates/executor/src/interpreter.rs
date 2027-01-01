@@ -842,7 +842,7 @@ impl Interpreter {
         self.loader.module_export_value(mv, name, line, self.id)
     }
 
-    fn module_export_slot(&self, mv: &ModuleVal, slot: u16, name: &str, line: usize) -> IResult<Value> {
+    fn module_export_slot(&self, mv: &ModuleVal, slot: u32, name: &str, line: usize) -> IResult<Value> {
         self.loader.module_export_slot(mv, slot, name, line, self.id)
     }
 
@@ -850,8 +850,14 @@ impl Interpreter {
         self.loader.namespace_value(module_id, self.id)
     }
 
-    fn freeze_exports(&mut self, module_id: usize) {
-        self.loader.freeze_exports(module_id)
+    fn freeze_exports(&mut self, module_id: usize) -> IResult<()> {
+        match self.loader.freeze_exports(module_id) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let display = self.loader.modules[module_id].display.clone();
+                Err(err_kind(0, "value", format!("module '{}': {}", display, err)))
+            }
+        }
     }
 
     fn bind_import_decl(&mut self, importer_id: usize, decl: &ImportDeclInfo) -> IResult<()> {
