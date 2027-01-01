@@ -1966,6 +1966,13 @@ pub(in crate::interpreter) fn try_core_fast_step(
                 *ip = next;
                 return true;
             }
+            // A synchronous user call is a cancellation safepoint; when
+            // checks are active fall through to the slow CALL path so
+            // vm_check_safepoint can deliver a pending cancellation before
+            // running a cached trivial/leaf/mini callee.
+            if !safepoint_inactive {
+                return false;
+            }
             // User-function fast path: only cached trivial-return or leaf
             // callees run here; plain/dynamic/frame-creating calls still
             // fall through to the dispatch loop's CALL bypass.

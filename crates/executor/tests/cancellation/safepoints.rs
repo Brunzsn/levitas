@@ -141,3 +141,24 @@ async function victim_check() {
     ));
     assert_eq!(v, r##"[[["native-returned:42", "cancelled:1"], ["native-check:cancelled:task cancelled"]], ["helper:41", "helper:1"]]"##);
 }
+
+#[test]
+fn cached_fast_call_observes_cancellation_safepoint() {
+    let v = run_task(
+        r#"
+function helper() { return 1 }
+async function victim() {
+    x = helper()
+    cancel(holder.get())
+    y = helper()
+    return "survived"
+}
+v = victim()
+holder.set(v)
+out = ""
+try { out = await v } catch e { out = e.kind + ":" + e.message }
+out
+"#,
+    );
+    assert_eq!(v, "\"cancelled:task cancelled\"");
+}
