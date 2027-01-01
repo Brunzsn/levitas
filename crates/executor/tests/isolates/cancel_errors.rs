@@ -632,6 +632,61 @@ await main()
 
 
 #[test]
+fn child_teardown_panic_after_completion_keeps_other_isolate_pending() {
+    let _serial = serial_lock();
+    // A module global holding a transferred host value is restored into
+    // the child isolate. The child root completes and pushes its real
+    // outcome; dropping the child interpreter then panics during
+    // teardown. The containment fallback must not enqueue a second stale
+    // error event (and even a stale event must not release another
+    // pending isolate's slot), otherwise awaiting the still-running
+    // second isolate below falsely reports "deadlock: no ready tasks"
+    // instead of waiting for it.
+    let (_project, interp) = run_project(
+        "teardown-dup",
+        &[
+            (
+                "teardown.lv",
+                r#"
+from myapp.iso import make_teardown_panicker
+keeper = make_teardown_panicker()
+function value() { return 17 }
+"#,
+            ),
+            (
+                "other.lv",
+                r#"
+from myapp.iso import make_shared_counter
+function waiting() {
+    gate = make_shared_counter(0)
+    gate.wait_until_timeout(1, 400)
+    return "still-pending"
+}
+"#,
+            ),
+            (
+                "main.lv",
+                r#"
+import other
+import teardown
+from std.isolate import spawn
+async function main() {
+    pending_task = spawn(other.waiting)
+    real = await spawn(teardown.value)
+    pending = await pending_task
+    return [real, pending]
+}
+result = await main()
+"#,
+            ),
+        ],
+    );
+    let result = interp.get_global("result").expect("result global");
+    assert_eq!(result.repr(), "[17, \"still-pending\"]");
+}
+
+
+#[test]
 fn child_panic_is_contained_as_host_error() {
     let _serial = serial_lock();
     let mut interp = repl_interp();

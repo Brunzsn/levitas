@@ -2,6 +2,7 @@
 //! shared parent/child isolate state.
 
 use super::*;
+use std::collections::HashSet;
 
 /// Sticky cross-thread cancellation signal for one child isolate:
 /// setting it wakes the child's scheduler (through its insertion
@@ -35,11 +36,26 @@ impl CancelSignal {
 pub(crate) struct IsolateShared {
     pub(crate) signal: Arc<CancelSignal>,
     join: Mutex<Option<IsolateJoinHandle>>,
+    /// Single-delivery claim for this isolate's completion event. The
+    /// child's real outcome and the panic-containment fallback both run
+    /// on the child thread (the fallback after catching an unwind from
+    /// teardown following a real delivery), so only the first claim may
+    /// push onto the parent queue.
+    completion_claimed: AtomicBool,
 }
 
 impl IsolateShared {
     pub(crate) fn new(signal: Arc<CancelSignal>) -> Self {
-        IsolateShared { signal, join: Mutex::new(None) }
+        IsolateShared {
+            signal,
+            join: Mutex::new(None),
+            completion_claimed: AtomicBool::new(false),
+        }
+    }
+    /// Claim the one allowed completion delivery for this isolate.
+    /// Returns false for any later attempt (stale duplicate).
+    pub(crate) fn claim_completion(&self) -> bool {
+        !self.completion_claimed.swap(true, Ordering::SeqCst)
     }
     pub(crate) fn store_join(&self, handle: IsolateJoinHandle) {
         if let Ok(mut slot) = self.join.lock() {
@@ -78,9 +94,12 @@ pub(crate) struct ExternalEvent {
 #[derive(Default)]
 struct ExternalQueueInner {
     events: VecDeque<ExternalEvent>,
-    /// Registered isolate tasks whose completion has not been
-    /// processed yet. The scheduler blocks only while this is > 0.
-    pending: usize,
+    /// Registered isolate task keys whose completion has not been
+    /// processed yet. The scheduler blocks only while this is
+    /// non-empty. Tracking the registered task keys (rather than a
+    /// plain event count) means a stale duplicate completion for one
+    /// task cannot release another still-pending task's entry.
+    pending: HashSet<usize>,
     generation: u64,
 }
 
@@ -106,11 +125,13 @@ impl ExternalWakeQueue {
     fn lock(&self) -> std::sync::MutexGuard<'_, ExternalQueueInner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
-    pub(crate) fn register_pending(&self) {
-        self.lock().pending += 1;
+    pub(crate) fn register_pending(&self, task_key: usize) {
+        let mut inner = self.lock();
+        let inserted = inner.pending.insert(task_key);
+        debug_assert!(inserted, "isolate task {task_key} registered pending twice");
     }
     pub(crate) fn pending_count(&self) -> usize {
-        self.lock().pending
+        self.lock().pending.len()
     }
     pub(crate) fn has_events(&self) -> bool {
         !self.lock().events.is_empty()
@@ -126,7 +147,11 @@ impl ExternalWakeQueue {
     pub(crate) fn pop_event(&self) -> Option<ExternalEvent> {
         let mut inner = self.lock();
         let event = inner.events.pop_front()?;
-        inner.pending = inner.pending.saturating_sub(1);
+        // Release only this event's own task registration. Duplicate
+        // or stale deliveries for a task that is already released (or
+        // was never registered) are no-ops here and cannot under-count
+        // a different task that is still pending.
+        inner.pending.remove(&event.task_key);
         Some(event)
     }
 
@@ -183,5 +208,66 @@ impl ExternalWakeQueue {
 impl Drop for ExternalWakeQueue {
     fn drop(&mut self) {
         self.release_queued_snapshot_edges();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn completion_event(task_key: usize) -> ExternalEvent {
+        let child_queue = Arc::new(ExternalWakeQueue::new());
+        let signal = Arc::new(CancelSignal::new(child_queue));
+        let shared = Arc::new(IsolateShared::new(signal));
+        ExternalEvent {
+            task_key,
+            shared,
+            outcome: ExternalOutcome::Error {
+                kind: "host".to_string(),
+                message: "stale duplicate".to_string(),
+            },
+            reverse_modules: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn stale_duplicate_completion_cannot_release_another_pending_task() {
+        let queue = ExternalWakeQueue::new();
+        queue.register_pending(11);
+        queue.register_pending(22);
+        assert_eq!(queue.pending_count(), 2);
+
+        queue.push_completion(completion_event(11));
+        assert_eq!(queue.pop_event().expect("real completion").task_key, 11);
+        assert_eq!(queue.pending_count(), 1);
+
+        // A panic containment fallback (or any stale duplicate) for the
+        // already-completed task must not release task 22's pending slot.
+        queue.push_completion(completion_event(11));
+        assert_eq!(queue.pop_event().expect("duplicate completion").task_key, 11);
+        assert_eq!(queue.pending_count(), 1, "task 22 must remain pending");
+
+        queue.push_completion(completion_event(22));
+        assert_eq!(queue.pop_event().expect("task 22 completion").task_key, 22);
+        assert_eq!(queue.pending_count(), 0);
+        assert!(!queue.has_events());
+    }
+
+    #[test]
+    fn completion_for_unregistered_task_does_not_change_pending_count() {
+        let queue = ExternalWakeQueue::new();
+        queue.register_pending(22);
+        queue.push_completion(completion_event(11));
+        assert_eq!(queue.pop_event().expect("stale completion").task_key, 11);
+        assert_eq!(queue.pending_count(), 1, "only registered tasks count as pending");
+    }
+
+    #[test]
+    fn completion_claim_allows_only_one_delivery_per_isolate() {
+        let child_queue = Arc::new(ExternalWakeQueue::new());
+        let signal = Arc::new(CancelSignal::new(child_queue));
+        let shared = IsolateShared::new(signal);
+        assert!(shared.claim_completion(), "first delivery wins");
+        assert!(!shared.claim_completion(), "fallback after real delivery is suppressed");
     }
 }
