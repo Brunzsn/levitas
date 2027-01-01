@@ -419,41 +419,7 @@ impl<'w> Checker<'w> {
             }
             Pattern::TypedBinding { name, ty } => {
                 let target = self.resolve_type(ty, super::types::TypeMode::Boundary);
-                let site_t = self.site_type(ty);
-                self.validate_type_test(&s, &target, site_t);
-                summary.narrow = Some(target.clone());
-                // Coverage relative to the scrutinee type.
-                match &s {
-                    Ty::Any => {}
-                    Ty::Optional(inner) => match &target {
-                        Ty::None => summary.covers_none = true,
-                        Ty::Optional(_) => {
-                            if self.types_compatible_for_test(&s, &target) {
-                                summary.covers_none = true;
-                                summary.covers_present = true;
-                                summary.is_irrefutable = true;
-                            }
-                        }
-                        _ => {
-                            if self.types_compatible_for_test(inner, &target) {
-                                summary.covers_present = true;
-                            }
-                        }
-                    },
-                    _ => {
-                        if matches!(s, Ty::Never)
-                            || self.types_compatible_for_test(&s, &target)
-                        {
-                            summary.is_irrefutable = true;
-                            summary.covers_none = true;
-                            summary.covers_present = true;
-                        }
-                    }
-                }
-                if name != "_" {
-                    self.bind_pattern_name(name, &target, flow, site, BindingOrigin::MatchTyped);
-                    flow.refined.insert(name.clone(), target.clone());
-                }
+                return self.bind_typed_match_pattern(name, ty, &target, &s, flow, site);
             }
             Pattern::NoneLit => {
                 let compatible = match &s {
@@ -617,6 +583,73 @@ impl<'w> Checker<'w> {
             }
         }
         summary
+    }
+
+    /// Coverage summary a typed binding with resolved `target` would have
+    /// against `scrutinee_ty`, without emitting diagnostics or bindings.
+    pub(crate) fn typed_binding_summary(
+        &mut self,
+        scrutinee_ty: &Ty,
+        target: &Ty,
+    ) -> PatternSummary {
+        let s = self.resolve(scrutinee_ty);
+        let mut summary = PatternSummary::default();
+        summary.narrow = Some(target.clone());
+        match &s {
+            Ty::Any => {}
+            Ty::Optional(inner) => match target {
+                Ty::None => summary.covers_none = true,
+                Ty::Optional(_) => {
+                    if self.types_compatible_for_test(&s, target) {
+                        summary.covers_none = true;
+                        summary.covers_present = true;
+                        summary.is_irrefutable = true;
+                    }
+                }
+                _ => {
+                    if self.types_compatible_for_test(inner, target) {
+                        summary.covers_present = true;
+                    }
+                }
+            },
+            _ => {
+                if matches!(s, Ty::Never) || self.types_compatible_for_test(&s, target) {
+                    summary.is_irrefutable = true;
+                    summary.covers_none = true;
+                    summary.covers_present = true;
+                }
+            }
+        }
+        summary
+    }
+
+    pub(crate) fn bind_typed_match_pattern(
+        &mut self,
+        name: &str,
+        ty: &levitas_syntax::ast::Type,
+        target: &Ty,
+        scrutinee_ty: &Ty,
+        flow: &mut FlowState,
+        site: Site,
+    ) -> PatternSummary {
+        let s = self.resolve(scrutinee_ty);
+        let site_t = self.site_type(ty);
+        self.validate_type_test(&s, target, site_t);
+        let summary = self.typed_binding_summary(&s, target);
+        if name != "_" {
+            self.bind_pattern_name(name, target, flow, site, BindingOrigin::MatchTyped);
+            flow.refined.insert(name.to_string(), target.clone());
+        }
+        summary
+    }
+
+    /// Test whether a runtime type test would be accepted without committing
+    /// any diagnostics.
+    pub(crate) fn type_test_valid(&mut self, scrutinee: &Ty, target: &Ty, site: Site) -> bool {
+        let before = self.diagnostics.len();
+        let ok = self.validate_type_test(scrutinee, target, site);
+        self.diagnostics.truncate(before);
+        ok
     }
 
     fn fresh_enum_args(

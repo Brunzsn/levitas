@@ -27,6 +27,249 @@ pub(crate) struct ArmCheck {
     pub arm_line: usize,
 }
 
+#[derive(Debug, Clone)]
+enum MatchShape {
+    Bool,
+    Enum {
+        id: u32,
+        variants: Option<Vec<String>>,
+    },
+    OptionalBool,
+    OptionalEnum {
+        id: u32,
+        variants: Option<Vec<String>>,
+    },
+    OptionalOther,
+    NoneTy,
+    Other,
+}
+
+#[derive(Debug, Default)]
+struct MatchCoverage {
+    all: bool,
+    none: bool,
+    present_all: bool,
+    bool_true: bool,
+    bool_false: bool,
+    enum_variants: HashSet<String>,
+}
+
+fn enum_variants_complete(
+    variants: &Option<Vec<String>>,
+    covered: &HashSet<String>,
+) -> bool {
+    variants
+        .as_ref()
+        .is_some_and(|names| !names.is_empty() && names.iter().all(|n| covered.contains(n)))
+}
+
+impl MatchCoverage {
+    fn add(&mut self, shape: &MatchShape, summary: &PatternSummary) {
+        if summary.is_irrefutable {
+            self.all = true;
+            self.none = true;
+            self.present_all = true;
+            self.bool_true = true;
+            self.bool_false = true;
+            return;
+        }
+        match shape {
+            MatchShape::Bool => {
+                if let Some(b) = summary.bool_literal {
+                    if b {
+                        self.bool_true = true;
+                    } else {
+                        self.bool_false = true;
+                    }
+                }
+            }
+            MatchShape::Enum { id, .. } => {
+                if let Some((vid, variant, true)) = &summary.enum_variant {
+                    if vid == id {
+                        self.enum_variants.insert(variant.clone());
+                    }
+                }
+            }
+            MatchShape::OptionalBool => {
+                if summary.literal_none || summary.covers_none {
+                    self.none = true;
+                }
+                if summary.covers_present {
+                    self.present_all = true;
+                }
+                if let Some(b) = summary.bool_literal {
+                    if b {
+                        self.bool_true = true;
+                    } else {
+                        self.bool_false = true;
+                    }
+                }
+            }
+            MatchShape::OptionalEnum { id, .. } => {
+                if summary.literal_none || summary.covers_none {
+                    self.none = true;
+                }
+                if summary.covers_present {
+                    self.present_all = true;
+                }
+                if let Some((vid, variant, true)) = &summary.enum_variant {
+                    if vid == id {
+                        self.enum_variants.insert(variant.clone());
+                    }
+                }
+            }
+            MatchShape::OptionalOther => {
+                if summary.literal_none || summary.covers_none {
+                    self.none = true;
+                }
+                if summary.covers_present {
+                    self.present_all = true;
+                }
+            }
+            MatchShape::NoneTy => {
+                if summary.literal_none || summary.covers_none {
+                    self.none = true;
+                }
+            }
+            MatchShape::Other => {}
+        }
+    }
+
+    fn total(&self, shape: &MatchShape) -> bool {
+        if self.all {
+            return true;
+        }
+        match shape {
+            MatchShape::Bool => self.bool_true && self.bool_false,
+            MatchShape::Enum { variants, .. } => {
+                enum_variants_complete(variants, &self.enum_variants)
+            }
+            MatchShape::OptionalBool => {
+                self.none && (self.present_all || (self.bool_true && self.bool_false))
+            }
+            MatchShape::OptionalEnum { variants, .. } => {
+                self.none
+                    && (self.present_all
+                        || enum_variants_complete(variants, &self.enum_variants))
+            }
+            MatchShape::OptionalOther => self.none && self.present_all,
+            MatchShape::NoneTy => self.none,
+            MatchShape::Other => false,
+        }
+    }
+
+    fn bool_present_covered(&self, shape: &MatchShape, value: bool) -> bool {
+        if !matches!(shape, MatchShape::Bool | MatchShape::OptionalBool) {
+            return false;
+        }
+        self.present_all || if value { self.bool_true } else { self.bool_false }
+    }
+
+    fn present_fully_covered(&self, shape: &MatchShape) -> bool {
+        if self.all || self.present_all {
+            return true;
+        }
+        match shape {
+            MatchShape::Bool | MatchShape::OptionalBool => self.bool_true && self.bool_false,
+            MatchShape::Enum { variants, .. } | MatchShape::OptionalEnum { variants, .. } => {
+                enum_variants_complete(variants, &self.enum_variants)
+            }
+            _ => false,
+        }
+    }
+
+    fn none_covered(&self, shape: &MatchShape) -> bool {
+        self.all
+            || match shape {
+                MatchShape::OptionalBool
+                | MatchShape::OptionalEnum { .. }
+                | MatchShape::OptionalOther
+                | MatchShape::NoneTy => self.none,
+                _ => false,
+            }
+    }
+
+    fn enum_variant_covered(&self, shape: &MatchShape, id: u32, variant: &str) -> bool {
+        match shape {
+            MatchShape::Enum { id: sid, .. } => {
+                *sid == id && self.enum_variants.contains(variant)
+            }
+            MatchShape::OptionalEnum { id: sid, .. } => {
+                *sid == id && (self.present_all || self.enum_variants.contains(variant))
+            }
+            _ => false,
+        }
+    }
+
+    fn summary_covered(&self, shape: &MatchShape, summary: &PatternSummary) -> bool {
+        if summary.is_irrefutable {
+            return self.total(shape);
+        }
+        match shape {
+            MatchShape::Bool => summary
+                .bool_literal
+                .is_some_and(|b| self.bool_present_covered(shape, b)),
+            MatchShape::Enum { .. } => match &summary.enum_variant {
+                Some((id, variant, _)) => self.enum_variant_covered(shape, *id, variant),
+                None => false,
+            },
+            MatchShape::OptionalBool => {
+                if let Some(b) = summary.bool_literal {
+                    return self.bool_present_covered(shape, b);
+                }
+                if summary.covers_present {
+                    return self.present_fully_covered(shape);
+                }
+                if summary.literal_none || summary.covers_none {
+                    return self.none;
+                }
+                false
+            }
+            MatchShape::OptionalEnum { .. } => {
+                if let Some((id, variant, _)) = &summary.enum_variant {
+                    return self.enum_variant_covered(shape, *id, variant);
+                }
+                if summary.covers_present {
+                    return self.present_fully_covered(shape);
+                }
+                if summary.literal_none || summary.covers_none {
+                    return self.none;
+                }
+                false
+            }
+            MatchShape::OptionalOther => {
+                if summary.covers_present {
+                    return self.present_all;
+                }
+                if summary.literal_none || summary.covers_none {
+                    return self.none;
+                }
+                false
+            }
+            MatchShape::NoneTy => self.none,
+            MatchShape::Other => false,
+        }
+    }
+}
+
+fn pattern_pre_covered(
+    shape: &MatchShape,
+    coverage: &MatchCoverage,
+    pattern: &AstPattern,
+) -> bool {
+    match pattern {
+        AstPattern::BoolLit(value) => coverage.bool_present_covered(shape, *value),
+        AstPattern::NoneLit => coverage.none_covered(shape),
+        AstPattern::Variant { .. } => {
+            matches!(
+                shape,
+                MatchShape::Enum { .. } | MatchShape::OptionalEnum { .. }
+            ) && coverage.present_fully_covered(shape)
+        }
+        _ => false,
+    }
+}
+
 impl<'w> Checker<'w> {
     pub(crate) fn check_expr(&mut self, expr: &Expr, expected: Option<&Ty>) -> Ty {
         let flow_before = self.current_flow();
@@ -1750,6 +1993,31 @@ impl<'w> Checker<'w> {
         resolved
     }
 
+    fn match_shape(&self, scrutinee: &Ty) -> MatchShape {
+        let enum_variants = |id: u32| {
+            self.world
+                .enum_decl(id)
+                .map(|decl| decl.variants.iter().map(|v| v.name.clone()).collect())
+        };
+        match self.resolve(scrutinee) {
+            Ty::Bool => MatchShape::Bool,
+            Ty::Enum(id, _, _) => MatchShape::Enum {
+                id,
+                variants: enum_variants(id),
+            },
+            Ty::Optional(inner) => match self.resolve(&inner) {
+                Ty::Bool => MatchShape::OptionalBool,
+                Ty::Enum(id, _, _) => MatchShape::OptionalEnum {
+                    id,
+                    variants: enum_variants(id),
+                },
+                _ => MatchShape::OptionalOther,
+            },
+            Ty::None => MatchShape::NoneTy,
+            _ => MatchShape::Other,
+        }
+    }
+
     pub(crate) fn check_match(
         &mut self,
         scrutinee: &Expr,
@@ -1772,6 +2040,8 @@ impl<'w> Checker<'w> {
         let mut arm_checks: Vec<ArmCheck> = Vec::new();
         let mut arm_exits: Vec<FlowState> = Vec::new();
         let mut remaining = s.clone();
+        let shape = self.match_shape(&s);
+        let mut coverage = MatchCoverage::default();
         let mut total_covered = false;
         if arms.is_empty() {
             self.error_at(site, "match expression must have at least one arm");
@@ -1781,21 +2051,87 @@ impl<'w> Checker<'w> {
         for arm in arms {
             let arm_line = match_body_line(&arm.body).unwrap_or(line);
             let arm_site = Site::line(arm_line);
-            let unreachable_arm = scrutinee_never || total_covered;
-            if total_covered {
+            let pre_covered = !scrutinee_never
+                && !total_covered
+                && pattern_pre_covered(&shape, &coverage, &arm.pattern);
+            let typed_binding = match &arm.pattern {
+                AstPattern::TypedBinding { name, ty } => {
+                    let target = self.resolve_type(ty, super::types::TypeMode::Boundary);
+                    Some((name.clone(), ty.clone(), target))
+                }
+                _ => None,
+            };
+            let bind_scrutinee = if let Some((_, ty, target)) = &typed_binding {
+                let typed_summary = self.typed_binding_summary(&s, target);
+                let typed_covered =
+                    pre_covered || coverage.summary_covered(&shape, &typed_summary);
+                let already_covered = scrutinee_never || total_covered || typed_covered;
+                if !already_covered {
+                    // Reachable typed arms must be validated against the
+                    // narrowed remainder (e.g. nested optional scrutinees).
+                    remaining.clone()
+                } else {
+                    let site_t = self.site_type(ty);
+                    if self.type_test_valid(&remaining, target, site_t) {
+                        // Prefer the narrowed remainder when it still accepts
+                        // the arm's type test (duplicate nested-optional arms).
+                        remaining.clone()
+                    } else if remaining != s && self.type_test_valid(&s, target, site_t) {
+                        // An already-covered arm may only be expressible
+                        // against the original scrutinee (e.g. present values
+                        // covered, remainder narrowed to none).
+                        s.clone()
+                    } else {
+                        remaining.clone()
+                    }
+                }
+            } else {
+                let use_original_scrutinee = (total_covered || pre_covered)
+                    && matches!(
+                        &arm.pattern,
+                        AstPattern::NoneLit
+                            | AstPattern::BoolLit(_)
+                            | AstPattern::Variant { .. }
+                    );
+                if use_original_scrutinee {
+                    // Already-covered arms still get their patterns checked for
+                    // diagnostics, but validate them against the original
+                    // scrutinee type rather than a narrowed remainder.
+                    s.clone()
+                } else {
+                    remaining.clone()
+                }
+            };
+            let mut flow = base_flow.clone();
+            let summary = match &typed_binding {
+                Some((name, ty, target)) => self.bind_typed_match_pattern(
+                    name,
+                    ty,
+                    target,
+                    &bind_scrutinee,
+                    &mut flow,
+                    arm_site,
+                ),
+                None => self.bind_match_pattern(
+                    &arm.pattern,
+                    &bind_scrutinee,
+                    &mut flow,
+                    arm_site,
+                ),
+            };
+            let arm_covered = pre_covered || coverage.summary_covered(&shape, &summary);
+            let unreachable_arm = scrutinee_never || total_covered || arm_covered;
+            if total_covered || (!scrutinee_never && arm_covered) {
                 self.warning_at(arm_site, "unreachable match arm");
             }
             if unreachable_arm {
                 self.suppress_completions_begin();
             } else if pattern_has_match_throw(&arm.pattern) {
                 // Pattern/head tests execute at the match entry flow; record
-                // only reachable arms (unreachable arms after irrefutable
-                // coverage must not add catch-entry flows).
+                // only reachable arms (unreachable arms after covered patterns
+                // must not add catch-entry flows).
                 self.record_throw_completion(base_flow.clone());
             }
-            let arm_flow_in = base_flow.clone();
-            let mut flow = arm_flow_in;
-            let summary = self.bind_match_pattern(&arm.pattern, &remaining, &mut flow, arm_site);
             let narrowed = summary.narrow.clone().unwrap_or_else(|| remaining.clone());
             if let Some(name) = &scrutinee_var {
                 flow.refined.insert(name.clone(), narrowed.clone());
@@ -1814,20 +2150,22 @@ impl<'w> Checker<'w> {
             };
             let exit_flow = self.current_flow();
             let guarded = arm.guard.is_some();
-            if !guarded && remaining.is_optional() && !total_covered {
-                let is_total = summary.is_irrefutable
-                    || (summary.covers_none && summary.covers_present);
-                if is_total {
-                    total_covered = true;
-                } else if summary.covers_none && !summary.covers_present {
-                    if let Ty::Optional(inner) = self.resolve(&remaining) {
-                        remaining = self.resolve(&inner);
+            if !guarded {
+                if remaining.is_optional() && !total_covered {
+                    let is_total = summary.is_irrefutable
+                        || (summary.covers_none && summary.covers_present);
+                    if !is_total {
+                        if summary.covers_none && !summary.covers_present {
+                            if let Ty::Optional(inner) = self.resolve(&remaining) {
+                                remaining = self.resolve(&inner);
+                            }
+                        } else if summary.covers_present && !summary.covers_none {
+                            remaining = Ty::None;
+                        }
                     }
-                } else if summary.covers_present && !summary.covers_none {
-                    remaining = Ty::None;
                 }
-            } else if !guarded && summary.is_irrefutable {
-                total_covered = true;
+                coverage.add(&shape, &summary);
+                total_covered = coverage.total(&shape);
             }
             if unreachable_arm {
                 self.suppress_completions_end();
@@ -1835,10 +2173,19 @@ impl<'w> Checker<'w> {
             let arm_type_resolved = self.resolve(&arm_ty);
             results.push(arm_type_resolved);
             arm_checks.push(ArmCheck { summary, guarded, arm_line });
-            arm_exits.push(exit_flow);
+            if !unreachable_arm || scrutinee_never {
+                // A never scrutinee marks every arm unreachable, but the
+                // existing flow assignments still have to survive into the
+                // unreachable continuation (mark_flow_unreachable preserves
+                // assigned variables).
+                arm_exits.push(exit_flow);
+            }
         }
         self.check_match_exhaustiveness(&s, &arm_checks, site);
-        let mut merged = arm_exits[0].clone();
+        let mut merged = match arm_exits.first() {
+            Some(first) => first.clone(),
+            None => FlowState::unreachable(),
+        };
         for exit in arm_exits.iter().skip(1) {
             merged = self.merge_flows(&merged, exit);
         }
