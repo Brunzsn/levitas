@@ -11,13 +11,158 @@ pub(crate) struct ChannelInner {
     pub(crate) internal_refs: AtomicU64,
     /// Deferred edge adjustments recorded but not yet applied under
     /// this channel's lock (register/release/materialize), plus
-    /// registration-entry claims for send snapshots in flight.
-    /// Raised (lock-free) at record/entry time; decremented inside
-    /// the target lock when the deferred adjustment applies (or via
-    /// rollback). The guarded sweep refuses to sweep a channel with
-    /// a nonzero in-flight count, so an enqueue, delivery, or drop
-    /// racing collection is never swept out from under its operator.
+    /// registration-entry claims for send snapshots in flight, packed
+    /// with two sweep-coordination bits.
+    ///
+    /// Layout: bits 0..62 hold the in-flight claim count, bit 62
+    /// (`SWEEPING_BIT`) is a temporary sweep reservation, and bit 63
+    /// (`SWEPT_BIT`) marks a committed sweep. Claims raise and lower
+    /// the count lock-free (they can be recorded while holding another
+    /// channel lock, including a self-edge on this channel, so they
+    /// must not acquire this channel's state lock). A sweep `reserve`
+    /// CAS moves the word from exactly zero to `SWEEPING_BIT`: it fails
+    /// if any claim is already present, and new claims spin until the
+    /// sweep either commits (`SWEPT_BIT`) or aborts (back to zero).
+    /// The commit CAS only replaces `SWEEPING_BIT` itself, so a claim
+    /// can never be lost between the sweep's decision and its clear.
+    /// Claims raised after a committed sweep increment the count while
+    /// preserving `SWEPT_BIT`; the channel is closed and never swept
+    /// again, but the claim still pairs with its deferred release.
     pub(crate) in_flight_edges: AtomicU64,
+}
+
+/// Sweep reservation bit in `ChannelInner::in_flight_edges`.
+const SWEEPING_BIT: u64 = 1 << 62;
+/// Committed-sweep bit in `ChannelInner::in_flight_edges`.
+const SWEPT_BIT: u64 = 1 << 63;
+/// Mask for the in-flight claim count stored in `in_flight_edges`.
+const IN_FLIGHT_MASK: u64 = SWEEPING_BIT - 1;
+
+impl ChannelInner {
+    /// Number of pending in-flight edge claims on this channel.
+    #[cfg(test)]
+    pub(crate) fn in_flight_claim_count(&self) -> u64 {
+        self.in_flight_edges.load(SeqCst) & IN_FLIGHT_MASK
+    }
+
+    /// Raise one in-flight edge claim (lock-free; may be called while
+    /// holding channel state locks, including this channel's own).
+    /// The increment is atomic against sweep reservation: if a sweep
+    /// has reserved this channel, wait for it to either commit (then
+    /// the target is already swept and the claim pairs with its later
+    /// release) or abort (then retry normally).
+    pub(crate) fn raise_in_flight_claim(&self) {
+        loop {
+            let current = self.in_flight_edges.load(SeqCst);
+            if current & SWEPT_BIT != 0 {
+                // Already swept: no sweep can revisit this channel, so
+                // the count only needs to pair with the release.
+                self.in_flight_edges.fetch_add(1, SeqCst);
+                return;
+            }
+            if current & SWEEPING_BIT != 0 {
+                // The reservation covers only the sweeper's atomic
+                // classification/commit transitions (it acquires no
+                // further channel locks while the bit is held), so
+                // waiting here cannot deadlock with the sweeper even
+                // when the caller already holds a channel lock.
+                std::thread::yield_now();
+                continue;
+            }
+            if self
+                .in_flight_edges
+                .compare_exchange_weak(current, current + 1, SeqCst, SeqCst)
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
+
+    /// Release one in-flight edge claim. Saturating, preserving the
+    /// sweep coordination bits.
+    pub(crate) fn release_in_flight_claim(&self) {
+        loop {
+            let current = self.in_flight_edges.load(SeqCst);
+            let count = current & IN_FLIGHT_MASK;
+            if count == 0 {
+                return;
+            }
+            let next = (current & !IN_FLIGHT_MASK) | (count - 1);
+            if self
+                .in_flight_edges
+                .compare_exchange_weak(current, next, SeqCst, SeqCst)
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
+
+    /// Try to reserve this channel for a sweep. Succeeds only when no
+    /// in-flight claim and no prior sweep state is present. All channel
+    /// state locks for the candidate set are already held by the caller.
+    pub(crate) fn reserve_for_sweep(&self) -> bool {
+        self.in_flight_edges
+            .compare_exchange(0, SWEEPING_BIT, SeqCst, SeqCst)
+            .is_ok()
+    }
+
+    /// Abort an uncommitted sweep reservation, returning the channel to
+    /// the normal claimable state.
+    pub(crate) fn abort_sweep_reservation(&self) {
+        loop {
+            let current = self.in_flight_edges.load(SeqCst);
+            if current & SWEEPING_BIT == 0 {
+                return;
+            }
+            let next = current & !SWEEPING_BIT;
+            if self
+                .in_flight_edges
+                .compare_exchange_weak(current, next, SeqCst, SeqCst)
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
+
+    /// Commit a reserved sweep: no claim could be raised while the
+    /// reservation was held, so the transition is atomic against any
+    /// concurrent claim attempt.
+    pub(crate) fn commit_sweep(&self) {
+        loop {
+            let current = self.in_flight_edges.load(SeqCst);
+            if current & SWEPT_BIT != 0 {
+                return;
+            }
+            let next = (current & !SWEEPING_BIT) | SWEPT_BIT;
+            if self
+                .in_flight_edges
+                .compare_exchange_weak(current, next, SeqCst, SeqCst)
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
+
+    /// Mark the channel swept without requiring a reservation, for the
+    /// explicit unconditional teardown path. Preserves any in-flight
+    /// claim counts so their paired releases remain exact.
+    pub(crate) fn mark_swept_unconditionally(&self) {
+        loop {
+            let current = self.in_flight_edges.load(SeqCst);
+            let next = (current & !SWEEPING_BIT) | SWEPT_BIT;
+            if self
+                .in_flight_edges
+                .compare_exchange_weak(current, next, SeqCst, SeqCst)
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
 }
 
 impl ChannelInner {
@@ -88,13 +233,13 @@ pub(crate) enum DeferredEdge {
 /// losing/dead endpoint.
 pub(crate) fn raise_registration_claims(snapshot: &TransferSnapshot) {
     for target in snapshot.channel_handles() {
-        atomic_inc(&target.inner.in_flight_edges);
+        target.inner.raise_in_flight_claim();
     }
 }
 
 pub(crate) fn release_registration_claims(snapshot: &TransferSnapshot) {
     for target in snapshot.channel_handles() {
-        atomic_dec(&target.inner.in_flight_edges);
+        target.inner.release_in_flight_claim();
     }
 }
 
@@ -109,7 +254,7 @@ pub(crate) fn defer_register_edges(effects: &mut Effects, snapshot: &TransferSna
 
 pub(crate) fn defer_release_edges(effects: &mut Effects, snapshot: &TransferSnapshot) {
     for target in snapshot.channel_handles() {
-        atomic_inc(&target.inner.in_flight_edges);
+        target.inner.raise_in_flight_claim();
         effects.deferred_edges.push(DeferredEdge::Release(target));
     }
 }
@@ -125,7 +270,7 @@ pub(crate) fn rollback_deferred(effects: &mut Effects, mark: usize) {
             | DeferredEdge::Release(target)
             | DeferredEdge::Materialize(target) => target,
         };
-        atomic_dec(&target.inner.in_flight_edges);
+        target.inner.release_in_flight_claim();
     }
 }
 
@@ -136,7 +281,7 @@ pub(crate) fn rollback_deferred(effects: &mut Effects, mark: usize) {
 /// itself applies later under the target lock.
 pub(crate) fn defer_materialize_edges(effects: &mut Effects, snapshot: &TransferSnapshot) {
     for target in snapshot.channel_handles() {
-        atomic_inc(&target.inner.in_flight_edges);
+        target.inner.raise_in_flight_claim();
         effects
             .deferred_edges
             .push(DeferredEdge::Materialize(target));
@@ -149,13 +294,13 @@ pub(crate) fn apply_deferred_edges(edges: Vec<DeferredEdge>) {
             DeferredEdge::Register(target) => {
                 let _guard = lock(&target.inner.state);
                 atomic_inc(&target.inner.internal_refs);
-                atomic_dec(&target.inner.in_flight_edges);
+                target.inner.release_in_flight_claim();
                 continue;
             }
             DeferredEdge::Release(target) => {
                 let _guard = lock(&target.inner.state);
                 atomic_dec(&target.inner.internal_refs);
-                atomic_dec(&target.inner.in_flight_edges);
+                target.inner.release_in_flight_claim();
                 continue;
             }
             DeferredEdge::Materialize(target) => target,
@@ -163,7 +308,7 @@ pub(crate) fn apply_deferred_edges(edges: Vec<DeferredEdge>) {
         let _guard = lock(&target.inner.state);
         atomic_dec(&target.inner.internal_refs);
         atomic_inc(&target.inner.external_refs);
-        atomic_dec(&target.inner.in_flight_edges);
+        target.inner.release_in_flight_claim();
     }
 }
 
