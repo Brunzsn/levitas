@@ -2320,6 +2320,242 @@ function f() -> int {
 }
 
 #[test]
+fn for_loop_destructuring_records_throw_entry_flow() {
+    err_contains(
+        r#"
+function may() -> int { return 1 }
+function f() -> int {
+    try {
+        for [a] in [[1], [2, 3]] { }
+        x = 1
+        may()
+    } catch e { return x }
+    return 0
+}
+"#,
+        "used before assignment",
+    );
+    err_contains(
+        r#"
+function may() -> int { return 1 }
+function f(items: list<list<int>>) -> int {
+    try {
+        for [a, b] in items { }
+        x = 1
+        may()
+    } catch e { return x }
+    return 0
+}
+"#,
+        "used before assignment",
+    );
+    check_ok(
+        r#"
+function may() -> int { return 1 }
+function f() -> int {
+    try {
+        x = 1
+        for [a] in [[1], [2, 3]] { }
+        may()
+    } catch e { return x }
+    return 0
+}
+"#,
+    );
+    // A simple loop binding cannot fail on element shape, so it must not
+    // manufacture a pre-assignment throw snapshot.
+    check_ok(
+        r#"
+function may() -> int { return 1 }
+function f() -> int {
+    try {
+        for a in [[1], [2, 3]] { }
+        x = 1
+        may()
+    } catch e { return x }
+    return 0
+}
+"#,
+    );
+}
+
+#[test]
+fn duplicate_match_arms_after_bool_and_enum_coverage_are_unreachable() {
+    let bool_result = check_ok(
+        r#"
+function may() -> int { return 1 }
+function unreachable_throw_pollution(b: bool) -> int {
+    try {
+        match b {
+            true => {}
+            false => {}
+            true => { may() }
+        }
+        x = 1
+        may()
+    } catch e { return x }
+    return 0
+}
+function duplicate_arm_does_not_pollute_flow(b: bool) -> int {
+    match b {
+        true => { x = 1 }
+        false => { x = 2 }
+        true => { }
+    }
+    return x
+}
+function reachable_arm_throw_snapshot(b: bool) -> int {
+    try {
+        match b {
+            true => { x = 1; may() }
+            false => { x = 2 }
+        }
+    } catch e { return x }
+    return 0
+}
+"#,
+    );
+    let bool_warnings = bool_result
+        .diagnostics
+        .iter()
+        .filter(|d| d.message.contains("unreachable match arm"))
+        .count();
+    assert_eq!(bool_warnings, 2, "{:?}", bool_result.diagnostics);
+
+    let enum_result = check_ok(
+        r#"
+enum E { A, B }
+function may() -> int { return 1 }
+function unreachable_enum_throw_pollution(e: E) -> int {
+    try {
+        x = 1
+        match e {
+            E.A => {}
+            E.B => {}
+            E.A => { may() }
+        }
+        may()
+    } catch err { return x }
+    return 0
+}
+function duplicate_enum_arm_does_not_pollute_flow(e: E) -> int {
+    match e {
+        E.A => { x = 1 }
+        E.B => { x = 2 }
+        E.A => { }
+    }
+    return x
+}
+"#,
+    );
+    let enum_warnings = enum_result
+        .diagnostics
+        .iter()
+        .filter(|d| d.message.contains("unreachable match arm"))
+        .count();
+    assert_eq!(enum_warnings, 2, "{:?}", enum_result.diagnostics);
+
+    let optional_result = check_ok(
+        r#"
+enum E { A, B }
+function optional_bool(x: bool?) -> int {
+    match x {
+        none => { y = 1 }
+        true => { y = 2 }
+        false => { y = 3 }
+        true => { }
+    }
+    return y
+}
+function optional_enum(e: E?) -> int {
+    match e {
+        none => { y = 1 }
+        E.A => { y = 2 }
+        E.B => { y = 3 }
+        E.A => { }
+    }
+    return y
+}
+"#,
+    );
+    let optional_warnings = optional_result
+        .diagnostics
+        .iter()
+        .filter(|d| d.message.contains("unreachable match arm"))
+        .count();
+    assert_eq!(optional_warnings, 2, "{:?}", optional_result.diagnostics);
+
+    let typed_optional = check_ok(
+        r#"
+function optional_typed_after_none(x: int?) -> int {
+    return match x {
+        none => 0
+        v: int => v + 1
+    }
+}
+function optional_typed_duplicate_after_coverage(x: bool?) -> int {
+    return match x {
+        b: bool => 1
+        none => 0
+        c: bool => 2
+    }
+}
+"#,
+    );
+    let typed_warnings = typed_optional
+        .diagnostics
+        .iter()
+        .filter(|d| d.message.contains("unreachable match arm"))
+        .count();
+    assert_eq!(typed_warnings, 1, "{:?}", typed_optional.diagnostics);
+
+    err_contains(
+        r#"
+function may() -> int { return 1 }
+function f(b: bool) -> int {
+    try {
+        match b {
+            true => {}
+            false => {}
+            true => { x = 1; throw "dup" }
+        }
+        for [a] in [[1], [2, 3]] { }
+        may()
+    } catch e { return x }
+    return 0
+}
+"#,
+        "used before assignment",
+    );
+
+    let guarded = check_ok(
+        r#"
+function guarded_arms_are_reachable(b: bool, c: bool) -> int {
+    match b {
+        true if c => { x = 1 }
+        true => { x = 2 }
+        false => { x = 3 }
+    }
+    return x
+}
+function guarded_duplicate_after_coverage(b: bool, c: bool) -> int {
+    return match b {
+        true => 1
+        false => 2
+        true if c => 3
+    }
+}
+"#,
+    );
+    let guarded_warnings: Vec<_> = guarded
+        .diagnostics
+        .iter()
+        .filter(|d| d.message.contains("unreachable match arm"))
+        .collect();
+    assert_eq!(guarded_warnings.len(), 1, "{:?}", guarded.diagnostics);
+}
+
+#[test]
 fn native_module_options_gate_resolution_precedence_and_std_subset() {
     use levitas_core::host::{Arity, HostContext, NativeModule, NativeResult};
     use levitas_core::Value;
