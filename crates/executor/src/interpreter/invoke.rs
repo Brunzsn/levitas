@@ -82,10 +82,18 @@ impl Interpreter {
             Value::Module(mv) => mv,
             _ => unreachable!("module export call on non-module"),
         };
+        if mv.interpreter_id != self.id {
+            return Err(err_kind(line, "host", "module belongs to a different interpreter"));
+        }
         if let Some(env) = self.loader.modules.get(mv.id) {
+            if &*env.identity != mv.identity.as_str() {
+                return Err(err_kind(line, "host", "module belongs to a different interpreter"));
+            }
             if let Some(v) = env.export_get(name) {
                 return Ok(v.clone());
             }
+        } else if !mv.identity.is_empty() {
+            return Err(err_kind(line, "host", "module belongs to a different interpreter"));
         }
         if name.starts_with('_') {
             Err(err_kind(line, "value", format!("name '{}' in module '{}' is private", name, mv.display)))
