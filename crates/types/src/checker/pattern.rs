@@ -59,6 +59,16 @@ impl<'w> Checker<'w> {
             );
             return false;
         }
+        if self.type_test_scrutinee_is_dynamic(&s) && !self.runtime_type_test_precise(&t) {
+            self.error_at(
+                site,
+                format!(
+                    "cannot verify runtime type test against '{}'; generic type arguments and function signatures are erased at runtime",
+                    t
+                ),
+            );
+            return false;
+        }
         if matches!(s, Ty::Any) || matches!(s, Ty::Var(_)) {
             return true;
         }
@@ -154,15 +164,87 @@ impl<'w> Checker<'w> {
         }
     }
 
+    /// Whether a type test's scrutinee has no static shape that could make
+    /// the tested target statically known: `any`, an unresolved variable, a
+    /// generic parameter, or an optional wrapping one of those. Only such
+    /// dynamic scrutinees rely on the runtime descriptor to verify erased
+    /// generic arguments and function signatures.
+    fn type_test_scrutinee_is_dynamic(&self, ty: &Ty) -> bool {
+        match self.resolve(ty) {
+            Ty::Any | Ty::Var(_) | Ty::GenericParam { .. } => true,
+            Ty::Optional(inner) => self.type_test_scrutinee_is_dynamic(&inner),
+            Ty::Module { boundary: true, .. } => true,
+            _ => false,
+        }
+    }
+
+    /// Whether the runtime type-test descriptor can verify every claim made
+    /// by `ty`. Primitive values and `list`/`map`/`optional` elements are
+    /// checked recursively at runtime. `cell` inspects its interior value and
+    /// `task` checks the task's result type, so both are precise when their
+    /// inner descriptor is precise. `channel` and `iterator` only verify the
+    /// outer handle shape, so they are precise only for the boundary-shape
+    /// `any` argument. Non-generic records/enums and host types verify their
+    /// nominal identity; generic record/enum arguments and function
+    /// signatures are erased and cannot be verified from a dynamic value.
+    fn runtime_type_test_precise(&self, ty: &Ty) -> bool {
+        match self.resolve(ty) {
+            Ty::Any
+            | Ty::None
+            | Ty::Bool
+            | Ty::Int
+            | Ty::Float
+            | Ty::String
+            | Ty::Bytes
+            | Ty::Error
+            | Ty::Never
+            | Ty::Host(_) => true,
+            Ty::List(inner) | Ty::Cell(inner) | Ty::Task(inner) | Ty::Optional(inner) => {
+                self.runtime_type_test_precise(&inner)
+            }
+            Ty::Map(key, value) => {
+                self.runtime_type_test_precise(&key) && self.runtime_type_test_precise(&value)
+            }
+            Ty::Channel(inner) | Ty::Iterator(inner) => {
+                matches!(self.resolve(&inner), Ty::Any)
+            }
+            Ty::Record(_, _, args) | Ty::Enum(_, _, args) => args.is_empty(),
+            Ty::Function(_)
+            | Ty::GenericParam { .. }
+            | Ty::Var(_)
+            | Ty::Module { .. }
+            | Ty::GenericFn(_)
+            | Ty::Overload(_) => false,
+        }
+    }
+
     fn host_iterator_compatible(&self, host: &Ty, iterator: &Ty) -> bool {
         let Ty::Host(HostKind::Plugin { module, name }) = host else {
             return false;
         };
-        matches!(iterator, Ty::Iterator(_))
-            && self
-                .world
-                .host_type(module, name)
-                .is_some_and(|decl| decl.is_iterator)
+        let Ty::Iterator(item) = iterator else {
+            return false;
+        };
+        let Some(decl) = self.world.host_type(module, name) else {
+            return false;
+        };
+        if !decl.is_iterator {
+            return false;
+        }
+        let item = self.resolve(item);
+        let Some(decl_item) = decl.iterator_item.as_ref().map(|t| self.resolve(t)) else {
+            // Untyped host iterator: only the outer `iterator<any>` boundary
+            // shape can be asserted.
+            return matches!(item, Ty::Any | Ty::Var(_));
+        };
+        if matches!(item, Ty::Any | Ty::Var(_)) {
+            return true;
+        }
+        if matches!(decl_item, Ty::Any) {
+            return false;
+        }
+        let mut trial = self.solver.clone();
+        crate::solve::unify(&decl_item, &item, &mut trial, self.world).is_ok()
     }
 
     fn types_compatible_for_test(&mut self, a: &Ty, b: &Ty) -> bool {

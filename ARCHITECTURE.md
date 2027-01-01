@@ -165,7 +165,10 @@ runtime adaptation state, if added later, is per isolate.
 
 1. **AST lowering and HIR** (`crates/ir/src/context.rs`,
    `crates/ir/src/hir/`). The input is the checked AST produced by the compile
-   gate; static types are erased before lowering and never appear in HIR/SSA/LIR.
+   gate; static types are erased before lowering and never appear in HIR/SSA/LIR
+   as static types. Source-derived runtime type-test descriptors (including an
+   explicit function result annotation used by dynamic `task<T>` checks) are
+   carried only as runtime check metadata.
    - `ModuleContext` supplies module-global slots, dense import slots,
      namespace imports, frozen module export slots, and REPL/mutable-global
      flags. AST lowering (`ir/hir/from_ast.rs`) resolves function-wide locals,

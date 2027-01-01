@@ -184,6 +184,8 @@ pub struct NativeFunctionIdentity {
     pub arity: crate::host::Arity,
     /// Declared parameter names for keyword argument binding (SPEC §6.3).
     pub params: Vec<String>,
+    /// Declared checked result type for function/async exports, when present.
+    pub result_type: Option<crate::host::NativeType>,
     pub func: NativeFn,
     /// Async producer for static async native values (SPEC 10.6);
     /// `None` for synchronous functions or closure-backed async exports.
@@ -215,6 +217,7 @@ impl NativeFunctionIdentity {
             name: func.name.clone(),
             arity: func.arity,
             params: func.params.clone(),
+            result_type: func.result_type.clone(),
             func: func.func,
             async_func: func.async_func,
             closure: func.closure.clone(),

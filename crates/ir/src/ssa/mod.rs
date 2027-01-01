@@ -24,6 +24,9 @@ pub struct CFunction {
     pub name: String,
     pub is_function: bool,
     pub is_async: bool,
+    /// Runtime type-test descriptor for an explicit result annotation,
+    /// retained from HIR only for `task<T>` result-type verification.
+    pub return_type_test: Option<TypeTestDesc>,
     pub blocks: Vec<Block>,
     pub entry: BlockId,
     /// Entry block parameters (mirrors `blocks[entry].params`).
@@ -51,6 +54,7 @@ impl CFunction {
             name: name.into(),
             is_function: false,
             is_async: false,
+            return_type_test: None,
             blocks: Vec::new(),
             entry: BlockId(0),
             params: Vec::new(),

@@ -906,6 +906,7 @@ fn peephole_lir(
         name: name.to_string(),
         is_function: true,
         is_async: false,
+        return_type_test: None,
         flow_line_zero: false,
         repl_result: false,
         params: Vec::new(),

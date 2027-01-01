@@ -503,6 +503,9 @@ pub struct CoreProto {
     pub name: String,
     pub is_function: bool,
     pub is_async: bool,
+    /// Source-derived runtime type-test descriptor for this function's
+    /// explicit result annotation (used by dynamic `task<T>` type tests).
+    pub return_type_test: Option<CoreTypeTestDesc>,
     pub flow_line_zero: bool,
     pub repl_result: bool,
     /// Entry instruction-start word ip (always 0 for encoded functions).
@@ -578,6 +581,7 @@ impl CoreProto {
             name: self.name.clone(),
             is_function: self.is_function,
             is_async: self.is_async,
+            return_type_test: self.return_type_test.clone(),
             flow_line_zero: self.flow_line_zero,
             repl_result: self.repl_result,
             entry: self.entry,
@@ -633,6 +637,7 @@ pub struct SharedCoreProto {
     pub name: String,
     pub is_function: bool,
     pub is_async: bool,
+    pub return_type_test: Option<CoreTypeTestDesc>,
     pub flow_line_zero: bool,
     pub repl_result: bool,
     pub entry: u32,
@@ -680,6 +685,7 @@ impl SharedCoreProto {
             name: self.name,
             is_function: self.is_function,
             is_async: self.is_async,
+            return_type_test: self.return_type_test,
             flow_line_zero: self.flow_line_zero,
             repl_result: self.repl_result,
             entry: self.entry,

@@ -2201,13 +2201,23 @@ impl<'w> Checker<'w> {
             };
         }
         if let Ty::Host(HostKind::Plugin { module, name }) = s {
-            if matches!(t, Ty::Iterator(_))
-                && self
-                    .world
-                    .host_type(module, name)
-                    .is_some_and(|decl| decl.is_iterator)
-            {
-                return true;
+            if let Ty::Iterator(item) = t {
+                if let Some(decl) = self.world.host_type(module, name) {
+                    if decl.is_iterator {
+                        let item = self.resolve(item);
+                        if matches!(item, Ty::Any) {
+                            return true;
+                        }
+                        return match decl.iterator_item.as_ref() {
+                            None => false,
+                            Some(decl_item) => {
+                                let decl_item = self.resolve(decl_item);
+                                !matches!(decl_item, Ty::Any)
+                                    && self.type_always_matches(&decl_item, &item)
+                            }
+                        };
+                    }
+                }
             }
         }
         if let Ty::Host(HostKind::Plugin { module: m1, name: n1 }) = s {

@@ -495,6 +495,10 @@ fn make_channel(ctx: &mut Context, args: &[Value]) -> NativeResult {
     ctx.channel_new(capacity)
 }
 
+fn make_channel_int(ctx: &mut Context, args: &[Value]) -> NativeResult {
+    make_channel(ctx, args)
+}
+
 fn make_scope(ctx: &mut Context, args: &[Value]) -> NativeResult {
     ctx.task_scope(&args[0], &args[1..], false)
 }
@@ -650,6 +654,7 @@ export_module! {
         "spawn_worker" => arity::range(1, None) => spawn_worker,
         "cancel_task" => arity::exact(1) => cancel_task,
         "make_channel" => arity::range(0, Some(1)) => make_channel,
+        "make_channel_int" => arity::exact(1) => make_channel_int,
         "make_scope" => arity::range(1, None) => make_scope,
         "make_shield" => arity::range(1, None) => make_shield,
         "make_isolate" => arity::range(1, None) => make_isolate,
@@ -688,6 +693,7 @@ export_module! {
         ),
         "new_typed_counter" => sig([ty::INT], ty::host("typed_counter")),
         "make_typed_seq" => sig([ty::list(ty::INT)], ty::host("typed_seq")),
+        "make_channel_int" => sig([ty::INT], ty::channel(ty::INT)),
         "typed_async_double" => sig([ty::INT], ty::INT),
         "make_boom_state" => sig([], ty::host("boom_state")),
         "boom_state_drops" => sig([], ty::INT),

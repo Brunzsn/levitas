@@ -6,7 +6,8 @@ use levitas::{
     Arity, AsyncNativeStart, BoxedStdio, Callback, DedicatedThreadIsolateSpawner, ErrorReport,
     HostAsyncDriver, HostContext, HostDescriptor, HostError, HostOp, HostOpContext, HostType,
     HostWaker, Interpreter, InterpreterBuilder, IsolateJoinHandle, IsolateSpawner, LazyTimerDriver,
-    MethodKind, NativeModule, NativeResult, Number, Poll, ScriptStdio, Value,
+    MethodKind, NativeFunctionType, NativeModule, NativeResult, NativeType, Number, Poll,
+    ScriptStdio, Value,
 };
 use std::cell::{Cell, RefCell};
 use std::io::{self, Cursor, Read, Write};
@@ -958,7 +959,11 @@ fn script_calling_foreign_function_is_catchable_host_error() {
     let foreign = a.get_global("foreign").expect("foreign");
 
     let (builder_b, out_b) = captured();
-    let holder = NativeModule::new("myapp.holder").constant("foreign", foreign);
+    let holder = NativeModule::new("myapp.holder").constant_typed(
+        "foreign",
+        NativeType::function(NativeFunctionType::new(Vec::new(), NativeType::Int)),
+        foreign,
+    );
     let mut b = builder_b.native_module(holder).build().expect("build b");
     b.run_source(
         "import myapp.holder\nfunction main() -> none {\n    f = holder.foreign\n    if f is () -> int {\n        try { f() } catch e { print(e.kind); print(e.message) }\n    }\n}\nmain()\n",

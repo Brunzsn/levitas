@@ -606,6 +606,9 @@ pub struct LFunction {
     pub name: String,
     pub is_function: bool,
     pub is_async: bool,
+    /// Runtime type-test descriptor for an explicit result annotation,
+    /// retained only for `task<T>` result-type verification.
+    pub return_type_test: Option<TypeTestDesc>,
     /// Root-flow options mirrored for later proto construction. The committed
     /// `CFunction` does not carry these yet, so lowering initializes them to
     /// `false`.

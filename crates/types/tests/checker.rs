@@ -2479,3 +2479,68 @@ fn short_circuit_with_never_rhs_stays_bool_for_dynamic_lhs() {
         "function _die() -> never { exit(1) }\nfunction f(c: bool) -> bool { return c and _die() }",
     );
 }
+
+#[test]
+fn dynamic_runtime_type_tests_require_verifiable_runtime_descriptors() {
+    // The issue #225 repro: refining a generic parameter to Box<int> cannot
+    // verify the erased type argument at runtime.
+    err_contains(
+        r#"
+record Box<T> { value: T }
+function read_as_int<T>(x: T) -> int {
+    if x is Box<int> { return x.value }
+    return 0
+}
+"#,
+        "cannot verify runtime type test",
+    );
+    err_contains(
+        r#"
+record Box<T> { value: T }
+from std.json import parse
+function f() -> bool {
+    raw = parse("1")
+    return raw is Box<int>
+}
+"#,
+        "cannot verify runtime type test",
+    );
+    err_contains(
+        "function f<T>(x: T) -> bool { return x is (a: int) -> int }",
+        "cannot verify runtime type test",
+    );
+    err_contains(
+        "function f<T>(x: T) -> bool { return x is channel<int> }",
+        "cannot verify runtime type test",
+    );
+    err_contains(
+        "function f<T>(x: T) -> bool { return x is iterator<int> }",
+        "cannot verify runtime type test",
+    );
+    err_contains(
+        "record Box<T> { value: T }\nfunction f<T>(x: T) -> bool { return x is list<Box<int>> }",
+        "cannot verify runtime type test",
+    );
+    err_contains(
+        "function f<T>(x: T) -> bool { return x is cell<(a: int) -> int> }",
+        "cannot verify runtime type test",
+    );
+    err_contains(
+        "from std.json import parse\nfunction f() -> bool { raw = parse(\"1\")\n return raw is (a: int) -> int }",
+        "cannot verify runtime type test",
+    );
+
+    // Runtime-checkable dynamic tests stay allowed: primitives, recursive
+    // containers, non-generic nominal identity, cell/task with precise inner
+    // descriptors, and boundary-shape `any` container arguments.
+    check_ok("function f<T>(x: T) -> bool { return x is int }");
+    check_ok("function f<T>(x: T) -> bool { return x is list<int> }");
+    check_ok("function f<T>(x: T) -> bool { return x is map<string, int> }");
+    check_ok("function f<T>(x: T) -> bool { return x is cell<int> }");
+    check_ok("function f<T>(x: T) -> bool { return x is task<int> }");
+    check_ok("function f<T>(x: T) -> bool { return x is channel<any> }");
+    check_ok("function f<T>(x: T) -> bool { return x is iterator<any> }");
+    check_ok("record Point { x: int }\nfunction f<T>(x: T) -> bool { return x is Point }");
+    check_ok("function f<T>(x: T) -> bool { return x is int? }");
+    check_ok("from std.json import parse\nfunction f() -> bool { raw = parse(\"1\")\n return raw is map<string, any> }");
+}
