@@ -997,6 +997,95 @@ await main()
 }
 
 
+static CHANNEL_CONST_CREATED: Mutex<Vec<Arc<ChannelShared>>> = Mutex::new(Vec::new());
+
+fn channel_consts_module() -> NativeModule {
+    let bare = Arc::new(ChannelShared::new_with_capacity(24_001, 1));
+    let nested = Arc::new(ChannelShared::new_with_capacity(24_002, 1));
+    {
+        let mut created = CHANNEL_CONST_CREATED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        created.clear();
+        created.push(bare.clone());
+        created.push(nested.clone());
+    }
+    NativeModule::new("myapp.chanconsts")
+        .constant("bare", Value::channel_with_shared(bare))
+        .constant(
+            "nested",
+            Value::list(vec![Value::channel_with_shared(nested)]),
+        )
+}
+
+/// Regression (#240): a native constant holding a channel is
+/// re-materialized in the child as a fresh wrapper sharing the parent
+/// core. That fresh wrapper was never charged by a producer, so the
+/// child must adopt it (deeply, covering channels nested in constant
+/// containers) instead of merely noting it uncharged: otherwise child
+/// teardown releases the parent's creation reference and the shared
+/// graph sweeps a channel the live parent still holds.
+#[test]
+fn native_channel_constants_are_charged_in_child_and_keep_parent_charge() {
+    let _serial = serial_lock();
+    let mut interp = repl_interp();
+    interp
+        .register_native_module(channel_consts_module())
+        .expect("channel consts");
+    let v = eval_repr(
+        &mut interp,
+        r#"
+from std.isolate import spawn
+from myapp.chanconsts import bare, nested
+async function child_work() {
+    r = await bare.receive()
+    return [r.value, type(nested[0])]
+}
+async function main() {
+    await bare.send(7)
+    child = await spawn(child_work)
+    await bare.send(8)
+    r = await bare.receive()
+    return [child, r.value]
+}
+await main()
+"#,
+    );
+    assert_eq!(v, "[[7, \"channel\"], 8]");
+    let (bare, nested) = {
+        let created = CHANNEL_CONST_CREATED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        (created[0].clone(), created[1].clone())
+    };
+    assert_eq!(
+        bare.external_ref_count(),
+        1,
+        "child teardown must not release the parent's bare constant charge"
+    );
+    assert_eq!(
+        nested.external_ref_count(),
+        1,
+        "child teardown must not release the parent's nested constant charge"
+    );
+    assert!(!bare.is_swept(), "live parent bare constant channel was swept");
+    assert!(!nested.is_swept(), "live parent nested constant channel was swept");
+
+    drop(interp);
+    assert_eq!(
+        bare.external_ref_count(),
+        0,
+        "parent teardown released its bare constant charge exactly once"
+    );
+    assert_eq!(
+        nested.external_ref_count(),
+        0,
+        "parent teardown released its nested constant charge exactly once"
+    );
+    assert!(bare.is_swept());
+    assert!(nested.is_swept());
+}
+
 #[test]
 fn native_local_constant_fails_spawn_atomically_before_thread_creation() {
     let _serial = serial_lock();

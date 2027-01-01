@@ -447,7 +447,12 @@ impl Interpreter {
     }
 
     /// Register a freshly materialized native module environment and its
-    /// cache entry, registering any returned cells deeply first.
+    /// cache entry, registering any returned cells/channels deeply first.
+    /// Forced noting (no charge) is required for constants that hold a
+    /// channel nested inside a container: the epoch-gated boundary scan
+    /// may skip a compound value on a fresh isolate, and the descriptor
+    /// value's producer charge (creation or child adoption) then still
+    /// needs its exactly-once release at interpreter teardown.
     pub(in crate::interpreter) fn install_native_module_env(
         &mut self,
         dotted: &str,
@@ -458,7 +463,7 @@ impl Interpreter {
             return Err(ModuleSlotOverflow::new("export"));
         }
         for value in exports.values() {
-            self.register_cells_deep(value);
+            self.note_values_deep(value);
         }
         let id = self
             .loader

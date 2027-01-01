@@ -171,10 +171,32 @@ impl Interpreter {
         dest.set_channel_graph(config.channel_graph);
         for shared in config.native_modules {
             let module = shared.into_native_module()?;
+            // Constant exports were freshly materialized from the
+            // parent's transfer snapshots: each channel wrapper is a
+            // new local handle sharing the parent's core, but snapshot
+            // materialization never charges an external reference.
+            // Adopt them deeply NOW, while the wrapper is still
+            // untracked: lazy module installation notes exports
+            // without charging, and first tracking wins, so charging
+            // later would be ignored. Without this charge the child's
+            // teardown release would steal the parent's creation
+            // reference and sweep a live parent channel.
+            let constants: Vec<Value> = module
+                .exports()
+                .iter()
+                .filter_map(|export| match export {
+                    NativeExport::Constant { value, .. } => Some(value.clone()),
+                    _ => None,
+                })
+                .collect();
             if module.name().starts_with("std.") {
                 dest.register_bundled_module(module).map_err(HostError::host)?;
             } else {
                 dest.register_native_module(module).map_err(HostError::host)?;
+            }
+            if !constants.is_empty() {
+                let roots: Vec<&Value> = constants.iter().collect();
+                dest.adopt_values_deep_roots(&roots);
             }
         }
         Ok(())
