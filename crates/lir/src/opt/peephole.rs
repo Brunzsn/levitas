@@ -843,6 +843,71 @@ impl<'a> Peephole<'a> {
         watermark.base <= local as u32 && (local as u32) < end
     }
 
+    /// True when no kept instruction writes `local` and no implicit
+    /// exception-transfer cleanup (handler waterline, inline range clear or
+    /// result register, await error handler waterline) can clear it.
+    fn local_is_globally_clobber_free(&self, local: u16) -> bool {
+        for (idx, &keep) in self.keep.iter().enumerate() {
+            if keep && self.inst_clobbers_local(&self.function.insts[idx], local) {
+                return false;
+            }
+        }
+        for range in &self.function.inline_ranges {
+            if self.watermark_clobbers_local(range.clear, local)
+                || range.result_register == Some(local)
+            {
+                return false;
+            }
+        }
+        for handler in &self.function.exception_table {
+            if self.watermark_clobbers_local(
+                Watermark {
+                    base: handler.waterline as u32,
+                    end: 0,
+                },
+                local,
+            ) {
+                return false;
+            }
+        }
+        for meta in &self.function.awaits {
+            let Some(handler) = meta.error_handler else {
+                continue;
+            };
+            if let Some(try_id) = meta.error_try_id {
+                if self
+                    .function
+                    .try_states
+                    .get(try_id.index())
+                    .is_some_and(|state| {
+                        self.watermark_clobbers_local(
+                            Watermark {
+                                base: state.waterline as u32,
+                                end: 0,
+                            },
+                            local,
+                        )
+                    })
+                {
+                    return false;
+                }
+            }
+            if self.function.try_states.iter().any(|state| {
+                state.handler == handler
+                    && self.watermark_clobbers_local(
+                        Watermark {
+                            base: state.waterline as u32,
+                            end: 0,
+                        },
+                        local,
+                    )
+            }) {
+                return false;
+            }
+        }
+        true
+    }
+
     fn edge_clear_clobbers_local(&self, clear: EdgeClear, local: u16) -> bool {
         match clear {
             EdgeClear::Range(watermark) => self.watermark_clobbers_local(watermark, local),
@@ -1186,6 +1251,9 @@ impl<'a> Peephole<'a> {
         for state in &self.function.try_states {
             set.insert(state.handler);
             set.insert(state.landing);
+        }
+        for handler in &self.function.exception_table {
+            set.insert(handler.target);
         }
         set
     }
