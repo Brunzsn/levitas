@@ -398,6 +398,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "levitas-plugin-arity-fixture"
+version = "0.1.0"
+dependencies = [
+ "levitas-plugin",
+]
+
+[[package]]
 name = "levitas-plugin-collision-fixture"
 version = "0.1.0"
 dependencies = [

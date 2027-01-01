@@ -5,7 +5,7 @@
 //! checked interface a native module, host type, or plugin exports to the
 //! compile gate. Untyped declarations omit the metadata and surface as any.
 
-use super::Arity;
+use super::{Arity, MAX_ARITY};
 
 /// Static type of a native/plugin export, host method parameter/result,
 /// property, iterator item, or callback parameter.
@@ -187,6 +187,12 @@ impl NativeFunctionType {
             param.ty.validate_depth(depth + 1)?;
         }
         if let Some(variadic) = &self.variadic {
+            if variadic.min > MAX_ARITY {
+                return Err(format!(
+                    "variadic minimum {} exceeds maximum supported arity {}",
+                    variadic.min, MAX_ARITY
+                ));
+            }
             variadic.ty.validate_depth(depth + 1)?;
         }
         self.ret.validate_depth(depth + 1)
@@ -238,8 +244,9 @@ impl NativeCallableSig {
         }
         self.ret.validate()
     }
-    /// Check that the signature shape matches arity.
+    /// Check that arity is valid and the signature shape matches it.
     pub fn validate_for_arity(&self, arity: Arity) -> Result<(), String> {
+        arity.validate().map_err(|e| e.message().to_string())?;
         self.validate()?;
         match arity {
             Arity::Exact(n) => {

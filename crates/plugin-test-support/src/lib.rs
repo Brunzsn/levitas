@@ -129,6 +129,15 @@ pub fn fixture_library() -> Result<PathBuf, String> {
     ARTIFACT.get_or_init(build_fixture).clone()
 }
 
+/// Build (once per process) and return the arity-metadata fixture cdylib
+/// (module name `lvbadarity`) whose export declares `range(0, Some(usize::MAX))`.
+pub fn arity_fixture_library() -> Result<PathBuf, String> {
+    static ARTIFACT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    ARTIFACT
+        .get_or_init(|| build_named_fixture("levitas-plugin-arity-fixture", "lvbadarity"))
+        .clone()
+}
+
 /// Build (once per process) and return the workspace collision fixture cdylib
 /// (module name `lvcollide`) whose value export and host type share a name.
 pub fn collision_fixture_library() -> Result<PathBuf, String> {

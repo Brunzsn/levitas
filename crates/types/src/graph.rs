@@ -10,7 +10,7 @@ use crate::ty::{
     Ty, TypeExport, VariadicParam,
 };
 use crate::world::World;
-use levitas_core::host::{Arity, MethodKind, NativeExport, NativeModule};
+use levitas_core::host::{Arity, MethodKind, NativeExport, NativeModule, MAX_ARITY};
 use levitas_plugin_loader::{library_filename, PluginExportKind, PluginModule};
 use levitas_syntax::ast::{Expr, ExprKind, FormattedPart, MatchBody, Stmt, StmtKind};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -2226,7 +2226,7 @@ fn native_callable_signature(
         }
     } else {
         match arity {
-            Arity::Exact(n) => {
+            Arity::Exact(n) if n <= MAX_ARITY => {
                 for _ in 0..n {
                     sig_params.push(ParamSig {
                         name: None,
@@ -2235,7 +2235,7 @@ fn native_callable_signature(
                     });
                 }
             }
-            Arity::Range(min, Some(max)) => {
+            Arity::Range(min, Some(max)) if max <= MAX_ARITY => {
                 for index in 0..max {
                     sig_params.push(ParamSig {
                         name: None,
@@ -2244,11 +2244,29 @@ fn native_callable_signature(
                     });
                 }
             }
+            // Oversized arity metadata should already have been rejected at
+            // registration/load. If an unvalidated descriptor reaches the
+            // checker, fall back to a bounded variadic signature instead of
+            // allocating/looping proportional to the declared count.
+            Arity::Exact(n) => {
+                variadic = Some(VariadicParam {
+                    name: None,
+                    ty: Ty::Any,
+                    min: n.min(MAX_ARITY),
+                });
+            }
+            Arity::Range(min, Some(_)) => {
+                variadic = Some(VariadicParam {
+                    name: None,
+                    ty: Ty::Any,
+                    min: min.min(MAX_ARITY),
+                });
+            }
             Arity::Range(min, None) => {
                 variadic = Some(VariadicParam {
                     name: None,
                     ty: Ty::Any,
-                    min,
+                    min: min.min(MAX_ARITY),
                 });
             }
             Arity::Any => {
