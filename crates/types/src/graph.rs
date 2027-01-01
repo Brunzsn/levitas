@@ -207,6 +207,67 @@ impl Loader {
                 return None;
             }
         };
+        self.register_entry_module(raw_path, &canonical, source, stmts)
+    }
+
+    /// Register an entry module from source/stmts already read and parsed by
+    /// the caller. The entry file is not re-read from disk.
+    fn load_entry_file_parsed(
+        &mut self,
+        raw_path: &Path,
+        source: String,
+        stmts: Vec<Stmt>,
+    ) -> Option<usize> {
+        let path = absolutize(raw_path);
+        let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+        let identity = canonical_identity(&canonical);
+        if let Some(&id) = self.by_canonical.get(&identity) {
+            return Some(id);
+        }
+        self.register_entry_module(raw_path, &canonical, source, stmts)
+    }
+
+    /// Register an entry module from source text already read by the caller.
+    /// Parses it here so syntax diagnostics use the checker's canonical form;
+    /// the file is not re-read from disk.
+    fn load_entry_file_source(&mut self, raw_path: &Path, source: &str) -> Option<usize> {
+        let path = absolutize(raw_path);
+        let display_path = raw_path.display().to_string();
+        let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+        let identity = canonical_identity(&canonical);
+        if let Some(&id) = self.by_canonical.get(&identity) {
+            return Some(id);
+        }
+        let stmts = match levitas_syntax::parse_source(source) {
+            Ok(s) => s,
+            Err(e) => {
+                self.diagnostics.push(TypeDiagnostic::syntax(
+                    Some(display_path),
+                    e.line,
+                    e.col,
+                    Some(e.span),
+                    e.message,
+                ));
+                self.load_failed = true;
+                return None;
+            }
+        };
+        self.register_entry_module(raw_path, &canonical, source.to_string(), stmts)
+    }
+
+    fn register_entry_module(
+        &mut self,
+        raw_path: &Path,
+        canonical: &Path,
+        source: String,
+        stmts: Vec<Stmt>,
+    ) -> Option<usize> {
+        let path = absolutize(raw_path);
+        let display_path = raw_path.display().to_string();
+        let identity = canonical_identity(canonical);
+        if let Some(&id) = self.by_canonical.get(&identity) {
+            return Some(id);
+        }
         let stem = path
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
@@ -221,7 +282,7 @@ impl Loader {
             display: dotted.clone(),
             path: Some(raw_path.to_path_buf()),
             path_display: Some(display_path.clone()),
-            source: source.clone(),
+            source,
             stmts,
             kind: ModuleKind::Source,
             resolved_imports: Vec::new(),
@@ -817,12 +878,50 @@ impl Loader {
             let pb = b.path.as_deref().unwrap_or("");
             (pa, a.line, a.col).cmp(&(pb, b.line, b.col))
         });
+        let source_snapshot = build_module_snapshot(&self.modules, &[]);
         CheckResult {
             diagnostics,
             modules,
             entry_ids,
+            source_snapshot,
         }
     }
+}
+
+/// Build the parsed-module snapshot used by the executor to run exactly the
+/// modules this check read. Source modules are keyed by canonical identity;
+/// each dotted import name maps to the module (or dynamic plugin) the checker
+/// resolved it to.
+fn build_module_snapshot(
+    modules: &[ModuleData],
+    extra_resolved: &[ImportDeclSpec],
+) -> levitas_syntax::snapshot::ModuleSnapshot {
+    let mut snapshot = levitas_syntax::snapshot::ModuleSnapshot::new();
+    let mut source_indices: HashMap<usize, usize> = HashMap::new();
+    for m in modules {
+        if m.kind == ModuleKind::Source {
+            let index = snapshot.add_source(&m.identity, m.stmts.clone());
+            source_indices.insert(m.id, index);
+        }
+    }
+    let mut bind = |decl: &ImportDeclSpec| match modules.get(decl.dep_graph_id).map(|m| m.kind) {
+        Some(ModuleKind::Source) => {
+            if let Some(&index) = source_indices.get(&decl.dep_graph_id) {
+                snapshot.bind_source(&decl.dotted, index);
+            }
+        }
+        Some(ModuleKind::DynamicPlugin) => snapshot.bind_plugin(&decl.dotted),
+        _ => {}
+    };
+    for m in modules {
+        for decl in &m.resolved_imports {
+            bind(decl);
+        }
+    }
+    for decl in extra_resolved {
+        bind(decl);
+    }
+    snapshot
 }
 
 pub fn check_files(entries: &[PathBuf], options: &CheckOptions) -> CheckResult {
@@ -836,6 +935,51 @@ pub fn check_files(entries: &[PathBuf], options: &CheckOptions) -> CheckResult {
 
 pub fn check_file(path: impl AsRef<Path>, options: &CheckOptions) -> CheckResult {
     check_files(&[path.as_ref().to_path_buf()], options)
+}
+
+/// Check a file entry whose source text and parsed statements were already
+/// read by the caller, without re-reading the entry path from disk.
+/// Imported dependencies are still read once by this check and captured in
+/// the returned [`CheckResult::source_snapshot`].
+pub fn check_file_parsed(
+    path: impl AsRef<Path>,
+    source: &str,
+    stmts: Vec<Stmt>,
+    options: &CheckOptions,
+) -> CheckResult {
+    let path = path.as_ref();
+    let root = Loader::resolve_root(&[path.to_path_buf()], options);
+    let mut loader = Loader::new(root, options.clone());
+    if let Some(id) = loader.load_entry_file_parsed(path, source.to_string(), stmts) {
+        if !loader.entry_ids_contains(id) {
+            loader.entry_ids.push(id);
+        }
+    }
+    loader.check_all();
+    let entry_ids = loader.entry_ids.clone();
+    loader.build_result(entry_ids)
+}
+
+/// Check a file entry whose source text was already read by the caller,
+/// without re-reading the entry path from disk. The checker parses the
+/// supplied source itself so syntax diagnostics use the canonical checker
+/// form.
+pub fn check_file_source(
+    path: impl AsRef<Path>,
+    source: &str,
+    options: &CheckOptions,
+) -> CheckResult {
+    let path = path.as_ref();
+    let root = Loader::resolve_root(&[path.to_path_buf()], options);
+    let mut loader = Loader::new(root, options.clone());
+    if let Some(id) = loader.load_entry_file_source(path, source) {
+        if !loader.entry_ids_contains(id) {
+            loader.entry_ids.push(id);
+        }
+    }
+    loader.check_all();
+    let entry_ids = loader.entry_ids.clone();
+    loader.build_result(entry_ids)
 }
 
 pub fn check_source(source: &str, options: &CheckOptions) -> CheckResult {
@@ -1105,6 +1249,10 @@ pub struct CheckerSession {
     checked_order: usize,
     /// Root import binding name -> graph module id of its dependency.
     import_deps: HashMap<String, usize>,
+    /// Resolved root import declarations of the most recently accepted input,
+    /// retained alongside the loader's module graph to build the execution
+    /// snapshot for that input.
+    last_input_resolved: Vec<ImportDeclSpec>,
     /// Dependency module graph ids newly loaded by the most recently accepted
     /// input (used to evict uninitialized modules after execution).
     last_input_module_ids: Vec<usize>,
@@ -1129,6 +1277,7 @@ impl CheckerSession {
             root_module,
             checked_order: 0,
             import_deps: HashMap::new(),
+            last_input_resolved: Vec::new(),
             last_input_module_ids: Vec::new(),
             module_nominals: HashMap::new(),
             last_root_records_start: 0,
@@ -1173,14 +1322,18 @@ impl CheckerSession {
         let backup_module = self.root_module.clone();
         let ok = self.check_input_inner(source);
         let diagnostics = std::mem::take(&mut self.loader.diagnostics);
-        if !ok {
+        let source_snapshot = if ok {
+            build_module_snapshot(&self.loader.modules, &self.last_input_resolved)
+        } else {
             self.loader = backup_loader;
             self.root_module = backup_module;
-        }
+            levitas_syntax::snapshot::ModuleSnapshot::default()
+        };
         CheckResult {
             diagnostics,
             modules: Vec::new(),
             entry_ids: Vec::new(),
+            source_snapshot,
         }
     }
 
@@ -1837,6 +1990,7 @@ impl CheckerSession {
             }
         }
         self.last_input_module_ids = self.loader.order[old_checked..order_len].to_vec();
+        self.last_input_resolved = resolved;
         for (id, range) in new_nominals {
             self.module_nominals.insert(id, range);
         }

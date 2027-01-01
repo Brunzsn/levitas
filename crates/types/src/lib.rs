@@ -28,7 +28,11 @@ pub mod ty;
 pub mod world;
 
 pub use diag::{DiagnosticStyle, TypeDiagnostic};
-pub use graph::{check_file, check_files, check_source, check_source_parsed, CheckerSession};
+pub use graph::{
+    check_file, check_file_parsed, check_file_source, check_files, check_source,
+    check_source_parsed, CheckerSession,
+};
+pub use levitas_syntax::snapshot::{ModuleSnapshot, SnapshotResolution, SnapshotSource};
 pub use result::{
     CheckNativeModule, CheckOptions, CheckResult, CheckedModule, ImportBindingInfo, ModuleKind,
     NativeModuleSignature,

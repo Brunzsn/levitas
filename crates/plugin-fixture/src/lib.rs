@@ -8,7 +8,7 @@ use levitas_plugin::{
 };
 use std::any::Any;
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -516,6 +516,116 @@ fn host_ref_counter(ctx: &mut Context, args: &[Value]) -> NativeResult {
     Ok(Value::int(*counter.value.borrow()))
 }
 
+// ---- panicking Drop boundaries ---------------------------------------------
+//
+// Regression coverage for panics in plugin-owned destructors and entry setup:
+// each destructor records that it ran and then panics. The SDK must contain
+// the panic before it crosses the C ABI boundary, so the host keeps running
+// and the counters prove the destructors were actually executed.
+
+static BOOM_STATE_DROPS: AtomicUsize = AtomicUsize::new(0);
+static BOOM_PAYLOAD_DROPS: AtomicUsize = AtomicUsize::new(0);
+static BOOM_OP_DROPS: AtomicUsize = AtomicUsize::new(0);
+
+struct BoomState;
+
+impl Drop for BoomState {
+    fn drop(&mut self) {
+        BOOM_STATE_DROPS.fetch_add(1, Ordering::SeqCst);
+        panic!("fixture host state drop panic");
+    }
+}
+
+fn boom_state_type() -> HostType<BoomState> {
+    HostType::new("boom_state")
+        .read_only_method_typed("value", arity::exact(0), sig([], ty::INT), boom_state_value)
+}
+
+fn boom_state_value(_ctx: &mut Context, _state: &BoomState, _args: &[Value]) -> NativeResult {
+    Ok(Value::int(1))
+}
+
+fn make_boom_state(ctx: &mut Context, _args: &[Value]) -> NativeResult {
+    ctx.wrap_host(BoomState)
+}
+
+fn boom_state_drops(_ctx: &mut Context, _args: &[Value]) -> NativeResult {
+    Ok(Value::int(BOOM_STATE_DROPS.load(Ordering::SeqCst) as i64))
+}
+
+struct BoomTag {
+    text: String,
+}
+
+struct BoomPayload {
+    text: String,
+}
+
+impl Drop for BoomPayload {
+    fn drop(&mut self) {
+        BOOM_PAYLOAD_DROPS.fetch_add(1, Ordering::SeqCst);
+        panic!("fixture transfer payload drop panic");
+    }
+}
+
+fn boom_tag_type() -> HostType<BoomTag> {
+    HostType::new("boom_tag")
+        .display(boom_tag_display)
+        .read_only_method_typed("text", arity::exact(0), sig([], ty::STRING), boom_tag_text)
+        .transfer(boom_tag_transfer, boom_tag_restore)
+}
+
+fn boom_tag_display(tag: &BoomTag) -> String {
+    format!("boom_tag({})", tag.text)
+}
+
+fn boom_tag_text(_ctx: &mut Context, tag: &BoomTag, _args: &[Value]) -> NativeResult {
+    Ok(Value::str(&tag.text))
+}
+
+fn boom_tag_transfer(tag: &BoomTag) -> Result<Arc<dyn Any + Send + Sync>, Error> {
+    Ok(Arc::new(BoomPayload { text: tag.text.clone() }))
+}
+
+fn boom_tag_restore(payload: &dyn Any) -> Result<BoomTag, Error> {
+    let payload = payload
+        .downcast_ref::<BoomPayload>()
+        .ok_or_else(|| Error::host("boom_tag transfer payload has unexpected type"))?;
+    Ok(BoomTag { text: payload.text.clone() })
+}
+
+fn make_boom_tag(ctx: &mut Context, args: &[Value]) -> NativeResult {
+    ctx.wrap_host(BoomTag { text: args[0].as_str()?.to_string() })
+}
+
+fn boom_payload_drops(_ctx: &mut Context, _args: &[Value]) -> NativeResult {
+    Ok(Value::int(BOOM_PAYLOAD_DROPS.load(Ordering::SeqCst) as i64))
+}
+
+struct BoomDropOp;
+
+impl HostOp for BoomDropOp {
+    fn poll(&mut self, _context: &mut HostOpContext) -> Poll<NativeResult> {
+        Poll::Ready(Ok(Value::int(13)))
+    }
+    fn cancel(&mut self) {}
+}
+
+impl Drop for BoomDropOp {
+    fn drop(&mut self) {
+        BOOM_OP_DROPS.fetch_add(1, Ordering::SeqCst);
+        panic!("fixture host op drop panic");
+    }
+}
+
+fn async_boom_drop(_ctx: &mut Context, _args: &[Value]) -> AsyncNativeResult {
+    Ok(AsyncNativeStart::Pending(Box::new(BoomDropOp)))
+}
+
+fn boom_op_drops(_ctx: &mut Context, _args: &[Value]) -> NativeResult {
+    Ok(Value::int(BOOM_OP_DROPS.load(Ordering::SeqCst) as i64))
+}
+
 export_module! {
     name = "lvtestplugin",
     functions = {
@@ -545,6 +655,11 @@ export_module! {
         "make_isolate" => arity::range(1, None) => make_isolate,
         "read_input" => arity::any() => read_input,
         "host_ref_counter" => arity::exact(1) => host_ref_counter,
+        "make_boom_state" => arity::exact(0) => make_boom_state,
+        "boom_state_drops" => arity::exact(0) => boom_state_drops,
+        "make_boom_tag" => arity::exact(1) => make_boom_tag,
+        "boom_payload_drops" => arity::exact(0) => boom_payload_drops,
+        "boom_op_drops" => arity::exact(0) => boom_op_drops,
         "typed_add" => arity::exact(2) => typed_add(a, b),
         "typed_call" => arity::exact(2) => typed_call,
         "new_typed_counter" => arity::range(0, Some(1)) => new_typed_counter(start),
@@ -555,6 +670,7 @@ export_module! {
         "async_double" => arity::exact(1) => async_double(x),
         "async_later" => arity::exact(1) => async_later,
         "async_invoke_later" => arity::exact(2) => async_invoke_later,
+        "async_boom_drop" => arity::exact(0) => async_boom_drop,
         "typed_async_double" => arity::exact(1) => typed_async_double(x),
     },
     constants = {
@@ -573,6 +689,12 @@ export_module! {
         "new_typed_counter" => sig([ty::INT], ty::host("typed_counter")),
         "make_typed_seq" => sig([ty::list(ty::INT)], ty::host("typed_seq")),
         "typed_async_double" => sig([ty::INT], ty::INT),
+        "make_boom_state" => sig([], ty::host("boom_state")),
+        "boom_state_drops" => sig([], ty::INT),
+        "make_boom_tag" => sig([ty::STRING], ty::host("boom_tag")),
+        "boom_payload_drops" => sig([], ty::INT),
+        "boom_op_drops" => sig([], ty::INT),
+        "async_boom_drop" => sig([], ty::INT),
     },
     constant_types = {
         "TYPED_VERSION" => ty::STRING,
@@ -586,5 +708,7 @@ export_module! {
         point_type,
         typed_counter_type,
         typed_seq_type,
+        boom_state_type,
+        boom_tag_type,
     ],
 }

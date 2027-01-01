@@ -4,6 +4,7 @@
 //! type names and conversions, no implicit numeric mixing, int-only sites,
 //! canonical Pair/RecvResult/IteratorStep records, and VM/dynamic parity.
 
+use levitas_core::Value;
 use levitas_executor::Interpreter;
 use levitas_syntax::{lexer, parser};
 
@@ -312,4 +313,67 @@ result = [
 "#,
         r#"ok:["float", "int", true, true, "int", "float", true, true, false, "type:get() default must be a string, got int"]"#,
     );
+}
+
+#[test]
+fn power_uses_spec_powf_semantics() {
+    fn int_literal(n: i64) -> String {
+        if n == i64::MIN {
+            "(-9223372036854775807 - 1)".to_string()
+        } else {
+            format!("({n})")
+        }
+    }
+    fn float_literal(x: f64) -> String {
+        if x.is_nan() {
+            "float(\"NaN\")".to_string()
+        } else if x == f64::INFINITY {
+            "float(\"inf\")".to_string()
+        } else if x == f64::NEG_INFINITY {
+            "float(\"-inf\")".to_string()
+        } else if x == 0.0 && x.is_sign_negative() {
+            "-0.0".to_string()
+        } else {
+            format!("{x:?}")
+        }
+    }
+
+    // int/int non-negative exponents (including 0..=i32::MAX) and float/float
+    // y == 2.0 used to take non-powf shortcuts. Runtime operands via function
+    // parameters keep these on the VM paths instead of compile-time folding.
+    let int_cases: &[(i64, i64)] = &[
+        (0, 0), (0, 3), (0, -1), (1, 100), (-1, 101), (2, 2), (2, 10),
+        (-2, 3), (-2, 2), (3, 2), (10, 400), (7, 31),
+        (9007199254740993, 2), (i64::MAX, 2), (i64::MIN, 1), (i64::MIN, 2),
+        (2, i32::MAX as i64), (2, i32::MAX as i64 + 1), (2, i64::MAX),
+        (-1, i64::MIN), (10, -3),
+    ];
+    let float_cases: &[(f64, f64)] = &[
+        (2.0, 2.0), (-2.0, 2.0), (-0.0, 2.0), (0.0, 2.0), (1.5, 2.0),
+        (-1.5, 2.0), (1e200, 2.0), (f64::MIN_POSITIVE, 2.0),
+        (f64::NAN, 2.0), (f64::INFINITY, 2.0), (f64::NEG_INFINITY, 2.0),
+        (2.0, 0.5), (4.0, 0.5), (2.0, 10.0), (-2.0, 3.5), (10.0, -3.0),
+        (2.0, -1024.0),
+    ];
+
+    let mut calls = Vec::new();
+    let mut expected_values = Vec::new();
+    for &(a, b) in int_cases {
+        calls.push(format!("ipow({}, {})", int_literal(a), int_literal(b)));
+        expected_values.push(Value::float((a as f64).powf(b as f64)).repr());
+    }
+    for &(a, b) in float_cases {
+        calls.push(format!(
+            "fpow({}, {})",
+            float_literal(a),
+            float_literal(b)
+        ));
+        expected_values.push(Value::float(a.powf(b)).repr());
+    }
+    let src = format!(
+        "function ipow(a, b) {{ return a ** b }}\nfunction fpow(a, b) {{ return a ** b }}\nresult = [{}]\n",
+        calls.join(", ")
+    );
+    let expected = format!("ok:[{}]", expected_values.join(", "));
+    expect_both("power_powf_semantics", &src, &expected);
 }

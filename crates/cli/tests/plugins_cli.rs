@@ -7,20 +7,25 @@ mod common;
 use common::{run_cli_in, stderr, stdout, TempProject};
 use levitas_plugin_loader::{library_filename, PluginModule};
 use levitas_plugin_test_support::{
-    arity_fixture_library, collision_fixture_library, fixture_library,
+    arity_fixture_library, collision_fixture_library, entry_panic_fixture_library, fixture_library,
     protocol_close_fixture_library, protocol_next_fixture_library,
+    signature_panic_fixture_library,
 };
 
 fn install_fixture(project: &TempProject, module_name: &str) {
+    install_library(
+        project,
+        module_name,
+        &fixture_library().expect("build lvtestplugin fixture"),
+    );
+}
+
+fn install_library(project: &TempProject, module_name: &str, library: &std::path::Path) {
     let dest = project.dir.join("src").join(library_filename(module_name));
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).expect("create src");
     }
-    std::fs::copy(
-        fixture_library().expect("build lvtestplugin fixture"),
-        dest,
-    )
-    .expect("copy fixture plugin");
+    std::fs::copy(library, dest).expect("copy fixture plugin");
 }
 
 fn write_fixture_bytes(project: &TempProject, rel: &str) {
@@ -618,4 +623,109 @@ fn cli_disasm_typechecks_plugin_import_from_project_src() {
     assert!(out.status.success(), "stderr={}", stderr(&out));
     let text = stdout(&out);
     assert!(text.contains("=== core proto"), "{text}");
+}
+
+#[test]
+fn cli_plugin_entry_setup_panics_become_load_errors() {
+    for (package, module, library) in [
+        (
+            "host-type factory",
+            "lvpanicentry",
+            entry_panic_fixture_library().expect("build lvpanicentry fixture"),
+        ),
+        (
+            "signature expression",
+            "lvpanicsig",
+            signature_panic_fixture_library().expect("build lvpanicsig fixture"),
+        ),
+    ] {
+        let project = TempProject::new(&format!("panic_entry_{module}"));
+        project.write("levitas.toml", "");
+        project.write("main.lv", &format!("import {module}\n"));
+        install_library(&project, module, &library);
+
+        let out = run_cli_in(&["run", "main.lv"], &project.dir, None);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{package} panic must become a load error: stderr={}",
+            stderr(&out)
+        );
+        assert_eq!(stdout(&out), "");
+        let err = stderr(&out);
+        assert!(
+            err.contains(&format!("native module '{module}' entry point failed"))
+                || err.contains(&format!("native module '{module}' entry point panicked")),
+            "{package} panic must surface as a host load error: {err}"
+        );
+
+        let out = run_cli_in(
+            &["check", "--root", project.dir.to_str().expect("root"), "main.lv"],
+            &project.dir,
+            None,
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "check must report {package} panic as a load error: stderr={}",
+            stderr(&out)
+        );
+        assert_eq!(stdout(&out), "");
+        assert!(stderr(&out).contains(module), "{}", stderr(&out));
+    }
+}
+
+#[test]
+fn cli_plugin_host_state_drop_panic_is_contained() {
+    let project = TempProject::new("panic_state_drop");
+    install_fixture(&project, "lvtestplugin");
+    project.write(
+        "main.lv",
+        r#"import lvtestplugin
+function make_and_drop() -> none {
+    state = lvtestplugin.make_boom_state()
+    if state is lvtestplugin.boom_state {
+        print(state.value())
+    }
+}
+function main() -> none {
+    make_and_drop()
+    print(lvtestplugin.boom_state_drops())
+}
+main()
+"#,
+    );
+    let out = run_cli_in(&["run", "main.lv"], &project.dir, None);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(stdout(&out), "1\n1\n");
+    assert!(
+        stderr(&out).contains("fixture host state drop panic"),
+        "destructor panic must have run: {}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn cli_plugin_async_op_drop_panic_is_contained() {
+    let project = TempProject::new("panic_op_drop");
+    install_fixture(&project, "lvtestplugin");
+    project.write(
+        "main.lv",
+        r#"import lvtestplugin
+async function main() -> none {
+    r = await lvtestplugin.async_boom_drop()
+    if r is int { print(r) }
+    print(lvtestplugin.boom_op_drops())
+}
+await main()
+"#,
+    );
+    let out = run_cli_in(&["run", "main.lv"], &project.dir, None);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(stdout(&out), "13\n1\n");
+    assert!(
+        stderr(&out).contains("fixture host op drop panic"),
+        "operation destructor panic must have run: {}",
+        stderr(&out)
+    );
 }

@@ -171,6 +171,30 @@ pub fn protocol_close_fixture_library() -> Result<PathBuf, String> {
         .clone()
 }
 
+/// Build (once per process) and return the entry-panic fixture cdylib
+/// (module name `lvpanicentry`) whose host-type factory panics during module
+/// entry setup.
+pub fn entry_panic_fixture_library() -> Result<PathBuf, String> {
+    static ARTIFACT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    ARTIFACT
+        .get_or_init(|| {
+            build_named_fixture("levitas-plugin-panic-entry-fixture", "lvpanicentry")
+        })
+        .clone()
+}
+
+/// Build (once per process) and return the signature-panic fixture cdylib
+/// (module name `lvpanicsig`) whose signature expression panics during module
+/// entry setup.
+pub fn signature_panic_fixture_library() -> Result<PathBuf, String> {
+    static ARTIFACT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    ARTIFACT
+        .get_or_init(|| {
+            build_named_fixture("levitas-plugin-panic-signature-fixture", "lvpanicsig")
+        })
+        .clone()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
