@@ -2386,3 +2386,11 @@ fn native_module_options_gate_resolution_precedence_and_std_subset() {
     let ok_std = check_file(&std_ok, &enabled_std);
     assert!(!ok_std.has_errors(), "{:?}", ok_std.diagnostics);
 }
+
+#[test]
+fn bare_return_in_never_function_is_rejected() {
+    err_contains(
+        "function bad() -> never { return }\nfunction main() -> none { bad() }",
+        "type mismatch",
+    );
+}

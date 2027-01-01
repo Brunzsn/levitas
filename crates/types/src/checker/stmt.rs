@@ -300,9 +300,7 @@ impl<'w> Checker<'w> {
                         matches!(self.resolve(&ty), Ty::Never)
                     }
                     None => {
-                        if !matches!(self.resolve(&return_ty), Ty::Never) {
-                            self.require_assign(&Ty::None, &return_ty, ret_site);
-                        }
+                        self.require_assign(&Ty::None, &return_ty, ret_site);
                         false
                     }
                 };
