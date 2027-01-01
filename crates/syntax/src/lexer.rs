@@ -1,3 +1,4 @@
+use crate::MAX_FORMATTED_STRING_DEPTH;
 use levitas_core::Number;
 use levitas_diagnostics::Span;
 use std::fmt;
@@ -209,6 +210,8 @@ enum InterpOutcome {
 /// Find the innermost unterminated-interpolation marker inside already-lexed
 /// interpolation tokens (from nested formatted strings), if any. Used so an
 /// outer interpolation that hits EOF/quote reports the innermost `{`.
+/// Recursion here is bounded by `MAX_FORMATTED_STRING_DEPTH`, enforced when
+/// nested formatted strings are lexed.
 fn find_unterminated_in_tokens(tokens: &[Token]) -> Option<(usize, usize, Span, bool)> {
     for tok in tokens {
         if let TokenKind::FStr(parts) = &tok.kind {
@@ -246,6 +249,8 @@ struct Lexer<'a> {
     pos: usize,
     line: usize,
     col: usize,
+    // Nested formatted-string interpolation depth.
+    nesting_depth: usize,
 }
 
 impl<'a> Lexer<'a> {
@@ -682,6 +687,19 @@ impl<'a> Lexer<'a> {
     /// Lex a formatted string literal. The lexer is positioned on the `f`;
     /// the next character is the opening quote.
     fn lex_formatted_string(&mut self) -> Result<Vec<FStrPart>, LexError> {
+        if self.nesting_depth >= MAX_FORMATTED_STRING_DEPTH {
+            return Err(self.error(format!(
+                "formatted string nesting is too deep (limit {})",
+                MAX_FORMATTED_STRING_DEPTH
+            )));
+        }
+        self.nesting_depth += 1;
+        let result = self.lex_formatted_string_inner();
+        self.nesting_depth -= 1;
+        result
+    }
+
+    fn lex_formatted_string_inner(&mut self) -> Result<Vec<FStrPart>, LexError> {
         self.bump_ascii(); // 'f'
         let quote = self.peek_byte().expect("opening quote checked by caller");
         self.bump_ascii();
@@ -820,7 +838,7 @@ pub fn lex_with_trivia(source: &str) -> Result<Lexed, LexError> {
 }
 
 fn lex_impl(source: &str, preserve_trivia: bool) -> Result<Lexed, LexError> {
-    let mut lx = Lexer { src: source, bytes: source.as_bytes(), pos: 0, line: 1, col: 1 };
+    let mut lx = Lexer { src: source, bytes: source.as_bytes(), pos: 0, line: 1, col: 1, nesting_depth: 0 };
     let mut tokens = Vec::with_capacity(source.len() / 6 + 16);
     let mut trivia = Vec::new();
     loop {
@@ -1349,5 +1367,17 @@ mod tests {
             let tokens = lex(source).expect("lex");
             assert_eq!(tokens[0].kind, TokenKind::Ident(source.to_string()), "{source}");
         }
+    }
+
+    #[test]
+    fn deeply_nested_formatted_strings_report_a_normal_lex_error() {
+        let depth = 5_000;
+        let source = format!("{}0{}", "f\"{".repeat(depth), "}\"".repeat(depth));
+        let err = lex(&source).expect_err("deep formatted strings must be rejected");
+        assert_eq!(
+            err.msg,
+            format!("formatted string nesting is too deep (limit {})", crate::MAX_FORMATTED_STRING_DEPTH)
+        );
+        assert!(!err.is_eof);
     }
 }
