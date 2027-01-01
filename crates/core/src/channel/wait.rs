@@ -115,6 +115,9 @@ impl WaitInner {
         true
     }
     /// Roll back a reservation whose match partner was claimed first.
+    /// A caller that does not immediately complete the released token
+    /// must schedule deferred pumps of its channels
+    /// (`defer_repump_channels`) after releasing channel locks.
     pub(crate) fn release_reservation(&self) {
         let mut state = lock(&self.state);
         if state.phase == TokenPhase::Reserved {
