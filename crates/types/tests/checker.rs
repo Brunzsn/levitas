@@ -3281,20 +3281,41 @@ function f() -> bool {
         "cannot verify runtime type test",
     );
     err_contains(
+        "function f<T>(x: T) -> bool { return x is cell<any> }",
+        "cannot verify runtime type test",
+    );
+    err_contains(
+        "function f<T>(x: T) -> bool { return x is channel<any> }",
+        "cannot verify runtime type test",
+    );
+    err_contains(
+        r#"
+from std.cell import cell
+function poison<T>(x: T, alias: cell<int>) -> int {
+    if x is cell<any> { x.set("oops") }
+    return alias.get()
+}
+"#,
+        "cannot verify runtime type test",
+    );
+    err_contains(
+        "from std.json import parse\nfunction f() -> bool { raw = parse(\"1\")\n return raw is cell<any> }",
+        "cannot verify runtime type test",
+    );
+    err_contains(
         "from std.json import parse\nfunction f() -> bool { raw = parse(\"1\")\n return raw is (a: int) -> int }",
         "cannot verify runtime type test",
     );
 
     // Runtime-checkable dynamic tests stay allowed: primitives, recursive
     // containers, non-generic nominal identity, task result types with
-    // precise inner descriptors, and boundary-shape `any` container arguments
-    // (including shared mutable handles such as cell<any>).
+    // precise inner descriptors, read-only iterator boundary shapes, and
+    // immutable/COW boundary-shape `any` container arguments. Writable shared
+    // handles (cell/channel) are rejected in every dynamic form.
     check_ok("function f<T>(x: T) -> bool { return x is int }");
     check_ok("function f<T>(x: T) -> bool { return x is list<int> }");
     check_ok("function f<T>(x: T) -> bool { return x is map<string, int> }");
-    check_ok("function f<T>(x: T) -> bool { return x is cell<any> }");
     check_ok("function f<T>(x: T) -> bool { return x is task<int> }");
-    check_ok("function f<T>(x: T) -> bool { return x is channel<any> }");
     check_ok("function f<T>(x: T) -> bool { return x is iterator<any> }");
     check_ok("record Point { x: int }\nfunction f<T>(x: T) -> bool { return x is Point }");
     check_ok("function f<T>(x: T) -> bool { return x is int? }");

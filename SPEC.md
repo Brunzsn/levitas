@@ -1695,14 +1695,17 @@ compiler-known; v1 has no user-defined traits or interfaces.
   or function signatures at runtime are compile errors when the scrutinee is
   dynamic (`any`, an unresolved type variable, or a generic parameter):
   generic record/enum instantiations with type arguments, function signatures
-  (only asyncness is observable), and `cell<T>` / `channel<T>` /
-  `iterator<T>` with a concrete inner type (cells are shared mutable handles,
-  so their interior cannot be trusted as a type witness after the test).
-  Boundary-shape tests with `any` arguments (`list<any>`,
-  `map<string, any>`, `cell<any>`, `channel<any>`, `iterator<any>`) and
-  runtime-checkable descriptors (primitives, recursive containers,
-  non-generic nominal types, host types, and `task<T>` checking the result
-  type when known) remain allowed.
+  (only asyncness is observable), every `cell<T>` / `channel<T>` test
+  (writable shared handles: a write through an `any`-parameterized alias
+  mutates the concrete handle visible through another alias, so neither
+  concrete nor `any` element tests are safe refinement targets), and
+  `iterator<T>` with a concrete inner type. Boundary-shape tests with `any`
+  arguments on immutable or copy-on-write values (`list<any>`,
+  `map<string, any>`, `iterator<any>`) and runtime-checkable descriptors
+  (primitives, recursive containers, non-generic nominal types, host types,
+  and `task<T>` checking the result type when known) remain allowed.
+  Statically known `cell<T>` / `channel<T>` tests are still checked against
+  their concrete static types.
 - All conditions/guards are `bool`; there is no implicit truthiness.
 
 #### 4.13.5 Definite assignment and mutation rules
@@ -5346,8 +5349,8 @@ any module body executes. They are not catchable by `try`/`catch`.
   (`cannot use value of type any here; narrow it first with 'is' or match`);
 - impossible type test between unrelated concrete types;
 - runtime type test against a dynamic value whose target descriptor cannot
-  verify erased generic arguments or function signatures at runtime
-  (§4.13.4);
+  verify erased generic arguments/function signatures at runtime, or that
+  targets a writable shared handle (`cell`/`channel`) (§4.13.4);
 - top-level export missing a required contract annotation (§4.13.1).
 
 ---
