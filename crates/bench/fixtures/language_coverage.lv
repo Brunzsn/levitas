@@ -1,12 +1,15 @@
 // Levitas whole-language coverage fixture (diagnostic for bytecode disassembly).
 // Covers lexical forms, values, operators, control flow, functions, closures,
-// records/enums/match, exceptions/finally, async/tasks/channels/isolates,
-// modules/imports, std library calls, and assignment places.
+// records/enums/match, generics, static type forms/annotations/narrowing,
+// exceptions/finally, async/tasks/channels/isolates, modules/imports, std
+// library calls, and assignment places.
 
 /* Nested block comment /* inner comment */ back to outer. */
 
 import std.math
 import std.json as js
+import std.env as env
+import std.process as process
 from std.math import floor as floor2, ceil
 from std.json import parse as json_parse
 from std.cell import cell
@@ -23,6 +26,12 @@ record Rect { origin: Point, size: list<int> }
 enum Shape { Circle { radius: int }, Rect { width: int, height: int }, Empty }
 enum Token { Num { value: int }, Add { left: Token, right: Token }, Neg { value: int } }
 enum Color { Red, Green, Blue }
+
+record Box<T: Eq> { value: T }
+record Ranked<T: Ord + Key> { value: T }
+record Pair2<A, B> { first: A, second: B }
+record Node<T> { value: T, next: Node<T>? }
+enum Maybe<T> { Nothing, Some { value: T } }
 
 record LiteralResults {
   x: int,
@@ -111,6 +120,17 @@ record ModulesStdResult {
   cell_value: int,
   t: float,
   content: string
+}
+
+record GenericsResult {
+  id_value: int,
+  eq: bool,
+  ord: bool,
+  first: string,
+  picked: int,
+  key_count: int,
+  node_tail: int,
+  ranked: string
 }
 
 // ---- top-level literal globals ----
@@ -467,6 +487,11 @@ function fn_exceptions(x: int) -> int {
   } finally {
     out += 3
   }
+  try {
+    throw "anonymous"
+  } catch {
+    out += 1
+  }
   return out
 }
 
@@ -493,13 +518,15 @@ async function async_chain(x: int) -> int {
 async function fn_async_await(n: int) -> int {
   s = 0
   for i in range(n) {
-    s = await async_chain(s)
-    await yield_now()
+    chain_task: task<int> = async_chain(s)
+    s = await chain_task
+    yield_task: task<none> = yield_now()
+    await yield_task
   }
   add = async (a: int, b: int = 1) => a + b
   mul = async (x: int) => x * 2
   s += await mul(await add(s))
-  ch = channel(4)
+  ch: channel<int> = channel(4)
   await ch.send(s)
   pair = await ch.receive()
   value = pair.value
@@ -523,7 +550,7 @@ function fn_modules_and_std(text: string) -> ModulesStdResult {
   d = floor2(2.25)
   e = ceil(2.25)
   f = abs(-3)
-  cell_value = cell(0)
+  cell_value: cell<int> = cell(0)
   cell_value.set(cell_value.get() + 1)
   t = unix()
   content = ""
@@ -539,6 +566,155 @@ function fn_modules_and_std(text: string) -> ModulesStdResult {
     t: t,
     content: content
   }
+}
+
+// ---- generics, static type forms, typed patterns, and extra std modules ----
+function generic_id<T>(x: T) -> T { return x }
+
+function generic_first<A, B>(p: Pair2<A, B>) -> A { return p.first }
+
+function generic_eq<T: Eq>(a: T, b: T) -> bool { return a == b }
+
+function generic_ord<T: Ord>(a: T, b: T) -> bool { return a < b }
+
+function generic_key<T: Key>(v: T) -> map<T, int> {
+  m: map<T, int> = {}
+  m.set(v, 1)
+  return m
+}
+
+function fn_generics(a: int, b: int) -> GenericsResult {
+  box: Box<int> = Box { value: a }
+  ranked: Ranked<string> = Ranked { value: "ranked" }
+  pair: Pair2<string, int> = Pair2 { first: "generic", second: b }
+  maybe: Maybe<int> = Maybe.Some { value: box.value }
+  node: Node<int> = Node { value: b, next: Node { value: a, next: none } }
+  keys: map<string, int> = generic_key("k")
+  keys.set("z", 2)
+  picked: int = match maybe {
+    Maybe.Nothing => 0
+    Maybe.Some { value } => value
+  }
+  next_node = node.next
+  tail: int = 0
+  if next_node != none { tail = next_node.value }
+  return GenericsResult {
+    id_value: generic_id(a),
+    eq: generic_eq(a, b),
+    ord: generic_ord(a, b),
+    first: generic_first(pair),
+    picked: picked,
+    key_count: keys.length(),
+    node_tail: tail,
+    ranked: ranked.value
+  }
+}
+
+function fn_function_types(f: (x: int) -> int, g: (x: int, y: int = ...) -> int, af: async (x: int) -> int) -> int {
+  single: (x: int) -> int = x => x + 1
+  return f(1) + g(2) + g(2, 3) + single(4)
+}
+
+function fn_async_function_types() -> task<int> {
+  af: async (x: int) -> int = async_chain
+  return af(1)
+}
+
+function fn_function_expressions() -> int {
+  named: (n: int) -> int = function fact2(n: int) -> int {
+    if n <= 1 { return 1 }
+    return n * fact2(n - 1)
+  }
+  generic_fn = function local_id<T>(x: T) -> T { return x }
+  return named(5) + generic_fn(3)
+}
+
+function fn_qualified_type(r: process.ProcessResult) -> bool {
+  if r is process.ProcessResult {
+    return r.success
+  }
+  return false
+}
+
+function fn_iterator_type(it: iterator<int>) -> int {
+  total = 0
+  for x in it { total += x }
+  return total
+}
+
+function fn_process_literal() -> process.ProcessResult {
+  return process.ProcessResult {
+    exit_code: 0,
+    signal: none,
+    success: true,
+    timed_out: false,
+    stdout: b"",
+    stderr: b""
+  }
+}
+
+function fn_env_and_process() -> list<string> {
+  r: process.ProcessResult = fn_process_literal()
+  fallback: string = env.get("LEVITAS_LANGUAGE_COVERAGE_UNSET", "fallback")
+  present: bool = env.has("LEVITAS_LANGUAGE_COVERAGE_UNSET")
+  missing: bool = process.which("levitas-no-such-executable-7f3a") == none
+  return [
+    fallback,
+    string(present),
+    string(process.pid() > 0),
+    string(missing),
+    string(fn_qualified_type(r))
+  ]
+}
+
+function fn_never(msg: string) -> never {
+  throw msg
+}
+
+function fn_never_usage(msg: string) -> string {
+  try {
+    fn_never(msg)
+  } catch e {
+    return e.message
+  }
+  return ""
+}
+
+function fn_match_patterns(text: string) -> list<string> {
+  out: list<string> = []
+  out.append(match 5 {
+    -3 => "neg"
+    0 => "zero"
+    5 => "five"
+    n if n > 10 => "big"
+    _ => "other"
+  })
+  out.append(match true {
+    true => "t"
+    false => "f"
+  })
+  out.append(match "abc" {
+    "abc" => "s"
+    _ => "other"
+  })
+  out.append(match b"ab" {
+    b"ab" => "b"
+    _ => "other"
+  })
+  out.append(match none {
+    none => "n"
+  })
+  raw = json_parse(text)
+  out.append(match raw {
+    n: int => string(n)
+    s: string => s
+    b: bool => string(b)
+    arr: list<any> => string(arr.length())
+    obj: map<string, any> => string(obj.length())
+    none => "none"
+    _ => "other"
+  })
+  return out
 }
 
 // ---- top-level usage (all prototypes compiled; execution not needed for disasm) ----
@@ -557,7 +733,17 @@ g_bool_result: bool = mutual_even(4) and not mutual_odd(4)
 g_enum_result: EnumCheckResult = fn_records_enums(g_point, g_shape, g_token)
 g_exc_result: int = fn_exceptions(1) + fn_return_through_finally(2)
 g_mod_result: ModulesStdResult = fn_modules_and_std("x")
+g_generics_result: GenericsResult = fn_generics(3, 4)
+g_fn_types_result: int = fn_function_types((x: int) => x * 2, (x: int, y: int = 3) => x + y, async_chain)
+g_async_fn_type_task: task<int> = fn_async_function_types()
+g_async_fn_type_result: int = await g_async_fn_type_task
+g_fn_expr_result: int = fn_function_expressions()
+g_env_proc_result: list<string> = fn_env_and_process()
+g_never_result: string = fn_never_usage("never")
+g_match_patterns_result: list<string> = fn_match_patterns("{\"a\": 1}")
 await fn_async_await(3)
 print(g_fmt, g_lit_result, g_str_result, g_list_result, g_flow_result)
 print(g_destruct_result, g_call_result, g_bool_result, g_enum_result)
-print(g_exc_result, g_mod_result)
+print(g_exc_result, g_mod_result, g_generics_result)
+print(g_fn_types_result, g_async_fn_type_result, g_fn_expr_result)
+print(g_env_proc_result, g_never_result, g_match_patterns_result)
