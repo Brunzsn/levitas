@@ -360,7 +360,18 @@ impl Default for Interpreter { fn default() -> Self { Self::new() } }
 /// already settled before the sweep runs.
 impl Drop for Interpreter {
     fn drop(&mut self) {
-        self.collector.teardown();
+        // Release every task-held charged channel reference (unstarted
+        // lazy channel kinds, suspended channel waits) before the
+        // collector's wrapper-release + graph sweep, so a channel whose
+        // last external reference was a task-held charge is swept in
+        // the same teardown sweep instead of being left registered.
+        let mut channel_zero = false;
+        for runtime in self.tasks.values() {
+            if let Ok(mut t) = runtime.try_borrow_mut() {
+                channel_zero |= t.release_all_channel_charges();
+            }
+        }
+        self.collector.teardown(channel_zero);
     }
 }
 
@@ -662,10 +673,14 @@ impl Interpreter {
     /// runtime is reclaimed immediately after the drive instead of leaking
     /// until a collector sweep that internal registrations never arm.
     pub(in crate::interpreter) fn vm_evict_internal_root(&mut self, key: usize) {
+        let mut channel_zero = false;
         if let Some(runtime) = self.tasks.remove(&key) {
-            clear_task_runtime(&runtime, &self.host_async_driver);
+            channel_zero = clear_task_runtime(&runtime, &self.host_async_driver);
         }
         self.collector.incomplete_owned_children.remove(&key);
+        if channel_zero {
+            self.collect_channel_graph();
+        }
     }
 
     /// Run `f` with the collector and the borrowed task/scheduler world.
@@ -998,7 +1013,7 @@ impl Interpreter {
             TaskKind::ChannelSend { channel, value, .. } => {
                 self.value_references_failed_module(value, failed_id, failed_identity, visited)
                     || self.channel_shared_references_failed_module(
-                        channel,
+                        channel.shared(),
                         failed_id,
                         failed_identity,
                         visited,
@@ -1006,7 +1021,7 @@ impl Interpreter {
             }
             TaskKind::ChannelReceive { channel, .. } => self
                 .channel_shared_references_failed_module(
-                    channel,
+                    channel.shared(),
                     failed_id,
                     failed_identity,
                     visited,
@@ -1056,7 +1071,7 @@ impl Interpreter {
         }
         if let Some(wait) = &runtime.channel_wait {
             if self.channel_shared_references_failed_module(
-                &wait.channel,
+                wait.channel.shared(),
                 failed_id,
                 failed_identity,
                 visited,

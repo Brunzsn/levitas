@@ -227,37 +227,63 @@ impl Interpreter {
     /// child wakes on the channel waker instead of deadlocking.
     /// External interest is counted from the shared core itself:
     /// the global external-ref count exceeds this isolate's
-    /// accounted references (its tracked wrappers plus one core
-    /// waiter hold per waiting task here) only when another
-    /// isolate or embedder holds a wrapper that may send, receive,
-    /// or close. A purely local wait with no external holder can
-    /// never progress (no local task is ready to run) and keeps
-    /// the ordinary deadlock outcome instead of hanging.
+    /// accounted references only when another isolate or embedder
+    /// holds a wrapper that may send, receive, or close. This isolate's
+    /// accounted references for a channel with a suspended wait are its
+    /// tracked wrappers, every suspended wait's charged channel core
+    /// plus its core waiter-entry hold, and any local unstarted lazy
+    /// operation's charged reference to that same channel. Lazy
+    /// operation charges on channels with no suspended wait are
+    /// gathered separately and never create a waits entry themselves:
+    /// an unstarted task cannot make an unrelated wait progress, so it
+    /// must not be mistaken for external interest. A purely local wait
+    /// with no external holder can never progress (no local task is
+    /// ready to run) and keeps the ordinary deadlock outcome instead
+    /// of hanging.
     pub(in crate::interpreter) fn vm_has_pending_channel_waits(&self) -> bool {
         use std::collections::HashMap as StdHashMap;
         use std::collections::hash_map::Entry;
-        // Distinct channels keyed by allocation pointer: one hash
-        // insert per waiting task instead of a linear scan of a
+        // Distinct waited-on channels keyed by allocation pointer: one
+        // hash insert per waiting task instead of a linear scan of a
         // deduped Vec, so the check stays linear in the number of
         // waiting tasks however many distinct channels they wait on.
         let mut waits: StdHashMap<usize, (Arc<ChannelShared>, u64)> = StdHashMap::new();
+        // Local unstarted lazy-operation charges keyed separately by
+        // channel pointer; they only top up an existing wait-channel
+        // entry (never create one).
+        let mut lazy_charges: StdHashMap<usize, u64> = StdHashMap::new();
+        let mut account = |channel: &Arc<ChannelShared>, count: u64| {
+            let key = Arc::as_ptr(channel) as usize;
+            match waits.entry(key) {
+                Entry::Vacant(entry) => {
+                    entry.insert((channel.clone(), count));
+                }
+                Entry::Occupied(mut entry) => {
+                    entry.get_mut().1 += count;
+                }
+            }
+        };
         for runtime in self.tasks.values() {
             let Ok(t) = runtime.try_borrow() else { continue };
             if let Some(wait) = &t.channel_wait {
-                let key = Arc::as_ptr(&wait.channel) as usize;
-                match waits.entry(key) {
-                    Entry::Vacant(entry) => {
-                        entry.insert((wait.channel.clone(), 1));
-                    }
-                    Entry::Occupied(mut entry) => {
-                        entry.get_mut().1 += 1;
-                    }
-                }
+                // One charged reference owned by the suspended wait plus
+                // one held by its core waiter entry while registered.
+                account(wait.channel.shared(), 2);
+            }
+            if let TaskKind::ChannelSend { channel, .. }
+            | TaskKind::ChannelReceive { channel, .. } = &t.kind
+            {
+                // An unstarted lazy operation's task-held charge, only
+                // applied below to channels that already have a wait.
+                let key = Arc::as_ptr(channel.shared()) as usize;
+                *lazy_charges.entry(key).or_insert(0) += 1;
             }
         }
-        for (key, (channel, waiters)) in waits {
+        drop(account);
+        for (key, (channel, accounted)) in waits {
             let tracked_wrappers = self.collector.tracked_wrapper_count(&key);
-            let local_accounted = tracked_wrappers + waiters;
+            let lazy = lazy_charges.get(&key).copied().unwrap_or(0);
+            let local_accounted = tracked_wrappers + accounted + lazy;
             if channel.external_ref_count() > local_accounted {
                 return true;
             }

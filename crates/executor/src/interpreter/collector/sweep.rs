@@ -91,12 +91,17 @@ impl Collector {
             return;
         }
         let driver = world.host_async_driver.clone();
+        let mut channel_zero = false;
         for key in &evict {
             if let Some(runtime) = world.tasks.remove(key) {
-                clear_task_runtime(&runtime, &driver);
+                channel_zero |= clear_task_runtime(&runtime, &driver);
             }
         }
         self.prune_task_bookkeeping(world);
+        if channel_zero {
+            // A cleared task released the last task-held channel charge.
+            self.graph_handle().sweep_unreachable();
+        }
     }
 
     /// Drop owner/waiter bookkeeping that references evicted tasks and
@@ -338,10 +343,12 @@ impl Collector {
     /// never nodes) are tallied across garbage holders before
     /// clearing: a wrapper with no holder outside the garbage
     /// releases its one counted external reference exactly once
-    /// (`on_scoped_channel_leaf_swept`), and any channel reaching
-    /// external zero runs the guarded channel-graph sweep, so
-    /// local cycles keep their channels alive until swept and
-    /// cross-isolate channel cycles cascade from there.
+    /// (`on_scoped_channel_leaf_swept`), and clearing a garbage task
+    /// releases any task-held charged channel reference (lazy channel
+    /// operation kind or suspended channel wait); any channel reaching
+    /// external zero runs the guarded channel-graph sweep, so local
+    /// cycles keep their channels alive until swept and cross-isolate
+    /// channel cycles cascade from there.
     pub(in crate::interpreter) fn collect_scoped_cycles_inner_impl(&mut self, full: bool, world: &mut SweepWorld<'_>) -> (usize, usize) {
         self.cell_creations_since_sweep = 0;
         self.task_creations_since_sweep = 0;
@@ -634,7 +641,13 @@ impl Collector {
                         continue;
                     }
                     let internal = runtime.try_borrow().map(|t| t.internal).unwrap_or(false);
-                    clear_task_runtime(runtime, &world.host_async_driver);
+                    // Clearing a garbage task drops any lazy channel
+                    // operation kind / suspended wait, releasing its
+                    // charged channel external reference; a release to
+                    // zero joins the graph-sweep trigger below.
+                    if clear_task_runtime(runtime, &world.host_async_driver) {
+                        channel_zero = true;
+                    }
                     evicted_tasks.push(*ptr);
                     if !internal {
                         tasks_reclaimed += 1;
@@ -916,13 +929,20 @@ impl CycleNode {
 /// caller, releasing the runtime (and its handle reference) entirely.
 /// A runtime borrowed elsewhere (a running slice) is left alone; such
 /// a task is a forced root and never reaches this path in practice.
+/// Returns true when dropping a task-held channel reference (lazy
+/// channel operation kind or suspended channel wait) released the
+/// channel's last external reference, so the caller runs the
+/// channel-graph sweep.
 pub(in crate::interpreter) fn clear_task_runtime(
     runtime: &Rc<RefCell<vm::TaskRuntime>>,
     driver: &Option<Arc<dyn HostAsyncDriver>>,
-) {
+) -> bool {
+    let mut channel_zero = false;
     if let Ok(mut t) = runtime.try_borrow_mut() {
         t.frames.clear();
-        t.kind = vm::TaskKind::Orphan;
+        // Dropping an unstarted lazy channel operation kind releases its
+        // charged channel external reference exactly once.
+        channel_zero |= t.drop_kind_release_channel();
         t.outcome = None;
         t.body_outcome = None;
         t.pending_await = None;
@@ -939,8 +959,9 @@ pub(in crate::interpreter) fn clear_task_runtime(
             drop(pending);
         }
         // Dropping a suspended channel wait token cancels its core
-        // waiter entry (removing it without consuming a message).
-        t.channel_wait = None;
+        // waiter entry (removing it without consuming a message) and
+        // releases the wait's charged channel reference.
+        channel_zero |= t.drop_wait_release_channel();
         t.channel_delivery = None;
         t.init = None;
         t.waiters.clear();
@@ -953,6 +974,7 @@ pub(in crate::interpreter) fn clear_task_runtime(
         t.queued = false;
         t.state = vm::TaskState::Completed;
     }
+    channel_zero
 }
 
 fn for_each_frame_child(frame: &vm::Frame, f: &mut dyn FnMut(&Value)) {
