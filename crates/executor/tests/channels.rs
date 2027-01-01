@@ -1514,14 +1514,12 @@ fn closed_buffered_and_live_waiter_keep_channels_alive_until_release() {
     assert_eq!(shared.queued_count(), 2);
     assert_eq!(interp.live_channel_count(), 1);
     drop(held);
-    // The completed REPL root still caches the held value as its
-    // outcome (one wrapper clone survives the host drop); the scoped
-    // safepoint clears that completed task, which releases the last
-    // external reference and sweeps the closed channel with its two
-    // buffered messages still queued.
-    let first = interp.collect_channel_graph();
-    assert_eq!(first.channels_swept, 0);
-    interp.collect_scoped_cycles();
+    // The internal REPL root was evicted as soon as its drive returned,
+    // so the host-held wrapper carried the last external reference.
+    // Dropping it lets the next graph sweep release the closed channel
+    // with its two buffered messages still queued.
+    let report = interp.collect_channel_graph();
+    assert_eq!(report.channels_swept, 1);
     assert!(shared.is_swept());
     assert_eq!(shared.queued_count(), 0);
     assert_eq!(shared.external_ref_count(), 0);
