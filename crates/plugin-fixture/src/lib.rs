@@ -466,6 +466,10 @@ fn make_cell(ctx: &mut Context, args: &[Value]) -> NativeResult {
     ctx.cell(args[0].clone())
 }
 
+fn make_cell_int(ctx: &mut Context, args: &[Value]) -> NativeResult {
+    make_cell(ctx, args)
+}
+
 fn cell_add(ctx: &mut Context, args: &[Value]) -> NativeResult {
     let current = ctx.cell_get(&args[0])?.as_int()?;
     let delta = args[1].as_int()?;
@@ -649,6 +653,7 @@ export_module! {
         "make_callback_holder" => arity::exact(1) => make_callback_holder,
         "make_point" => arity::exact(2) => make_point,
         "make_cell" => arity::exact(1) => make_cell,
+        "make_cell_int" => arity::exact(1) => make_cell_int,
         "cell_add" => arity::exact(2) => cell_add,
         "yield_now" => arity::any() => yield_now,
         "spawn_worker" => arity::range(1, None) => spawn_worker,
@@ -694,6 +699,7 @@ export_module! {
         "new_typed_counter" => sig([ty::INT], ty::host("typed_counter")),
         "make_typed_seq" => sig([ty::list(ty::INT)], ty::host("typed_seq")),
         "make_channel_int" => sig([ty::INT], ty::channel(ty::INT)),
+        "make_cell_int" => sig([ty::INT], ty::cell(ty::INT)),
         "typed_async_double" => sig([ty::INT], ty::INT),
         "make_boom_state" => sig([], ty::host("boom_state")),
         "boom_state_drops" => sig([], ty::INT),
