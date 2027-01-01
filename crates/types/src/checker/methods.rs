@@ -234,18 +234,22 @@ impl<'w> Checker<'w> {
     fn mutation_type_export(&self, expr: &Expr) -> Option<TypeExport> {
         match &expr.kind {
             ExprKind::Paren(inner) => self.mutation_type_export(inner),
-            ExprKind::Var(name) => self
-                .module
-                .own_types
-                .get(name)
-                .cloned()
-                .or_else(|| self.module.imported_types.get(name).cloned())
-                .or_else(|| self.world.prelude_type(name)),
+            ExprKind::Var(name) => {
+                if self.value_binding_shadow(name).is_some() {
+                    return None;
+                }
+                self.module
+                    .own_types
+                    .get(name)
+                    .cloned()
+                    .or_else(|| self.module.imported_types.get(name).cloned())
+                    .or_else(|| self.world.prelude_type(name))
+            }
             ExprKind::Get(base, type_name) => {
                 let ExprKind::Var(ns_name) = &base.kind else {
                     return None;
                 };
-                let ns = self.module.namespaces.get(ns_name)?;
+                let ns = self.visible_namespace(ns_name)?;
                 self.world
                     .interface(ns.namespace_id)
                     .and_then(|iface| iface.types.get(type_name))

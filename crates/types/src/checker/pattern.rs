@@ -1,4 +1,4 @@
-use super::{Checker, FlowState, Site};
+use super::{Checker, FlowState, GlobalKind, Site};
 use crate::ty::{
     Constraints, HostKind, Ty, TypeExport,
 };
@@ -652,6 +652,21 @@ impl<'w> Checker<'w> {
                 self.error_at(site, format!("type parameter '{}' is not an enum declaration", name));
                 return None;
             }
+            if let Some(shadow) = self.value_binding_shadow(name) {
+                let type_exists = self.module.own_types.contains_key(name)
+                    || self.module.imported_types.contains_key(name)
+                    || self.world.prelude_type(name).is_some();
+                if type_exists {
+                    self.error_at(
+                        site,
+                        format!(
+                            "variant pattern head '{}' is shadowed by a {} binding, not an enum type",
+                            name, shadow
+                        ),
+                    );
+                    return None;
+                }
+            }
             self.module
                 .own_types
                 .get(name)
@@ -661,7 +676,24 @@ impl<'w> Checker<'w> {
         } else if head.len() == 2 {
             let ns_name = &head[0];
             let type_name = &head[1];
-            let Some(ns) = self.module.namespaces.get(ns_name).cloned() else {
+            let Some(ns) = self.visible_namespace(ns_name) else {
+                if let Some(shadow) = self.value_binding_shadow(ns_name) {
+                    let shadows_import = self
+                        .module
+                        .globals
+                        .get(ns_name)
+                        .is_some_and(|b| b.kind == GlobalKind::ImportNamespace);
+                    if shadows_import {
+                        self.error_at(
+                            site,
+                            format!(
+                                "variant pattern head '{}' is shadowed by a {} binding, not a module namespace",
+                                ns_name, shadow
+                            ),
+                        );
+                        return None;
+                    }
+                }
                 self.error_at(site, format!("unknown type namespace '{}'", ns_name));
                 return None;
             };

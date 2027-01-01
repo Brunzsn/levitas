@@ -1420,6 +1420,31 @@ impl<'w> Checker<'w> {
         }
     }
 
+    /// Returns the kind label of a value binding that shadows `name` in the
+    /// current expression scope, matching runtime scope resolution: locals,
+    /// then captured bindings, then module-level value bindings. Type-name
+    /// globals (`TypeName`/`ImportType`) do not shadow type paths.
+    pub(crate) fn value_binding_shadow(&self, name: &str) -> Option<&'static str> {
+        if let Some(func) = self.funcs.last() {
+            if func.locals.contains_key(name) {
+                return Some("local");
+            }
+            for frame in &func.captures {
+                if frame.bindings.contains_key(name) {
+                    return Some("captured");
+                }
+            }
+        }
+        match self.module.globals.get(name) {
+            Some(binding)
+                if !matches!(binding.kind, GlobalKind::TypeName | GlobalKind::ImportType) =>
+            {
+                Some("module")
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn try_expr_as_type_export(
         &mut self,
         expr: &Expr,
@@ -1428,6 +1453,9 @@ impl<'w> Checker<'w> {
         match &expr.kind {
             ExprKind::Paren(inner) => self.try_expr_as_type_export(inner, emit),
             ExprKind::Var(name) => {
+                if self.value_binding_shadow(name).is_some() {
+                    return None;
+                }
                 if let Some(t) = self.module.own_types.get(name).cloned() {
                     return Some(t);
                 }

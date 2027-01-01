@@ -1852,6 +1852,138 @@ function f(lib: list<int>) -> none {
 }
 
 #[test]
+fn local_and_captured_value_bindings_shadow_type_paths() {
+    check_ok(
+        r#"
+enum E { A }
+record R { A: int }
+record Q { first: int }
+Pair: Q = Q { first: 7 }
+function by_param(E: R) -> int { return E.A }
+function by_local(r: R) -> int {
+    E = r
+    return E.A
+}
+function by_capture(E: R) -> int {
+    f = () => E.A
+    return f()
+}
+function map_value_shadow(R: map<string, int>) -> int { return R.A }
+function global_prelude_shadow() -> int { return Pair.first }
+function main() -> none {
+    print(by_param(R { A: 41 }), by_local(R { A: 42 }), by_capture(R { A: 43 }))
+}
+"#,
+    );
+    // A local value binding shadows the prelude record name too, while the
+    // caller can still construct the unshadowed prelude record.
+    check_ok(
+        r#"
+function prelude_param(Pair: Pair<int, int>) -> int { return Pair.first }
+function make_pair() -> Pair<int, int> { return Pair { first: 44, second: 45 } }
+function main() -> none { print(prelude_param(make_pair())) }
+"#,
+    );
+    err_contains(
+        "enum E { A }\nrecord R { A: int }\nfunction f(E: R) -> E { return E.A }",
+        "type mismatch",
+    );
+    err_contains(
+        "enum E { A }\nfunction f(E: E) -> int { return E.A }",
+        "cannot access '.A' on enum E",
+    );
+}
+
+#[test]
+fn local_value_bindings_shadow_construction_heads() {
+    err_contains(
+        "enum E { A }\nfunction f(E: int) -> E { return E.A {} }",
+        "unknown record or enum type in construction",
+    );
+    err_contains(
+        "record R { x: int }\nfunction f(R: int) -> R { return R { x: 1 } }",
+        "construction head must name a record or enum type",
+    );
+    err_contains(
+        "function f(Pair: Pair<int, int>) -> Pair<int, int> { return Pair { first: 1, second: 2 } }",
+        "construction head must name a record or enum type",
+    );
+    err_contains(
+        r#"
+record R { x: int }
+function f(R: int) -> int {
+    g = function() -> R { return R { x: 1 } }
+    return 0
+}
+"#,
+        "construction head must name a record or enum type",
+    );
+}
+
+#[test]
+fn local_and_captured_value_bindings_shadow_pattern_enum_heads() {
+    err_contains(
+        "enum E { A }\nrecord R { A: int }\nfunction f(x: E, E: R) -> int { return match x { E.A => 1 } }",
+        "variant pattern head 'E' is shadowed by a local binding, not an enum type",
+    );
+    err_contains(
+        r#"
+enum E { A }
+function outer(E: int) -> int {
+    function g(x: E) -> int { return match x { E.A => 1 } }
+    return 0
+}
+"#,
+        "variant pattern head 'E' is shadowed by a captured binding, not an enum type",
+    );
+}
+
+#[test]
+fn shadowed_imported_types_and_namespace_pattern_paths() {
+    let project = TempProject::new("type_path_shadow");
+    project.write("levitas.toml", "");
+    project.write(
+        "lib.lv",
+        "enum E { A }\nrecord R { A: int }\nrecord Q { first: int }\nPair: Q = Q { first: 5 }\n",
+    );
+    let ok_import_type = project.write(
+        "ok_import_type.lv",
+        r#"
+from lib import E, R
+function f(E: R) -> int { return E.A }
+function main() -> none { print(f(R { A: 41 })) }
+"#,
+    );
+    project_check_ok(&project, &ok_import_type);
+    let ok_prelude = project.write(
+        "ok_prelude.lv",
+        r#"
+from lib import Pair
+function f() -> int { return Pair.first }
+"#,
+    );
+    project_check_ok(&project, &ok_prelude);
+    let err_ns_pattern = project.write(
+        "err_ns_pattern.lv",
+        r#"
+import lib
+function f(x: lib.E, lib: int) -> int {
+    return match x { lib.E.A => 1 }
+}
+"#,
+    );
+    let result = project_check_err(&project, &err_ns_pattern);
+    assert!(
+        result.diagnostics.iter().any(|d| d
+            .message
+            .contains("variant pattern head 'lib' is shadowed by a local binding, not a module namespace")),
+        "{:?}",
+        result.diagnostics
+    );
+}
+
+
+#[test]
 fn inferred_never_functions_propagate_bottom() {
     check_ok(
         r#"
