@@ -551,9 +551,16 @@ impl TaskRuntime {
 
     /// Drop the suspended channel wait, releasing its charged external
     /// reference. Returns true when the release reached external zero.
+    /// The token is dropped first so the core waiter entry (and its
+    /// external hold) is removed before the charge is released; otherwise
+    /// the release would report non-zero and the entry-removal reaching
+    /// zero would carry no sweep signal.
     pub(in crate::interpreter) fn drop_wait_release_channel(&mut self) -> bool {
         match self.channel_wait.take() {
-            Some(mut wait) => wait.channel.release(),
+            Some(ChannelWait { token, mut channel, .. }) => {
+                drop(token);
+                channel.release()
+            }
             None => false,
         }
     }
@@ -1271,7 +1278,7 @@ impl Interpreter {
             // already removed by the cancellation path). A failed
             // materialization front-requeues the snapshot (see
             // vm_channel_outcome_result) so no message is lost.
-            let (mut wait, delivery) = {
+            let (wait, delivery) = {
                 let mut t = runtime.borrow_mut();
                 (t.channel_wait.take(), t.channel_delivery.take())
             };
@@ -1286,9 +1293,16 @@ impl Interpreter {
             );
             runtime.borrow_mut().body_outcome = Some(result);
             // The settled wait releases its charged channel reference only
-            // after any failed-materialization front-requeue above has run.
-            let channel_zero = wait.as_mut().map(|w| w.channel.release()).unwrap_or(false);
-            drop(wait);
+            // after any failed-materialization front-requeue above has run,
+            // and only after dropping the token (removing any lingering
+            // core waiter entry hold) so the reach-zero signal is not lost.
+            let channel_zero = match wait {
+                Some(ChannelWait { token, mut channel, .. }) => {
+                    drop(token);
+                    channel.release()
+                }
+                None => false,
+            };
             self.vm_drain_channel_wakes();
             if channel_zero {
                 self.collect_channel_graph();

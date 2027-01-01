@@ -7,10 +7,11 @@
 //! scope interaction, and channel-graph lifecycle hooks.
 
 use levitas_core::host::{HostContext, HostDescriptor, HostError, HostType, NativeModule, NativeResult};
-use levitas_core::{Arity, RuntimeError, Value};
+use levitas_core::{Arity, ChannelShared, RuntimeError, Value};
 use levitas_executor::Interpreter;
 use levitas_syntax::{lexer, parser};
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
 pub mod common;
 use common::TempProject;
@@ -36,6 +37,75 @@ fn eval(interp: &mut Interpreter, src: &str) -> Value {
 
 fn eval_repr(interp: &mut Interpreter, src: &str) -> String {
     eval(interp, src).repr()
+}
+
+/// Test-only native probe for inspecting a channel core after its script
+/// wrapper has been dropped: `remember` stores an uncharged Arc clone
+/// (an observer, not a channel holder), `external_refs` reads the
+/// core's external reference count, and `is_swept` reads its swept flag.
+static PROBE_CHANNELS: Mutex<Vec<Arc<ChannelShared>>> = Mutex::new(Vec::new());
+
+fn probe_remember(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
+    match args.first() {
+        Some(Value::Channel(ch)) => {
+            let mut channels = PROBE_CHANNELS.lock().unwrap_or_else(|e| e.into_inner());
+            channels.push(ch.shared().clone());
+            Ok(Value::int((channels.len() - 1) as i64))
+        }
+        _ => Err(HostError::value("probe remember expects a channel")),
+    }
+}
+
+fn probe_index(args: &[Value]) -> Option<usize> {
+    match args.first().map(|value| value.as_i64()) {
+        Some(Ok(index)) if index >= 0 => Some(index as usize),
+        _ => None,
+    }
+}
+
+fn probe_external_refs(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
+    let Some(index) = probe_index(args) else {
+        return Ok(Value::int(-1));
+    };
+    let channels = PROBE_CHANNELS.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(Value::int(
+        channels
+            .get(index)
+            .map(|c| c.external_ref_count() as i64)
+            .unwrap_or(-1),
+    ))
+}
+
+fn probe_is_swept(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
+    let Some(index) = probe_index(args) else {
+        return Ok(Value::Bool(false));
+    };
+    let channels = PROBE_CHANNELS.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(Value::Bool(
+        channels.get(index).map(|c| c.is_swept()).unwrap_or(false),
+    ))
+}
+
+fn probe_module() -> NativeModule {
+    NativeModule::new("myapp.chanprobe")
+        .function("remember", Arity::Exact(1), probe_remember)
+        .function("external_refs", Arity::Exact(1), probe_external_refs)
+        .function("is_swept", Arity::Exact(1), probe_is_swept)
+}
+
+fn interp_with_probe() -> Interpreter {
+    let mut interp = interp();
+    interp
+        .register_native_module(probe_module())
+        .expect("probe module");
+    interp
+}
+
+fn reset_probe_channels() {
+    PROBE_CHANNELS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 
 #[test]
@@ -1937,37 +2007,143 @@ await ch.receive()
     assert_eq!(err.msg(), "deadlock: no ready tasks");
 }
 
-/// Regression #238 (suspended wait lifecycle): a suspended receiver
-/// holds a charged channel core reference across wrapper death and a
-/// sweep while unstarted/sender tasks also charge the same channel;
-/// the wait still resumes with the sent message and releases cleanly.
+/// Regression #238 (suspended wait lifecycle): while a receiver is
+/// suspended on a rendezvous channel and a lazy sender is unstarted,
+/// dropping the wrapper and forcing a scoped sweep must leave the
+/// channel alive with all three local charges accounted (wait charge,
+/// core waiter hold, lazy send charge). The sender then commits and the
+/// receiver still gets the message, after which the channel is swept.
 #[test]
 fn suspended_receive_survives_wrapper_drop_and_sweep() {
-    let mut interp = interp();
+    reset_probe_channels();
+    let mut interp = interp_with_probe();
     let v = eval_repr(
         &mut interp,
         r##"
 from std.channel import channel
 from std.cell import cell
 from std.task import spawn, yield_now
+from myapp.chanprobe import remember, external_refs, is_swept
 async function main() {
     ch = channel()
+    remember(ch)
     r = ch.receive()
     spawn(r)
     await yield_now()
     await yield_now()
     await yield_now()
     s = ch.send(13)
-    spawn(s)
-    await yield_now()
     ch = none
     for i in range(20) { c = cell(i) }
-    got = await r
+    during = [external_refs(0), is_swept(0)]
     await s
-    return got
+    got = await r
+    after = [external_refs(0), is_swept(0)]
+    return [during, got, after]
 }
 await main()
 "##,
     );
-    assert_eq!(v, "RecvResult { done: false, value: 13 }");
+    assert_eq!(
+        v,
+        r#"[[3, false], RecvResult { done: false, value: 13 }, [0, true]]"#
+    );
+    reset_probe_channels();
+    assert_eq!(interp.channel_graph().registered_count(), 0);
+}
+
+/// Regression #238 (deadlock accounting across channels): an unstarted
+/// lazy channel operation on a channel shared with an external holder
+/// (another isolate/embedder) must not be treated as external interest
+/// for a deadlock wait on a different, purely local channel. Only
+/// channels with a suspended wait are examined, and lazy charges top up
+/// only those channels' accounted totals.
+#[test]
+fn unstarted_lazy_charge_on_external_channel_does_not_mask_local_deadlock() {
+    let mut interp = interp();
+    let chval = eval(
+        &mut interp,
+        r##"
+from std.channel import channel
+function deferred_send(ch) { return ch.send(1) }
+ch = channel(1)
+t = deferred_send(ch)
+ch
+"##,
+    );
+    let shared = chval.as_channel_shared().expect("channel").clone();
+    drop(chval);
+    // Simulate an external holder (parent isolate/embedder) that keeps
+    // this channel externally referenced without local tracking.
+    shared.add_external_ref();
+    eval_repr(&mut interp, "ch = none\n1");
+    assert_eq!(interp.live_channel_count(), 0, "dead wrapper pruned");
+    assert_eq!(shared.external_ref_count(), 2, "external holder plus unstarted lazy charge");
+    // The blocked wait is on a second, purely local empty channel; it
+    // must report the ordinary deadlock instead of blocking forever on
+    // the unrelated externally-held channel's lazy task charge.
+    let stmts = parse(
+        r##"
+empty = channel()
+await empty.receive()
+"##,
+    );
+    let err: RuntimeError = interp
+        .run_repl(&stmts)
+        .expect_err("local wait must report deadlock, not hang");
+    assert_eq!(err.kind(), "task", "unexpected error: {}: {}", err.kind(), err.msg());
+    assert_eq!(err.msg(), "deadlock: no ready tasks");
+    // Balance the manual external reference so the test leaves no leak.
+    let _ = shared.release_external_ref();
+}
+
+/// Regression #238 (pending-wait teardown sweep signal): dropping an
+/// interpreter while a suspended pending channel wait exists and its
+/// creating wrapper was already pruned must remove the core waiter
+/// entry before releasing the wait's charged channel reference, so the
+/// reach-zero signal reaches teardown's graph sweep and the channel is
+/// swept and unregistered.
+#[test]
+fn interpreter_drop_sweeps_channel_after_pending_wait_token_drop() {
+    let (shared, graph) = {
+        let mut interp = interp();
+        let chval = eval(
+            &mut interp,
+            r##"
+from std.channel import channel
+ch = channel()
+ch
+"##,
+        );
+        let shared = chval.as_channel_shared().expect("channel").clone();
+        drop(chval);
+        let graph = interp.channel_graph();
+        let stmts = parse(
+            r##"
+from std.task import spawn, yield_now
+r = ch.receive()
+spawn(r)
+await yield_now()
+await yield_now()
+await yield_now()
+ch = none
+"##,
+        );
+        let err = interp
+            .run_repl(&stmts)
+            .expect_err("root scope waits on the suspended child -> deadlock");
+        assert_eq!(err.kind(), "task");
+        assert_eq!(err.msg(), "deadlock: no ready tasks");
+        // The error path's forced sweep pruned the dead wrapper; only
+        // the suspended wait's charged core and its core waiter entry hold.
+        assert_eq!(interp.live_channel_count(), 0, "dead wrapper pruned");
+        assert_eq!(shared.external_ref_count(), 2, "wait charge + core waiter entry");
+        assert!(!shared.is_swept(), "pending wait keeps the channel alive");
+        assert_eq!(graph.registered_count(), 1);
+        (shared, graph)
+        // interp drops here with the suspended wait still pending.
+    };
+    assert_eq!(shared.external_ref_count(), 0, "waiter entry and wait charge both released");
+    assert!(shared.is_swept(), "teardown swept the channel after token removal reached zero");
+    assert_eq!(graph.registered_count(), 0);
 }
