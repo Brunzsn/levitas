@@ -227,12 +227,15 @@ impl Interpreter {
     /// child wakes on the channel waker instead of deadlocking.
     /// External interest is counted from the shared core itself:
     /// the global external-ref count exceeds this isolate's
-    /// accounted references (its tracked wrappers plus one core
-    /// waiter hold per waiting task here) only when another
-    /// isolate or embedder holds a wrapper that may send, receive,
-    /// or close. A purely local wait with no external holder can
-    /// never progress (no local task is ready to run) and keeps
-    /// the ordinary deadlock outcome instead of hanging.
+    /// accounted references only when another isolate or embedder
+    /// holds a wrapper that may send, receive, or close. This
+    /// isolate's accounted references per channel are its tracked
+    /// wrappers, every task-held charged reference (a lazy send/receive
+    /// operational kind, and the charged channel kept by each suspended
+    /// channel wait), and the core waiter entry hold of each waiting
+    /// task. A purely local wait with no external holder can never
+    /// progress (no local task is ready to run) and keeps the ordinary
+    /// deadlock outcome instead of hanging.
     pub(in crate::interpreter) fn vm_has_pending_channel_waits(&self) -> bool {
         use std::collections::HashMap as StdHashMap;
         use std::collections::hash_map::Entry;
@@ -241,23 +244,37 @@ impl Interpreter {
         // deduped Vec, so the check stays linear in the number of
         // waiting tasks however many distinct channels they wait on.
         let mut waits: StdHashMap<usize, (Arc<ChannelShared>, u64)> = StdHashMap::new();
+        let mut account = |channel: &Arc<ChannelShared>, count: u64| {
+            let key = Arc::as_ptr(channel) as usize;
+            match waits.entry(key) {
+                Entry::Vacant(entry) => {
+                    entry.insert((channel.clone(), count));
+                }
+                Entry::Occupied(mut entry) => {
+                    entry.get_mut().1 += count;
+                }
+            }
+        };
         for runtime in self.tasks.values() {
             let Ok(t) = runtime.try_borrow() else { continue };
             if let Some(wait) = &t.channel_wait {
-                let key = Arc::as_ptr(&wait.channel) as usize;
-                match waits.entry(key) {
-                    Entry::Vacant(entry) => {
-                        entry.insert((wait.channel.clone(), 1));
-                    }
-                    Entry::Occupied(mut entry) => {
-                        entry.get_mut().1 += 1;
-                    }
+                // One charged reference owned by the suspended wait plus
+                // one held by its core waiter entry while registered.
+                account(wait.channel.shared(), 2);
+            }
+            match &t.kind {
+                TaskKind::ChannelSend { channel, .. }
+                | TaskKind::ChannelReceive { channel, .. } => {
+                    // An unstarted lazy operation's task-held charge.
+                    account(channel.shared(), 1);
                 }
+                _ => {}
             }
         }
-        for (key, (channel, waiters)) in waits {
+        drop(account);
+        for (key, (channel, accounted)) in waits {
             let tracked_wrappers = self.collector.tracked_wrapper_count(&key);
-            let local_accounted = tracked_wrappers + waiters;
+            let local_accounted = tracked_wrappers + accounted;
             if channel.external_ref_count() > local_accounted {
                 return true;
             }

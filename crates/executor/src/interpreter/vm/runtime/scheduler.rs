@@ -50,11 +50,15 @@ pub(crate) enum TaskKind {
     /// A lazy std.channel send operation (SPEC 10.7): `ch.send(value)`
     /// evaluated receiver+argument at the call site and bound both
     /// here; the transfer snapshot is built and the send executes
-    /// only when this task starts.
-    ChannelSend { channel: Arc<ChannelShared>, value: Value, line: usize },
+    /// only when this task starts. The channel core is held with one
+    /// charged external reference (see `ChargedChannel`) so dropping
+    /// the call-site wrapper before the task starts can never let the
+    /// channel-graph sweep close the channel out from under the task.
+    ChannelSend { channel: ChargedChannel, value: Value, line: usize },
     /// A lazy std.channel receive operation (SPEC 10.7):
-    /// `ch.receive()` bound the receiver handle at the call site.
-    ChannelReceive { channel: Arc<ChannelShared>, line: usize },
+    /// `ch.receive()` bound the receiver handle at the call site,
+    /// held with its own charged external reference.
+    ChannelReceive { channel: ChargedChannel, line: usize },
     /// A bare `Value::task` shell with no bound callable (host-made
     /// handles): starting it completes with `none`.
     Orphan,
@@ -66,6 +70,19 @@ pub(crate) enum TaskKind {
     /// cancellation/join state until the thread-safe insertion queue
     /// delivers the transferred outcome and the scheduler completes it.
     External,
+}
+
+impl TaskKind {
+    /// Release the charged external reference of a lazy channel
+    /// operation kind, returning true when it reached external zero.
+    pub(in crate::interpreter) fn release_channel_charge(&mut self) -> bool {
+        match self {
+            TaskKind::ChannelSend { channel, .. } | TaskKind::ChannelReceive { channel, .. } => {
+                channel.release()
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Indexed owned-children bookkeeping for one owner (SPEC 6.7
@@ -523,6 +540,34 @@ pub(crate) struct TaskRuntime {
     pub external: Option<std::sync::Arc<IsolateShared>>,
 }
 
+impl TaskRuntime {
+    /// Drop the bound lazy operation kind, releasing the charged
+    /// external reference of a channel kind. Returns true when a
+    /// release reached external zero.
+    pub(in crate::interpreter) fn drop_kind_release_channel(&mut self) -> bool {
+        let mut old = std::mem::replace(&mut self.kind, TaskKind::Orphan);
+        old.release_channel_charge()
+    }
+
+    /// Drop the suspended channel wait, releasing its charged external
+    /// reference. Returns true when the release reached external zero.
+    pub(in crate::interpreter) fn drop_wait_release_channel(&mut self) -> bool {
+        match self.channel_wait.take() {
+            Some(mut wait) => wait.channel.release(),
+            None => false,
+        }
+    }
+
+    /// Release every task-held channel charge (lazy operation kind and
+    /// suspended channel wait) for completion/eviction/teardown paths.
+    /// Returns true when any release reached external zero.
+    pub(in crate::interpreter) fn release_all_channel_charges(&mut self) -> bool {
+        let kind_zero = self.drop_kind_release_channel();
+        let wait_zero = self.drop_wait_release_channel();
+        kind_zero || wait_zero
+    }
+}
+
 impl Interpreter {
     pub(in crate::interpreter) fn vm_task_key_of(handle: &Value) -> usize {
         match handle {
@@ -893,21 +938,24 @@ impl Interpreter {
     /// completed task is skipped at pop time (its flag is cleared
     /// there).
     pub(in crate::interpreter) fn vm_complete_task_rc(&mut self, key: usize, runtime: &Rc<RefCell<TaskRuntime>>, outcome: Result<Value, RuntimeError>) {
-        let (owner, waiters, frames, pending_host_op) = {
+        let (owner, waiters, frames, pending_host_op, channel_zero) = {
             let mut t = runtime.borrow_mut();
             if matches!(t.state, TaskState::Completed) {
                 return;
             }
             t.state = TaskState::Completed;
             t.outcome = Some(outcome.clone());
-            t.kind = TaskKind::Orphan;
+            // Dropping an unstarted lazy channel operation (or a still-
+            // present channel wait) releases its charged channel external
+            // reference; reaching zero must run the channel-graph sweep.
+            let mut channel_zero = t.drop_kind_release_channel();
             t.init = None;
             t.pending_await = None;
             let pending_host_op = t.host_op.take();
             // Completed operations keep no waiter: dropping a still-
             // pending token here cancels its core entry (defensive;
             // normal completion already consumed the outcome).
-            t.channel_wait = None;
+            channel_zero |= t.drop_wait_release_channel();
             t.channel_delivery = None;
             t.body_outcome = None;
             // Release this task's own scope bookkeeping; its cached
@@ -920,7 +968,7 @@ impl Interpreter {
             t.cancel_at_start = false;
             t.pending_cancelled = false;
             let frames = std::mem::take(&mut t.frames);
-            (t.owner, std::mem::take(&mut t.waiters), frames, pending_host_op)
+            (t.owner, std::mem::take(&mut t.waiters), frames, pending_host_op, channel_zero)
         };
         // This task tracks no children as an owner: its owned-children
         // bookkeeping was cleared above.
@@ -997,6 +1045,12 @@ impl Interpreter {
                 Some(runtime) => self.vm_progress_close_rc(owner_key, runtime),
                 None => self.vm_progress_close(owner_key),
             }
+        }
+        if channel_zero {
+            // The completed task released the last channel external
+            // reference it held: collect the graph so an unreachable
+            // channel (and its queued/waiting snapshots) is swept now.
+            self.collect_channel_graph();
         }
         // Safepoint (SPEC 10.7): task completion may have made cycles
         // unreachable (frames/outcomes released above).
@@ -1136,8 +1190,8 @@ impl Interpreter {
             HostOpResume,
             Adopt,
             External,
-            ChannelSend { channel: Arc<ChannelShared>, value: Value, line: usize },
-            ChannelReceive { channel: Arc<ChannelShared>, line: usize },
+            ChannelSend { channel: ChargedChannel, value: Value, line: usize },
+            ChannelReceive { channel: ChargedChannel, line: usize },
             ChannelWait,
         }
         // The drive loop fetched this handle once for the popped
@@ -1217,28 +1271,44 @@ impl Interpreter {
             // already removed by the cancellation path). A failed
             // materialization front-requeues the snapshot (see
             // vm_channel_outcome_result) so no message is lost.
-            let (wait, delivery) = {
+            let (mut wait, delivery) = {
                 let mut t = runtime.borrow_mut();
                 (t.channel_wait.take(), t.channel_delivery.take())
             };
             let line = wait.as_ref().map(|w| w.line).unwrap_or(0);
             let send = wait.as_ref().map(|w| w.send).unwrap_or(false);
-            let channel = wait.as_ref().map(|w| w.channel.clone());
             let outcome = delivery.or_else(|| wait.as_ref().and_then(|w| w.token.take_completion()));
-            let result = self.vm_channel_outcome_result(send, channel.as_ref(), outcome, line);
+            let result = self.vm_channel_outcome_result(
+                send,
+                wait.as_ref().map(|w| w.channel.shared()),
+                outcome,
+                line,
+            );
             runtime.borrow_mut().body_outcome = Some(result);
+            // The settled wait releases its charged channel reference only
+            // after any failed-materialization front-requeue above has run.
+            let channel_zero = wait.as_mut().map(|w| w.channel.release()).unwrap_or(false);
             drop(wait);
             self.vm_drain_channel_wakes();
+            if channel_zero {
+                self.collect_channel_graph();
+            }
             return;
         }
-        if let Start::ChannelSend { channel, value, line } = start {
-            match self.vm_execute_channel_send(&runtime, &channel, value, line) {
+        if let Start::ChannelSend { mut channel, value, line } = start {
+            let mut channel_zero = false;
+            match self.vm_execute_channel_send(&runtime, channel.shared(), value, line) {
                 ChannelStart::Immediate(result) => {
                     runtime.borrow_mut().body_outcome = Some(result);
+                    // The lazy operation released its charged channel
+                    // reference once the operation settled without waiting.
+                    channel_zero = channel.release();
                 }
                 ChannelStart::Waiting(token) => {
                     token.set_waker(&channel_task_waker(&self.channel_wakes_handle(), key));
                     let completed = token.is_completed();
+                    // The charge moves with the suspended wait so the core
+                    // stays alive through outcome materialization/requeue.
                     runtime.borrow_mut().channel_wait = Some(ChannelWait { token, line, send: true, channel });
                     if completed {
                         self.vm_enqueue_runtime(key, &runtime);
@@ -1246,12 +1316,17 @@ impl Interpreter {
                 }
             }
             self.vm_drain_channel_wakes();
+            if channel_zero {
+                self.collect_channel_graph();
+            }
             return;
         }
-        if let Start::ChannelReceive { channel, line } = start {
-            match self.vm_execute_channel_receive(&runtime, &channel, line) {
+        if let Start::ChannelReceive { mut channel, line } = start {
+            let mut channel_zero = false;
+            match self.vm_execute_channel_receive(&runtime, channel.shared(), line) {
                 ChannelStart::Immediate(result) => {
                     runtime.borrow_mut().body_outcome = Some(result);
+                    channel_zero = channel.release();
                 }
                 ChannelStart::Waiting(token) => {
                     token.set_waker(&channel_task_waker(&self.channel_wakes_handle(), key));
@@ -1263,6 +1338,9 @@ impl Interpreter {
                 }
             }
             self.vm_drain_channel_wakes();
+            if channel_zero {
+                self.collect_channel_graph();
+            }
             return;
         }
         if cancel_at_start {

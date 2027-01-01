@@ -293,7 +293,9 @@ impl Collector {
     /// Isolate teardown for channel-graph accounting (SPEC 10.7):
     /// release each still-tracked wrapper's one counted external
     /// reference (untracking the whole registry first, so no
-    /// double-release is possible), then sweep the shared graph if
+    /// double-release is possible), combined with any task-held
+    /// channel charges the interpreter already released before
+    /// teardown (`task_charge_zero`), then sweep the shared graph if
     /// any channel reached zero. This is the backstop for embedders
     /// that drop an interpreter without an explicit
     /// `collect_channel_graph()`; explicit collection before drop
@@ -305,12 +307,9 @@ impl Collector {
     /// sweep is wrapped in `catch_unwind` so waker/user code woken
     /// by it can never abort an in-progress unwind; counters are
     /// already settled before the sweep runs.
-    pub(in crate::interpreter) fn teardown(&mut self) {
-        if self.live_channels.is_empty() {
-            return;
-        }
+    pub(in crate::interpreter) fn teardown(&mut self, task_charge_zero: bool) {
+        let mut any_zero = task_charge_zero;
         let tracked = std::mem::take(&mut self.live_channels);
-        let mut any_zero = false;
         for (_, entry) in tracked {
             for _ in 0..entry.wrappers.len() {
                 if entry.shared.release_external_ref().reached_zero {
