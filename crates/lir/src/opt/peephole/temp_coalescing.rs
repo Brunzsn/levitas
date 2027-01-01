@@ -87,8 +87,10 @@ impl Peephole<'_> {
     pub(super) fn rule_0f(&mut self) {
         // Rule 0f: clone of a temporary that was loaded from a lexical
         // local via the copy scratch becomes a direct LOAD_LOCAL from
-        // that local when the local was not modified in between.
+        // that local when the local was not modified along any CFG path
+        // from the producer to the clone.
         if let Some(scratch) = self.function.copy_scratch_local {
+            let mut cfg: Option<InstGraph> = None;
             for i in 0..self.len.saturating_sub(2) {
                 if !(self.keep[i] && self.keep[i + 1] && self.keep[i + 2]) {
                     continue;
@@ -162,12 +164,41 @@ impl Peephole<'_> {
                 if !unique || local.0 as usize >= self.function.local_count as usize {
                     continue;
                 }
-                if self.facts.captured_locals.contains(&local) {
+                if local == scratch || self.facts.captured_locals.contains(&local) {
                     continue;
                 }
-                if (producer_index + 1..i).any(|k| {
-                    self.keep[k] && self.inst_clobbers_local(&self.function.insts[k], local.0)
-                }) {
+                // Straight-line fast path: without any control-flow target in
+                // `(producer, site]`, any path from the producer to the site
+                // either falls through the linearly checked instructions or
+                // revisits the producer (which reloads the local). This avoids
+                // building a CFG for the common same-block clone.
+                let straight_line = !has_referenced_label_between(
+                    &self.labels,
+                    &self.referenced_labels,
+                    producer_index,
+                    i,
+                    true,
+                );
+                let stable = if straight_line {
+                    !(producer_index + 1..i).any(|k| {
+                        self.keep[k]
+                            && self.inst_clobbers_local(&self.function.insts[k], local.0)
+                    })
+                } else if self.label_position(self.function.entry) == Some(producer_index)
+                    && self.local_is_globally_clobber_free(local.0)
+                {
+                    // When the producer is the function entry it dominates the
+                    // clone automatically; a global scan proves no instruction
+                    // or implicit exception clear can modify the local.
+                    true
+                } else {
+                    if cfg.is_none() {
+                        cfg = Some(self.build_control_flow_graph());
+                    }
+                    let graph = cfg.as_ref().expect("control-flow graph built");
+                    self.local_unmodified_along_cfg(graph, producer_index, i, local.0)
+                };
+                if !stable {
                     continue;
                 }
                 self.function.insts[i].op = CoreOp::LoadLocal;
@@ -184,6 +215,8 @@ impl Peephole<'_> {
                 }
                 self.keep[i + 1] = false;
                 self.keep[i + 2] = false;
+                // The kept instruction set changed; rebuild on the next query.
+                cfg = None;
                 self.changed = true;
             }
         }
