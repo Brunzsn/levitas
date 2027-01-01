@@ -138,12 +138,14 @@ impl Interpreter {
                         storage: RootStorage::Global(idx),
                     }
                 } else {
-                    let name = env
-                        .global_names
-                        .get(idx)
-                        .map(String::as_str)
-                        .unwrap_or("<global>");
-                    self.core_root_info_named(fi, name, CoreRootName::Global(idx))
+                    // A declared but not-yet-assigned global must not fall
+                    // through to a same-named import or builtin.
+                    CoreRootInfo {
+                        name: CoreRootName::Global(idx),
+                        kind: RootKind::Undefined,
+                        value: None,
+                        storage: RootStorage::Global(idx),
+                    }
                 }
             }
             CoreSlotRef::Import { slot, name } => {
@@ -186,23 +188,26 @@ impl Interpreter {
     ) -> CoreRootInfo {
         let module_id = self.vm_frames[fi].module_id;
         let env = &self.loader.modules[module_id];
-        let global_slot = env.global_index.get(name).copied().filter(|&slot| {
-            env.global_slots.get(slot).and_then(|v| v.as_ref()).is_some()
-        });
-        if let Some(slot) = global_slot {
-            let v = env
-                .global_slots
-                .get(slot)
-                .and_then(|v| v.as_ref())
-                .expect("assigned global slot")
-                .clone();
-            CoreRootInfo {
-                name: CoreRootName::Global(slot),
-                kind: RootKind::Global,
-                value: Some(v),
-                storage: RootStorage::Global(slot),
+        if let Some(&slot) = env.global_index.get(name) {
+            if let Some(v) = env.global_slots.get(slot).and_then(|v| v.as_ref()) {
+                return CoreRootInfo {
+                    name: CoreRootName::Global(slot),
+                    kind: RootKind::Global,
+                    value: Some(v.clone()),
+                    storage: RootStorage::Global(slot),
+                };
             }
-        } else if let Some(v) = env.import_get(name) {
+            // The binding exists in this module but its slot is still unset:
+            // report it undefined instead of resolving a same-named builtin
+            // or import from the fallback chain.
+            return CoreRootInfo {
+                name: CoreRootName::Global(slot),
+                kind: RootKind::Undefined,
+                value: None,
+                storage: RootStorage::Global(slot),
+            };
+        }
+        if let Some(v) = env.import_get(name) {
             CoreRootInfo {
                 name: origin,
                 kind: RootKind::Imported,

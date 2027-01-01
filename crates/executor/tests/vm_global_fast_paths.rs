@@ -213,3 +213,16 @@ fn core_disasm_reports_global_loads_and_stores() {
     assert!(complex.contains("CALL"), "{complex}");
     assert!(complex.contains("STORE_GLOBAL"), "{complex}");
 }
+#[test]
+fn uninitialized_global_shadowing_builtin_does_not_fall_back() {
+    check(
+        "uninit_builtin_shadow",
+        "function f() { return print.copy() }\nx = f()\nprint = [1]\nx",
+        "err:undefined:undefined variable 'print':1",
+    );
+    check(
+        "uninit_plain_shadow",
+        "function f() { return zzz.copy() }\nx = f()\nzzz = [1]\nx",
+        "err:undefined:undefined variable 'zzz':1",
+    );
+}
