@@ -1,15 +1,59 @@
 //! Post-construction SSA repair passes.
 //!
-//! Linear ownership repair inserts Clone/Drop operations so block exits and
-//! borrow/consume sites satisfy the SSA verifier, and unreachable-block
-//! pruning compacts the CFG after structured lowering. Shared operand mapping
-//! helpers keep borrow/consume classification in lockstep with the verifier.
+//! Linear ownership repair inserts Clone/Drop operations so block exits
+//! (including mid-block instruction error edges), and borrow/consume sites,
+//! satisfy the SSA verifier, and unreachable-block pruning compacts the CFG
+//! after structured lowering. Shared operand mapping helpers keep
+//! borrow/consume classification in lockstep with the verifier.
 
 use super::build::Builder;
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 // ---- linear ownership repair ------------------------------------------------
+
+/// Whether a single direct consuming use in the same block can be skipped by an
+/// instruction error exit between the value definition and that use. Error
+/// edges leave after the throwing instruction's operand uses but before later
+/// instructions (and before terminator uses), so a consuming use after such an
+/// exit is not guaranteed to run on that exceptional path.
+fn block_transfers_via_terminal_error(block: &Block) -> bool {
+    matches!(block.term, Terminator::Unreachable)
+        && block.insts.last().is_some_and(|inst| {
+            inst.error_edge.is_some()
+                && super::verify::inst_terminally_errors(&inst.kind)
+        })
+}
+
+fn single_consume_skips_error_exit(
+    blocks: &[Block],
+    def_bi: usize,
+    def_pos: usize,
+    use_bi: usize,
+    use_pos: usize,
+) -> bool {
+    if def_bi != use_bi {
+        return false;
+    }
+    let Some(block) = blocks.get(def_bi) else {
+        return false;
+    };
+    let inst_count = block.insts.len();
+    let term_pos = inst_count + 1;
+    let consume_inst = use_pos.saturating_sub(1);
+    for (e, inst) in block.insts.iter().enumerate() {
+        if inst.error_edge.is_none() || def_pos > e {
+            continue;
+        }
+        // Instruction uses (including the consuming instruction's own operands)
+        // are applied before an error edge snapshot; terminator uses happen
+        // after every instruction error exit.
+        if use_pos == term_pos || e < consume_inst {
+            return true;
+        }
+    }
+    false
+}
 
 pub(super) fn repair_linear_ownership(builder: &mut Builder) -> Result<(), BuildError> {
         // 1. Wrap linear Branch conditions with `Truthy` so the branch
@@ -137,7 +181,16 @@ pub(super) fn repair_linear_ownership(builder: &mut Builder) -> Result<(), Build
             if consumes == 1 && borrows == 0 {
                 if let Some(sites) = consume_sites.get(&value) {
                     if let Some(&(use_bi, use_pos)) = sites.first() {
-                        if use_bi == def_bi && def_pos < use_pos {
+                        if use_bi == def_bi
+                            && def_pos < use_pos
+                            && !single_consume_skips_error_exit(
+                                &builder.blocks,
+                                def_bi,
+                                def_pos,
+                                use_bi,
+                                use_pos,
+                            )
+                        {
                             continue;
                         }
                     }
@@ -314,8 +367,9 @@ pub(super) fn repair_linear_ownership(builder: &mut Builder) -> Result<(), Build
 
         let edges: Vec<Vec<(EdgeKind, BlockId)>> =
             builder.blocks.iter().map(block_edges).collect();
+        let term_edges: Vec<Vec<(EdgeKind, BlockId)>> =
+            builder.blocks.iter().map(terminator_edges).collect();
         let mut live_in: Vec<BTreeSet<ValueId>> = vec![BTreeSet::new(); n];
-        let mut live_out: Vec<BTreeSet<ValueId>> = vec![BTreeSet::new(); n];
         loop {
             let mut changed = false;
             for bi in 0..n {
@@ -336,10 +390,6 @@ pub(super) fn repair_linear_ownership(builder: &mut Builder) -> Result<(), Build
                         incoming.insert(value);
                     }
                 }
-                if out != live_out[bi] {
-                    live_out[bi] = out;
-                    changed = true;
-                }
                 if incoming != live_in[bi] {
                     live_in[bi] = incoming;
                     changed = true;
@@ -350,62 +400,158 @@ pub(super) fn repair_linear_ownership(builder: &mut Builder) -> Result<(), Build
             }
         }
 
-        // 6. Plan block-local and edge-local cleanup Drops.
+        // 6. Plan block-local and edge-local cleanup Drops. Each instruction
+        //    error edge is a distinct exit point: it sees values defined before
+        //    that instruction (not its result or later definitions) and skips
+        //    any block-local drop positioned after the throwing instruction.
         let mut block_drops: Vec<Vec<(usize, ValueId)>> = vec![Vec::new(); n];
         let mut edge_drops: BTreeMap<(usize, EdgeKind, BlockId), Vec<ValueId>> =
             BTreeMap::new();
         for bi in 0..n {
             let mut active: BTreeSet<ValueId> = infos[bi].defs.clone();
             active.extend(live_in[bi].iter().copied());
-            let term_pos = builder.blocks[bi].insts.len() + 1;
+            let inst_count = builder.blocks[bi].insts.len();
+            let term_pos = inst_count + 1;
             for value in active {
                 if !drop_set.contains(&value) {
                     continue;
                 }
-                let is_live_out = live_out[bi].contains(&value);
-                if is_live_out {
-                    for &(kind, target) in &edges[bi] {
+                let defined_here = infos[bi].defs.contains(&value);
+                let def_pos = infos[bi].def_pos.get(&value).copied();
+                let last_use = infos[bi].last_use.get(&value).copied();
+                let terminator_use = last_use == Some(term_pos);
+                let term_needed = term_edges[bi].iter().any(|&(_, target)| {
+                    live_in
+                        .get(target.index())
+                        .is_some_and(|set| set.contains(&value))
+                });
+
+                let mut error_exits: Vec<(usize, BlockId, bool, bool)> = Vec::new();
+                for (e, inst) in builder.blocks[bi].insts.iter().enumerate() {
+                    let Some(target) = inst.error_edge else {
+                        continue;
+                    };
+                    let owned = if defined_here {
+                        def_pos.is_some_and(|pos| pos <= e)
+                    } else {
+                        // Live-in from a dominating definition: owned on entry
+                        // and at every error exit of this block.
+                        true
+                    };
+                    let needed = live_in
+                        .get(target.index())
+                        .is_some_and(|set| set.contains(&value));
+                    error_exits.push((e, target, owned, needed));
+                }
+
+                let mut block_drop_pos: Option<usize> = None;
+                let terminal_error_transfer =
+                    block_transfers_via_terminal_error(&builder.blocks[bi]);
+                if !terminal_error_transfer && !(terminator_use || term_needed) {
+                    let mut pos: Option<usize> = None;
+                    let mut bump = |candidate: usize| {
+                        pos = Some(pos.map_or(candidate, |current| current.max(candidate)));
+                    };
+                    if defined_here {
+                        if let Some(def_pos) = def_pos {
+                            bump(def_pos);
+                        }
+                    }
+                    if let Some(last_use) = last_use {
+                        if last_use < term_pos {
+                            bump(last_use);
+                        }
+                    }
+                    for &(e, _target, owned, needed) in &error_exits {
+                        if owned && needed {
+                            // The landing path must receive the owned value:
+                            // place the normal-path drop strictly after this
+                            // error point so the exceptional edge skips it.
+                            bump(e + 1);
+                        }
+                    }
+                    let pos = pos.unwrap_or(0);
+                    block_drops[bi].push((pos, value));
+                    block_drop_pos = Some(pos);
+                }
+
+                if let Some(pos) = block_drop_pos {
+                    for &(e, target, owned, needed) in &error_exits {
+                        if owned && !needed && pos > e {
+                            edge_drops
+                                .entry((bi, EdgeKind::InstError(e), target))
+                                .or_default()
+                                .push(value);
+                        }
+                    }
+                    // The block drop executes before the terminator (position
+                    // <= inst_count) and covers every terminator edge.
+                } else {
+                    for &(e, target, owned, needed) in &error_exits {
+                        if owned && !needed {
+                            edge_drops
+                                .entry((bi, EdgeKind::InstError(e), target))
+                                .or_default()
+                                .push(value);
+                        }
+                    }
+                    for &(kind, target) in &term_edges[bi] {
                         let needed = live_in
                             .get(target.index())
                             .is_some_and(|set| set.contains(&value));
-                        if !needed {
-                            if kind == EdgeKind::AwaitResume {
-                                block_drops[target.index()].push((0, value));
-                            } else {
-                                edge_drops
-                                    .entry((bi, kind, target))
-                                    .or_default()
-                                    .push(value);
-                            }
+                        if needed {
+                            continue;
                         }
-                    }
-                } else {
-                    let pos = infos[bi]
-                        .last_use
-                        .get(&value)
-                        .copied()
-                        .or_else(|| infos[bi].def_pos.get(&value).copied());
-                    if let Some(pos) = pos {
-                        if pos == term_pos {
-                            for &(kind, target) in &edges[bi] {
-                                if kind == EdgeKind::AwaitResume {
-                                    block_drops[target.index()].push((0, value));
-                                } else {
-                                    edge_drops
-                                        .entry((bi, kind, target))
-                                        .or_default()
-                                        .push(value);
-                                }
-                            }
+                        if kind == EdgeKind::AwaitResume && target.index() < n {
+                            block_drops[target.index()].push((0, value));
                         } else {
-                            block_drops[bi].push((pos, value));
+                            edge_drops
+                                .entry((bi, kind, target))
+                                .or_default()
+                                .push(value);
                         }
                     }
                 }
             }
         }
 
-        // 7. Apply block-local drops (stable position order, reverse value
+        for drops in edge_drops.values_mut() {
+            drops.sort_by(|a, b| b.0.cmp(&a.0));
+            drops.dedup();
+        }
+
+        // 7. Apply instruction error-edge drops with bridges before
+        //    block-local drops shift instruction indices. Each error edge gets
+        //    its own bridge so edges from the same block with different drop
+        //    needs (or positions) never share cleanup state.
+        for bi in 0..n {
+            let mut inst_bridges: BTreeMap<usize, (BlockId, Vec<ValueId>)> = BTreeMap::new();
+            for ((source, kind, target), drops) in &edge_drops {
+                if *source != bi {
+                    continue;
+                }
+                if let EdgeKind::InstError(index) = kind {
+                    inst_bridges.insert(*index, (*target, drops.clone()));
+                }
+            }
+            if inst_bridges.is_empty() {
+                continue;
+            }
+            let mut applied = Vec::with_capacity(inst_bridges.len());
+            for (&index, &(target, ref drops)) in &inst_bridges {
+                let bridge = builder.create_error_bridge(target, drops)?;
+                applied.push((index, target, bridge));
+            }
+            for (index, target, bridge) in applied {
+                if let Some(inst) = builder.blocks[bi].insts.get_mut(index) {
+                    if inst.error_edge == Some(target) {
+                        inst.error_edge = Some(bridge);
+                    }
+                }
+            }
+        }
+
+        // 8. Apply block-local drops (stable position order, reverse value
         //    creation order at each cleanup point).
         for bi in 0..n {
             let mut drops = std::mem::take(&mut block_drops[bi]);
@@ -431,42 +577,23 @@ pub(super) fn repair_linear_ownership(builder: &mut Builder) -> Result<(), Build
             builder.blocks[bi].insts = new_insts;
         }
 
-        // 8. Apply edge-local drops with edge blocks, and retarget error,
-        //    switch, branch, and jump edges deterministically.
+        // 9. Apply terminator edge-local drops with edge blocks, and retarget
+        //    jump, branch, switch, and await edges deterministically.
         for bi in 0..n {
             let mut block_edge_drops: BTreeMap<(EdgeKind, BlockId), Vec<ValueId>> =
                 BTreeMap::new();
-            for key in edge_drops.keys() {
-                if key.0 == bi {
-                    block_edge_drops
-                        .entry((key.1, key.2))
-                        .or_default()
-                        .extend(edge_drops[key].iter().copied());
+            for ((source, kind, target), drops) in &edge_drops {
+                if *source != bi || matches!(kind, EdgeKind::InstError(_)) {
+                    continue;
                 }
+                block_edge_drops
+                    .entry((*kind, *target))
+                    .or_default()
+                    .extend(drops.iter().copied());
             }
             for drops in block_edge_drops.values_mut() {
                 drops.sort_by(|a, b| b.0.cmp(&a.0));
                 drops.dedup();
-            }
-            let inst_error_drops: BTreeMap<BlockId, Vec<ValueId>> = block_edge_drops
-                .iter()
-                .filter_map(|((kind, target), drops)| {
-                    (*kind == EdgeKind::InstError).then(|| (*target, drops.clone()))
-                })
-                .collect();
-            if !inst_error_drops.is_empty() {
-                let mut bridges: BTreeMap<BlockId, BlockId> = BTreeMap::new();
-                for (&target, drops) in &inst_error_drops {
-                    let bridge = builder.create_error_bridge(target, drops)?;
-                    bridges.insert(target, bridge);
-                }
-                for inst in &mut builder.blocks[bi].insts {
-                    if let Some(target) = inst.error_edge {
-                        if let Some(&bridge) = bridges.get(&target) {
-                            inst.error_edge = Some(bridge);
-                        }
-                    }
-                }
             }
             // Terminator edges.
             let term = builder.blocks[bi].term.clone();
@@ -679,7 +806,7 @@ enum EdgeKind {
     SwitchDefault,
     AwaitResume,
     AwaitError,
-    InstError,
+    InstError(usize),
 }
 
 #[derive(Default)]
@@ -690,7 +817,7 @@ struct LinearBlockInfo {
     last_use: BTreeMap<ValueId, usize>,
 }
 
-fn block_edges(block: &Block) -> Vec<(EdgeKind, BlockId)> {
+fn terminator_edges(block: &Block) -> Vec<(EdgeKind, BlockId)> {
     let mut out = Vec::new();
     match &block.term {
         Terminator::Jump(target, _) => out.push((EdgeKind::Jump, *target)),
@@ -716,11 +843,19 @@ fn block_edges(block: &Block) -> Vec<(EdgeKind, BlockId)> {
                 out.push((EdgeKind::AwaitError, target));
             }
         }
-        Terminator::Return(_) | Terminator::Flow { .. } | Terminator::Throw { .. } | Terminator::Unreachable => {}
+        Terminator::Return(_)
+        | Terminator::Flow { .. }
+        | Terminator::Throw { .. }
+        | Terminator::Unreachable => {}
     }
-    for inst in &block.insts {
+    out
+}
+
+fn block_edges(block: &Block) -> Vec<(EdgeKind, BlockId)> {
+    let mut out = terminator_edges(block);
+    for (ii, inst) in block.insts.iter().enumerate() {
         if let Some(target) = inst.error_edge {
-            out.push((EdgeKind::InstError, target));
+            out.push((EdgeKind::InstError(ii), target));
         }
     }
     out

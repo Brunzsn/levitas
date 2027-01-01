@@ -1337,3 +1337,188 @@ fn checks_new_ops_and_rejects_unnormalized_and_error_shapes() {
         Err(BuildError::CleanupOutOfRange(CleanupId(0)))
     );
 }
+
+#[test]
+fn try_repair_drops_owned_value_skipped_by_error_edge() {
+    let mut hir = HirFunction::new("try_error_drop");
+    hir.local_decls = local_decls(1);
+    hir.constants = vec![Value::Bool(true)];
+    ann(
+        &mut hir,
+        &[(0, ValueClass::Owned), (1, ValueClass::Scalar)],
+    );
+    hir.body = Region::new(vec![HirStmt::Try { line: Line::INTERNAL,
+        try_region: Region::new(vec![
+            stmt(HirInstKind::Const(ConstId(0)), &[ValueId(0)], 2),
+            stmt(HirInstKind::LoadLocal(LocalId(0)), &[ValueId(1)], 3),
+            stmt(
+                HirInstKind::StoreLocal {
+                    local: LocalId(0),
+                    value: Operand::Value(ValueId(0)),
+                },
+                &[],
+                4,
+            ),
+        ]),
+        catch_binding: None,
+        catch_region: Some(Region::default()),
+        finally_region: None,
+    }]);
+    let function = build_and_verify(&hir);
+    let all_insts = || {
+        function
+            .blocks
+            .iter()
+            .flat_map(|block| block.insts.iter())
+    };
+    let load = all_insts()
+        .find(|inst| matches!(inst.kind, InstKind::LoadSlot(_)))
+        .expect("throwing load");
+    let error_target = load.error_edge.expect("error edge");
+    let bridge = &function.blocks[error_target.index()];
+    assert!(
+        bridge
+            .insts
+            .iter()
+            .any(|inst| inst.kind == InstKind::Drop(Operand::Value(ValueId(0)))),
+        "error edge must drop the owned value stored only after the throw"
+    );
+    assert!(all_insts().any(|inst| matches!(
+        &inst.kind,
+        InstKind::Clone(Operand::Value(value)) if *value == ValueId(0)
+    )));
+}
+
+#[test]
+fn try_repair_does_not_drop_post_throw_definition_on_error_edge() {
+    let mut hir = HirFunction::new("try_post_throw_def");
+    hir.local_decls = local_decls(1);
+    hir.constants = vec![Value::Bool(true)];
+    ann(
+        &mut hir,
+        &[(0, ValueClass::Scalar), (1, ValueClass::Owned)],
+    );
+    hir.body = Region::new(vec![
+        HirStmt::Try { line: Line::INTERNAL,
+            try_region: Region::new(vec![
+                stmt(HirInstKind::LoadLocal(LocalId(0)), &[ValueId(0)], 2),
+                stmt(HirInstKind::Const(ConstId(0)), &[ValueId(1)], 3),
+            ]),
+            catch_binding: None,
+            catch_region: Some(Region::new(vec![HirStmt::Return {
+                value: None,
+                line: Line::new(4),
+            }])),
+            finally_region: None,
+        },
+        stmt(
+            HirInstKind::StoreLocal {
+                local: LocalId(0),
+                value: Operand::Value(ValueId(1)),
+            },
+            &[],
+            6,
+        ),
+        stmt(
+            HirInstKind::StoreLocal {
+                local: LocalId(0),
+                value: Operand::Value(ValueId(1)),
+            },
+            &[],
+            7,
+        ),
+    ]);
+    let function = build_and_verify(&hir);
+    let load = function
+        .blocks
+        .iter()
+        .flat_map(|block| block.insts.iter())
+        .find(|inst| matches!(inst.kind, InstKind::LoadSlot(_)))
+        .expect("throwing load");
+    let error_target = load.error_edge.expect("error edge");
+    let target_block = &function.blocks[error_target.index()];
+    assert!(
+        !target_block
+            .insts
+            .iter()
+            .any(|inst| inst.kind == InstKind::Drop(Operand::Value(ValueId(1)))),
+        "error edge before the definition must not drop the value"
+    );
+    let drops = function
+        .blocks
+        .iter()
+        .flat_map(|block| block.insts.iter())
+        .filter(|inst| inst.kind == InstKind::Drop(Operand::Value(ValueId(1))))
+        .count();
+    assert_eq!(drops, 1, "only the dominated normal path drops the value");
+}
+
+#[test]
+fn try_repair_uses_distinct_error_bridges_per_throwing_instruction() {
+    let mut hir = HirFunction::new("try_two_errors");
+    hir.local_decls = local_decls(1);
+    hir.constants = vec![Value::Bool(true)];
+    ann(
+        &mut hir,
+        &[
+            (0, ValueClass::Scalar),
+            (1, ValueClass::Owned),
+            (2, ValueClass::Scalar),
+        ],
+    );
+    hir.body = Region::new(vec![
+        HirStmt::Try { line: Line::INTERNAL,
+            try_region: Region::new(vec![
+                stmt(HirInstKind::LoadLocal(LocalId(0)), &[ValueId(0)], 2),
+                stmt(HirInstKind::Const(ConstId(0)), &[ValueId(1)], 3),
+                stmt(HirInstKind::LoadLocal(LocalId(0)), &[ValueId(2)], 4),
+            ]),
+            catch_binding: None,
+            catch_region: Some(Region::new(vec![HirStmt::Return {
+                value: None,
+                line: Line::new(5),
+            }])),
+            finally_region: None,
+        },
+        stmt(
+            HirInstKind::StoreLocal {
+                local: LocalId(0),
+                value: Operand::Value(ValueId(1)),
+            },
+            &[],
+            7,
+        ),
+        stmt(
+            HirInstKind::StoreLocal {
+                local: LocalId(0),
+                value: Operand::Value(ValueId(1)),
+            },
+            &[],
+            8,
+        ),
+    ]);
+    let function = build_and_verify(&hir);
+    let loads: Vec<&Inst> = function
+        .blocks
+        .iter()
+        .flat_map(|block| block.insts.iter())
+        .filter(|inst| matches!(inst.kind, InstKind::LoadSlot(_)))
+        .collect();
+    assert_eq!(loads.len(), 2);
+    let first_target = loads[0].error_edge.expect("first error edge");
+    let second_target = loads[1].error_edge.expect("second error edge");
+    assert_ne!(
+        first_target, second_target,
+        "only the throwing instruction after the definition needs a cleanup bridge"
+    );
+    let first_block = &function.blocks[first_target.index()];
+    assert!(!first_block
+        .insts
+        .iter()
+        .any(|inst| inst.kind == InstKind::Drop(Operand::Value(ValueId(1)))));
+    let second_block = &function.blocks[second_target.index()];
+    assert!(second_block
+        .insts
+        .iter()
+        .any(|inst| inst.kind == InstKind::Drop(Operand::Value(ValueId(1)))));
+}

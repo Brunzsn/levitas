@@ -2,11 +2,13 @@
 //!
 //! Checks feasible-at-this-stage invariants from IR.md:
 //! - table/descriptor bounds and result counts;
-//! - unique definitions and dominance of every use;
+//! - unique definitions and dominance of every use, including instruction
+//!   position-aware dominance across mid-block error edges (error exits skip
+//!   later instructions and the throwing instruction's own results);
 //! - terminator target validity and block-parameter arity;
 //! - `Await` resume/error-edge shape and throwing-op error-edge targets;
 //! - linear (`Owned`/`SharedHandle`) ownership consumption and no use past
-//!   consumption on any path;
+//!   consumption on any path, including per-instruction error exits;
 //! - cleanup ranges and loop-backedge `Safepoint` markers.
 //!
 //! Bytecode-level encoding, line-table, and WIDE checks belong to the
@@ -178,9 +180,18 @@ pub fn verify_function(function: &CFunction) -> Result<(), Vec<VerifyError>> {
     let defs = collect_defs(function, &mut errors);
     let preds = compute_predecessors(function);
     let dom = compute_dominators(function.blocks.len(), entry_idx, &reachable, &preds);
+    let fine_dom = has_inst_error_edges(function)
+        .then(|| FineDominance::build(function, &reachable));
 
-    check_dominance(function, &defs, &reachable, &dom, &mut errors);
-    check_linear_ownership(function, &defs, &reachable, &preds, &mut errors);
+    check_dominance(
+        function,
+        &defs,
+        &reachable,
+        &dom,
+        fine_dom.as_ref(),
+        &mut errors,
+    );
+    check_linear_ownership(function, &defs, &reachable, &mut errors);
     check_loop_safepoints(function, &reachable, &dom, &mut errors);
 
     if errors.is_empty() {
@@ -826,11 +837,234 @@ fn is_dominated(dom: &[bool], n: usize, use_idx: usize, def_idx: usize) -> bool 
     dom.get(use_idx * n + def_idx).copied().unwrap_or(false)
 }
 
+fn has_inst_error_edges(function: &CFunction) -> bool {
+    function
+        .blocks
+        .iter()
+        .any(|block| block.insts.iter().any(|inst| inst.error_edge.is_some()))
+}
+
+/// Instruction-position-aware dominance for functions with mid-block
+/// exceptional exits.
+///
+/// Block-level dominance treats an instruction's error edge as leaving the
+/// block at its terminator, so a value defined *after* the throwing
+/// instruction looks dominated on the landing path even though the error edge
+/// skips every later instruction and the throwing instruction's own result.
+/// Each block is expanded into one node per program point:
+/// `(block, p)` is the point after `p` instructions have executed (so
+/// `p = 0` is block entry with its params defined, and `p = insts.len()`
+/// is the terminator point). Normal execution advances `p -> p + 1`; an
+/// instruction `i`'s error edge leaves from `p = i` (before its result is
+/// defined); terminator edges leave from `p = insts.len()`.
+struct FineDominance {
+    offsets: Vec<usize>,
+    tin: Vec<usize>,
+    tout: Vec<usize>,
+}
+
+fn intersect_dominators(
+    mut a: usize,
+    mut b: usize,
+    idom: &[usize],
+    rpo_index: &[usize],
+) -> usize {
+    while a != b {
+        let ai = rpo_index[a];
+        let bi = rpo_index[b];
+        if ai == usize::MAX || bi == usize::MAX {
+            return a;
+        }
+        if ai > bi {
+            let parent = idom[a];
+            if parent == usize::MAX || parent == a {
+                break;
+            }
+            a = parent;
+        } else {
+            let parent = idom[b];
+            if parent == usize::MAX || parent == b {
+                break;
+            }
+            b = parent;
+        }
+    }
+    a
+}
+
+impl FineDominance {
+    fn build(function: &CFunction, reachable: &[bool]) -> Self {
+        let n_blocks = function.blocks.len();
+        let mut offsets = vec![usize::MAX; n_blocks];
+        let mut node_count = 0usize;
+        for (bi, block) in function.blocks.iter().enumerate() {
+            if bi < reachable.len() && reachable[bi] {
+                offsets[bi] = node_count;
+                node_count += block.insts.len() + 1;
+            }
+        }
+
+        let mut succs = vec![Vec::<usize>::new(); node_count];
+        let mut preds = vec![Vec::<usize>::new(); node_count];
+        let mut add_edge = |from: usize, to: usize| {
+            if from < node_count && to < node_count && from != to {
+                succs[from].push(to);
+                preds[to].push(from);
+            }
+        };
+        for (bi, block) in function.blocks.iter().enumerate() {
+            if bi >= reachable.len() || !reachable[bi] {
+                continue;
+            }
+            let base = offsets[bi];
+            let inst_count = block.insts.len();
+            for pos in 0..inst_count {
+                add_edge(base + pos, base + pos + 1);
+            }
+            for (ii, inst) in block.insts.iter().enumerate() {
+                if let Some(target) = inst.error_edge {
+                    let ti = target.index();
+                    if ti < n_blocks && reachable.get(ti).copied().unwrap_or(false) {
+                        add_edge(base + ii, offsets[ti]);
+                    }
+                }
+            }
+            let term_node = base + inst_count;
+            visit_terminator_targets(&block.term, |target| {
+                let ti = target.index();
+                if ti < n_blocks && reachable.get(ti).copied().unwrap_or(false) {
+                    add_edge(term_node, offsets[ti]);
+                }
+            });
+        }
+
+        let entry_block = function.entry.index();
+        let entry = if entry_block < n_blocks
+            && reachable.get(entry_block).copied().unwrap_or(false)
+        {
+            offsets[entry_block]
+        } else {
+            usize::MAX
+        };
+
+        let mut visited = vec![false; node_count];
+        let mut rpo = Vec::with_capacity(node_count);
+        if entry < node_count {
+            let mut stack = vec![(entry, 0usize)];
+            visited[entry] = true;
+            while let Some((node, next)) = stack.last_mut() {
+                if *next < succs[*node].len() {
+                    let succ = succs[*node][*next];
+                    *next += 1;
+                    if !visited[succ] {
+                        visited[succ] = true;
+                        stack.push((succ, 0));
+                    }
+                } else {
+                    rpo.push(*node);
+                    stack.pop();
+                }
+            }
+            rpo.reverse();
+        }
+
+        let mut rpo_index = vec![usize::MAX; node_count];
+        for (index, &node) in rpo.iter().enumerate() {
+            rpo_index[node] = index;
+        }
+        let mut idom = vec![usize::MAX; node_count];
+        if entry < node_count {
+            idom[entry] = entry;
+        }
+        loop {
+            let mut changed = false;
+            for &node in &rpo {
+                if node == entry {
+                    continue;
+                }
+                let mut new_idom = usize::MAX;
+                for &pred in &preds[node] {
+                    if rpo_index[pred] == usize::MAX || idom[pred] == usize::MAX {
+                        continue;
+                    }
+                    if new_idom == usize::MAX {
+                        new_idom = pred;
+                    } else {
+                        new_idom = intersect_dominators(pred, new_idom, &idom, &rpo_index);
+                    }
+                }
+                if new_idom != usize::MAX && idom[node] != new_idom {
+                    idom[node] = new_idom;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        let mut children = vec![Vec::new(); node_count];
+        for node in 0..node_count {
+            if node != entry && idom[node] != usize::MAX {
+                children[idom[node]].push(node);
+            }
+        }
+        let mut tin = vec![usize::MAX; node_count];
+        let mut tout = vec![usize::MAX; node_count];
+        if entry < node_count {
+            let mut timer = 0usize;
+            let mut stack = vec![(entry, 0usize)];
+            tin[entry] = timer;
+            timer += 1;
+            while let Some((node, next)) = stack.last_mut() {
+                if *next < children[*node].len() {
+                    let child = children[*node][*next];
+                    *next += 1;
+                    tin[child] = timer;
+                    timer += 1;
+                    stack.push((child, 0));
+                } else {
+                    tout[*node] = timer;
+                    stack.pop();
+                }
+            }
+        }
+        Self {
+            offsets,
+            tin,
+            tout,
+        }
+    }
+
+    fn block_node(&self, block: BlockId, position: usize) -> Option<usize> {
+        let base = *self.offsets.get(block.index())?;
+        (base != usize::MAX).then_some(base + position)
+    }
+
+    fn dominates_node(&self, def_node: usize, use_node: usize) -> bool {
+        let (Some(&tin_def), Some(&tin_use)) = (self.tin.get(def_node), self.tin.get(use_node))
+        else {
+            return false;
+        };
+        let Some(&tout_def) = self.tout.get(def_node) else {
+            return false;
+        };
+        let Some(&tout_use) = self.tout.get(use_node) else {
+            return false;
+        };
+        tin_def != usize::MAX
+            && tin_use != usize::MAX
+            && tin_def <= tin_use
+            && tout_use <= tout_def
+    }
+}
+
 fn check_dominance(
     function: &CFunction,
     defs: &[Option<DefSite>],
     reachable: &[bool],
     dom: &[bool],
+    fine_dom: Option<&FineDominance>,
     errors: &mut Vec<VerifyError>,
 ) {
     let n = function.blocks.len();
@@ -843,19 +1077,25 @@ fn check_dominance(
             let use_pos = ii + 1;
             visit_inst_operands(&inst.kind, |operand, _| {
                 if let Operand::Value(value) = operand {
-                    check_use(value, block_id, use_pos, defs, reachable, dom, n, errors);
+                    check_use(
+                        value, block_id, use_pos, defs, reachable, dom, fine_dom, n, errors,
+                    );
                 }
             });
             visit_inst_pattern_uses(&inst.kind, &function.patterns, &mut |operand, _| {
                 if let Operand::Value(value) = operand {
-                    check_use(value, block_id, use_pos, defs, reachable, dom, n, errors);
+                    check_use(
+                        value, block_id, use_pos, defs, reachable, dom, fine_dom, n, errors,
+                    );
                 }
             });
         }
         let term_pos = block.insts.len() + 1;
         visit_terminator_operands(&block.term, |operand, _| {
             if let Operand::Value(value) = operand {
-                check_use(value, block_id, term_pos, defs, reachable, dom, n, errors);
+                check_use(
+                    value, block_id, term_pos, defs, reachable, dom, fine_dom, n, errors,
+                );
             }
         });
     }
@@ -868,6 +1108,7 @@ fn check_use(
     defs: &[Option<DefSite>],
     reachable: &[bool],
     dom: &[bool],
+    fine_dom: Option<&FineDominance>,
     n: usize,
     errors: &mut Vec<VerifyError>,
 ) {
@@ -896,7 +1137,20 @@ fn check_use(
     }
     let def_idx = def_block.index();
     let use_idx = use_block.index();
-    if def_idx >= reachable.len() || !reachable[def_idx] || !is_dominated(dom, n, use_idx, def_idx) {
+    let dominated = if def_idx >= reachable.len() || !reachable[def_idx] {
+        false
+    } else if let Some(fine) = fine_dom {
+        match (
+            fine.block_node(def_block, site.position()),
+            fine.block_node(use_block, use_pos.saturating_sub(1)),
+        ) {
+            (Some(def_node), Some(use_node)) => fine.dominates_node(def_node, use_node),
+            _ => false,
+        }
+    } else {
+        is_dominated(dom, n, use_idx, def_idx)
+    };
+    if !dominated {
         push_error(
             errors,
             VerifyError::UseNotDominated {
@@ -1254,7 +1508,32 @@ enum LinearEvent {
     Define,
 }
 
-fn step_linear_block(
+fn apply_linear_event(
+    event: LinearEvent,
+    value: ValueId,
+    block_id: BlockId,
+    state: &mut LinearState,
+    check: bool,
+    errors: &mut Vec<VerifyError>,
+) {
+    match event {
+        LinearEvent::Use(mode) => {
+            apply_linear_use(value, block_id, state, mode, check, errors);
+        }
+        LinearEvent::Define => {
+            *state = LinearState {
+                live: true,
+                dead: false,
+            };
+        }
+    }
+}
+
+/// Step one linear value through a block, reporting the state at every
+/// instruction error exit. An error edge leaves after the throwing
+/// instruction's operand uses (they already ran) but before its results are
+/// defined and before any later instruction executes.
+fn simulate_linear_block(
     block: &Block,
     function: &CFunction,
     block_id: BlockId,
@@ -1262,6 +1541,7 @@ fn step_linear_block(
     mut state: LinearState,
     check: bool,
     errors: &mut Vec<VerifyError>,
+    mut on_error: impl FnMut(usize, BlockId, LinearState),
 ) -> LinearState {
     if block.params.contains(&value) {
         state = LinearState {
@@ -1269,7 +1549,7 @@ fn step_linear_block(
             dead: false,
         };
     }
-    for inst in &block.insts {
+    for (ii, inst) in block.insts.iter().enumerate() {
         visit_inst_operands(&inst.kind, |operand, mode| {
             if operand == Operand::Value(value) {
                 apply_linear_use(value, block_id, &mut state, mode, check, errors);
@@ -1280,6 +1560,9 @@ fn step_linear_block(
                 apply_linear_use(value, block_id, &mut state, mode, check, errors);
             }
         });
+        if let Some(target) = inst.error_edge {
+            on_error(ii, target, state);
+        }
         if inst.results.contains(&value) {
             state = LinearState {
                 live: true,
@@ -1295,42 +1578,84 @@ fn step_linear_block(
     state
 }
 
-fn step_linear_events(
-    events: Option<&[LinearEvent]>,
+/// Indexed-event equivalent of [simulate_linear_block] for large functions.
+/// Events are tagged with their instruction index (terminator uses use
+/// block.insts.len()); at an instruction error edge, only uses from that
+/// instruction have run, not its result definitions.
+fn simulate_linear_events(
+    block: &Block,
+    events: &[(usize, LinearEvent)],
+    error_edges: &[(usize, BlockId)],
     block_id: BlockId,
     value: ValueId,
     mut state: LinearState,
     check: bool,
     errors: &mut Vec<VerifyError>,
+    mut on_error: impl FnMut(usize, BlockId, LinearState),
 ) -> LinearState {
-    let Some(events) = events else {
-        return state;
-    };
-    for &event in events {
-        match event {
-            LinearEvent::Use(mode) => {
-                apply_linear_use(value, block_id, &mut state, mode, check, errors);
+    if block.params.contains(&value) {
+        state = LinearState {
+            live: true,
+            dead: false,
+        };
+    }
+    let mut cursor = 0usize;
+    for &(edge_index, target) in error_edges {
+        while cursor < events.len() {
+            let (event_index, event) = events[cursor];
+            let include = event_index < edge_index
+                || (event_index == edge_index && matches!(event, LinearEvent::Use(_)));
+            if !include {
+                break;
             }
-            LinearEvent::Define => {
-                state = LinearState {
-                    live: true,
-                    dead: false,
-                };
-            }
+            apply_linear_event(event, value, block_id, &mut state, check, errors);
+            cursor += 1;
         }
+        on_error(edge_index, target, state);
+    }
+    while cursor < events.len() {
+        let (_, event) = events[cursor];
+        apply_linear_event(event, value, block_id, &mut state, check, errors);
+        cursor += 1;
     }
     state
+}
+
+pub(super) fn inst_terminally_errors(kind: &InstKind) -> bool {
+    matches!(
+        kind,
+        InstKind::Raise { .. } | InstKind::LoadUndefined(_) | InstKind::Throw(_)
+    )
+}
+
+/// A reachable block ending in an unconditional error instruction with an
+/// explicit error edge transfers to that landing block instead of falling
+/// through its `Unreachable` terminator. The terminal op's normal result
+/// (and any later normal-path exit) does not exist at runtime.
+fn block_transfers_via_terminal_error(block: &Block) -> bool {
+    matches!(block.term, Terminator::Unreachable)
+        && block.insts.last().is_some_and(|inst| {
+            inst.error_edge.is_some() && inst_terminally_errors(&inst.kind)
+        })
+}
+
+fn terminator_exits_function(term: &Terminator) -> bool {
+    matches!(
+        term,
+        Terminator::Return(_)
+            | Terminator::Flow { .. }
+            | Terminator::Throw { .. }
+            | Terminator::Unreachable
+    )
 }
 
 fn check_linear_ownership(
     function: &CFunction,
     defs: &[Option<DefSite>],
     reachable: &[bool],
-    preds: &Predecessors,
     errors: &mut Vec<VerifyError>,
 ) {
     let n = function.blocks.len();
-    let entry_idx = function.entry.index();
 
     for (bi, block) in function.blocks.iter().enumerate() {
         let block_id = BlockId(bi as u32);
@@ -1375,13 +1700,35 @@ fn check_linear_ownership(
         return;
     }
 
+    let inst_error_edges: Vec<Vec<(usize, BlockId)>> = function
+        .blocks
+        .iter()
+        .map(|block| {
+            block
+                .insts
+                .iter()
+                .enumerate()
+                .filter_map(|(ii, inst)| inst.error_edge.map(|target| (ii, target)))
+                .collect()
+        })
+        .collect();
+    let term_targets: Vec<Vec<BlockId>> = function
+        .blocks
+        .iter()
+        .map(|block| {
+            let mut targets = Vec::new();
+            visit_terminator_targets(&block.term, |target| targets.push(target));
+            targets
+        })
+        .collect();
+
     // Pre-index linear-value events per block only for large functions where
     // per-value full-block scanning would be quadratic; small functions use
     // the allocation-free direct scan. Dataflow state vectors are reused
     // across values.
     let total_insts: usize = function.blocks.iter().map(|b| b.insts.len()).sum();
     let use_index = total_insts > 1024;
-    let mut block_events: Vec<HashMap<ValueId, Vec<LinearEvent>>> = Vec::new();
+    let mut block_events: Vec<HashMap<ValueId, Vec<(usize, LinearEvent)>>> = Vec::new();
     if use_index {
         block_events = (0..n).map(|_| HashMap::new()).collect();
         let is_linear = |value: ValueId| {
@@ -1392,18 +1739,13 @@ fn check_linear_ownership(
         };
         for (bi, block) in function.blocks.iter().enumerate() {
             let map = &mut block_events[bi];
-            for &param in &block.params {
-                if is_linear(param) {
-                    map.entry(param).or_default().push(LinearEvent::Define);
-                }
-            }
-            for inst in &block.insts {
+            for (ii, inst) in block.insts.iter().enumerate() {
                 visit_inst_operands(&inst.kind, |operand, mode| {
                     if let Operand::Value(value) = operand {
                         if is_linear(value) {
                             map.entry(value)
                                 .or_default()
-                                .push(LinearEvent::Use(mode));
+                                .push((ii, LinearEvent::Use(mode)));
                         }
                     }
                 });
@@ -1412,22 +1754,25 @@ fn check_linear_ownership(
                         if is_linear(value) {
                             map.entry(value)
                                 .or_default()
-                                .push(LinearEvent::Use(mode));
+                                .push((ii, LinearEvent::Use(mode)));
                         }
                     }
                 });
                 for &result in &inst.results {
                     if is_linear(result) {
-                        map.entry(result).or_default().push(LinearEvent::Define);
+                        map.entry(result)
+                            .or_default()
+                            .push((ii, LinearEvent::Define));
                     }
                 }
             }
+            let term_index = block.insts.len();
             visit_terminator_operands(&block.term, |operand, mode| {
                 if let Operand::Value(value) = operand {
                     if is_linear(value) {
                         map.entry(value)
                             .or_default()
-                            .push(LinearEvent::Use(mode));
+                            .push((term_index, LinearEvent::Use(mode)));
                     }
                 }
             });
@@ -1436,19 +1781,7 @@ fn check_linear_ownership(
 
     let mut sink = Vec::new();
     let mut in_states = vec![LinearState::default(); n];
-    let mut out_states = vec![LinearState::default(); n];
-    let block_has_successor: Vec<bool> = function
-        .blocks
-        .iter()
-        .map(|block| {
-            let mut has_successor = false;
-            visit_terminator_targets(&block.term, |_| has_successor = true);
-            if !has_successor {
-                has_successor = block.insts.iter().any(|inst| inst.error_edge.is_some());
-            }
-            has_successor
-        })
-        .collect();
+    let mut next_states = vec![LinearState::default(); n];
     for (index, site) in defs.iter().enumerate() {
         if site.is_none() {
             continue;
@@ -1462,79 +1795,96 @@ fn check_linear_ownership(
             continue;
         }
         in_states.fill(LinearState::default());
-        out_states.fill(LinearState::default());
 
         loop {
-            let mut changed = false;
+            next_states.fill(LinearState::default());
             for b in 0..n {
                 if !reachable[b] {
                     continue;
                 }
-                let mut incoming = LinearState::default();
-                for &p in pred_slice(preds, b) {
-                    let p = p as usize;
-                    if reachable[p] {
-                        incoming = incoming.union(out_states[p]);
-                    }
-                }
-                if b == entry_idx {
-                    incoming = incoming.union(LinearState::default());
-                }
-                if incoming != in_states[b] {
-                    in_states[b] = incoming;
-                    changed = true;
-                }
+                let block = &function.blocks[b];
+                let block_id = BlockId(b as u32);
+                let mut propagate_error =
+                    |_index: usize, target: BlockId, state: LinearState| {
+                        let ti = target.index();
+                        if ti < n && reachable[ti] {
+                            next_states[ti] = next_states[ti].union(state);
+                        }
+                    };
                 let out = if use_index {
-                    let events = block_events[b].get(&value).map(Vec::as_slice);
-                    step_linear_events(
+                    let events = block_events[b].get(&value).map(Vec::as_slice).unwrap_or(&[]);
+                    simulate_linear_events(
+                        block,
                         events,
-                        BlockId(b as u32),
+                        &inst_error_edges[b],
+                        block_id,
                         value,
                         in_states[b],
                         false,
                         &mut sink,
+                        &mut propagate_error,
                     )
                 } else {
-                    step_linear_block(
-                        &function.blocks[b],
+                    simulate_linear_block(
+                        block,
                         function,
-                        BlockId(b as u32),
+                        block_id,
                         value,
                         in_states[b],
                         false,
                         &mut sink,
+                        &mut propagate_error,
                     )
                 };
-                if out != out_states[b] {
-                    out_states[b] = out;
-                    changed = true;
+                for &target in &term_targets[b] {
+                    let ti = target.index();
+                    if ti < n && reachable[ti] {
+                        next_states[ti] = next_states[ti].union(out);
+                    }
                 }
             }
-            if !changed {
+            if next_states == in_states {
                 break;
             }
+            std::mem::swap(&mut next_states, &mut in_states);
         }
 
         for b in 0..n {
             if !reachable[b] {
                 continue;
             }
+            let block = &function.blocks[b];
             let block_id = BlockId(b as u32);
+            let mut ignore_error = |_index: usize, _target: BlockId, _state: LinearState| {};
             let out = if use_index {
-                let events = block_events[b].get(&value).map(Vec::as_slice);
-                step_linear_events(events, block_id, value, in_states[b], true, errors)
+                let events = block_events[b].get(&value).map(Vec::as_slice).unwrap_or(&[]);
+                simulate_linear_events(
+                    block,
+                    events,
+                    &inst_error_edges[b],
+                    block_id,
+                    value,
+                    in_states[b],
+                    true,
+                    errors,
+                    &mut ignore_error,
+                )
             } else {
-                step_linear_block(
-                    &function.blocks[b],
+                simulate_linear_block(
+                    block,
                     function,
                     block_id,
                     value,
                     in_states[b],
                     true,
                     errors,
+                    &mut ignore_error,
                 )
             };
-            if !block_has_successor[b] && out.live {
+            if terminator_exits_function(&block.term)
+                && out.live
+                && !block_transfers_via_terminal_error(block)
+            {
                 push_error(
                     errors,
                     VerifyError::LinearValueUnconsumed {
