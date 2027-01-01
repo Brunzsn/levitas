@@ -268,6 +268,34 @@ struct Frame {
     inserted: Vec<CseKey>,
 }
 
+/// Constant equality for CSE canonicalization: numeric constants compare by
+/// exact representation bits so -0.0 and +0.0 (and NaN payloads) stay
+/// distinct even though Value's PartialEq uses numeric equality.
+fn constants_cse_equal(left: &levitas_core::value::Value, right: &levitas_core::value::Value) -> bool {
+    use levitas_core::value::Value;
+    use levitas_core::Number;
+    match (left, right) {
+        (Value::Number(Number::Int(a)), Value::Number(Number::Int(b))) => a == b,
+        (Value::Number(Number::Float(a)), Value::Number(Number::Float(b))) => {
+            a.to_bits() == b.to_bits()
+        }
+        (Value::Number(_), Value::Number(_)) => false,
+        (Value::List(a), Value::List(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b.iter())
+                    .all(|(a, b)| constants_cse_equal(a, b))
+        }
+        (Value::Map(a), Value::Map(b)) => {
+            a.len() == b.len()
+                && a.pairs().iter().zip(b.pairs().iter()).all(|((ak, av), (bk, bv))| {
+                    constants_cse_equal(ak, bk) && constants_cse_equal(av, bv)
+                })
+        }
+        _ => left == right,
+    }
+}
+
 /// Run CSE/GVN for deterministic scalar operations. Returns the number of
 /// eliminated duplicate instructions and rewritten uses.
 pub fn cse_function(function: &mut CFunction) -> CseStats {
@@ -283,7 +311,7 @@ pub fn cse_function(function: &mut CFunction) -> CseStats {
     for index in 0..function.constants.len() {
         let mut canonical = ConstId(index as u32);
         for earlier in 0..index {
-            if function.constants[earlier] == function.constants[index] {
+            if constants_cse_equal(&function.constants[earlier], &function.constants[index]) {
                 canonical = const_canonical[earlier];
                 break;
             }
@@ -458,6 +486,40 @@ mod tests {
             f.blocks[1].term,
             Terminator::Return(Some(Operand::Value(ValueId(0))))
         );
+    }
+
+    #[test]
+    fn cse_does_not_merge_signed_zero_constants() {
+        let mut f = test_function(vec![Value::float(-0.0), Value::float(0.0)]);
+        f.entry = BlockId(0);
+        f.annotate_value(ValueId(0), ValueClass::Scalar);
+        f.annotate_value(ValueId(1), ValueClass::Scalar);
+        f.blocks = vec![test_block(
+            vec![],
+            vec![
+                test_inst(
+                    InstKind::Unary {
+                        op: UnaryOp::Neg,
+                        value: Operand::Const(ConstId(0)),
+                    },
+                    vec![ValueId(0)],
+                    1,
+                ),
+                test_inst(
+                    InstKind::Unary {
+                        op: UnaryOp::Neg,
+                        value: Operand::Const(ConstId(1)),
+                    },
+                    vec![ValueId(1)],
+                    2,
+                ),
+            ],
+            Terminator::Return(Some(Operand::Value(ValueId(1)))),
+        )];
+        verify_ok(&f);
+        let stats = cse_function(&mut f);
+        verify_ok(&f);
+        assert_eq!(stats.eliminated_insts, 0);
     }
 
     #[test]
