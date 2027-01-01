@@ -346,3 +346,156 @@ fn pruning_removes_error_bridge_orphaned_by_removed_load() {
     );
     verify_ok(&function);
 }
+
+#[test]
+fn issue_232_self_assignment_repro_returns_value() {
+    // Exact issue #232 repro: `x = x` stores a LoadSlot result back into the
+    // local. Promotion must resolve the chain and preserve the return value
+    // without leaving a dangling value reference.
+    let functions = compile_and_optimize("function _f() {\n  x = 5\n  x = x\n  return x\n}\n");
+    let f = functions
+        .iter()
+        .find(|function| function.name == "_f")
+        .expect("_f function");
+    assert_returns_number(f, 5);
+    assert!(f.blocks.iter().all(|block| block
+        .insts
+        .iter()
+        .all(|inst| !matches!(
+            inst.kind,
+            InstKind::LoadSlot(SlotRef::Local(_))
+                | InstKind::StoreSlot {
+                    slot: SlotRef::Local(_),
+                    ..
+                }
+        ))));
+}
+
+#[test]
+fn promotes_hidden_local_edge_args_with_resolved_values() {
+    // The local is a compiler-hidden temporary so promotion across a
+    // multi-predecessor join emits a block parameter and edge arguments. The
+    // then-block stores a LoadSlot result of the same local (`x = x`), so the
+    // raw end-value is a load result that promotion deletes; edge arguments must
+    // be resolved through replacements before they are pushed.
+    let mut f = test_function(vec![Value::Bool(true), Value::int(1), Value::int(2)]);
+    f.entry = BlockId(0);
+    f.locals = vec![LocalDecl {
+        name: "<temp>".into(),
+    }];
+    for value in 0..3 {
+        f.annotate_value(ValueId(value), ValueClass::Scalar);
+    }
+    f.blocks = vec![
+        test_block(
+            vec![],
+            vec![test_inst(InstKind::Const(ConstId(0)), vec![ValueId(0)], 1)],
+            Terminator::Branch {
+                cond: Operand::Value(ValueId(0)),
+                then_target: (BlockId(1), vec![]),
+                else_target: (BlockId(2), vec![]),
+            },
+        ),
+        test_block(
+            vec![],
+            vec![
+                test_inst(
+                    InstKind::StoreSlot {
+                        slot: SlotRef::Local(LocalId(0)),
+                        value: Operand::Const(ConstId(1)),
+                    },
+                    vec![],
+                    2,
+                ),
+                test_inst(
+                    InstKind::LoadSlot(SlotRef::Local(LocalId(0))),
+                    vec![ValueId(1)],
+                    3,
+                ),
+                test_inst(
+                    InstKind::StoreSlot {
+                        slot: SlotRef::Local(LocalId(0)),
+                        value: Operand::Value(ValueId(1)),
+                    },
+                    vec![],
+                    4,
+                ),
+            ],
+            Terminator::Jump(BlockId(3), vec![]),
+        ),
+        test_block(
+            vec![],
+            vec![test_inst(
+                InstKind::StoreSlot {
+                    slot: SlotRef::Local(LocalId(0)),
+                    value: Operand::Const(ConstId(2)),
+                },
+                vec![],
+                5,
+            )],
+            Terminator::Jump(BlockId(3), vec![]),
+        ),
+        test_block(
+            vec![],
+            vec![test_inst(
+                InstKind::LoadSlot(SlotRef::Local(LocalId(0))),
+                vec![ValueId(2)],
+                6,
+            )],
+            Terminator::Return(Some(Operand::Value(ValueId(2)))),
+        ),
+    ];
+    verify_ok(&f);
+
+    let stats = optimize_scalars(&mut f);
+    verify_ok(&f);
+    assert_eq!(stats.locals_promoted, 1);
+    assert_eq!(stats.block_params_added, 1);
+    assert_eq!(
+        f.blocks[1].term,
+        Terminator::Jump(BlockId(3), vec![Operand::Const(ConstId(1))])
+    );
+    assert_eq!(
+        f.blocks[2].term,
+        Terminator::Jump(BlockId(3), vec![Operand::Const(ConstId(2))])
+    );
+}
+
+#[test]
+fn single_store_self_load_is_not_promoted() {
+    // Defensive guard for the single-store path: a store whose value is itself
+    // a LoadSlot result of the same local must not produce a self replacement
+    // (which would leave the load result dangling once the load is deleted).
+    let mut f = test_function(vec![]);
+    f.entry = BlockId(0);
+    f.locals = vec![LocalDecl { name: "x".into() }];
+    f.annotate_value(ValueId(0), ValueClass::Scalar);
+    f.blocks = vec![
+        test_block(vec![], vec![], Terminator::Jump(BlockId(1), vec![])),
+        test_block(
+            vec![],
+            vec![test_inst(
+                InstKind::StoreSlot {
+                    slot: SlotRef::Local(LocalId(0)),
+                    value: Operand::Value(ValueId(0)),
+                },
+                vec![],
+                1,
+            )],
+            Terminator::Jump(BlockId(2), vec![]),
+        ),
+        test_block(
+            vec![],
+            vec![test_inst(
+                InstKind::LoadSlot(SlotRef::Local(LocalId(0))),
+                vec![ValueId(0)],
+                2,
+            )],
+            Terminator::Jump(BlockId(1), vec![]),
+        ),
+    ];
+    assert!(
+        promote_local(&mut f, LocalId(0)).is_none(),
+        "single-store self-load must not be promoted"
+    );
+}
