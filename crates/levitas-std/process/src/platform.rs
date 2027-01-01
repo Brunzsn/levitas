@@ -180,9 +180,7 @@ pub(crate) fn find_executable_in_dir(dir: &Path, program: &str) -> Option<PathBu
         let has_extension = Path::new(program).extension().is_some();
         if has_extension {
             let path = dir.join(program);
-            if candidate_is_executable(&path) {
-                return Some(path);
-            }
+            return candidate_is_executable(&path).then_some(path);
         }
         for extension in windows_extensions() {
             let path = dir.join(format!("{}{}", program, extension));
@@ -190,11 +188,9 @@ pub(crate) fn find_executable_in_dir(dir: &Path, program: &str) -> Option<PathBu
                 return Some(path);
             }
         }
-        if !has_extension {
-            let path = dir.join(program);
-            if candidate_is_executable(&path) {
-                return Some(path);
-            }
+        let path = dir.join(program);
+        if candidate_is_executable(&path) {
+            return Some(path);
         }
         None
     }
@@ -243,5 +239,22 @@ pub(crate) fn which_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResu
             Ok(text) => Ok(Value::str_owned(text)),
             Err(_) => Err(HostError::io("executable path is not valid UTF-8")),
         },
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_extension_is_not_resolved_through_pathext() {
+        let dir = std::env::temp_dir().join(format!(
+            "levitas-which-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        std::fs::write(dir.join("foo.exe.bat"), b"@echo off\r\n").expect("write fixture");
+        assert_eq!(find_executable_in_dir(&dir, "foo.exe"), None);
+        std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
     }
 }
