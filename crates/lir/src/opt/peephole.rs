@@ -64,13 +64,30 @@ impl UseIndex {
     }
 }
 
+/// Register ranges cleared implicitly on an exceptional control transfer:
+/// handler waterlines clear from the waterline to the frame end, and active
+/// inline cleanup ranges clear their watermark and optional result register.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EdgeClear {
+    Range(Watermark),
+    Register(Register),
+}
+
+/// One control-flow edge plus any implicit register clears performed before
+/// control reaches the destination.
+#[derive(Clone)]
+struct CfgEdge {
+    to: usize,
+    clears: Vec<EdgeClear>,
+}
+
 /// Control-flow graph over the currently kept instructions, indexed by their
 /// original positions. Edges follow fallthrough, branch targets, loop/iteration
 /// metadata, finally dispatch targets, await resume/error targets, and
 /// exception-table handler ranges. Peephole rules use this to reason about
 /// paths that are not visible in linear instruction order.
 struct InstGraph {
-    succ: Vec<Vec<usize>>,
+    succ: Vec<Vec<CfgEdge>>,
     pred: Vec<Vec<usize>>,
     entry: Option<usize>,
 }
@@ -776,7 +793,9 @@ impl<'a> Peephole<'a> {
                     }
                 }
             }
-            CoreOp::MoveReg => inst.b == LirOperand::Register(local),
+            CoreOp::MoveReg | CoreOp::StoreGlobal => {
+                inst.b == LirOperand::Register(local)
+            }
             CoreOp::ClearTemps => {
                 if let LirOperand::Register(base) = inst.a {
                     let end = match inst.b {
@@ -824,6 +843,13 @@ impl<'a> Peephole<'a> {
         watermark.base <= local as u32 && (local as u32) < end
     }
 
+    fn edge_clear_clobbers_local(&self, clear: EdgeClear, local: u16) -> bool {
+        match clear {
+            EdgeClear::Range(watermark) => self.watermark_clobbers_local(watermark, local),
+            EdgeClear::Register(register) => register == local,
+        }
+    }
+
     /// Resolve a label to the first kept instruction at or after its target.
     fn label_position(&self, label: LabelId) -> Option<usize> {
         let target = self.labels.get(label.index()).copied().flatten()? as usize;
@@ -832,7 +858,28 @@ impl<'a> Peephole<'a> {
 
     fn build_control_flow_graph(&self) -> InstGraph {
         let n = self.len;
-        let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut succ: Vec<Vec<CfgEdge>> = vec![Vec::new(); n];
+        // Inline cleanup ranges clear on error propagation from any protected
+        // instruction in the range, before dispatch to a handler.
+        let mut inline_clears: Vec<Vec<EdgeClear>> = vec![Vec::new(); n];
+        for range in &self.function.inline_ranges {
+            let start = (range.start as usize).min(n);
+            let end = (range.end as usize).min(n);
+            if start >= end {
+                continue;
+            }
+            let mut clears = vec![EdgeClear::Range(range.clear)];
+            if let Some(register) = range.result_register {
+                clears.push(EdgeClear::Register(register));
+            }
+            for idx in start..end {
+                for &clear in &clears {
+                    if !inline_clears[idx].contains(&clear) {
+                        inline_clears[idx].push(clear);
+                    }
+                }
+            }
+        }
         for idx in 0..n {
             if !self.keep[idx] {
                 continue;
@@ -909,7 +956,35 @@ impl<'a> Peephole<'a> {
                 }
                 if let Some(handler) = meta.error_handler {
                     if let Some(to) = self.label_position(handler) {
-                        add_cfg_edge(&mut succ, from, to);
+                        // Await error propagation clears active inline cleanup
+                        // ranges covering the await and enters the handler
+                        // through its try-state waterline.
+                        let mut clears = inline_clears[from].clone();
+                        if let Some(try_id) = meta.error_try_id {
+                            if let Some(state) =
+                                self.function.try_states.get(try_id.index())
+                            {
+                                let clear = EdgeClear::Range(Watermark {
+                                    base: state.waterline as u32,
+                                    end: 0,
+                                });
+                                if !clears.contains(&clear) {
+                                    clears.push(clear);
+                                }
+                            }
+                        }
+                        for state in &self.function.try_states {
+                            if state.handler == handler {
+                                let clear = EdgeClear::Range(Watermark {
+                                    base: state.waterline as u32,
+                                    end: 0,
+                                });
+                                if !clears.contains(&clear) {
+                                    clears.push(clear);
+                                }
+                            }
+                        }
+                        add_cfg_edge_with_clears(&mut succ, from, to, clears);
                     }
                 }
             }
@@ -920,16 +995,29 @@ impl<'a> Peephole<'a> {
             };
             let start = handler.start as usize;
             let end = (handler.end as usize).min(n);
+            if start >= end {
+                continue;
+            }
+            // Exception dispatch clears inline cleanup ranges active at the
+            // faulting instruction, then clears registers above the handler
+            // waterline on handler entry.
+            let waterline_clear = EdgeClear::Range(Watermark {
+                base: handler.waterline as u32,
+                end: 0,
+            });
             for idx in start..end {
                 if self.keep.get(idx).copied().unwrap_or(false) {
-                    add_cfg_edge(&mut succ, idx, to);
+                    add_cfg_edge_with_clear(&mut succ, idx, to, waterline_clear);
+                    for &clear in &inline_clears[idx] {
+                        add_cfg_edge_with_clear(&mut succ, idx, to, clear);
+                    }
                 }
             }
         }
         let mut pred: Vec<Vec<usize>> = vec![Vec::new(); n];
         for from in 0..n {
-            for &to in &succ[from] {
-                pred[to].push(from);
+            for edge in &succ[from] {
+                pred[edge.to].push(from);
             }
         }
         InstGraph {
@@ -955,7 +1043,8 @@ impl<'a> Peephole<'a> {
             if node == site {
                 return false;
             }
-            for &next in &cfg.succ[node] {
+            for edge in &cfg.succ[node] {
+                let next = edge.to;
                 if next == producer || seen[next] {
                     continue;
                 }
@@ -1031,8 +1120,19 @@ impl<'a> Peephole<'a> {
             {
                 return false;
             }
-            for &next in &cfg.succ[node] {
-                if next == producer || seen[next] || !can_reach_site[next] {
+            for edge in &cfg.succ[node] {
+                let next = edge.to;
+                if next == producer || !can_reach_site[next] {
+                    continue;
+                }
+                if edge
+                    .clears
+                    .iter()
+                    .any(|&clear| self.edge_clear_clobbers_local(clear, local))
+                {
+                    return false;
+                }
+                if seen[next] {
                     continue;
                 }
                 seen[next] = true;
@@ -1330,9 +1430,46 @@ fn next_kept_at_or_after(keep: &[bool], pos: usize) -> Option<usize> {
     (pos..keep.len()).find(|&index| keep[index])
 }
 
-fn add_cfg_edge(succ: &mut [Vec<usize>], from: usize, to: usize) {
-    if !succ[from].contains(&to) {
-        succ[from].push(to);
+fn add_cfg_edge(succ: &mut [Vec<CfgEdge>], from: usize, to: usize) {
+    if !succ[from].iter().any(|edge| edge.to == to) {
+        succ[from].push(CfgEdge {
+            to,
+            clears: Vec::new(),
+        });
+    }
+}
+
+fn add_cfg_edge_with_clear(
+    succ: &mut [Vec<CfgEdge>],
+    from: usize,
+    to: usize,
+    clear: EdgeClear,
+) {
+    add_cfg_edge(succ, from, to);
+    let edge = succ[from]
+        .iter_mut()
+        .find(|edge| edge.to == to)
+        .expect("edge was just inserted");
+    if !edge.clears.contains(&clear) {
+        edge.clears.push(clear);
+    }
+}
+
+fn add_cfg_edge_with_clears(
+    succ: &mut [Vec<CfgEdge>],
+    from: usize,
+    to: usize,
+    clears: impl IntoIterator<Item = EdgeClear>,
+) {
+    add_cfg_edge(succ, from, to);
+    let edge = succ[from]
+        .iter_mut()
+        .find(|edge| edge.to == to)
+        .expect("edge was just inserted");
+    for clear in clears {
+        if !edge.clears.contains(&clear) {
+            edge.clears.push(clear);
+        }
     }
 }
 
