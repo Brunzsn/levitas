@@ -2177,44 +2177,48 @@ impl<'w> Checker<'w> {
         }
     }
 
-    fn type_always_matches(&self, s: &Ty, t: &Ty) -> bool {
+    pub(super) fn type_always_matches(&self, s: &Ty, t: &Ty) -> bool {
+        let s = self.resolve(s);
+        let t = self.resolve(t);
         if matches!(t, Ty::Any) {
             return true;
         }
         if matches!(s, Ty::Never) {
             return true;
         }
-        if let Ty::Optional(ti) = t {
-            return match s {
+        if let Ty::Optional(ti) = &t {
+            return match &s {
                 Ty::None => true,
-                Ty::Optional(si) => self.type_always_matches(si, ti),
-                _ => self.type_always_matches(s, ti),
+                Ty::Optional(si) => self.type_always_matches(si, &t),
+                _ => self.type_always_matches(&s, ti),
             };
         }
-        if let Ty::Host(HostKind::Plugin { module, name }) = s {
-            if matches!(t, Ty::Iterator(_))
-                && self
-                    .world
-                    .host_type(module, name)
-                    .is_some_and(|decl| decl.is_iterator)
-            {
-                return true;
+        if let Ty::Host(HostKind::Plugin { module, name }) = &s {
+            if let Ty::Iterator(ti) = &t {
+                let Some(decl) = self.world.host_type(module, name) else {
+                    return false;
+                };
+                if !decl.is_iterator {
+                    return false;
+                }
+                let item = decl.iterator_item.clone().unwrap_or(Ty::Any);
+                return self.type_always_matches(&item, ti);
             }
         }
-        if let Ty::Host(HostKind::Plugin { module: m1, name: n1 }) = s {
-            if let Ty::Host(HostKind::Plugin { module: m2, name: n2 }) = t {
+        if let Ty::Host(HostKind::Plugin { module: m1, name: n1 }) = &s {
+            if let Ty::Host(HostKind::Plugin { module: m2, name: n2 }) = &t {
                 return m1 == m2 && n1 == n2;
             }
         }
-        match (s, t) {
+        match (&s, &t) {
             (Ty::None, Ty::None)
             | (Ty::Bool, Ty::Bool)
             | (Ty::Int, Ty::Int)
             | (Ty::Float, Ty::Float)
             | (Ty::String, Ty::String)
             | (Ty::Bytes, Ty::Bytes)
-            | (Ty::Error, Ty::Error)
-            | (Ty::Function(_), Ty::Function(_)) => true,
+            | (Ty::Error, Ty::Error) => true,
+            (Ty::Function(sig_s), Ty::Function(sig_t)) => sig_s.is_async == sig_t.is_async,
             (Ty::List(si), Ty::List(ti)) => self.type_always_matches(si, ti),
             (Ty::Map(sk, sv), Ty::Map(tk, tv)) => {
                 self.type_always_matches(sk, tk) && self.type_always_matches(sv, tv)

@@ -154,15 +154,41 @@ impl<'w> Checker<'w> {
         }
     }
 
-    fn host_iterator_compatible(&self, host: &Ty, iterator: &Ty) -> bool {
+    fn host_iterator_compatible(&mut self, host: &Ty, iterator: &Ty) -> bool {
         let Ty::Host(HostKind::Plugin { module, name }) = host else {
             return false;
         };
-        matches!(iterator, Ty::Iterator(_))
-            && self
-                .world
-                .host_type(module, name)
-                .is_some_and(|decl| decl.is_iterator)
+        let Ty::Iterator(item) = iterator else {
+            return false;
+        };
+        let Some(decl) = self.world.host_type(module, name).cloned() else {
+            return false;
+        };
+        if !decl.is_iterator {
+            return false;
+        }
+        let declared_item = decl.iterator_item.unwrap_or(Ty::Any);
+        self.iterator_item_may_match(&declared_item, item)
+    }
+
+    /// Whether an iterator's declared element type can ever pass a test for
+    /// the target element type. This only establishes possibility; coverage
+    /// decisions must use `type_always_matches`.
+    fn iterator_item_may_match(&mut self, declared: &Ty, tested: &Ty) -> bool {
+        let d = self.resolve(declared);
+        let t = self.resolve(tested);
+        if self.type_always_matches(&d, &t) {
+            return true;
+        }
+        if let Ty::Optional(ti) = &t {
+            if self.iterator_item_may_match(&d, ti) {
+                return true;
+            }
+        }
+        if let Ty::Optional(di) = &d {
+            return self.iterator_item_may_match(di, &t);
+        }
+        self.types_compatible_for_test(&d, &t)
     }
 
     fn types_compatible_for_test(&mut self, a: &Ty, b: &Ty) -> bool {
@@ -422,33 +448,19 @@ impl<'w> Checker<'w> {
                 let site_t = self.site_type(ty);
                 self.validate_type_test(&s, &target, site_t);
                 summary.narrow = Some(target.clone());
-                // Coverage relative to the scrutinee type.
-                match &s {
-                    Ty::Any => {}
-                    Ty::Optional(inner) => match &target {
-                        Ty::None => summary.covers_none = true,
-                        Ty::Optional(_) => {
-                            if self.types_compatible_for_test(&s, &target) {
-                                summary.covers_none = true;
-                                summary.covers_present = true;
-                                summary.is_irrefutable = true;
-                            }
-                        }
-                        _ => {
-                            if self.types_compatible_for_test(inner, &target) {
-                                summary.covers_present = true;
-                            }
-                        }
-                    },
-                    _ => {
-                        if matches!(s, Ty::Never)
-                            || self.types_compatible_for_test(&s, &target)
-                        {
-                            summary.is_irrefutable = true;
-                            summary.covers_none = true;
-                            summary.covers_present = true;
-                        }
-                    }
+                // Coverage relative to the scrutinee type. A typed binding is
+                // only exhaustive when the runtime type test is guaranteed to
+                // succeed for every value of that type; mere compatibility
+                // (a test that could succeed) is not coverage.
+                if let Ty::Optional(inner) = &s {
+                    summary.covers_none = self.type_always_matches(&Ty::None, &target);
+                    summary.covers_present = self.type_always_matches(inner, &target);
+                    summary.is_irrefutable =
+                        summary.covers_none && summary.covers_present;
+                } else if self.type_always_matches(&s, &target) {
+                    summary.is_irrefutable = true;
+                    summary.covers_none = true;
+                    summary.covers_present = true;
                 }
                 if name != "_" {
                     self.bind_pattern_name(name, &target, flow, site, BindingOrigin::MatchTyped);

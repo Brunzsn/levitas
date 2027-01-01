@@ -618,6 +618,63 @@ function main() -> none { print(f(E.A), opt(none), block_arm(true)) }
     );
 }
 
+#[test]
+fn typed_binding_coverage_requires_a_guaranteed_match() {
+    // Regression for #226: a type test that may match (any vs int, or an
+    // unbound inference variable) must not count as covering a match arm.
+    err_contains(
+        r#"
+from std.json import parse
+function main() -> none {
+    raw = parse("{\"k\":\"str\"}")
+    if raw is map<string, any> {
+        v = raw.get("k")
+        match v { n: int => print(n) none => print("missing") }
+    }
+}
+main()
+"#,
+        "missing present value",
+    );
+    err_contains(
+        "function _f(x) { match x { n: int => n } }",
+        "non-exhaustive",
+    );
+    err_contains(
+        "function _f(x) { return match x { n: int => n } }",
+        "non-exhaustive",
+    );
+    // A wildcard fallback still makes the dynamic match exhaustive.
+    check_ok(
+        r#"
+from std.json import parse
+function main() -> none {
+    raw = parse("{\"k\":\"str\"}")
+    if raw is map<string, any> {
+        v = raw.get("k")
+        match v { n: int => print(n) none => print("missing") _ => print("other") }
+    }
+}
+main()
+"#,
+    );
+    // Concrete scrutinees still allow guaranteed typed-binding coverage.
+    check_ok(
+        r#"
+function f(x: int) -> int {
+    return match x { n: int => n }
+}
+function g(x: int?) -> int {
+    return match x { none => 0
+        n: int => n }
+}
+function h(x: int?) -> int {
+    return match x { n: int? => 7 }
+}
+"#,
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Definite assignment / flow / control errors
 // ---------------------------------------------------------------------------

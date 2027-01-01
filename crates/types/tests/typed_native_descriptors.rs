@@ -68,6 +68,13 @@ fn seq_descriptor() -> std::rc::Rc<levitas_core::HostDescriptor> {
         .expect("seq descriptor")
 }
 
+fn raw_seq_descriptor() -> std::rc::Rc<levitas_core::HostDescriptor> {
+    HostType::<Seq>::new("raw_seq")
+        .iterator(seq_step)
+        .build()
+        .expect("raw_seq descriptor")
+}
+
 fn add_fn(_ctx: &mut dyn HostContext, args: &[Value]) -> NativeResult {
     Ok(Value::int(args[0].as_i64()? + args[1].as_i64()?))
 }
@@ -124,10 +131,17 @@ fn typed_module() -> NativeModule {
             NativeCallableSig::new([], NativeType::host("seq")),
             make_seq,
         )
+        .function_typed(
+            "raw_seq",
+            Arity::exact(0),
+            NativeCallableSig::new([], NativeType::host("raw_seq")),
+            make_seq,
+        )
         .constant("raw_answer", Value::int(1))
         .constant_typed("answer", NativeType::Int, Value::int(42))
         .host_type(counter_descriptor())
         .host_type(seq_descriptor())
+        .host_type(raw_seq_descriptor())
 }
 
 fn check_with_typed_module(source: &str) -> levitas_types::CheckResult {
@@ -232,4 +246,98 @@ main()
 "#,
     );
     assert!(!bad.diagnostics.is_empty(), "callback mismatch must be rejected");
+}
+
+#[test]
+fn host_iterator_type_tests_respect_iterator_item() {
+    let ok = check_with_typed_module(
+        r#"
+import myapp.hosts
+function match_int(s: hosts.seq) -> int {
+    return match s { it: iterator<int> => 1 }
+}
+function match_any(s: hosts.seq) -> int {
+    return match s { it: iterator<any> => 1 }
+}
+function if_int(s: hosts.seq) -> bool {
+    return s is iterator<int>
+}
+function if_opt_int(s: hosts.seq) -> bool {
+    return s is iterator<int?>
+}
+function opt_host(s: hosts.seq?) -> int {
+    return match s { it: iterator<int> => 1
+        none => 0 }
+}
+function main() -> none {
+    print(
+        match_int(hosts.seq()),
+        match_any(hosts.seq()),
+        if_int(hosts.seq()),
+        if_opt_int(hosts.seq()),
+        opt_host(none)
+    )
+}
+main()
+"#,
+    );
+    assert!(ok.diagnostics.is_empty(), "{}", errors(&ok));
+
+    for source in [
+        r#"
+import myapp.hosts
+function f(s: hosts.seq) -> bool { return s is iterator<string> }
+function main() -> none { print(f(hosts.seq())) }
+main()
+"#,
+        r#"
+import myapp.hosts
+function f(s: hosts.seq) -> int { return match s { it: iterator<string> => 1 } }
+function main() -> none { print(f(hosts.seq())) }
+main()
+"#,
+        r#"
+import myapp.hosts
+function f(s: hosts.seq?) -> int { return match s { it: iterator<int> => 1 } }
+function main() -> none { print(f(none)) }
+main()
+"#,
+    ] {
+        let bad = check_with_typed_module(source);
+        let text = errors(&bad);
+        assert!(!bad.diagnostics.is_empty(), "expected rejection:\n{source}");
+        assert!(
+            text.contains("impossible type test") || text.contains("non-exhaustive"),
+            "unexpected diagnostics for source:\n{source}\n{text}"
+        );
+    }
+
+    // An untyped host iterator (no declared item type, i.e. any) can pass a
+    // concrete iterator test, but that test is not guaranteed coverage.
+    let untyped_possible = check_with_typed_module(
+        r#"
+import myapp.hosts
+function f(s: hosts.raw_seq) -> bool { return s is iterator<int> }
+function main() -> none { print(f(hosts.raw_seq())) }
+main()
+"#,
+    );
+    assert!(
+        untyped_possible.diagnostics.is_empty(),
+        "{}",
+        errors(&untyped_possible)
+    );
+    let untyped_match = check_with_typed_module(
+        r#"
+import myapp.hosts
+function f(s: hosts.raw_seq) -> int { return match s { it: iterator<int> => 1 } }
+function main() -> none { print(f(hosts.raw_seq())) }
+main()
+"#,
+    );
+    assert!(
+        errors(&untyped_match).contains("non-exhaustive"),
+        "{}",
+        errors(&untyped_match)
+    );
 }
