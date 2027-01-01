@@ -676,6 +676,18 @@ impl NativeModule {
                         name, host_name, module
                     ));
                 }
+                // Built-in host type names are reserved for the language's
+                // built-in host types; a nominal module host type reusing one
+                // would make unqualified `NativeType::host` metadata and
+                // unqualified source annotations ambiguous. Type-name-only
+                // built-in descriptors (`host_type_builtin`, module None) are
+                // exempt because they are the built-in host types themselves.
+                if is_builtin_host_type_name(host_name) {
+                    return Err(format!(
+                        "native module '{}' declares host type '{}' which is reserved for a built-in host type",
+                        name, host_name
+                    ));
+                }
             }
             if export_names.contains(host_name) {
                 return Err(format!(

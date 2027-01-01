@@ -455,6 +455,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "levitas-plugin-reserved-host-type-fixture"
+version = "0.1.0"
+dependencies = [
+ "levitas-plugin",
+]
+
+[[package]]
 name = "levitas-plugin-test-support"
 version = "0.1.0"
 dependencies = [

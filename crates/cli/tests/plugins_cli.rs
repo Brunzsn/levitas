@@ -8,7 +8,7 @@ use common::{run_cli_in, stderr, stdout, TempProject};
 use levitas_plugin_loader::{library_filename, PluginModule};
 use levitas_plugin_test_support::{
     arity_fixture_library, collision_fixture_library, entry_panic_fixture_library, fixture_library,
-    protocol_close_fixture_library, protocol_next_fixture_library,
+    protocol_close_fixture_library, protocol_next_fixture_library, reserved_host_type_fixture_library,
     signature_panic_fixture_library,
 };
 
@@ -517,6 +517,56 @@ fn cli_rejects_plugin_host_type_and_value_export_name_collision() {
             && err.contains("host type 'clash'")
             && err.contains("same name as a value export"),
         "run must reject colliding plugin metadata: {err}"
+    );
+}
+
+#[test]
+fn cli_rejects_plugin_host_type_reserved_builtin_name() {
+    let project = TempProject::new("plugin_reserved_host_type");
+    project.write("levitas.toml", "");
+    project.write(
+        "main.lv",
+        "import lvreservedhost\n\
+         function main() -> none {\n\
+             f = lvreservedhost.make_file()\n\
+             s = f.read_text()\n\
+             print(s)\n\
+         }\n\
+         main()\n",
+    );
+    let dest = project.dir.join("src").join(library_filename("lvreservedhost"));
+    std::fs::create_dir_all(dest.parent().expect("src dir")).expect("create src");
+    std::fs::copy(
+        reserved_host_type_fixture_library().expect("build lvreservedhost fixture"),
+        &dest,
+    )
+    .expect("copy reserved host type fixture");
+
+    // Before reserved-name validation, the typed export's unqualified
+    // `ty::host("file")` resolved to the built-in std.fs `file` type and this
+    // check accepted `read_text` on the plugin host value.
+    let out = run_cli_in(
+        &["check", "--root", project.dir.to_str().expect("root"), "main.lv"],
+        &project.dir,
+        None,
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(
+        err.contains("lvreservedhost")
+            && err.contains("host type 'file'")
+            && err.contains("reserved for a built-in host type"),
+        "check must reject reserved plugin host type metadata: {err}"
+    );
+
+    let out = run_cli_in(&["run", "main.lv"], &project.dir, None);
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(
+        err.contains("lvreservedhost")
+            && err.contains("host type 'file'")
+            && err.contains("reserved for a built-in host type"),
+        "run must reject reserved plugin host type metadata: {err}"
     );
 }
 

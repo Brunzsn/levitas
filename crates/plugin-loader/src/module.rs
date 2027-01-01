@@ -5,8 +5,9 @@ use crate::host;
 use crate::platform::Library;
 use levitas_abi::*;
 use levitas_core::host::{
-    is_valid_export_name, Arity, HostContext, HostDescriptor, HostError, NativeAsyncClosure,
-    NativeCallableSig, NativeClosure, NativeFunctionType, NativeParam, NativeType, NativeVariadic,
+    is_builtin_host_type_name, is_valid_export_name, Arity, HostContext, HostDescriptor, HostError,
+    NativeAsyncClosure, NativeCallableSig, NativeClosure, NativeFunctionType, NativeParam,
+    NativeType, NativeVariadic,
 };
 use levitas_core::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -646,6 +647,18 @@ fn read_host_type_def(
             "host",
             format!(
                 "native module '{}' has invalid host type name '{}'",
+                module_name, type_name
+            ),
+        ));
+    }
+    // Built-in host type names are reserved for the language's built-in host
+    // types: a plugin host type reusing one would collide with the built-in
+    // type when unqualified typed metadata resolves `LV_TYPE_HOST` names.
+    if is_builtin_host_type_name(&type_name) {
+        return Err(PluginLoadError::new(
+            "host",
+            format!(
+                "native module '{}' host type '{}' is reserved for a built-in host type",
                 module_name, type_name
             ),
         ));
@@ -1489,5 +1502,29 @@ mod tests {
         assert_eq!(err.kind(), "host");
         assert!(err.message().contains("method 'close'"), "{}", err.message());
         assert!(err.message().contains("close hook"), "{}", err.message());
+    }
+
+    #[test]
+    fn host_type_reserved_builtin_names_are_rejected_by_metadata_validation() {
+        let names: [&'static [u8]; 4] =
+            [b"file", b"process", b"process_input", b"process_output"];
+        for name in names {
+            let raw = raw_type(name, &[], LV_OP_NONE, LV_OP_NONE);
+            let err = match read_host_type_def("plug", &raw) {
+                Ok(_) => panic!("reserved built-in host type name must be rejected"),
+                Err(err) => err,
+            };
+            let name = std::str::from_utf8(name).expect("utf8 name");
+            assert_eq!(err.kind(), "host");
+            assert!(
+                err.message().contains("plug")
+                    && err.message().contains(&format!("host type '{name}'"))
+                    && err.message().contains("reserved for a built-in host type"),
+                "{}",
+                err.message()
+            );
+        }
+        let raw = raw_type(b"counter", &[], LV_OP_NONE, LV_OP_NONE);
+        read_host_type_def("plug", &raw).expect("non-reserved host type name is accepted");
     }
 }
