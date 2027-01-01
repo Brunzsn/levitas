@@ -467,6 +467,140 @@ function main() -> none {
     check_ok("function main() -> none { xs: list<string> = [\"a\"]\n xs.sort()\n }");
 }
 
+#[test]
+fn constraint_checks_distinguish_generic_instantiations() {
+    // Issue #229: Q<int> and Q<(x: int) -> int> are distinct instantiations of
+    // the same nominal record. Checking the good field first must not mark the
+    // nominal id as satisfied for every argument list.
+    err_contains(
+        r#"
+record Q<T> { v: T }
+record R { good: Q<int>, bad: Q<(x: int) -> int> }
+function main() -> none {
+    m: map<R, int> = {}
+}
+"#,
+        "does not satisfy Key",
+    );
+    // Reversing declaration order rejects the bad field directly as a control.
+    err_contains(
+        "record Q<T> { v: T }\nrecord R { bad: Q<(x: int) -> int>, good: Q<int> }\nfunction main() -> none { m: map<R, int> = {} }",
+        "does not satisfy Key",
+    );
+    // Good-only control must still be accepted.
+    check_ok(
+        "record Q<T> { v: T }\nrecord R { good: Q<int> }\nfunction main() -> none { m: map<R, int> = {} }",
+    );
+    // Enum variant payloads share the same visited-key issue.
+    err_contains(
+        "record Q<T> { v: T }\nenum E { Ok { good: Q<int>, bad: Q<(x: int) -> int> }, Empty }\nfunction main() -> none { m: map<E, int> = {} }",
+        "does not satisfy Key",
+    );
+    check_ok(
+        "record Q<T> { v: T }\nenum E { Ok { good: Q<int> }, Empty }\nfunction main() -> none { m: map<E, int> = {} }",
+    );
+    // Eq uses the same structural walk: Q<int> satisfies Eq but Q<U> with an
+    // unconstrained generic parameter does not.
+    err_contains(
+        r#"
+record Q<T> { v: T }
+record R<U> { good: Q<int>, bad: Q<U> }
+function f<U>(a: R<U>, b: R<U>) -> bool {
+    return a == b
+}
+"#,
+        "does not satisfy Eq",
+    );
+    check_ok(
+        r#"
+record Q<T> { v: T }
+record R<U> { good: Q<int> }
+function f<U>(a: R<U>, b: R<U>) -> bool {
+    return a == b
+}
+"#,
+    );
+}
+
+#[test]
+fn recursive_generic_constraint_checks_terminate_and_respect_arguments() {
+    // Regular recursive generic nominal types still terminate.
+    check_ok(
+        r#"
+enum Tree<T> {
+    Leaf { value: T },
+    Node { left: Tree<T>, right: Tree<T> },
+}
+function main() -> none {
+    m: map<Tree<int>, int> = {}
+}
+"#,
+    );
+    err_contains(
+        r#"
+enum Tree<T> {
+    Leaf { value: T },
+    Node { left: Tree<T>, right: Tree<T> },
+}
+function main() -> none {
+    m: map<Tree<(x: int) -> int>, int> = {}
+}
+"#,
+        "does not satisfy Key",
+    );
+    check_ok(
+        r#"
+record Node<T> { value: T, next: Node<T>? }
+function main() -> none {
+    m: map<Node<int>, int> = {}
+}
+"#,
+    );
+    err_contains(
+        r#"
+record Node<T> { value: T, next: Node<T>? }
+function main() -> none {
+    m: map<Node<(x: int) -> int>, int> = {}
+}
+"#,
+        "does not satisfy Key",
+    );
+    // Non-regular recursive instantiation growth must also terminate: the
+    // constraint-relevant identity of the instantiation repeats even though
+    // the syntactic argument type grows.
+    check_ok(
+        r#"
+record Grow<T> { next: Grow<list<T>> }
+function main() -> none {
+    m: map<Grow<int>, int> = {}
+}
+"#,
+    );
+    err_contains(
+        r#"
+record Grow<T> { next: Grow<list<T>>, value: T }
+function main() -> none {
+    m: map<Grow<(x: int) -> int>, int> = {}
+}
+"#,
+        "does not satisfy Key",
+    );
+    // Open solver-variable arguments (empty list element type) must also
+    // collapse growing recursive instantiation to a finite key while still
+    // preserving variable side effects and unresolved-variable diagnostics.
+    err_contains(
+        r#"
+record Grow<T> { value: T, next: Grow<list<T>>? }
+function main() -> none {
+    g = Grow { value: [], next: none }
+    m = {g: 1}
+    print(m)
+}
+"#,
+        "cannot infer",
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Optionals, narrowing, type tests, any
 // ---------------------------------------------------------------------------

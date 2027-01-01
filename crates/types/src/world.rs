@@ -260,15 +260,24 @@ pub fn substitute_fields(type_params: &[TypeParamDef], fields: &[FieldDef], args
 /// lives in the solver; this helper handles fully concrete shapes and
 /// generic parameters.
 pub fn concrete_satisfies(ty: &Ty, constraint: Constraints, world: &World) -> Option<bool> {
-    let mut visited = HashSet::new();
-    concrete_satisfies_inner(ty, constraint, world, &mut visited)
+    let mut active = HashSet::new();
+    let mut proven = HashSet::new();
+    concrete_satisfies_inner(ty, constraint, world, &mut active, &mut proven)
 }
+
+/// Cycle key for a nominal instantiation. The constraint outcome of a type
+/// expression depends only on the constraint outcomes of its nominal type
+/// arguments, so summarizing each argument to its (optional) outcome both
+/// distinguishes genuinely different instantiations and collapses recursive
+/// instantiation growth to a finite set of states.
+type ConcreteVisitKey = (u8, u32, Constraints, Vec<Option<bool>>);
 
 fn concrete_satisfies_inner(
     ty: &Ty,
     constraint: Constraints,
     world: &World,
-    visited: &mut HashSet<(u8, u32, bool)>,
+    active: &mut HashSet<ConcreteVisitKey>,
+    proven: &mut HashSet<ConcreteVisitKey>,
 ) -> Option<bool> {
     let is_eq = constraint == Constraints::EQ;
     let is_ord = constraint == Constraints::ORD;
@@ -290,15 +299,15 @@ fn concrete_satisfies_inner(
             if is_ord {
                 Some(false)
             } else {
-                concrete_satisfies_inner(inner, constraint, world, visited)
+                concrete_satisfies_inner(inner, constraint, world, active, proven)
             }
         }
         Ty::Map(k, v) => {
             if is_ord {
                 Some(false)
             } else {
-                let ka = concrete_satisfies_inner(k, constraint, world, visited)?;
-                let va = concrete_satisfies_inner(v, constraint, world, visited)?;
+                let ka = concrete_satisfies_inner(k, constraint, world, active, proven)?;
+                let va = concrete_satisfies_inner(v, constraint, world, active, proven)?;
                 Some(ka && va)
             }
         }
@@ -313,7 +322,7 @@ fn concrete_satisfies_inner(
             if is_ord {
                 Some(false)
             } else {
-                concrete_satisfies_inner(inner, constraint, world, visited)
+                concrete_satisfies_inner(inner, constraint, world, active, proven)
             }
         }
         Ty::Function(_) | Ty::GenericFn(_) | Ty::Overload(_) => {
@@ -330,54 +339,84 @@ fn concrete_satisfies_inner(
             if is_ord {
                 Some(false)
             } else {
-                let key = (0, *id, is_key);
-                if !visited.insert(key) {
+                let Some(fields) = world.record_field_types(*id, args) else {
+                    return None;
+                };
+                let mut arg_outcomes = Vec::with_capacity(args.len());
+                for arg in args {
+                    arg_outcomes.push(concrete_satisfies_inner(
+                        arg, constraint, world, active, proven,
+                    ));
+                }
+                let key = (0, *id, constraint, arg_outcomes);
+                if proven.contains(&key) || active.contains(&key) {
                     return Some(true);
                 }
-                let fields = world.record_field_types(*id, args)?;
-                let mut ok = true;
+                active.insert(key.clone());
+                let mut result = Some(true);
                 for f in &fields {
-                    match concrete_satisfies_inner(&f.ty, constraint, world, visited) {
+                    match concrete_satisfies_inner(&f.ty, constraint, world, active, proven) {
                         Some(true) => {}
                         Some(false) => {
-                            ok = false;
+                            result = Some(false);
                             break;
                         }
-                        None => return None,
+                        None => {
+                            result = None;
+                            break;
+                        }
                     }
                 }
-                Some(ok)
+                active.remove(&key);
+                if result == Some(true) {
+                    proven.insert(key);
+                }
+                result
             }
         }
         Ty::Enum(id, _, args) => {
             if is_ord {
                 Some(false)
             } else {
-                let key = (1, *id, is_key);
-                if !visited.insert(key) {
-                    return Some(true);
-                }
                 let Some(decl) = world.enum_decl(*id) else {
                     return Some(false);
                 };
-                let mut ok = true;
+                let mut arg_outcomes = Vec::with_capacity(args.len());
+                for arg in args {
+                    arg_outcomes.push(concrete_satisfies_inner(
+                        arg, constraint, world, active, proven,
+                    ));
+                }
+                let key = (1, *id, constraint, arg_outcomes);
+                if proven.contains(&key) || active.contains(&key) {
+                    return Some(true);
+                }
+                active.insert(key.clone());
+                let mut result = Some(true);
                 for v in &decl.variants {
                     let fields = substitute_fields(&decl.type_params, &v.fields, args);
                     for f in &fields {
-                        match concrete_satisfies_inner(&f.ty, constraint, world, visited) {
+                        match concrete_satisfies_inner(&f.ty, constraint, world, active, proven) {
                             Some(true) => {}
                             Some(false) => {
-                                ok = false;
+                                result = Some(false);
                                 break;
                             }
-                            None => return None,
+                            None => {
+                                result = None;
+                                break;
+                            }
                         }
                     }
-                    if !ok {
+                    if result != Some(true) {
                         break;
                     }
                 }
-                Some(ok)
+                active.remove(&key);
+                if result == Some(true) {
+                    proven.insert(key);
+                }
+                result
             }
         }
     }

@@ -136,14 +136,193 @@ fn occurs(var: u32, ty: &Ty, solver: &Solver) -> bool {
     }
 }
 
-fn constraint_bit(c: Constraints) -> u8 {
-    if c == Constraints::EQ {
-        0
-    } else if c == Constraints::ORD {
-        1
-    } else {
-        2
+/// Constraint-relevant outcome of checking a type: either the check fails, or
+/// it succeeds and constrains exactly the listed solver variables. This is a
+/// finite key even when recursive generic instantiation grows the syntactic
+/// argument type (for example `D<T>` containing `D<list<T>>`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ConstraintArgKey {
+    Failed,
+    Vars(Vec<u32>),
+}
+
+type ConstraintVisitKey = (u8, u32, Constraints, Vec<ConstraintArgKey>);
+
+fn combine_constraint_keys(a: ConstraintArgKey, b: ConstraintArgKey) -> ConstraintArgKey {
+    match (a, b) {
+        (ConstraintArgKey::Failed, _) | (_, ConstraintArgKey::Failed) => ConstraintArgKey::Failed,
+        (ConstraintArgKey::Vars(mut a), ConstraintArgKey::Vars(b)) => {
+            a.extend(b);
+            a.sort_unstable();
+            a.dedup();
+            ConstraintArgKey::Vars(a)
+        }
     }
+}
+
+fn empty_vars() -> ConstraintArgKey {
+    ConstraintArgKey::Vars(Vec::new())
+}
+
+struct ConstraintKeyEvaluator<'a> {
+    solver: &'a Solver,
+    world: &'a World,
+    active: HashSet<ConstraintVisitKey>,
+}
+
+impl<'a> ConstraintKeyEvaluator<'a> {
+    fn evaluate(&mut self, ty: &Ty, constraint: Constraints) -> ConstraintArgKey {
+        let ty = deref(self.solver, ty);
+        match &ty {
+            Ty::Var(id) => {
+                if (*id as usize) < self.solver.vars.len() {
+                    ConstraintArgKey::Vars(vec![*id])
+                } else {
+                    ConstraintArgKey::Failed
+                }
+            }
+            Ty::Never
+            | Ty::String
+            | Ty::Bytes
+            | Ty::Int
+            | Ty::Float => empty_vars(),
+            Ty::Any => ConstraintArgKey::Failed,
+            Ty::None | Ty::Bool | Ty::Error => {
+                if constraint == Constraints::ORD {
+                    ConstraintArgKey::Failed
+                } else {
+                    empty_vars()
+                }
+            }
+            Ty::List(inner) | Ty::Optional(inner) => {
+                if constraint == Constraints::ORD {
+                    ConstraintArgKey::Failed
+                } else {
+                    self.evaluate(inner, constraint)
+                }
+            }
+            Ty::Map(k, v) => {
+                if constraint == Constraints::ORD {
+                    ConstraintArgKey::Failed
+                } else {
+                    let key = self.evaluate(k, constraint);
+                    if key == ConstraintArgKey::Failed {
+                        return ConstraintArgKey::Failed;
+                    }
+                    let value = self.evaluate(v, constraint);
+                    combine_constraint_keys(key, value)
+                }
+            }
+            Ty::Task(_) | Ty::Channel(_) | Ty::Cell(_) | Ty::Host(_) | Ty::Module { .. } => {
+                if constraint == Constraints::ORD {
+                    ConstraintArgKey::Failed
+                } else {
+                    empty_vars()
+                }
+            }
+            Ty::Iterator(inner) => {
+                if constraint == Constraints::ORD {
+                    ConstraintArgKey::Failed
+                } else {
+                    self.evaluate(inner, constraint)
+                }
+            }
+            Ty::Function(_) | Ty::GenericFn(_) | Ty::Overload(_) => {
+                if constraint == Constraints::ORD || constraint == Constraints::KEY {
+                    ConstraintArgKey::Failed
+                } else {
+                    empty_vars()
+                }
+            }
+            Ty::GenericParam { constraints, .. } => {
+                if constraints.contains(constraint) {
+                    empty_vars()
+                } else {
+                    ConstraintArgKey::Failed
+                }
+            }
+            Ty::Record(id, _, args) => {
+                if constraint == Constraints::ORD || self.world.record(*id).is_none() {
+                    return ConstraintArgKey::Failed;
+                }
+                let canonical_args: Vec<Ty> =
+                    args.iter().map(|a| deref_deep(self.solver, a)).collect();
+                let arg_keys: Vec<ConstraintArgKey> = canonical_args
+                    .iter()
+                    .map(|a| self.evaluate(a, constraint))
+                    .collect();
+                let key = (0, *id, constraint, arg_keys);
+                if self.active.contains(&key) {
+                    return empty_vars();
+                }
+                self.active.insert(key.clone());
+                let fields = self
+                    .world
+                    .record_field_types(*id, &canonical_args)
+                    .unwrap_or_default();
+                let mut result = empty_vars();
+                for f in &fields {
+                    let field = self.evaluate(&f.ty, constraint);
+                    result = combine_constraint_keys(result, field);
+                    if result == ConstraintArgKey::Failed {
+                        break;
+                    }
+                }
+                self.active.remove(&key);
+                result
+            }
+            Ty::Enum(id, _, args) => {
+                if constraint == Constraints::ORD {
+                    return ConstraintArgKey::Failed;
+                }
+                let Some(decl) = self.world.enum_decl(*id) else {
+                    return ConstraintArgKey::Failed;
+                };
+                let canonical_args: Vec<Ty> =
+                    args.iter().map(|a| deref_deep(self.solver, a)).collect();
+                let arg_keys: Vec<ConstraintArgKey> = canonical_args
+                    .iter()
+                    .map(|a| self.evaluate(a, constraint))
+                    .collect();
+                let key = (1, *id, constraint, arg_keys);
+                if self.active.contains(&key) {
+                    return empty_vars();
+                }
+                self.active.insert(key.clone());
+                let mut result = empty_vars();
+                'variants: for v in &decl.variants {
+                    let fields = crate::world::substitute_fields(
+                        &decl.type_params,
+                        &v.fields,
+                        &canonical_args,
+                    );
+                    for f in &fields {
+                        let field = self.evaluate(&f.ty, constraint);
+                        result = combine_constraint_keys(result, field);
+                        if result == ConstraintArgKey::Failed {
+                            break 'variants;
+                        }
+                    }
+                }
+                self.active.remove(&key);
+                result
+            }
+        }
+    }
+}
+
+fn constraint_arg_key(
+    arg: &Ty,
+    constraint: Constraints,
+    solver: &Solver,
+    world: &World,
+) -> ConstraintArgKey {
+    let mut evaluator = ConstraintKeyEvaluator {
+        solver,
+        world,
+        active: HashSet::new(),
+    };
+    evaluator.evaluate(arg, constraint)
 }
 
 fn check_one_constraint(
@@ -151,7 +330,7 @@ fn check_one_constraint(
     constraint: Constraints,
     solver: &mut Solver,
     world: &World,
-    visited: &mut HashSet<(u8, u32, u8)>,
+    visited: &mut HashSet<ConstraintVisitKey>,
 ) -> Result<(), (Ty, Constraints)> {
     let ty = deref(solver, ty);
     match &ty {
@@ -219,15 +398,21 @@ fn check_one_constraint(
             if constraint == Constraints::ORD {
                 return Err((ty.clone(), constraint));
             }
-            let key = (0, *id, constraint_bit(constraint));
+            if world.record(*id).is_none() {
+                return Err((ty.clone(), constraint));
+            }
+            let canonical_args: Vec<Ty> = args.iter().map(|a| deref_deep(solver, a)).collect();
+            let arg_keys = canonical_args
+                .iter()
+                .map(|a| constraint_arg_key(a, constraint, solver, world))
+                .collect();
+            let key = (0, *id, constraint, arg_keys);
             if !visited.insert(key) {
                 return Ok(());
             }
-            let Some(decl) = world.record(*id) else {
-                return Err((ty.clone(), constraint));
-            };
-            let fields = world.record_field_types(*id, args).unwrap_or_default();
-            let _ = decl;
+            let fields = world
+                .record_field_types(*id, &canonical_args)
+                .unwrap_or_default();
             for f in &fields {
                 check_one_constraint(&f.ty, constraint, solver, world, visited)?;
             }
@@ -237,15 +422,24 @@ fn check_one_constraint(
             if constraint == Constraints::ORD {
                 return Err((ty.clone(), constraint));
             }
-            let key = (1, *id, constraint_bit(constraint));
-            if !visited.insert(key) {
-                return Ok(());
-            }
             let Some(decl) = world.enum_decl(*id) else {
                 return Err((ty.clone(), constraint));
             };
+            let canonical_args: Vec<Ty> = args.iter().map(|a| deref_deep(solver, a)).collect();
+            let arg_keys = canonical_args
+                .iter()
+                .map(|a| constraint_arg_key(a, constraint, solver, world))
+                .collect();
+            let key = (1, *id, constraint, arg_keys);
+            if !visited.insert(key) {
+                return Ok(());
+            }
             for v in &decl.variants {
-                let fields = crate::world::substitute_fields(&decl.type_params, &v.fields, args);
+                let fields = crate::world::substitute_fields(
+                    &decl.type_params,
+                    &v.fields,
+                    &canonical_args,
+                );
                 for f in &fields {
                     check_one_constraint(&f.ty, constraint, solver, world, visited)?;
                 }
