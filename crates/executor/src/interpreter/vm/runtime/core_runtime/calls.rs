@@ -1805,14 +1805,14 @@ impl Interpreter {
                     ));
                 }
                 let base = self.core_read_place(fi, proto, &info, &segments, line)?;
-                if !args.keywords().is_empty() {
-                    return Err(err_kind(line, "arity", "sort() does not accept keyword arguments"));
-                }
                 if matches!(base, Value::Module(_)) {
                     let out = self
                         .vm_call_module_export(&base, "sort", args.into_evaluated(), line)?;
                     self.reg_set(fi, dest, out);
                     return Ok(());
+                }
+                if !args.keywords().is_empty() {
+                    return Err(err_kind(line, "arity", "sort() does not accept keyword arguments"));
                 }
                 if matches!(base, Value::Host(_)) {
                     let out = self.dispatch_host_method(&base, method, args.positional(), line)?;
@@ -1880,14 +1880,14 @@ impl Interpreter {
             }
             CoreMethodReceiver::Value(value) => {
                 let base = self.core_value_take_operand(fi, proto, value, line)?;
-                if !args.keywords().is_empty() {
-                    return Err(err_kind(line, "arity", "sort() does not accept keyword arguments"));
-                }
                 if matches!(base, Value::Module(_)) {
                     let out = self
                         .vm_call_module_export(&base, "sort", args.into_evaluated(), line)?;
                     self.reg_set(fi, dest, out);
                     return Ok(());
+                }
+                if !args.keywords().is_empty() {
+                    return Err(err_kind(line, "arity", "sort() does not accept keyword arguments"));
                 }
                 if matches!(base, Value::Host(_)) {
                     let out = self.dispatch_host_method(&base, method, args.positional(), line)?;
