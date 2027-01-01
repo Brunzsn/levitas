@@ -2,6 +2,26 @@
 
 use super::*;
 
+/// Run `f` while holding the process-wide environment lock shared with
+/// `std.env`.
+///
+/// Every read of a process environment variable and every child spawn in this
+/// crate must run inside this guard (or via `spawn_command`) so concurrent
+/// script mutations across isolate threads cannot race them.
+pub(crate) fn with_env_lock<R>(f: impl FnOnce() -> R) -> R {
+    let _guard = levitas_std_util::lock_environment();
+    f()
+}
+
+/// Spawn `command` while holding the shared process-wide environment lock.
+///
+/// `Command::spawn` snapshots the inherited environment and resolves the
+/// program through `PATH`; guarding it prevents concurrent `std.env.set`/
+/// `std.env.remove` calls from racing that snapshot on Unix.
+pub(crate) fn spawn_command(command: &mut Command) -> std::io::Result<Child> {
+    with_env_lock(|| command.spawn())
+}
+
 pub(crate) fn configure_command(command: &mut Command, common: &CommonOptions) {
     if let Some(cwd) = &common.cwd {
         command.current_dir(cwd);
@@ -38,19 +58,25 @@ pub(crate) fn kill_process_tree(child: &mut Child) -> std::io::Result<()> {
     let pid = child.id();
     #[cfg(windows)]
     let tree_killed = {
-        let taskkill = std::env::var_os("SystemRoot")
-            .map(|root| PathBuf::from(root).join("System32").join("taskkill.exe"))
-            .filter(|path| path.is_file())
-            .unwrap_or_else(|| PathBuf::from("taskkill"));
-        Command::new(taskkill)
-            .arg("/F")
-            .arg("/T")
-            .arg("/PID")
-            .arg(pid.to_string())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
+        // SystemRoot is read under the same lock that guards spawning the
+        // taskkill child, so concurrent std.env mutations cannot race either.
+        let spawned = with_env_lock(|| {
+            let taskkill = std::env::var_os("SystemRoot")
+                .map(|root| PathBuf::from(root).join("System32").join("taskkill.exe"))
+                .filter(|path| path.is_file())
+                .unwrap_or_else(|| PathBuf::from("taskkill"));
+            Command::new(taskkill)
+                .arg("/F")
+                .arg("/T")
+                .arg("/PID")
+                .arg(pid.to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+        });
+        spawned
+            .and_then(|mut child| child.wait())
             .map(|status| status.success())
             .unwrap_or(false)
     };
@@ -63,8 +89,8 @@ pub(crate) fn kill_process_tree(child: &mut Child) -> std::io::Result<()> {
         } else {
             None
         };
-        kill_path
-            .and_then(|kill| {
+        let spawned = kill_path.and_then(|kill| {
+            with_env_lock(|| {
                 Command::new(kill)
                     .arg("-KILL")
                     .arg("--")
@@ -72,9 +98,12 @@ pub(crate) fn kill_process_tree(child: &mut Child) -> std::io::Result<()> {
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
-                    .status()
-                    .ok()
+                    .spawn()
             })
+            .ok()
+        });
+        spawned
+            .and_then(|mut child| child.wait().ok())
             .map(|status| status.success())
             .unwrap_or(false)
     };
@@ -150,8 +179,8 @@ pub(crate) fn path_has_separator(program: &str) -> bool {
 const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
 
 #[cfg(windows)]
-pub(crate) fn windows_extensions() -> Vec<String> {
-    let raw = std::env::var_os("PATHEXT")
+fn parse_windows_extensions(raw: Option<std::ffi::OsString>) -> Vec<String> {
+    let raw = raw
         .and_then(|value| value.into_string().ok())
         .unwrap_or_else(|| DEFAULT_PATHEXT.to_string());
     let mut extensions: Vec<String> = raw
@@ -172,17 +201,45 @@ pub(crate) fn windows_extensions() -> Vec<String> {
     extensions
 }
 
-pub(crate) fn find_executable_in_dir(dir: &Path, program: &str) -> Option<PathBuf> {
+/// Environment inputs for one executable lookup, snapshotted while holding the
+/// shared process-wide environment lock so lookups cannot race `std.env`
+/// mutations and `PATH`/`PATHEXT` come from the same snapshot.
+struct LookupEnvironment {
+    path: Option<std::ffi::OsString>,
+    #[cfg(windows)]
+    extensions: Vec<String>,
+}
+
+#[cfg(windows)]
+fn snapshot_lookup_environment() -> LookupEnvironment {
+    with_env_lock(|| LookupEnvironment {
+        path: std::env::var_os("PATH"),
+        extensions: parse_windows_extensions(std::env::var_os("PATHEXT")),
+    })
+}
+
+#[cfg(not(windows))]
+fn snapshot_lookup_environment() -> LookupEnvironment {
+    with_env_lock(|| LookupEnvironment {
+        path: std::env::var_os("PATH"),
+    })
+}
+
+fn find_executable_in_dir(
+    dir: &Path,
+    program: &str,
+    env: &LookupEnvironment,
+) -> Option<PathBuf> {
     #[cfg(windows)]
     {
         // An explicit extension is tried verbatim; a bare name is resolved
-        // through PATHEXT (and also tried verbatim as a fallback).
+        // through the PATHEXT snapshot (and also tried verbatim as a fallback).
         let has_extension = Path::new(program).extension().is_some();
         if has_extension {
             let path = dir.join(program);
             return candidate_is_executable(&path).then_some(path);
         }
-        for extension in windows_extensions() {
+        for extension in &env.extensions {
             let path = dir.join(format!("{}{}", program, extension));
             if candidate_is_executable(&path) {
                 return Some(path);
@@ -196,6 +253,7 @@ pub(crate) fn find_executable_in_dir(dir: &Path, program: &str) -> Option<PathBu
     }
     #[cfg(not(windows))]
     {
+        let _ = env;
         let path = dir.join(program);
         if candidate_is_executable(&path) {
             Some(path)
@@ -206,6 +264,7 @@ pub(crate) fn find_executable_in_dir(dir: &Path, program: &str) -> Option<PathBu
 }
 
 pub(crate) fn find_executable(program: &str) -> Option<PathBuf> {
+    let env = snapshot_lookup_environment();
     if path_has_separator(program) {
         let path = Path::new(program);
         if candidate_is_executable(path) {
@@ -213,7 +272,7 @@ pub(crate) fn find_executable(program: &str) -> Option<PathBuf> {
         }
         #[cfg(windows)]
         if path.extension().is_none() {
-            for extension in windows_extensions() {
+            for extension in &env.extensions {
                 let candidate = PathBuf::from(format!("{}{}", program, extension));
                 if candidate_is_executable(&candidate) {
                     return Some(candidate);
@@ -222,9 +281,9 @@ pub(crate) fn find_executable(program: &str) -> Option<PathBuf> {
         }
         return None;
     }
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        if let Some(found) = find_executable_in_dir(&dir, program) {
+    let path_var = env.path.as_ref()?;
+    for dir in std::env::split_paths(path_var) {
+        if let Some(found) = find_executable_in_dir(&dir, program, &env) {
             return Some(found);
         }
     }
@@ -254,7 +313,25 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         std::fs::write(dir.join("foo.exe.bat"), b"@echo off\r\n").expect("write fixture");
-        assert_eq!(find_executable_in_dir(&dir, "foo.exe"), None);
+        let env = snapshot_lookup_environment();
+        assert_eq!(find_executable_in_dir(&dir, "foo.exe", &env), None);
         std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn pathext_parse_handles_defaults_prefixes_and_empty_entries() {
+        let defaults: Vec<String> = [".COM", ".EXE", ".BAT", ".CMD"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(parse_windows_extensions(None), defaults.clone());
+        assert_eq!(
+            parse_windows_extensions(Some(std::ffi::OsString::from(""))),
+            defaults
+        );
+        assert_eq!(
+            parse_windows_extensions(Some(std::ffi::OsString::from(" exe ; .BAT;;foo "))),
+            vec![".exe".to_string(), ".BAT".to_string(), ".foo".to_string()]
+        );
     }
 }
