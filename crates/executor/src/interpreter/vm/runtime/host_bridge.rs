@@ -81,6 +81,18 @@ impl Interpreter {
                 SliceResult::Failed(host_err(line, &e))
             }
             Poll::Pending => {
+                // poll may have re-entered the engine (through HostContext)
+                // and requested cancellation of this task while the pending
+                // op was temporarily taken out of the runtime. Re-check
+                // before re-arming so that request is delivered instead of
+                // stranding the scheduler waiting for a wake that may never
+                // come.
+                if Self::vm_runtime_unmasked_pending(runtime) {
+                    pending.op.cancel();
+                    self.vm_unregister_host_waker(&pending.waker);
+                    drop(pending);
+                    return SliceResult::Failed(Self::vm_cancelled_error(line));
+                }
                 runtime.borrow_mut().host_op = Some(pending);
                 SliceResult::Suspended
             }
