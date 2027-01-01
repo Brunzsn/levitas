@@ -27,7 +27,9 @@ pub(crate) fn get_attribute(base: &Value, name: &str, line: usize) -> IResult<Va
         },
         Value::Record(rec) => {
             let pos = record_field_position(rec, name, line)?;
-            Ok(rec.fields[pos].clone())
+            rec.fields.get(pos).cloned().ok_or_else(|| {
+                err_kind(line, "key", format!("record {} has no field '{}'", rec.typ.name(), name))
+            })
         }
         Value::Error(payload) if name == "message" => Ok(payload.message_value()),
         Value::Error(payload) if name == "kind" => Ok(payload.kind_value()),
@@ -103,8 +105,17 @@ pub(crate) fn descend_mut<'a>(cur: &'a mut Value, seg: SegRef<'_>, line: usize) 
             Value::EnumValue(ev) => Err(enum_cannot_access(name, ev.enum_type().name(), line)),
             Value::Record(rec) => {
                 let pos = record_field_position(rec, name, line)?;
+                if pos >= rec.fields.len() {
+                    return Err(err_kind(
+                        line,
+                        "key",
+                        format!("record {} has no field '{}'", rec.typ.name(), name),
+                    ));
+                }
                 let rec = cur.make_record_mut().map_err(|e| err_kind(line, "type", e))?;
-                Ok(&mut rec.fields[pos])
+                rec.fields.get_mut(pos).ok_or_else(|| {
+                    err_kind(line, "key", format!("record {} has no field '{}'", rec.typ.name(), name))
+                })
             }
             Value::Error(_) => Err(err_kind(line, "immutable", format!("cannot access '.{}' on {}", name, cur.type_name()))),
             other => Err(err_kind(line, "type", format!("cannot access '.{}' on {}", name, other.type_name()))),
@@ -147,8 +158,22 @@ pub(crate) fn set_final(parent: &mut Value, seg: SegRef<'_>, value: Value, line:
             Value::EnumValue(ev) => Err(err_kind(line, "immutable", format!("cannot assign '.{}' on {} (enum values are immutable; construct a new value)", name, ev.enum_type().name()))),
             Value::Record(rec) => {
                 let pos = record_field_position(rec, name, line)?;
+                if pos >= rec.fields.len() {
+                    return Err(err_kind(
+                        line,
+                        "key",
+                        format!("record {} has no field '{}'", rec.typ.name(), name),
+                    ));
+                }
                 let rec = parent.make_record_mut().map_err(|e| err_kind(line, "type", e))?;
-                rec.fields[pos] = value;
+                let Some(slot) = rec.fields.get_mut(pos) else {
+                    return Err(err_kind(
+                        line,
+                        "key",
+                        format!("record {} has no field '{}'", rec.typ.name(), name),
+                    ));
+                };
+                *slot = value;
                 Ok(())
             }
             Value::Error(_) => Err(err_kind(line, "immutable", format!("cannot assign '.{}' on {}", name, parent.type_name()))),
