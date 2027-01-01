@@ -7,7 +7,7 @@ mod common;
 use common::{run_cli_in, stderr, stdout, TempProject};
 use levitas_plugin_loader::{library_filename, PluginModule};
 use levitas_plugin_test_support::{
-    collision_fixture_library, entry_panic_fixture_library, fixture_library,
+    arity_fixture_library, collision_fixture_library, entry_panic_fixture_library, fixture_library,
     protocol_close_fixture_library, protocol_next_fixture_library,
     signature_panic_fixture_library,
 };
@@ -569,6 +569,46 @@ fn plugin_loader_rejects_host_type_protocol_method_collisions() {
         "{}",
         err.message()
     );
+}
+
+#[test]
+fn plugin_loader_rejects_unbounded_arity_metadata_before_typecheck_or_call() {
+    let path = arity_fixture_library().expect("build lvbadarity fixture");
+    let err = match PluginModule::load(&path, "lvbadarity") {
+        Ok(_) => panic!("unbounded arity metadata must be rejected by PluginModule::load"),
+        Err(err) => err,
+    };
+    assert_eq!(err.kind(), "host");
+    assert!(
+        err.message().contains("invalid arity for export 'huge'")
+            && err.message().contains("exceeds maximum supported arity"),
+        "{}",
+        err.message()
+    );
+
+    // The static check gate and runtime import path reject the plugin at load
+    // time instead of materializing an unbounded callable signature.
+    let project = TempProject::new("plugin_bad_arity");
+    project.write("levitas.toml", "");
+    project.write("main.lv", "print(\"before\")\nimport lvbadarity\n");
+    let dest = project.dir.join("src").join(library_filename("lvbadarity"));
+    std::fs::create_dir_all(dest.parent().expect("src dir")).expect("create src");
+    std::fs::copy(&path, &dest).expect("copy lvbadarity fixture");
+
+    for args in [
+        vec!["check", "--root", project.dir.to_str().expect("root"), "main.lv"],
+        vec!["run", "main.lv"],
+    ] {
+        let out = run_cli_in(&args, &project.dir, None);
+        assert_eq!(out.status.code(), Some(1), "args={args:?} stderr={}", stderr(&out));
+        assert_eq!(stdout(&out), "", "args={args:?}");
+        let err = stderr(&out);
+        assert!(
+            err.contains("invalid arity for export 'huge'")
+                && err.contains("exceeds maximum supported arity"),
+            "args={args:?} stderr={err}"
+        );
+    }
 }
 
 #[test]

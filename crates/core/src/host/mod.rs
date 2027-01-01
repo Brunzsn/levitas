@@ -81,6 +81,58 @@ mod tests {
     }
 
     #[test]
+    fn arity_bounds_reject_unbounded_ranges_and_describe_lazily() {
+        assert!(Arity::Exact(MAX_ARITY).validate().is_ok());
+        assert!(Arity::Range(0, Some(MAX_ARITY)).validate().is_ok());
+        assert!(Arity::Range(MAX_ARITY, None).validate().is_ok());
+        assert!(Arity::Any.validate().is_ok());
+        assert!(Arity::Exact(MAX_ARITY + 1).validate().is_err());
+        assert!(Arity::Range(0, Some(MAX_ARITY + 1)).validate().is_err());
+        assert!(Arity::Range(MAX_ARITY + 1, None).validate().is_err());
+        assert!(Arity::Range(3, Some(1)).validate().is_err());
+
+        // Wide ranges summarize instead of allocating every count.
+        let huge = Arity::Range(0, Some(usize::MAX));
+        assert_eq!(huge.describe(), format!("between 0 and {}", usize::MAX));
+        let err = Arity::Range(1_000_000, Some(usize::MAX)).check("f", 7).unwrap_err();
+        assert_eq!(err.kind(), "arity");
+        assert_eq!(
+            err.message(),
+            format!("f() expects between 1000000 and {} argument(s), got 7", usize::MAX)
+        );
+        assert!(err.message().len() < 128);
+        assert_eq!(
+            Arity::Range(1_000_000, Some(1_000_000_000)).describe(),
+            "between 1000000 and 1000000000"
+        );
+
+        // Signature arity validation must also stay bounded for huge metadata.
+        let fixed = NativeCallableSig::new([], NativeType::Int);
+        let err = fixed
+            .validate_for_arity(Arity::Range(0, Some(MAX_ARITY)))
+            .unwrap_err();
+        assert!(err.contains("between 0 and 1024"), "{err}");
+        assert!(err.len() < 256, "{err}");
+        let err = fixed
+            .validate_for_arity(Arity::Range(0, Some(usize::MAX)))
+            .unwrap_err();
+        assert!(err.contains("maximum supported arity"), "{err}");
+        assert!(err.len() < 256, "{err}");
+        let variadic = NativeCallableSig::variadic(NativeType::Any, NativeType::Int);
+        assert!(variadic.validate_for_arity(Arity::Range(MAX_ARITY + 1, None)).is_err());
+        assert!(variadic.validate_for_arity(Arity::Range(0, None)).is_ok());
+
+        // Callback function types reject oversized variadic minimums.
+        let callback = NativeFunctionType::new(vec![], NativeType::Int).with_variadic(
+            NativeVariadic::with_min(NativeType::Int, MAX_ARITY + 1),
+        );
+        assert!(callback.validate().is_err());
+        let callback_ok = NativeFunctionType::new(vec![], NativeType::Int)
+            .with_variadic(NativeVariadic::with_min(NativeType::Int, MAX_ARITY));
+        assert!(callback_ok.validate().is_ok());
+    }
+
+    #[test]
     fn conversions_are_checked() {
         assert_eq!(Value::int(-5).as_i64().unwrap(), -5);
         let e = Value::float(1.0).as_i64().unwrap_err();

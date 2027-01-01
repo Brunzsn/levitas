@@ -78,6 +78,19 @@ impl From<crate::error::RuntimeError> for HostError {
 
 pub type NativeResult = Result<Value, HostError>;
 
+/// Largest declared arity accepted for native and plugin callables.
+///
+/// The bound is far above any realistic native signature while keeping static
+/// signature construction a small constant. Arity metadata is validated at
+/// registration/load so a descriptor cannot force unbounded static signature
+/// construction or diagnostic allocation; `Arity::describe` also summarizes
+/// arbitrarily wide ranges even for unvalidated values.
+pub const MAX_ARITY: usize = 1024;
+
+/// Bounded arities up to this many argument counts are spelled out
+/// (`0 or 1 or 2`); wider ranges summarize as `between MIN and MAX`.
+const RANGE_DESCRIBE_ENUM_LIMIT: usize = 16;
+
 /// Declared argument count of a native callable (SPEC 7.1/8/10.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arity {
@@ -99,18 +112,36 @@ impl Arity {
     pub fn describe(&self) -> String {
         match *self {
             Arity::Exact(n) => n.to_string(),
-            Arity::Range(min, Some(max)) => (min..=max).map(|n| n.to_string()).collect::<Vec<_>>().join(" or "),
+            Arity::Range(min, Some(max)) => describe_bounded_range(min, max),
             Arity::Range(min, None) => format!("at least {}", min),
             Arity::Any => "any number of".to_string(),
         }
     }
     pub fn validate(&self) -> Result<(), HostError> {
-        if let Arity::Range(min, Some(max)) = *self {
-            if max < min {
-                return Err(HostError::host(format!("invalid arity range: minimum {} is greater than maximum {}", min, max)));
+        let bounded = |n: usize| {
+            if n > MAX_ARITY {
+                Err(HostError::host(format!(
+                    "invalid arity: {} exceeds maximum supported arity {}",
+                    n, MAX_ARITY
+                )))
+            } else {
+                Ok(())
             }
+        };
+        match *self {
+            Arity::Exact(n) => bounded(n),
+            Arity::Range(min, Some(max)) => {
+                if max < min {
+                    return Err(HostError::host(format!(
+                        "invalid arity range: minimum {} is greater than maximum {}",
+                        min, max
+                    )));
+                }
+                bounded(max)
+            }
+            Arity::Range(min, None) => bounded(min),
+            Arity::Any => Ok(()),
         }
-        Ok(())
     }
     pub fn check(&self, name: &str, got: usize) -> Result<(), HostError> {
         if self.allows(got) {
@@ -118,5 +149,25 @@ impl Arity {
         } else {
             Err(HostError::arity(format!("{}() expects {} argument(s), got {}", name, self.describe(), got)))
         }
+    }
+}
+
+fn describe_bounded_range(min: usize, max: usize) -> String {
+    if max < min {
+        // Invalid range constructed outside validation: keep the previous
+        // empty enumeration instead of panicking on max - min.
+        return String::new();
+    }
+    if max - min < RANGE_DESCRIBE_ENUM_LIMIT {
+        let mut out = String::new();
+        for n in min..=max {
+            if n != min {
+                out.push_str(" or ");
+            }
+            out.push_str(&n.to_string());
+        }
+        out
+    } else {
+        format!("between {} and {}", min, max)
     }
 }
