@@ -907,26 +907,14 @@ fn div_numbers(a: Number, b: Number, line: usize) -> IResult<Value> {
     }
 }
 
-/// `**` always produces a float (f64 power) for both int/int and float/float;
-/// there is no integer exact-power result or overflow path (SPEC 5.2).
-/// Non-negative integer exponents use exponentiation by squaring, and the
-/// common `x ** 2.0` case uses one rounded multiply; both produce the same
-/// f64 result without the general libm powf cost.
+/// `**` always produces a float via `f64::powf` for both int/int and
+/// float/float; there is no integer exact-power result or overflow path
+/// (SPEC 5.2). Keep the exact `powf` call: Rust does not guarantee that
+/// `powi` or a direct multiply rounds identically to `powf`.
 fn pow_numbers(a: Number, b: Number, _line: usize) -> IResult<Value> {
     match (a, b) {
-        (Number::Int(x), Number::Int(y)) => {
-            let base = x as f64;
-            let result = if (0..=i32::MAX as i64).contains(&y) {
-                base.powi(y as i32)
-            } else {
-                base.powf(y as f64)
-            };
-            Ok(Value::float(result))
-        }
-        (Number::Float(x), Number::Float(y)) => {
-            let result = if y == 2.0 { x * x } else { x.powf(y) };
-            Ok(Value::float(result))
-        }
+        (Number::Int(x), Number::Int(y)) => Ok(Value::float((x as f64).powf(y as f64))),
+        (Number::Float(x), Number::Float(y)) => Ok(Value::float(x.powf(y))),
         _ => unreachable!("same-type numeric pair checked by caller"),
     }
 }
@@ -1464,5 +1452,73 @@ mod tests {
         assert_eq!(find_bytes(&haystack, &needle), None);
         haystack.push(b'c');
         assert_eq!(find_bytes(&haystack, &needle), Some(100_000));
+    }
+
+    #[test]
+    fn power_uses_spec_powf_for_int_and_float_operands() {
+        fn pow_values(l: Value, r: Value) -> f64 {
+            match apply_binary(BinaryOp::Pow, &l, &r, 1).expect("power") {
+                Value::Number(Number::Float(f)) => f,
+                other => panic!("expected float result, got {}", other.repr()),
+            }
+        }
+
+        // int/int: non-negative exponents up to i32::MAX previously took a
+        // powi path. SPEC 5.2 requires (base as f64).powf(exp as f64); compare
+        // bits so any re-introduced shortcut that rounds differently fails on
+        // targets/toolchains where powi and powf diverge.
+        let int_bases = [
+            0i64, 1, -1, 2, -2, 3, -3, 7, -10, 10, 123456789, -123456789,
+            9007199254740993, -9007199254740993, i64::MAX, i64::MIN, i64::MIN + 1,
+            i64::MAX - 1,
+        ];
+        let int_exps = [
+            0i64, 1, 2, 3, 4, 5, 10, 31, 32, 62, 63, 64, 100, 399, 1024,
+            i32::MAX as i64, i32::MAX as i64 + 1, 1 << 40, i64::MAX,
+            -1, -2, -3, -100, i32::MIN as i64, i64::MIN,
+        ];
+        for &x in &int_bases {
+            for &y in &int_exps {
+                let got = pow_values(Value::int(x), Value::int(y));
+                let want = (x as f64).powf(y as f64);
+                assert_eq!(
+                    got.to_bits(), want.to_bits(),
+                    "{x} ** {y}: got {got:?}, want {want:?}"
+                );
+            }
+        }
+        for x in -50i64..=50 {
+            for y in 0..=40i64 {
+                let got = pow_values(Value::int(x), Value::int(y));
+                let want = (x as f64).powf(y as f64);
+                assert_eq!(
+                    got.to_bits(), want.to_bits(),
+                    "{x} ** {y}: got {got:?}, want {want:?}"
+                );
+            }
+        }
+
+        // float/float: y == 2.0 previously used x * x; it must also use powf,
+        // including for NaN payload/sign and zero/subnormal inputs.
+        let float_bases = [
+            f64::NEG_INFINITY, -1e308, -2.5, -1.0, -0.5, -0.0, 0.0, 0.5, 1.0,
+            1.5, 2.0, 3.0, 10.0, 1e154, 1e308, f64::INFINITY, f64::NAN, -f64::NAN,
+            f64::from_bits(1), f64::MIN_POSITIVE, f64::from_bits(0x7ff123456789abcd),
+            f64::from_bits(0xfff123456789abcd),
+        ];
+        let float_exps = [
+            0.0, 1.0, 2.0, 3.0, 0.5, -0.5, -1.0, -2.0, 3.5, 1e300, -1e300,
+            f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -0.0,
+        ];
+        for &x in &float_bases {
+            for &y in &float_exps {
+                let got = pow_values(Value::float(x), Value::float(y));
+                let want = x.powf(y);
+                assert_eq!(
+                    got.to_bits(), want.to_bits(),
+                    "{x:?} ** {y:?}: got {got:?}, want {want:?}"
+                );
+            }
+        }
     }
 }

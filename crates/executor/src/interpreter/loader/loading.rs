@@ -8,6 +8,7 @@ use crate::interpreter::{host_err, Interpreter};
 use levitas_analysis::bindings::collect_block_bindings;
 use levitas_core::error::{err_kind, IResult};
 use levitas_syntax::ast::{Stmt, StmtKind};
+use levitas_syntax::snapshot::{ModuleSnapshot, SnapshotResolution};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
@@ -138,7 +139,14 @@ pub(in crate::interpreter) fn validate_import_decls(stmts: &[Stmt], decls: &[Imp
 }
 
 impl Interpreter {
-    pub(in crate::interpreter) fn load_module_graph(&mut self, loaded: &mut Vec<LoadedModule>, stack: &mut LoadStack, dotted: &str, root: &Path) -> IResult<usize> {
+    pub(in crate::interpreter) fn load_module_graph(
+        &mut self,
+        loaded: &mut Vec<LoadedModule>,
+        stack: &mut LoadStack,
+        dotted: &str,
+        root: &Path,
+        snapshot: &ModuleSnapshot,
+    ) -> IResult<usize> {
         let segments: Vec<&str> = dotted.split('.').collect();
         let is_native_name = segments.first() == Some(&"std") || self.loader.native_modules.contains_key(dotted);
         if is_native_name {
@@ -165,6 +173,56 @@ impl Interpreter {
                 .map_err(|err| err_kind(0, "value", format!("module '{}': {}", dotted, err)))?;
             loaded.push(LoadedModule { id, stmts: Vec::new(), decls: Vec::new() });
             return Ok(id);
+        }
+        // Execute the module graph observed by the compile gate instead of
+        // re-reading source files from disk (which may have changed since).
+        if let Some(resolution) = snapshot.resolution(dotted) {
+            match resolution {
+                SnapshotResolution::Source(index) => {
+                    let source = snapshot.source(index).ok_or_else(|| {
+                        err_kind(0, "value", "internal error: module snapshot source missing")
+                    })?;
+                    let identity = source.identity.clone();
+                    let stmts = source.stmts.clone();
+                    if let Some(pos) = stack.position(&identity) {
+                        let mut names: Vec<String> = stack.frames[pos..].iter().map(|f| f.display.clone()).collect();
+                        names.push(stack.frames[pos].display.clone());
+                        return Err(err_kind(0, "value", format!("circular import: {}", names.join(" -> "))));
+                    }
+                    if let Some(id) = self.loader.module_cache.get(&identity) { return Ok(*id); }
+                    let id = self
+                        .loader
+                        .alloc_module_env(dotted.to_string(), Rc::from(identity.as_str()));
+                    let pos = loaded.len();
+                    loaded.push(LoadedModule { id, stmts, decls: Vec::new() });
+                    let decls = extract_import_decls(&loaded[pos].stmts);
+                    loaded[pos].decls = decls;
+                    stack.push(LoadFrame { identity: identity.clone(), display: dotted.to_string() });
+                    for i in 0..loaded[pos].decls.len() {
+                        let dep_dotted = loaded[pos].decls[i].dotted.clone();
+                        let dep_id = self.load_module_graph(loaded, stack, &dep_dotted, root, snapshot)?;
+                        loaded[pos].decls[i].dep_id = Some(dep_id);
+                    }
+                    stack.pop();
+                    self.loader.module_cache.insert(identity, id);
+                    return Ok(id);
+                }
+                SnapshotResolution::Plugin => {
+                    if segments.len() == 1 && dotted != "std" {
+                        let plugin_identity = format!("native:{}", dotted);
+                        if let Some(id) = self.loader.module_cache.get(&plugin_identity) {
+                            return Ok(*id);
+                        }
+                        if let Some(path) = self.loader.resolve_plugin_path(dotted, root) {
+                            let id = self.materialize_dynamic_plugin(dotted, &path).map_err(|e| host_err(0, &e))?;
+                            loaded.push(LoadedModule { id, stmts: Vec::new(), decls: Vec::new() });
+                            return Ok(id);
+                        }
+                    }
+                    let mapped = mapped_module_path(root, &segments);
+                    return Err(err_kind(0, "io", format!("module '{}' not found (expected {})", dotted, mapped.display())));
+                }
+            }
         }
         let mapped = mapped_module_path(root, &segments);
         let canonical = match std::fs::canonicalize(&mapped) {
@@ -218,7 +276,7 @@ impl Interpreter {
         stack.push(LoadFrame { identity: identity.clone(), display: dotted.to_string() });
         for i in 0..loaded[pos].decls.len() {
             let dep_dotted = loaded[pos].decls[i].dotted.clone();
-            let dep_id = self.load_module_graph(loaded, stack, &dep_dotted, root)?;
+            let dep_id = self.load_module_graph(loaded, stack, &dep_dotted, root, snapshot)?;
             loaded[pos].decls[i].dep_id = Some(dep_id);
         }
         stack.pop();
@@ -226,11 +284,11 @@ impl Interpreter {
         Ok(id)
     }
 
-    pub(in crate::interpreter) fn prepare_repl_imports(&mut self, stmts: &[Stmt], decls: &[ImportDeclInfo]) -> IResult<(Vec<LoadedModule>, Vec<ImportDeclInfo>)> {
+    pub(in crate::interpreter) fn prepare_repl_imports(&mut self, stmts: &[Stmt], decls: &[ImportDeclInfo], snapshot: &ModuleSnapshot) -> IResult<(Vec<LoadedModule>, Vec<ImportDeclInfo>)> {
         validate_import_decls(stmts, decls)?;
         let mut loaded: Vec<LoadedModule> = Vec::new();
         let mut resolved: Vec<ImportDeclInfo> = decls.to_vec();
-        let result = self.prepare_repl_imports_inner(decls, &mut loaded, &mut resolved);
+        let result = self.prepare_repl_imports_inner(decls, &mut loaded, &mut resolved, snapshot);
         if result.is_err() {
             // Do not leave failed (never-initialized) modules in the session
             // cache: their statements live only in this call's `loaded` vec,
@@ -243,11 +301,11 @@ impl Interpreter {
         result.map(|()| (loaded, resolved))
     }
 
-    pub(in crate::interpreter) fn prepare_repl_imports_inner(&mut self, decls: &[ImportDeclInfo], loaded: &mut Vec<LoadedModule>, resolved: &mut Vec<ImportDeclInfo>) -> IResult<()> {
+    pub(in crate::interpreter) fn prepare_repl_imports_inner(&mut self, decls: &[ImportDeclInfo], loaded: &mut Vec<LoadedModule>, resolved: &mut Vec<ImportDeclInfo>, snapshot: &ModuleSnapshot) -> IResult<()> {
         let root = self.loader.project_root.clone();
         let mut stack = LoadStack::with_root(LoadFrame { identity: "repl:root".to_string(), display: "main".to_string() });
         for decl in resolved.iter_mut() {
-            let dep_id = self.load_module_graph(loaded, &mut stack, &decl.dotted.clone(), &root)?;
+            let dep_id = self.load_module_graph(loaded, &mut stack, &decl.dotted.clone(), &root, snapshot)?;
             decl.dep_id = Some(dep_id);
         }
         for lm in loaded.iter() {

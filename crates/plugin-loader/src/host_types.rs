@@ -35,7 +35,7 @@ impl Drop for PluginHostPayload {
             let drop_fn = self.drop;
             let ptr = self.ptr;
             self.ptr = null_mut();
-            drop_fn(ptr);
+            catch_plugin_panic(|| drop_fn(ptr));
         }
     }
 }
@@ -371,8 +371,10 @@ fn dispatch_display(
 
 fn cleanup_buffer(buffer: &mut LvBuffer) {
     if let Some(free) = buffer.free {
-        if !buffer.ptr.is_null() {
-            free(buffer.ptr, buffer.len);
+        let ptr = buffer.ptr;
+        let len = buffer.len;
+        if !ptr.is_null() {
+            catch_plugin_panic(|| free(ptr, len));
         }
         buffer.ptr = null_mut();
         buffer.len = 0;
@@ -567,7 +569,8 @@ fn dispatch_transfer(
     if status != LV_OK {
         if let Some(drop_fn) = out.drop {
             if !out.ptr.is_null() {
-                drop_fn(out.ptr);
+                let ptr = out.ptr;
+                catch_plugin_panic(|| drop_fn(ptr));
             }
         }
         return Err(context_error(&mut cctx, "plugin transfer failed".to_string()));

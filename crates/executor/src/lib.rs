@@ -3,6 +3,7 @@
 mod interpreter;
 
 pub use levitas_core::error::{IResult, RuntimeError};
+pub use levitas_syntax::snapshot::{ModuleSnapshot, SnapshotResolution, SnapshotSource};
 pub use interpreter::Interpreter;
 pub use interpreter::vm;
 pub use interpreter::transfer::{

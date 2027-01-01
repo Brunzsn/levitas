@@ -1,4 +1,5 @@
 use levitas_syntax::ast::*;
+use levitas_syntax::snapshot::ModuleSnapshot;
 use levitas_core::error::{err_kind, IResult, RuntimeError};
 use levitas_core::ops::{compare_values, resolve_index, to_byte};
 use levitas_core::host::{

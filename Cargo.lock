@@ -420,6 +420,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "levitas-plugin-panic-entry-fixture"
+version = "0.1.0"
+dependencies = [
+ "levitas-plugin",
+]
+
+[[package]]
+name = "levitas-plugin-panic-signature-fixture"
+version = "0.1.0"
+dependencies = [
+ "levitas-plugin",
+]
+
+[[package]]
 name = "levitas-plugin-protocol-close-fixture"
 version = "0.1.0"
 dependencies = [
