@@ -851,10 +851,14 @@ impl<'w> Checker<'w> {
             );
             return;
         }
-        let mut trial = self.solver.clone();
-        match crate::solve::unify(&l, &r, &mut trial, self.world) {
+        if l == r {
+            self.check_constraints_at(&l, Constraints::EQ, site);
+            return;
+        }
+        let cp = self.solver.checkpoint();
+        match crate::solve::unify(&l, &r, &mut self.solver, self.world) {
             Ok(unified) => {
-                self.solver = trial;
+                self.solver.commit(cp);
                 let unified = self.resolve(&unified);
                 if unified == Ty::Any {
                     return;
@@ -863,10 +867,13 @@ impl<'w> Checker<'w> {
                 return;
             }
             Err(UnifyError::Constraint(bad, c)) => {
+                self.solver.rollback(cp);
                 self.emit_type_error(site, UnifyError::Constraint(bad, c));
                 return;
             }
-            Err(_) => {}
+            Err(_) => {
+                self.solver.rollback(cp);
+            }
         }
         // Optional widening: `T` matches `T?` and `none` matches any optional.
         let widen = match (&l, &r) {
@@ -874,27 +881,31 @@ impl<'w> Checker<'w> {
             (Ty::None, _) | (_, Ty::None) => None,
             (Ty::Optional(_), _) => {
                 let Ty::Optional(inner) = &l else { unreachable!() };
-                let mut trial = self.solver.clone();
-                match crate::solve::unify(inner, &r, &mut trial, self.world) {
+                let cp = self.solver.checkpoint();
+                match crate::solve::unify(inner, &r, &mut self.solver, self.world) {
                     Ok(t) => {
-                        self.solver = trial;
+                        self.solver.commit(cp);
                         Some(Ty::optional(t))
                     }
                     Err(e) => {
                         let _ = e;
+                        self.solver.rollback(cp);
                         None
                     }
                 }
             }
             (_, Ty::Optional(_)) => {
                 let Ty::Optional(inner) = &r else { unreachable!() };
-                let mut trial = self.solver.clone();
-                match crate::solve::unify(&l, inner, &mut trial, self.world) {
+                let cp = self.solver.checkpoint();
+                match crate::solve::unify(&l, inner, &mut self.solver, self.world) {
                     Ok(t) => {
-                        self.solver = trial;
+                        self.solver.commit(cp);
                         Some(Ty::optional(t))
                     }
-                    Err(_) => None,
+                    Err(_) => {
+                        self.solver.rollback(cp);
+                        None
+                    }
                 }
             }
             _ => None,
@@ -913,19 +924,26 @@ impl<'w> Checker<'w> {
         if self.reject_any(&l, site, None) || self.reject_any(&r, site, None) {
             return;
         }
-        let mut trial = self.solver.clone();
-        match crate::solve::unify(&l, &r, &mut trial, self.world) {
+        if l == r {
+            self.check_constraints_at(&l, Constraints::ORD, site);
+            return;
+        }
+        let cp = self.solver.checkpoint();
+        match crate::solve::unify(&l, &r, &mut self.solver, self.world) {
             Ok(unified) => {
-                self.solver = trial;
+                self.solver.commit(cp);
                 let unified = self.resolve(&unified);
                 self.check_constraints_at(&unified, Constraints::ORD, site);
                 return;
             }
             Err(UnifyError::Constraint(bad, c)) => {
+                self.solver.rollback(cp);
                 self.emit_type_error(site, UnifyError::Constraint(bad, c));
                 return;
             }
-            Err(_) => {}
+            Err(_) => {
+                self.solver.rollback(cp);
+            }
         }
         if is_numeric_pair(&l, &r) {
             let path = self.path_string();
@@ -1018,13 +1036,14 @@ impl<'w> Checker<'w> {
                     (Ty::String, Ty::String) => Ty::String,
                     (Ty::Bytes, Ty::Bytes) => Ty::Bytes,
                     (Ty::List(a), Ty::List(b)) => {
-                        let mut trial = self.solver.clone();
-                        match crate::solve::unify(a, b, &mut trial, self.world) {
+                        let cp = self.solver.checkpoint();
+                        match crate::solve::unify(a, b, &mut self.solver, self.world) {
                             Ok(t) => {
-                                self.solver = trial;
+                                self.solver.commit(cp);
                                 Ty::list(self.resolve(&t))
                             }
                             Err(err) => {
+                                self.solver.rollback(cp);
                                 self.emit_type_error(site, err);
                                 Ty::list(self.resolve(a))
                             }
@@ -2626,8 +2645,10 @@ impl<'w> Checker<'w> {
         if a == b {
             return true;
         }
-        let mut trial = self.solver.clone();
-        crate::solve::unify(&a, &b, &mut trial, self.world).is_ok()
+        let cp = self.solver.checkpoint();
+        let ok = crate::solve::unify(&a, &b, &mut self.solver, self.world).is_ok();
+        self.solver.rollback(cp);
+        ok
     }
 }
 

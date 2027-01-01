@@ -33,9 +33,26 @@ pub struct VarInfo {
     pub bottom_only: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct SolverCheckpoint {
+    vars_len: usize,
+    undo_len: usize,
+}
+
+#[derive(Debug, Clone)]
+struct UndoVar {
+    index: usize,
+    binding: Option<Ty>,
+    constraints: Constraints,
+    bottom_only: bool,
+    reported: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Solver {
     pub vars: Vec<VarInfo>,
+    undo: Vec<UndoVar>,
+    active_checkpoints: usize,
 }
 
 impl Solver {
@@ -49,6 +66,72 @@ impl Solver {
             bottom_only: false,
         });
         Ty::Var(id)
+    }
+
+    /// Begin a speculative transaction. Mutations to existing variables are
+    /// logged until the outermost transaction is committed or rolled back;
+    /// newly allocated variables are reclaimed by rollback via truncation.
+    pub fn checkpoint(&mut self) -> SolverCheckpoint {
+        self.active_checkpoints += 1;
+        SolverCheckpoint {
+            vars_len: self.vars.len(),
+            undo_len: self.undo.len(),
+        }
+    }
+
+    /// Keep the mutations made since `checkpoint`.
+    pub fn commit(&mut self, _checkpoint: SolverCheckpoint) {
+        debug_assert!(self.active_checkpoints > 0);
+        self.active_checkpoints = self.active_checkpoints.saturating_sub(1);
+        if self.active_checkpoints == 0 {
+            self.undo.clear();
+        }
+    }
+
+    /// Undo the mutations made since `checkpoint` and reclaim variables
+    /// allocated after it.
+    pub fn rollback(&mut self, checkpoint: SolverCheckpoint) {
+        debug_assert!(self.active_checkpoints > 0);
+        while self.undo.len() > checkpoint.undo_len {
+            let entry = self.undo.pop().expect("undo entry");
+            if entry.index < checkpoint.vars_len {
+                if let Some(var) = self.vars.get_mut(entry.index) {
+                    var.binding = entry.binding;
+                    var.constraints = entry.constraints;
+                    var.bottom_only = entry.bottom_only;
+                    var.reported = entry.reported;
+                }
+            }
+        }
+        self.vars.truncate(checkpoint.vars_len);
+        self.active_checkpoints = self.active_checkpoints.saturating_sub(1);
+        if self.active_checkpoints == 0 {
+            self.undo.clear();
+        }
+    }
+
+    fn log_var(&mut self, index: usize) {
+        if self.active_checkpoints == 0 {
+            return;
+        }
+        let Some(var) = self.vars.get(index) else {
+            return;
+        };
+        let entry = UndoVar {
+            index,
+            binding: var.binding.clone(),
+            constraints: var.constraints,
+            bottom_only: var.bottom_only,
+            reported: var.reported,
+        };
+        self.undo.push(entry);
+    }
+
+    /// Mutable access to an existing variable that participates in the
+    /// active transaction undo log (when one is open).
+    pub(crate) fn var_mut(&mut self, index: usize) -> Option<&mut VarInfo> {
+        self.log_var(index);
+        self.vars.get_mut(index)
     }
 }
 
@@ -335,7 +418,7 @@ fn check_one_constraint(
     let ty = deref(solver, ty);
     match &ty {
         Ty::Var(id) => {
-            let Some(info) = solver.vars.get_mut(*id as usize) else {
+            let Some(info) = solver.var_mut(*id as usize) else {
                 return Err((ty.clone(), constraint));
             };
             info.constraints = info.constraints.union(constraint);
@@ -465,7 +548,7 @@ pub fn check_constraints(
             // once to avoid partially constraining it before binding.
             let resolved = deref(solver, ty);
             if let Ty::Var(id) = resolved {
-                let Some(info) = solver.vars.get_mut(id as usize) else {
+                let Some(info) = solver.var_mut(id as usize) else {
                     return Err((resolved, constraints));
                 };
                 let merged = info.constraints.union(constraints);
@@ -497,13 +580,13 @@ fn bind_var(
         if other == id {
             return Ok(Ty::Var(id));
         }
-        let Some(other_info) = solver.vars.get_mut(other as usize) else {
+        let Some(other_info) = solver.var_mut(other as usize) else {
             return Err(UnifyError::Mismatch(Ty::Var(other), Ty::Var(id)));
         };
         // Merge constraints onto the surviving variable.
         other_info.constraints = other_info.constraints.union(var_constraints);
         other_info.bottom_only |= bottom_only;
-        if let Some(info) = solver.vars.get_mut(id as usize) {
+        if let Some(info) = solver.var_mut(id as usize) {
             info.binding = Some(Ty::Var(other));
         }
         return Ok(Ty::Var(other));
@@ -517,12 +600,12 @@ fn bind_var(
     if let Err((bad, c)) = check_constraints(&ty, var_constraints, solver, world) {
         // Bind anyway to prevent cascading diagnostics from repeating the
         // same constraint failure on later uses of this type variable.
-        if let Some(info) = solver.vars.get_mut(id as usize) {
+        if let Some(info) = solver.var_mut(id as usize) {
             info.binding = Some(ty.clone());
         }
         return Err(UnifyError::Constraint(bad, c));
     }
-    if let Some(info) = solver.vars.get_mut(id as usize) {
+    if let Some(info) = solver.var_mut(id as usize) {
         info.binding = Some(ty.clone());
     }
     Ok(deref(solver, &ty))
@@ -613,14 +696,14 @@ fn unify_inner(
     let b = deref(solver, b);
     match (&a, &b) {
         (Ty::Never, Ty::Var(y)) => {
-            let Some(info) = solver.vars.get_mut(*y as usize) else {
+            let Some(info) = solver.var_mut(*y as usize) else {
                 return Err(UnifyError::Mismatch(a, b));
             };
             info.bottom_only = true;
             Ok(Ty::Var(*y))
         }
         (Ty::Var(x), Ty::Never) => {
-            let Some(info) = solver.vars.get_mut(*x as usize) else {
+            let Some(info) = solver.var_mut(*x as usize) else {
                 return Err(UnifyError::Mismatch(a, b));
             };
             info.bottom_only = true;
@@ -705,7 +788,7 @@ fn assign_inner(
         // Bottom is assignable to every type without constraining an
         // unbound target variable; later non-bottom uses determine its type.
         if let Ty::Var(ve) = e {
-            let Some(info) = solver.vars.get_mut(ve as usize) else {
+            let Some(info) = solver.var_mut(ve as usize) else {
                 return Err(UnifyError::Mismatch(e, a));
             };
             info.bottom_only = true;
@@ -865,5 +948,67 @@ pub fn join_types(
             Err(e) => Err(e),
         },
         _ => unify_inner(&a, &b, solver, world),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn origin() -> VarOrigin {
+        VarOrigin {
+            module_id: 0,
+            path: None,
+            line: 1,
+            col: 1,
+            span: None,
+            message: String::new(),
+        }
+    }
+
+    #[test]
+    fn solver_rollback_restores_existing_vars_and_reclaims_new_vars() {
+        let mut solver = Solver::default();
+        let Ty::Var(id) = solver.fresh_var(Constraints::NONE, origin()) else {
+            panic!("fresh_var must return a variable");
+        };
+        let cp = solver.checkpoint();
+        {
+            let var = solver.var_mut(id as usize).expect("variable exists");
+            var.binding = Some(Ty::Int);
+            var.constraints = Constraints::ORD;
+            var.bottom_only = true;
+        }
+        let Ty::Var(new_id) = solver.fresh_var(Constraints::NONE, origin()) else {
+            panic!("fresh_var must return a variable");
+        };
+        solver.var_mut(new_id as usize).expect("new variable").binding = Some(Ty::String);
+        solver.rollback(cp);
+        assert_eq!(solver.vars.len(), 1);
+        let var = &solver.vars[id as usize];
+        assert!(var.binding.is_none());
+        assert_eq!(var.constraints, Constraints::NONE);
+        assert!(!var.bottom_only);
+    }
+
+    #[test]
+    fn solver_inner_commit_stays_undoable_by_outer_rollback() {
+        let mut solver = Solver::default();
+        let Ty::Var(first) = solver.fresh_var(Constraints::NONE, origin()) else {
+            panic!("fresh_var must return a variable");
+        };
+        let outer = solver.checkpoint();
+        solver.var_mut(first as usize).expect("first").binding = Some(Ty::Int);
+        let inner = solver.checkpoint();
+        let Ty::Var(second) = solver.fresh_var(Constraints::NONE, origin()) else {
+            panic!("fresh_var must return a variable");
+        };
+        solver.var_mut(second as usize).expect("second").binding = Some(Ty::Float);
+        solver.commit(inner);
+        assert_eq!(solver.vars.len(), 2);
+        assert_eq!(solver.vars[second as usize].binding, Some(Ty::Float));
+        solver.rollback(outer);
+        assert_eq!(solver.vars.len(), 1);
+        assert!(solver.vars[first as usize].binding.is_none());
     }
 }

@@ -511,40 +511,60 @@ impl<'w> Checker<'w> {
         }
     }
 
-    fn instantiate_candidate_in_solver(
+    fn filter_shape_by_resolved_args<'a>(
         &self,
-        cand: &OverloadCandidate,
-        solver: &mut Solver,
+        shape: &[&'a OverloadCandidate],
+        args: &[CallArg],
+        resolved_arg_tys: &[Ty],
         site: Site,
-    ) -> FuncType {
-        let mut map = std::collections::HashMap::new();
-        for p in &cand.type_params {
-            let id = solver.vars.len() as u32;
-            solver.vars.push(crate::solve::VarInfo {
-                binding: None,
-                constraints: p.constraints,
-                origin: VarOrigin {
-                    module_id: self.checking_module_id,
-                    path: self.module.path.clone(),
-                    line: site.line,
-                    col: site.col,
-                    span: site.span,
-                    message: String::new(),
-                },
-                reported: true,
-                bottom_only: false,
-            });
-            map.insert(p.id, Ty::Var(id));
+    ) -> Vec<&'a OverloadCandidate> {
+        if resolved_arg_tys.iter().any(ty_contains_solver_var) {
+            return shape.to_vec();
         }
-        let mut sig = cand.sig.clone();
-        for p in &mut sig.params {
-            p.ty = crate::world::subst(&p.ty, &map);
+        let mut kept: Vec<&OverloadCandidate> = Vec::new();
+        for cand in shape {
+            let mut scratch = Solver::default();
+            let sig = instantiate_candidate_in_solver_raw(
+                self.checking_module_id,
+                &self.module.path,
+                cand,
+                &mut scratch,
+                site,
+            );
+            let mut ok = true;
+            let mut pos_idx = 0usize;
+            for (ai, arg) in args.iter().enumerate() {
+                let target = if let Some(kw) = &arg.keyword {
+                    sig.params
+                        .iter()
+                        .find(|p| p.name.as_deref() == Some(kw.as_str()))
+                        .map(|p| p.ty.clone())
+                } else if pos_idx < sig.params.len() {
+                    Some(sig.params[pos_idx].ty.clone())
+                } else {
+                    sig.variadic.as_ref().map(|r| r.ty.clone())
+                };
+                if arg.keyword.is_none() {
+                    pos_idx += 1;
+                }
+                let Some(target) = target else {
+                    ok = false;
+                    break;
+                };
+                if assign(&resolved_arg_tys[ai], &target, &mut scratch, self.world).is_err() {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                kept.push(*cand);
+            }
         }
-        if let Some(r) = &mut sig.variadic {
-            r.ty = crate::world::subst(&r.ty, &map);
+        if kept.is_empty() {
+            shape.to_vec()
+        } else {
+            kept
         }
-        sig.ret = crate::world::subst(&sig.ret, &map);
-        sig
     }
 
     fn resolve_overload_call(
@@ -595,14 +615,29 @@ impl<'w> Checker<'w> {
             arg_tys.push(self.check_expr(&arg.expr, None));
         }
         let expected_res = expected.map(|e| self.resolve(e));
+        let resolved_arg_tys: Vec<Ty> = arg_tys.iter().map(|t| self.resolve(t)).collect();
+        let filtered = self.filter_shape_by_resolved_args(&shape, args, &resolved_arg_tys, site);
+        if !filtered.is_empty() {
+            shape = filtered;
+        }
+        if shape.len() == 1 && expected_res.is_none() {
+            let cand = shape[0];
+            return self.commit_overload(cand, args, &arg_tys, site, name);
+        }
         let mut compatible: Vec<(usize, Ty)> = Vec::new();
         for (ci, cand) in shape.iter().enumerate() {
-            let mut trial = self.solver.clone();
-            let sig = self.instantiate_candidate_in_solver(cand, &mut trial, site);
+            let cp = self.solver.checkpoint();
+            let sig = instantiate_candidate_in_solver_raw(
+                self.checking_module_id,
+                &self.module.path,
+                cand,
+                &mut self.solver,
+                site,
+            );
             let mut ok = true;
             let mut pos_idx = 0usize;
             for (ai, arg) in args.iter().enumerate() {
-                let actual = self.resolve(&arg_tys[ai]);
+                let actual = resolved_arg_tys[ai].clone();
                 let target = if let Some(kw) = &arg.keyword {
                     sig.params
                         .iter()
@@ -613,33 +648,34 @@ impl<'w> Checker<'w> {
                 } else {
                     sig.variadic.as_ref().map(|r| r.ty.clone())
                 };
-                if !arg.keyword.is_some() {
+                if arg.keyword.is_none() {
                     pos_idx += 1;
                 }
                 let Some(target) = target else {
                     ok = false;
                     break;
                 };
-                if assign(&actual, &target, &mut trial, self.world).is_err() {
+                if assign(&actual, &target, &mut self.solver, self.world).is_err() {
                     ok = false;
                     break;
                 }
             }
+            let mut result_for_commit = None;
             if ok {
                 let result = if sig.is_async { Ty::task(sig.ret.clone()) } else { sig.ret.clone() };
                 if let Some(exp) = &expected_res {
-                    let mut trial_exp = trial.clone();
-                    if assign(&result, exp, &mut trial_exp, self.world).is_err() {
+                    if assign(&result, exp, &mut self.solver, self.world).is_err() {
                         ok = false;
-                    } else {
-                        trial = trial_exp;
                     }
                 }
                 if ok {
-                    compatible.push((ci, self.resolve(&result)));
+                    result_for_commit = Some(result);
                 }
             }
-            let _ = trial;
+            self.solver.rollback(cp);
+            if let Some(result) = result_for_commit {
+                compatible.push((ci, self.resolve(&result)));
+            }
         }
         if compatible.len() == 1 {
             let (ci, _) = compatible[0];
@@ -679,11 +715,18 @@ impl<'w> Checker<'w> {
         // against each shape-compatible candidate.
         let mut emitted = false;
         for cand in &shape {
-            let mut trial = self.solver.clone();
-            let sig = self.instantiate_candidate_in_solver(cand, &mut trial, site);
+            let cp = self.solver.checkpoint();
+            let sig = instantiate_candidate_in_solver_raw(
+                self.checking_module_id,
+                &self.module.path,
+                cand,
+                &mut self.solver,
+                site,
+            );
             let mut pos_idx = 0usize;
+            let mut failures: Vec<(usize, UnifyError, Ty)> = Vec::new();
             for (ai, arg) in args.iter().enumerate() {
-                let actual = self.resolve(&arg_tys[ai]);
+                let actual = resolved_arg_tys[ai].clone();
                 let target = if let Some(kw) = &arg.keyword {
                     sig.params
                         .iter()
@@ -694,34 +737,40 @@ impl<'w> Checker<'w> {
                 } else {
                     sig.variadic.as_ref().map(|r| r.ty.clone())
                 };
-                if !arg.keyword.is_some() {
+                if arg.keyword.is_none() {
                     pos_idx += 1;
                 }
                 let Some(target) = target else { continue };
-                if let Err(err) = assign(&actual, &target, &mut trial, self.world) {
-                    let site_arg = Site::line(arg.expr.line);
-                    match err {
-                        UnifyError::Constraint(bad, c) => {
-                            self.emit_type_error(site_arg, UnifyError::Constraint(bad, c));
-                        }
-                        _ => {
-                            let path = self.path_string();
-                            let d = TypeDiagnostic::error(
-                                path,
-                                site_arg.line,
-                                site_arg.col,
-                                site_arg.span,
-                                format!(
-                                    "no overload of '{}' matches argument: expected {}, found {}",
-                                    name, target, actual
-                                ),
-                            )
-                            .with_type_notes(&target.to_string(), &actual.to_string());
-                            self.diagnostics.push(d);
-                        }
-                    }
-                    emitted = true;
+                if let Err(err) = assign(&actual, &target, &mut self.solver, self.world) {
+                    failures.push((ai, err, target.clone()));
                 }
+            }
+            self.solver.rollback(cp);
+            for (ai, err, target) in failures {
+                let arg = &args[ai];
+                let site_arg = Site::line(arg.expr.line);
+                let actual = resolved_arg_tys[ai].clone();
+                match err {
+                    UnifyError::Constraint(bad, c) => {
+                        self.emit_type_error(site_arg, UnifyError::Constraint(bad, c));
+                    }
+                    _ => {
+                        let path = self.path_string();
+                        let d = TypeDiagnostic::error(
+                            path,
+                            site_arg.line,
+                            site_arg.col,
+                            site_arg.span,
+                            format!(
+                                "no overload of '{}' matches argument: expected {}, found {}",
+                                name, target, actual
+                            ),
+                        )
+                        .with_type_notes(&target.to_string(), &actual.to_string());
+                        self.diagnostics.push(d);
+                    }
+                }
+                emitted = true;
             }
         }
         if !emitted {
@@ -954,6 +1003,81 @@ impl<'w> Checker<'w> {
             SpecialFn::Builtin(_) => Ty::task(ret),
         }
     }
+}
+
+fn instantiate_candidate_in_solver_raw(
+    checking_module_id: usize,
+    module_path: &Option<String>,
+    cand: &OverloadCandidate,
+    solver: &mut Solver,
+    site: Site,
+) -> FuncType {
+    let mut map = std::collections::HashMap::new();
+    for p in &cand.type_params {
+        let id = solver.vars.len() as u32;
+        solver.vars.push(crate::solve::VarInfo {
+            binding: None,
+            constraints: p.constraints,
+            origin: VarOrigin {
+                module_id: checking_module_id,
+                path: module_path.clone(),
+                line: site.line,
+                col: site.col,
+                span: site.span,
+                message: String::new(),
+            },
+            reported: true,
+            bottom_only: false,
+        });
+        map.insert(p.id, Ty::Var(id));
+    }
+    let mut sig = cand.sig.clone();
+    for p in &mut sig.params {
+        p.ty = crate::world::subst(&p.ty, &map);
+    }
+    if let Some(r) = &mut sig.variadic {
+        r.ty = crate::world::subst(&r.ty, &map);
+    }
+    sig.ret = crate::world::subst(&sig.ret, &map);
+    sig
+}
+
+fn ty_contains_solver_var(ty: &Ty) -> bool {
+    match ty {
+        Ty::Var(_) => true,
+        Ty::List(t)
+        | Ty::Task(t)
+        | Ty::Channel(t)
+        | Ty::Cell(t)
+        | Ty::Iterator(t)
+        | Ty::Optional(t) => ty_contains_solver_var(t),
+        Ty::Map(k, v) => ty_contains_solver_var(k) || ty_contains_solver_var(v),
+        Ty::Record(_, _, args) | Ty::Enum(_, _, args) => args.iter().any(ty_contains_solver_var),
+        Ty::Function(sig) => sig_contains_solver_var(sig),
+        Ty::GenericFn(info) => sig_contains_solver_var(&info.sig),
+        Ty::Overload(info) => info.candidates.iter().any(|c| sig_contains_solver_var(&c.sig)),
+        Ty::None
+        | Ty::Bool
+        | Ty::Int
+        | Ty::Float
+        | Ty::String
+        | Ty::Bytes
+        | Ty::Error
+        | Ty::Never
+        | Ty::Any
+        | Ty::Host(_)
+        | Ty::GenericParam { .. }
+        | Ty::Module { .. } => false,
+    }
+}
+
+fn sig_contains_solver_var(sig: &FuncType) -> bool {
+    sig.params.iter().any(|p| ty_contains_solver_var(&p.ty))
+        || sig
+            .variadic
+            .as_ref()
+            .is_some_and(|rest| ty_contains_solver_var(&rest.ty))
+        || ty_contains_solver_var(&sig.ret)
 }
 
 fn strip_parens_expr(mut expr: &Expr) -> &Expr {

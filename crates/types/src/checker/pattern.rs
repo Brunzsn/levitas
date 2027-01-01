@@ -267,8 +267,10 @@ impl<'w> Checker<'w> {
             return true;
         }
         if matches!(a, Ty::Var(_)) || matches!(b, Ty::Var(_)) {
-            let mut trial = self.solver.clone();
-            return crate::solve::unify(&a, &b, &mut trial, self.world).is_ok();
+            let cp = self.solver.checkpoint();
+            let ok = crate::solve::unify(&a, &b, &mut self.solver, self.world).is_ok();
+            self.solver.rollback(cp);
+            return ok;
         }
         if matches!(a, Ty::GenericParam { .. }) || matches!(b, Ty::GenericParam { .. }) {
             return matches!((&a, &b), (Ty::GenericParam { id: i, .. }, Ty::GenericParam { id: j, .. }) if i == j);
@@ -284,8 +286,10 @@ impl<'w> Checker<'w> {
                 }
             }
         }
-        let mut trial = self.solver.clone();
-        crate::solve::unify(&a, &b, &mut trial, self.world).is_ok()
+        let cp = self.solver.checkpoint();
+        let ok = crate::solve::unify(&a, &b, &mut self.solver, self.world).is_ok();
+        self.solver.rollback(cp);
+        ok
     }
 
     /// Assign a pattern/destructuring/loop binding, following function-wide

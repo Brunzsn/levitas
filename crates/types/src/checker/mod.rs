@@ -893,7 +893,7 @@ impl<'w> Checker<'w> {
     }
 
     pub fn bind_bottom_never(&mut self, id: u32) {
-        if let Some(var) = self.solver.vars.get_mut(id as usize) {
+        if let Some(var) = self.solver.var_mut(id as usize) {
             var.binding = Some(Ty::Never);
             var.bottom_only = true;
         }
@@ -920,7 +920,7 @@ impl<'w> Checker<'w> {
                 _ => break,
             }
         }
-        if let Some(var) = self.solver.vars.get_mut(root as usize) {
+        if let Some(var) = self.solver.var_mut(root as usize) {
             var.binding = None;
         }
         match crate::solve::assign(new_ty, &Ty::Var(root), &mut self.solver, self.world) {
@@ -957,7 +957,9 @@ impl<'w> Checker<'w> {
                 continue;
             }
             let origin = self.solver.vars[idx].origin.clone();
-            self.solver.vars[idx].reported = true;
+            if let Some(var) = self.solver.var_mut(idx) {
+                var.reported = true;
+            }
             self.diagnostics.push(TypeDiagnostic::error(
                 origin.path,
                 origin.line,
@@ -1007,6 +1009,47 @@ impl<'w> Checker<'w> {
         (sig, args)
     }
 
+    fn assign_overload_candidate_to_expected(
+        &mut self,
+        cand: &crate::ty::OverloadCandidate,
+        expected: &FuncType,
+        site: Site,
+    ) -> Result<(), UnifyError> {
+        let mut map = HashMap::new();
+        for p in &cand.type_params {
+            let id = self.solver.vars.len() as u32;
+            self.solver.vars.push(crate::solve::VarInfo {
+                binding: None,
+                constraints: p.constraints,
+                origin: VarOrigin {
+                    module_id: self.checking_module_id,
+                    path: self.module.path.clone(),
+                    line: site.line,
+                    col: site.col,
+                    span: site.span,
+                    message: String::new(),
+                },
+                reported: true,
+                bottom_only: false,
+            });
+            map.insert(p.id, Ty::Var(id));
+        }
+        let mut sig = cand.sig.clone();
+        for p in &mut sig.params {
+            p.ty = subst(&p.ty, &map);
+        }
+        if let Some(r) = &mut sig.variadic {
+            r.ty = subst(&r.ty, &map);
+        }
+        sig.ret = subst(&sig.ret, &map);
+        assign(
+            &Ty::Function(Rc::new(sig)),
+            &Ty::Function(Rc::new(expected.clone())),
+            &mut self.solver,
+            self.world,
+        )
+    }
+
     /// Convert generic/overload values when assigned/compared against an
     /// expected concrete function type. Returns Ok(true) when handled, Ok(false)
     /// when the argument is not generic/overload.
@@ -1030,11 +1073,11 @@ impl<'w> Checker<'w> {
                     ));
                 }
                 if trial {
-                    let mut solver = self.solver.clone();
+                    let cp = self.solver.checkpoint();
                     let mut map = HashMap::new();
                     for p in &g.type_params {
-                        let id = solver.vars.len() as u32;
-                        solver.vars.push(crate::solve::VarInfo {
+                        let id = self.solver.vars.len() as u32;
+                        self.solver.vars.push(crate::solve::VarInfo {
                             binding: None,
                             constraints: p.constraints,
                             origin: VarOrigin {
@@ -1058,7 +1101,9 @@ impl<'w> Checker<'w> {
                         r.ty = subst(&r.ty, &map);
                     }
                     sig.ret = subst(&sig.ret, &map);
-                    assign(&Ty::Function(Rc::new(sig)), &Ty::Function(Rc::new(expected.clone())), &mut solver, self.world)?;
+                    let assigned = assign(&Ty::Function(Rc::new(sig)), &Ty::Function(Rc::new(expected.clone())), &mut self.solver, self.world);
+                    self.solver.rollback(cp);
+                    assigned?;
                     Ok(true)
                 } else {
                     let (sig, _) = self.instantiate_func_type(&g.type_params, &g.sig, site, &g.name);
@@ -1067,96 +1112,40 @@ impl<'w> Checker<'w> {
                 }
             }
             Ty::Overload(o) => {
-                let mut solver = self.solver.clone();
-                let mut matched = false;
-                for cand in &o.candidates {
-                    let mut trial_solver = solver.clone();
-                    let mut map = HashMap::new();
-                    for p in &cand.type_params {
-                        let id = trial_solver.vars.len() as u32;
-                        trial_solver.vars.push(crate::solve::VarInfo {
-                            binding: None,
-                            constraints: p.constraints,
-                            origin: VarOrigin {
-                                module_id: self.checking_module_id,
-                                path: self.module.path.clone(),
-                                line: site.line,
-                                col: site.col,
-                                span: site.span,
-                                message: String::new(),
-                            },
-                            reported: true,
-                            bottom_only: false,
-                        });
-                        map.insert(p.id, Ty::Var(id));
-                    }
-                    let mut sig = cand.sig.clone();
-                    for p in &mut sig.params {
-                        p.ty = subst(&p.ty, &map);
-                    }
-                    if let Some(r) = &mut sig.variadic {
-                        r.ty = subst(&r.ty, &map);
-                    }
-                    sig.ret = subst(&sig.ret, &map);
-                    if assign(&Ty::Function(Rc::new(sig)), &Ty::Function(Rc::new(expected.clone())), &mut trial_solver, self.world).is_ok() {
-                        if matched {
+                let mut matched: Option<usize> = None;
+                for (ci, cand) in o.candidates.iter().enumerate() {
+                    let cp = self.solver.checkpoint();
+                    let assigned = self.assign_overload_candidate_to_expected(cand, expected, site);
+                    self.solver.rollback(cp);
+                    if assigned.is_ok() {
+                        if matched.is_some() {
                             return Err(UnifyError::Mismatch(
                                 Ty::Function(Rc::new(expected.clone())),
                                 actual,
                             ));
                         }
-                        matched = true;
-                        solver = trial_solver;
+                        matched = Some(ci);
                     }
                 }
-                if matched {
-                    if trial {
-                        Ok(true)
-                    } else {
-                        // Commit the solving constraints of the chosen
-                        // candidate by re-running against the real solver.
-                        for cand in &o.candidates {
-                            let mut trial_solver = self.solver.clone();
-                            let mut map = HashMap::new();
-                            for p in &cand.type_params {
-                                let id = trial_solver.vars.len() as u32;
-                                trial_solver.vars.push(crate::solve::VarInfo {
-                                    binding: None,
-                                    constraints: p.constraints,
-                                    origin: VarOrigin {
-                                        module_id: self.checking_module_id,
-                                        path: self.module.path.clone(),
-                                        line: site.line,
-                                        col: site.col,
-                                        span: site.span,
-                                        message: String::new(),
-                                    },
-                                    reported: true,
-                                    bottom_only: false,
-                                });
-                                map.insert(p.id, Ty::Var(id));
-                            }
-                            let mut sig = cand.sig.clone();
-                            for p in &mut sig.params {
-                                p.ty = subst(&p.ty, &map);
-                            }
-                            if let Some(r) = &mut sig.variadic {
-                                r.ty = subst(&r.ty, &map);
-                            }
-                            sig.ret = subst(&sig.ret, &map);
-                            if assign(&Ty::Function(Rc::new(sig)), &Ty::Function(Rc::new(expected.clone())), &mut trial_solver, self.world).is_ok() {
-                                self.solver = trial_solver;
-                                return Ok(true);
-                            }
-                        }
-                        Ok(true)
-                    }
-                } else {
-                    Err(UnifyError::Mismatch(
+                let Some(ci) = matched else {
+                    return Err(UnifyError::Mismatch(
                         Ty::Function(Rc::new(expected.clone())),
                         actual,
-                    ))
+                    ));
+                };
+                if trial {
+                    return Ok(true);
                 }
+                // Commit the solving constraints of the chosen candidate by
+                // re-running against the real solver.
+                let cp = self.solver.checkpoint();
+                let assigned = self.assign_overload_candidate_to_expected(&o.candidates[ci], expected, site);
+                if assigned.is_ok() {
+                    self.solver.commit(cp);
+                } else {
+                    self.solver.rollback(cp);
+                }
+                Ok(true)
             }
             _ => Ok(false),
         }
