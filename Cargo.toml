@@ -25,6 +25,7 @@ members = [
     "crates/plugin-panic-signature-fixture",
     "crates/plugin-loader",
     "crates/plugin-test-support",
+    "crates/project",
     "crates/repl",
     "crates/stdlib",
     "crates/syntax",
@@ -36,7 +37,7 @@ members = [
 default-members = ["crates/cli"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [workspace.dependencies]
@@ -44,6 +45,7 @@ levitas = { path = "crates/levitas" }
 levitas-abi = { path = "crates/abi" }
 levitas-plugin = { path = "crates/plugin" }
 levitas-plugin-loader = { path = "crates/plugin-loader" }
+levitas-project = { path = "crates/project" }
 levitas-plugin-test-support = { path = "crates/plugin-test-support" }
 levitas-core = { path = "crates/core" }
 levitas-diagnostics = { path = "crates/diagnostics" }

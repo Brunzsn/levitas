@@ -344,6 +344,9 @@ impl<'w> Checker<'w> {
                     for (export_name, binding) in items {
                         if let Some(ty) = interface.exports.get(export_name).cloned() {
                             self.module.import_bindings.push(binding.clone());
+                            if decl.reexport {
+                                self.module.reexports.insert(binding.clone());
+                            }
                             self.module.globals.insert(
                                 binding.clone(),
                                 GlobalBinding {
@@ -358,6 +361,9 @@ impl<'w> Checker<'w> {
                             );
                         } else if let Some(export) = interface.types.get(export_name).cloned() {
                             self.module.import_bindings.push(binding.clone());
+                            if decl.reexport {
+                                self.module.reexports.insert(binding.clone());
+                            }
                             self.module.imported_types.insert(binding.clone(), export.clone());
                             self.module.globals.insert(
                                 binding.clone(),
@@ -375,6 +381,9 @@ impl<'w> Checker<'w> {
                             // Untyped dynamic plugin boundary: import binds an
                             // `any` value that must be narrowed before use.
                             self.module.import_bindings.push(binding.clone());
+                            if decl.reexport {
+                                self.module.reexports.insert(binding.clone());
+                            }
                             self.module.globals.insert(
                                 binding.clone(),
                                 GlobalBinding {

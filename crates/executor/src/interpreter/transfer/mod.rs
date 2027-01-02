@@ -519,6 +519,16 @@ impl Interpreter {
             return Ok(*id);
         }
         let Some(module) = self.loader.native_modules.get(dotted).cloned() else {
+            if let Some((path, descriptor, identity, display)) =
+                self.loader.plugin_native_artifacts.get(dotted).cloned()
+            {
+                return self.materialize_plugin_native(
+                    &display,
+                    &identity,
+                    &descriptor,
+                    &path,
+                );
+            }
             // Dynamic plugin modules are not pre-registered: resolve them in
             // the destination isolate under its inherited plugin policy and
             // project root, materializing fresh per-isolate exports (SPEC 10.8).

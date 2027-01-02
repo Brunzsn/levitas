@@ -259,11 +259,11 @@ dependencies = [
 
 [[package]]
 name = "lang-bench"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "levitas"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "levitas-core",
  "levitas-executor",
@@ -276,18 +276,18 @@ dependencies = [
 
 [[package]]
 name = "levitas-abi"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "levitas-analysis"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "levitas-syntax",
 ]
 
 [[package]]
 name = "levitas-bench"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "criterion",
  "levitas",
@@ -303,7 +303,7 @@ dependencies = [
 
 [[package]]
 name = "levitas-bytecode"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "levitas-analysis",
  "levitas-core",
@@ -314,7 +314,7 @@ dependencies = [
 
 [[package]]
 name = "levitas-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "levitas",
  "levitas-core",
@@ -324,6 +324,7 @@ dependencies = [
  "levitas-lint",
  "levitas-plugin-loader",
  "levitas-plugin-test-support",
+ "levitas-project",
  "levitas-repl",
  "levitas-syntax",
  "levitas-test",
@@ -332,15 +333,15 @@ dependencies = [
 
 [[package]]
 name = "levitas-core"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "levitas-diagnostics"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "levitas-executor"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "levitas-analysis",
  "levitas-bytecode",
@@ -354,7 +355,7 @@ dependencies = [
 
 [[package]]
 name = "levitas-fmt"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "levitas-diagnostics",
  "levitas-syntax",
@@ -362,7 +363,7 @@ dependencies = [
 
 [[package]]
 name = "levitas-ir"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "levitas-analysis",
  "levitas-core",
@@ -372,7 +373,7 @@ dependencies = [
 
 [[package]]
 name = "levitas-lint"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "levitas-core",
  "levitas-diagnostics",
@@ -382,7 +383,7 @@ dependencies = [
 
 [[package]]
 name = "levitas-lir"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "levitas-analysis",
  "levitas-core",
@@ -392,35 +393,35 @@ dependencies = [
 
 [[package]]
 name = "levitas-plugin"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "levitas-abi",
 ]
 
 [[package]]
 name = "levitas-plugin-arity-fixture"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "levitas-plugin",
 ]
 
 [[package]]
 name = "levitas-plugin-collision-fixture"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "levitas-plugin",
 ]
 
 [[package]]
 name = "levitas-plugin-fixture"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "levitas-plugin",
 ]
 
 [[package]]
 name = "levitas-plugin-loader"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "levitas-abi",
  "levitas-core",
@@ -428,49 +429,56 @@ dependencies = [
 
 [[package]]
 name = "levitas-plugin-panic-entry-fixture"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "levitas-plugin",
 ]
 
 [[package]]
 name = "levitas-plugin-panic-signature-fixture"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "levitas-plugin",
 ]
 
 [[package]]
 name = "levitas-plugin-protocol-close-fixture"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "levitas-plugin",
 ]
 
 [[package]]
 name = "levitas-plugin-protocol-next-fixture"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "levitas-plugin",
 ]
 
 [[package]]
 name = "levitas-plugin-reserved-host-type-fixture"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "levitas-plugin",
 ]
 
 [[package]]
 name = "levitas-plugin-test-support"
-version = "0.1.0"
+version = "0.2.0"
+dependencies = [
+ "levitas-plugin-loader",
+]
+
+[[package]]
+name = "levitas-project"
+version = "0.2.0"
 dependencies = [
  "levitas-plugin-loader",
 ]
 
 [[package]]
 name = "levitas-repl"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "levitas-core",
  "levitas-executor",
@@ -480,21 +488,21 @@ dependencies = [
 
 [[package]]
 name = "levitas-std-cell"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "levitas-core",
 ]
 
 [[package]]
 name = "levitas-std-channel"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "levitas-core",
 ]
 
 [[package]]
 name = "levitas-std-env"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "levitas-core",
  "levitas-std-util",
@@ -502,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "levitas-std-fs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "levitas-core",
  "levitas-std-test-support",
@@ -511,7 +519,7 @@ dependencies = [
 
 [[package]]
 name = "levitas-std-isolate"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "levitas-core",
  "levitas-std-util",
@@ -519,7 +527,7 @@ dependencies = [
 
 [[package]]
 name = "levitas-std-json"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "levitas-core",
  "levitas-std-test-support",
@@ -527,14 +535,14 @@ dependencies = [
 
 [[package]]
 name = "levitas-std-math"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "levitas-core",
 ]
 
 [[package]]
 name = "levitas-std-process"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "levitas-core",
  "levitas-std-util",
@@ -542,7 +550,7 @@ dependencies = [
 
 [[package]]
 name = "levitas-std-task"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "levitas-core",
  "levitas-std-util",
@@ -550,25 +558,25 @@ dependencies = [
 
 [[package]]
 name = "levitas-std-test-support"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "levitas-std-time"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "levitas-core",
 ]
 
 [[package]]
 name = "levitas-std-util"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "levitas-core",
 ]
 
 [[package]]
 name = "levitas-stdlib"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "levitas-core",
  "levitas-std-cell",
@@ -586,7 +594,7 @@ dependencies = [
 
 [[package]]
 name = "levitas-syntax"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "levitas-core",
  "levitas-diagnostics",
@@ -594,7 +602,7 @@ dependencies = [
 
 [[package]]
 name = "levitas-test"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "levitas-core",
  "levitas-executor",
@@ -604,11 +612,12 @@ dependencies = [
 
 [[package]]
 name = "levitas-types"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "levitas-core",
  "levitas-diagnostics",
  "levitas-plugin-loader",
+ "levitas-project",
  "levitas-syntax",
 ]
 

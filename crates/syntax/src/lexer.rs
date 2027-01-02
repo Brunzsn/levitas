@@ -55,6 +55,7 @@ pub enum TokenKind {
     IsKw,
     ImportKw,
     FromKw,
+    ExportKw,
     AsKw,
     Assign,
     Arrow,
@@ -189,6 +190,7 @@ pub fn describe(kind: &TokenKind) -> String {
         TokenKind::IsKw => "'is'".to_string(),
         TokenKind::ImportKw => "'import'".to_string(),
         TokenKind::FromKw => "'from'".to_string(),
+        TokenKind::ExportKw => "'export'".to_string(),
         TokenKind::AsKw => "'as'".to_string(),
         TokenKind::Newline => "'newline'".to_string(),
 
@@ -976,6 +978,7 @@ impl Lexer<'_> {
                     "is" => TokenKind::IsKw,
                     "import" => TokenKind::ImportKw,
                     "from" => TokenKind::FromKw,
+                    "export" => TokenKind::ExportKw,
                     "as" => TokenKind::AsKw,
                     "if" => TokenKind::If,
                     "elif" => TokenKind::Elif,

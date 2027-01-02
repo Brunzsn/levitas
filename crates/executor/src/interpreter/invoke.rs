@@ -406,12 +406,13 @@ impl Interpreter {
         self.loader.module_cache.retain(|_, id| *id != 0);
         self.loader.module_cache.insert(identity.clone(), 0);
         let mut loaded: Vec<LoadedModule> = vec![LoadedModule { id: 0, stmts: stmts.to_vec(), decls }];
+        self.loader.modules[0].reexport_bindings = super::loader::reexport_names(&loaded[0].decls);
         let mut stack = LoadStack::with_root(LoadFrame { identity: identity.clone(), display: stem.clone() });
         let mut loaded_ids: Vec<usize> = Vec::new();
         let result = (|| -> IResult<()> {
             for i in 0..loaded[0].decls.len() {
                 let dotted = loaded[0].decls[i].dotted.clone();
-                let dep_id = self.load_module_graph(&mut loaded, &mut stack, &dotted, &root, snapshot)?;
+                let dep_id = self.load_module_graph(&mut loaded, &mut stack, Some(&identity), &dotted, &root, snapshot)?;
                 loaded[0].decls[i].dep_id = Some(dep_id);
             }
             for lm in loaded.iter() {
@@ -460,7 +461,7 @@ impl Interpreter {
         // an earlier load/validate failure by the still-owned table.
         let mut loaded_ids: Vec<usize> = Vec::new();
         let result = (|| -> IResult<usize> {
-            let id = self.load_module_graph(&mut loaded, &mut stack, dotted, &root, snapshot)?;
+            let id = self.load_module_graph(&mut loaded, &mut stack, None, dotted, &root, snapshot)?;
             loaded_ids = loaded.iter().map(|m| m.id).collect();
             if self.loader.modules[id].initialized {
                 return Ok(id);

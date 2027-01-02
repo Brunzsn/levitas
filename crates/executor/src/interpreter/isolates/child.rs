@@ -156,6 +156,7 @@ pub(crate) struct IsolateChildConfig {
     native_modules: Vec<SharedNativeDescriptor>,
     dynamic_plugins: bool,
     plugin_search_dirs: Vec<PathBuf>,
+    plugin_native_artifacts: Vec<(String, String, String, String)>,
     host_async_driver: Option<Arc<dyn HostAsyncDriver>>,
     stdio: Option<Arc<std::sync::Mutex<Box<dyn levitas_core::host::ScriptStdio + Send>>>>,
     isolate_spawner: Option<Arc<dyn IsolateSpawner>>,
@@ -180,6 +181,19 @@ impl Interpreter {
                 .collect(),
             dynamic_plugins: self.loader.dynamic_plugins,
             plugin_search_dirs: self.loader.plugin_search_dirs.clone(),
+            plugin_native_artifacts: self
+                .loader
+                .plugin_native_artifacts
+                .values()
+                .map(|(path, descriptor, identity, display)| {
+                    (
+                        path.display().to_string(),
+                        descriptor.clone(),
+                        identity.clone(),
+                        display.clone(),
+                    )
+                })
+                .collect(),
             host_async_driver: self.host_async_driver.clone(),
             stdio: self.stdio.shared_arc(),
             isolate_spawner: self.isolate_spawner.clone(),
@@ -203,6 +217,12 @@ impl Interpreter {
         }
         dest.set_dynamic_plugin_loading(config.dynamic_plugins);
         dest.set_plugin_search_dirs(config.plugin_search_dirs);
+        for (path, descriptor, identity, display) in config.plugin_native_artifacts {
+            dest.loader.plugin_native_artifacts.insert(
+                display.clone(),
+                (PathBuf::from(path), descriptor, identity, display),
+            );
+        }
         dest.set_host_async_driver(config.host_async_driver);
         dest.set_isolate_spawner(config.isolate_spawner);
         dest.set_channel_graph(config.channel_graph);

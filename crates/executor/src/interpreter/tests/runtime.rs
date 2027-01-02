@@ -50,6 +50,7 @@ fn module_init_planning_is_dependency_ordered_at_scale() {
             dotted: format!("m{dep}"),
             kind: ImportKind::Import { binding: binding.to_string() },
             dep_id: Some(dep),
+            reexport: false,
         }
     }
     let mut interp = Interpreter::new();

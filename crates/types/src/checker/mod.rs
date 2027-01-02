@@ -72,6 +72,8 @@ pub(crate) struct ImportDeclSpec {
     pub dep_display: String,
     pub line: usize,
     pub kind: ImportSpecKind,
+    /// True for `export from ... import ...` declarations (SPEC §9.1).
+    pub reexport: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -218,6 +220,7 @@ pub(crate) struct ModuleCtx {
     pub own_types: HashMap<String, TypeExport>,
     pub imported_types: HashMap<String, TypeExport>,
     pub import_bindings: Vec<String>,
+    pub reexports: HashSet<String>,
     pub own_names: HashSet<String>,
     pub predeclared_functions: HashSet<String>,
     pub type_scopes: Vec<HashMap<String, Ty>>,
@@ -239,6 +242,7 @@ impl ModuleCtx {
             own_types: HashMap::new(),
             imported_types: HashMap::new(),
             import_bindings: Vec::new(),
+            reexports: HashSet::new(),
             own_names: HashSet::new(),
             predeclared_functions: HashSet::new(),
             type_scopes: Vec::new(),
@@ -292,6 +296,7 @@ impl<'w> Checker<'w> {
                 own_types: HashMap::new(),
                 imported_types: HashMap::new(),
                 import_bindings: Vec::new(),
+                reexports: HashSet::new(),
                 own_names: HashSet::new(),
                 predeclared_functions: HashSet::new(),
                 type_scopes: Vec::new(),
@@ -325,6 +330,7 @@ impl<'w> Checker<'w> {
             own_types: HashMap::new(),
             imported_types: HashMap::new(),
             import_bindings: Vec::new(),
+            reexports: HashSet::new(),
             own_names: HashSet::new(),
             predeclared_functions: HashSet::new(),
             type_scopes: Vec::new(),

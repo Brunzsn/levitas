@@ -8,8 +8,8 @@ mod plugins;
 mod registry;
 
 pub(in crate::interpreter) use loading::{
-    extract_import_decls, loaded_module_index, validate_import_decls, ImportDeclInfo, ImportKind,
-    LoadFrame, LoadStack, LoadedModule,
+    extract_import_decls, loaded_module_index, reexport_names, validate_import_decls,
+    ImportDeclInfo, ImportKind, LoadFrame, LoadStack, LoadedModule,
 };
 pub(in crate::interpreter) use paths::{
     absolutize_path, canonical_identity, find_project_root_from, strip_verbatim_prefix,
@@ -39,6 +39,10 @@ pub(in crate::interpreter) struct ModuleLoader {
     /// Ordered plugin search directories. Relative entries resolve against
     /// the active project root; absolute entries are used as supplied.
     pub(in crate::interpreter) plugin_search_dirs: Vec<PathBuf>,
+    /// Plugin-declared native modules materialized by the compile gate:
+    /// display name -> (library path, descriptor name, identity, display).
+    /// Inherited by child isolates so per-isolate instances can be created.
+    pub(in crate::interpreter) plugin_native_artifacts: HashMap<String, (PathBuf, String, String, String)>,
     /// Module environment slots reclaimed from evicted uninitialized modules.
     free_module_slots: Vec<usize>,
 }
@@ -56,6 +60,7 @@ impl ModuleLoader {
             project_root_override: None,
             dynamic_plugins: false,
             plugin_search_dirs: Vec::new(),
+            plugin_native_artifacts: HashMap::new(),
             free_module_slots: Vec::new(),
         }
     }
@@ -274,6 +279,16 @@ impl ModuleLoader {
             }
             if let Some(Some(value)) = env.global_slots.get(idx) {
                 exports.push((name.clone(), value.clone()));
+            }
+        }
+        let mut reexports: Vec<String> = env.reexport_bindings.iter().cloned().collect();
+        reexports.sort();
+        for name in reexports {
+            if name.starts_with('_') {
+                continue;
+            }
+            if let Some(value) = env.import_get(&name) {
+                exports.push((name, value.clone()));
             }
         }
         env.set_exports(exports)?;

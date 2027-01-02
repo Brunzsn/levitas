@@ -86,6 +86,8 @@ pub(in crate::interpreter) struct ModuleEnv {
     /// plain-data `from` import, so transfer rebuilds bindings from
     /// this map by module/export identity instead of copying values.
     pub(in crate::interpreter) import_sources: FastHashMap<String, (usize, Option<String>)>,
+    /// Import bindings explicitly re-exported with `export from` (SPEC §9.1).
+    pub(in crate::interpreter) reexport_bindings: std::collections::HashSet<String>,
     /// Dense frozen export storage: names are assigned slots in sorted
     /// name order by `set_exports`, so slot layouts are deterministic and
     /// survive transfer materialization unchanged. `export_index` maps
@@ -122,6 +124,7 @@ impl ModuleEnv {
             import_slot_names: Vec::new(),
             import_index: FastHashMap::default(),
             import_sources: FastHashMap::default(),
+            reexport_bindings: std::collections::HashSet::new(),
             export_slots: Vec::new(),
             export_slot_names: Vec::new(),
             export_index: FastHashMap::default(),
@@ -228,6 +231,7 @@ impl ModuleEnv {
         self.import_slot_names.clear();
         self.import_index.clear();
         self.import_sources.clear();
+        self.reexport_bindings.clear();
     }
 
     pub(in crate::interpreter) fn import_values(&self) -> impl Iterator<Item = &Value> {

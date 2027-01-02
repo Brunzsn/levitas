@@ -66,14 +66,10 @@ pub fn run_io<R: BufRead, W: Write, E: Write>(
     interp.set_project_root(effective_root.clone());
     if plugins_enabled {
         interp.set_dynamic_plugin_loading(true);
-        interp.add_plugin_search_dir(PathBuf::from("src"));
     }
-    let mut checker_options = levitas_types::CheckOptions::new()
+    let checker_options = levitas_types::CheckOptions::new()
         .root(effective_root)
         .dynamic_plugins(plugins_enabled);
-    if plugins_enabled {
-        checker_options = checker_options.plugin_search_dir("src");
-    }
     let mut checker = levitas_types::CheckerSession::new(checker_options);
     let mut buffer = String::new();
     let mut prompt = "lv> ";

@@ -50,6 +50,40 @@ impl Interpreter {
     ) -> Result<usize, HostError> {
         let plugin = PluginModule::load(path, dotted)
             .map_err(|e| HostError::new(e.kind(), e.message()))?;
+        let identity = format!("native:{}", dotted);
+        self.materialize_loaded_plugin(dotted, &identity, plugin)
+    }
+
+    /// Materialize a plugin-declared native module resolved by the compile
+    /// gate (canonical display name and stable identity supplied by the
+    /// snapshot).
+    pub(in crate::interpreter) fn materialize_plugin_native(
+        &mut self,
+        display: &str,
+        identity: &str,
+        descriptor_name: &str,
+        path: &Path,
+    ) -> Result<usize, HostError> {
+        let plugin = PluginModule::load(path, descriptor_name)
+            .map_err(|e| HostError::new(e.kind(), e.message()))?;
+        self.loader.plugin_native_artifacts.insert(
+            display.to_string(),
+            (
+                path.to_path_buf(),
+                descriptor_name.to_string(),
+                identity.to_string(),
+                display.to_string(),
+            ),
+        );
+        self.materialize_loaded_plugin(display, identity, plugin)
+    }
+
+    fn materialize_loaded_plugin(
+        &mut self,
+        display: &str,
+        identity: &str,
+        plugin: PluginModule,
+    ) -> Result<usize, HostError> {
         // Read the host-context borrow only while instantiating constants and
         // building closures; drop it before mutating module loader state.
         let instantiated = {
@@ -69,7 +103,7 @@ impl Interpreter {
                 PluginExport::Function { name, arity, params, closure } => {
                     let result_type = typed_results.get(&name).cloned();
                     let value = Value::NativeFunction(Rc::new(
-                        NativeFnVal::new_sync_closure(dotted.to_string(), name.clone(), arity, closure, self.id)
+                        NativeFnVal::new_sync_closure(display.to_string(), name.clone(), arity, closure, self.id)
                             .with_params(params)
                             .with_result_type(result_type),
                     ));
@@ -78,7 +112,7 @@ impl Interpreter {
                 PluginExport::AsyncFunction { name, arity, params, closure } => {
                     let result_type = typed_results.get(&name).cloned();
                     let value = Value::NativeFunction(Rc::new(
-                        NativeFnVal::new_async_closure(dotted.to_string(), name.clone(), arity, closure, self.id)
+                        NativeFnVal::new_async_closure(display.to_string(), name.clone(), arity, closure, self.id)
                             .with_params(params)
                             .with_result_type(result_type),
                     ));
@@ -99,13 +133,12 @@ impl Interpreter {
             }
             exports.entry(host.name.clone()).or_insert_with(|| {
                 Value::HostType(Rc::new(levitas_core::value::HostTypeVal::new(
-                    dotted.to_string(),
+                    display.to_string(),
                     host.name,
                 )))
             });
         }
-        let identity = format!("native:{}", dotted);
-        self.install_native_module_env(dotted, identity, exports)
-            .map_err(|err| HostError::host(format!("module '{}': {}", dotted, err)))
+        self.install_native_module_env(display, identity.to_string(), exports)
+            .map_err(|err| HostError::host(format!("module '{}': {}", display, err)))
     }
 }

@@ -12,6 +12,8 @@ use crate::ty::{
 use crate::world::World;
 use levitas_core::host::{Arity, MethodKind, NativeExport, NativeModule, MAX_ARITY};
 use levitas_plugin_loader::{library_filename, PluginExportKind, PluginModule};
+use levitas_project::{ResolvedPlugin, ResolvedProject};
+use levitas_syntax::snapshot::SnapshotPluginModule;
 use levitas_syntax::ast::{Expr, ExprKind, FormattedPart, MatchBody, Stmt, StmtKind};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -19,7 +21,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone)]
 enum ParsedImportKind {
     Namespace { binding: String },
-    From { items: Vec<(String, String)> },
+    From { items: Vec<(String, String)>, exported: bool },
 }
 
 #[derive(Debug, Clone)]
@@ -27,6 +29,12 @@ struct ParsedImport {
     dotted: String,
     line: usize,
     kind: ParsedImportKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Boundary {
+    Root,
+    Plugin(String),
 }
 
 #[derive(Debug, Clone)]
@@ -43,6 +51,8 @@ struct ModuleData {
     source: String,
     stmts: Vec<Stmt>,
     kind: ModuleKind,
+    boundary: Boundary,
+    plugin_native: Option<SnapshotPluginModule>,
     resolved_imports: Vec<ImportDeclSpec>,
     interface: ModuleInterface,
     own_bindings: Vec<String>,
@@ -68,6 +78,10 @@ struct Loader {
     native_interfaces: Option<HashMap<String, ModuleInterface>>,
     signature_interfaces: HashMap<String, ModuleInterface>,
     plugin_cache: HashMap<String, usize>,
+    plugin_native_cache: HashMap<String, usize>,
+    project: Option<ResolvedProject>,
+    project_loaded: bool,
+    project_error: Option<String>,
     stack: Vec<StackFrame>,
     order: Vec<usize>,
     diagnostics: Vec<TypeDiagnostic>,
@@ -105,6 +119,10 @@ impl Loader {
             native_interfaces,
             signature_interfaces,
             plugin_cache: HashMap::new(),
+            plugin_native_cache: HashMap::new(),
+            project: None,
+            project_loaded: false,
+            project_error: None,
             stack: Vec::new(),
             order: Vec::new(),
             diagnostics: Vec::new(),
@@ -285,6 +303,8 @@ impl Loader {
             source,
             stmts,
             kind: ModuleKind::Source,
+            boundary: Boundary::Root,
+            plugin_native: None,
             resolved_imports: Vec::new(),
             interface: ModuleInterface::default(),
             own_bindings: Vec::new(),
@@ -308,6 +328,7 @@ impl Loader {
         display_path: &str,
         importer_path: Option<String>,
         importer_line: usize,
+        boundary: Boundary,
     ) -> Option<usize> {
         let identity = canonical_identity(canonical);
         if let Some(pos) = self.stack.iter().position(|f| f.identity == identity) {
@@ -364,6 +385,8 @@ impl Loader {
             source: source.clone(),
             stmts,
             kind: ModuleKind::Source,
+            boundary,
+            plugin_native: None,
             resolved_imports: Vec::new(),
             interface: ModuleInterface::default(),
             own_bindings: Vec::new(),
@@ -396,19 +419,21 @@ impl Loader {
             ));
             self.validation_failed = true;
         }
+        let boundary = self.modules[module_id].boundary.clone();
         let mut resolved = Vec::new();
         for decl in parsed {
             let Some(dep) = self.resolve_import_module(
                 &decl.dotted,
+                &boundary,
                 Some(display_path.to_string()),
                 decl.line,
             ) else {
                 continue;
             };
             let (dep_id, dep_ns, dep_display) = dep;
-            let kind = match decl.kind {
-                ParsedImportKind::Namespace { binding } => ImportSpecKind::Namespace { binding },
-                ParsedImportKind::From { items } => ImportSpecKind::From { items },
+            let (kind, reexport) = match decl.kind {
+                ParsedImportKind::Namespace { binding } => (ImportSpecKind::Namespace { binding }, false),
+                ParsedImportKind::From { items, exported } => (ImportSpecKind::From { items }, exported),
             };
             resolved.push(ImportDeclSpec {
                 dotted: decl.dotted,
@@ -417,12 +442,531 @@ impl Loader {
                 dep_display,
                 line: decl.line,
                 kind,
+                reexport,
             });
         }
         self.modules[module_id].resolved_imports = resolved;
     }
 
+    fn ensure_project(&mut self) -> bool {
+        if self.project_loaded {
+            return self.project_error.is_none();
+        }
+        self.project_loaded = true;
+        match ResolvedProject::load(&self.root, &levitas_project::compiler_version()) {
+            Ok(project) => {
+                self.project = Some(project);
+                true
+            }
+            Err(message) => {
+                self.error(None, 1, 1, message.clone());
+                self.load_failed = true;
+                self.project_error = Some(message);
+                false
+            }
+        }
+    }
+
+    fn check_private_plugin_module(
+        &mut self,
+        plugin: &ResolvedPlugin,
+        display: &str,
+        segments: &[String],
+        importer_boundary: &Boundary,
+        importer_path: Option<String>,
+        importer_line: usize,
+    ) -> bool {
+        if segments.iter().any(|s| s.starts_with('_'))
+            && importer_boundary != &Boundary::Plugin(plugin.name.clone())
+        {
+            self.error(
+                importer_path,
+                importer_line,
+                1,
+                format!(
+                    "module '{}' is private to plugin '{}'",
+                    display, plugin.name
+                ),
+            );
+            self.load_failed = true;
+            return false;
+        }
+        true
+    }
+
     fn resolve_import_module(
+        &mut self,
+        dotted: &str,
+        importer_boundary: &Boundary,
+        importer_path: Option<String>,
+        importer_line: usize,
+    ) -> Option<(usize, u32, String)> {
+        let segments: Vec<&str> = dotted.split('.').collect();
+        let is_native_registry = self
+            .native_interfaces
+            .as_ref()
+            .is_some_and(|map| map.contains_key(dotted))
+            || self.signature_interfaces.contains_key(dotted)
+            || segments.first() == Some(&"std");
+        if !self.ensure_project() {
+            return None;
+        }
+        if is_native_registry {
+            return self.resolve_import_module_legacy(dotted, importer_path, importer_line);
+        }
+        let project = self.project.clone().unwrap_or_else(|| ResolvedProject::empty(&self.root));
+        match importer_boundary {
+            Boundary::Root => {
+                let mapped = mapped_module_path(&self.root, &segments);
+                if mapped.is_file() {
+                    let canonical = match std::fs::canonicalize(&mapped) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            self.error(
+                                importer_path,
+                                importer_line,
+                                1,
+                                format!(
+                                    "cannot read module '{}' ({}): {}",
+                                    dotted,
+                                    mapped.display(),
+                                    e
+                                ),
+                            );
+                            self.load_failed = true;
+                            return None;
+                        }
+                    };
+                    let display = segments.join(".");
+                    let id = self.load_source_module(
+                        &display,
+                        &canonical,
+                        &mapped,
+                        &mapped.display().to_string(),
+                        importer_path,
+                        importer_line,
+                        Boundary::Root,
+                    )?;
+                    let m = &self.modules[id];
+                    return Some((id, m.namespace_id, m.display.clone()));
+                }
+                let first_is_dep_alias = segments
+                    .first()
+                    .is_some_and(|seg| project.root_dependencies.contains_key(*seg));
+                if let Some(root_plugin) = project
+                    .root_plugin_resolved()
+                    .filter(|_| !first_is_dep_alias)
+                {
+                    let library_available =
+                        levitas_project::find_plugin_library(&root_plugin).is_some();
+                    if library_available || root_plugin.has_native_part() {
+                        let rest: Vec<String> =
+                            segments.iter().map(|s| s.to_string()).collect();
+                        if segments.len() == 1 && segments[0] == root_plugin.name {
+                            if let Some(found) = self.resolve_native_plugin_module(
+                                &root_plugin,
+                                &[],
+                                true,
+                                &root_plugin.name,
+                                dotted,
+                                importer_boundary,
+                                importer_path.clone(),
+                                importer_line,
+                            ) {
+                                return Some(found);
+                            }
+                            if self.load_failed {
+                                return None;
+                            }
+                        } else if let Some(found) = self.resolve_native_plugin_module(
+                            &root_plugin,
+                            &rest,
+                            false,
+                            &root_plugin.module_display(&rest),
+                            dotted,
+                            importer_boundary,
+                            importer_path.clone(),
+                            importer_line,
+                        ) {
+                            return Some(found);
+                        } else if self.load_failed {
+                            return None;
+                        }
+                    }
+                }
+                if let Some(alias) = segments.first() {
+                    if let Some(canonical_name) = project.root_dependencies.get(*alias).cloned() {
+                        if let Some(plugin) = project.plugins.get(&canonical_name).cloned() {
+                            let rest: Vec<String> =
+                                segments[1..].iter().map(|s| s.to_string()).collect();
+                            if rest.is_empty() {
+                                return self.resolve_plugin_import(
+                                    &plugin,
+                                    &[],
+                                    true,
+                                    dotted,
+                                    importer_boundary,
+                                    importer_path,
+                                    importer_line,
+                                );
+                            }
+                            return self.resolve_plugin_import(
+                                &plugin,
+                                &rest,
+                                false,
+                                dotted,
+                                importer_boundary,
+                                importer_path,
+                                importer_line,
+                            );
+                        }
+                    }
+                }
+                // Legacy single-identifier plugin search directories (only
+                // when the embedder explicitly configured search dirs).
+                self.resolve_import_module_legacy(dotted, importer_path, importer_line)
+            }
+            Boundary::Plugin(plugin_name) => {
+                let Some(plugin) = project.plugins.get(plugin_name).cloned() else {
+                    self.error(
+                        importer_path,
+                        importer_line,
+                        1,
+                        format!("module '{}' not found", dotted),
+                    );
+                    self.load_failed = true;
+                    return None;
+                };
+                let own: Vec<String> = segments.iter().map(|s| s.to_string()).collect();
+                if let Some(plugin2) = project.plugins.get(plugin_name).cloned() {
+                    let own_result = self.resolve_plugin_import(
+                        &plugin2,
+                        &own,
+                        false,
+                        dotted,
+                        importer_boundary,
+                        importer_path.clone(),
+                        importer_line,
+                    );
+                    // For own-module misses we still want to check declared
+                    // dependency aliases first when the first segment is an
+                    // alias; only report a miss after trying aliases.
+                    if !self.load_failed {
+                        if let Some(found) = own_result {
+                            return Some(found);
+                        }
+                    } else {
+                        return own_result;
+                    }
+                }
+                if let Some(alias) = segments.first() {
+                    if let Some(canonical_name) = plugin.dependencies.get(*alias).cloned() {
+                        if let Some(dep_plugin) = project.plugins.get(&canonical_name).cloned() {
+                            let rest: Vec<String> =
+                                segments[1..].iter().map(|s| s.to_string()).collect();
+                            if rest.is_empty() {
+                                return self.resolve_plugin_import(
+                                    &dep_plugin,
+                                    &[],
+                                    true,
+                                    dotted,
+                                    importer_boundary,
+                                    importer_path,
+                                    importer_line,
+                                );
+                            }
+                            return self.resolve_plugin_import(
+                                &dep_plugin,
+                                &rest,
+                                false,
+                                dotted,
+                                importer_boundary,
+                                importer_path,
+                                importer_line,
+                            );
+                        }
+                    }
+                }
+                let expected = plugin.source_module_path(&own).display().to_string();
+                self.error(
+                    importer_path,
+                    importer_line,
+                    1,
+                    format!("module '{}' not found (expected {})", dotted, expected),
+                );
+                self.load_failed = true;
+                None
+            }
+        }
+    }
+
+    fn resolve_plugin_import(
+        &mut self,
+        plugin: &ResolvedPlugin,
+        rest: &[String],
+        is_root: bool,
+        import_dotted: &str,
+        importer_boundary: &Boundary,
+        importer_path: Option<String>,
+        importer_line: usize,
+    ) -> Option<(usize, u32, String)> {
+        let display = if is_root {
+            plugin.name.clone()
+        } else {
+            plugin.module_display(rest)
+        };
+        if !is_root {
+            let module_segments = if rest.is_empty() {
+                plugin.root_module_segments()
+            } else {
+                rest.to_vec()
+            };
+            if !self.check_private_plugin_module(
+                plugin,
+                &display,
+                &module_segments,
+                importer_boundary,
+                importer_path.clone(),
+                importer_line,
+            ) {
+                return None;
+            }
+        }
+        let root_path = plugin.root_source_path();
+        let canonical_root = std::fs::canonicalize(&root_path).ok();
+        let source_path = if is_root {
+            root_path.clone()
+        } else {
+            plugin.source_module_path(rest)
+        };
+        if source_path.is_file() {
+            let canonical = match std::fs::canonicalize(&source_path) {
+                Ok(c) => c,
+                Err(e) => {
+                    self.error(
+                        importer_path,
+                        importer_line,
+                        1,
+                        format!(
+                            "cannot read module '{}' ({}): {}",
+                            display,
+                            source_path.display(),
+                            e
+                        ),
+                    );
+                    self.load_failed = true;
+                    return None;
+                }
+            };
+            let actual_display = if canonical_root.as_deref() == Some(canonical.as_path()) {
+                plugin.name.clone()
+            } else {
+                display.clone()
+            };
+            let id = self.load_source_module(
+                &actual_display,
+                &canonical,
+                &source_path,
+                &source_path.display().to_string(),
+                importer_path,
+                importer_line,
+                Boundary::Plugin(plugin.name.clone()),
+            )?;
+            let m = &self.modules[id];
+            return Some((id, m.namespace_id, m.display.clone()));
+        }
+        let library_available = levitas_project::find_plugin_library(plugin).is_some();
+        if library_available || plugin.has_native_part() {
+            return self.resolve_native_plugin_module(
+                plugin,
+                rest,
+                is_root,
+                &display,
+                import_dotted,
+                importer_boundary,
+                importer_path,
+                importer_line,
+            );
+        }
+        let expected = if is_root {
+            plugin.root_source_path().display().to_string()
+        } else {
+            plugin.source_module_path(rest).display().to_string()
+        };
+        let own_target =
+            importer_boundary == &Boundary::Plugin(plugin.name.clone()) && !is_root;
+        if !own_target {
+            self.error(
+                importer_path,
+                importer_line,
+                1,
+                format!("module '{}' not found (expected {})", import_dotted, expected),
+            );
+            self.load_failed = true;
+        }
+        None
+    }
+
+    fn resolve_native_plugin_module(
+        &mut self,
+        plugin: &ResolvedPlugin,
+        rest: &[String],
+        is_root: bool,
+        display: &str,
+        import_dotted: &str,
+        importer_boundary: &Boundary,
+        importer_path: Option<String>,
+        importer_line: usize,
+    ) -> Option<(usize, u32, String)> {
+        if !self.options.dynamic_plugins {
+            self.error(
+                importer_path,
+                importer_line,
+                1,
+                "native plugin modules are disabled (--no-native)".to_string(),
+            );
+            self.load_failed = true;
+            return None;
+        }
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(preferred) = levitas_project::find_plugin_library(plugin) {
+            candidates.push(preferred);
+        }
+        for candidate in levitas_project::list_plugin_libraries(&plugin.prebuilt_dir()) {
+            if !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
+        }
+        if candidates.is_empty() {
+            if plugin.has_native_part() {
+                self.error(
+                    importer_path,
+                    importer_line,
+                    1,
+                    format!(
+                        "plugin '{}' {} does not support this platform (host target {})",
+                        plugin.name,
+                        plugin.version,
+                        levitas_project::host_target_triple()
+                    ),
+                );
+            } else {
+                self.error(
+                    importer_path,
+                    importer_line,
+                    1,
+                    format!("module '{}' not found", import_dotted),
+                );
+            }
+            self.load_failed = true;
+            return None;
+        }
+        let identity = if is_root {
+            format!("native:{}", plugin.name)
+        } else {
+            format!("native:{}:{}", plugin.name, rest.join("."))
+        };
+        if let Some(&id) = self.plugin_native_cache.get(&identity) {
+            let m = &self.modules[id];
+            return Some((id, m.namespace_id, m.display.clone()));
+        }
+        let mut loaded_opt: Option<PluginModule> = None;
+        let mut library_path: Option<PathBuf> = None;
+        let mut first_load_error: Option<String> = None;
+        let mut declared_mismatch: Option<String> = None;
+        for candidate in candidates {
+            let loaded = match PluginModule::load_with_display(&candidate, display) {
+                Ok(module) => module,
+                Err(err) => {
+                    if first_load_error.is_none() {
+                        first_load_error = Some(err.message().to_string());
+                    }
+                    continue;
+                }
+            };
+            let declared = loaded.name().to_string();
+            let matches = if is_root {
+                declared == plugin.name
+            } else {
+                declared == format!("{}.{}", plugin.name, rest.join("."))
+                    || (rest.len() == 1 && declared == rest[0])
+            };
+            if matches {
+                loaded_opt = Some(loaded);
+                library_path = Some(candidate);
+                break;
+            }
+            if declared_mismatch.is_none() {
+                declared_mismatch = Some(declared);
+            }
+        }
+        let (Some(loaded), Some(library_path)) = (loaded_opt, library_path) else {
+            let message = if !is_root
+                && declared_mismatch.as_deref() == Some(plugin.name.as_str())
+            {
+                let expected = plugin.source_module_path(rest).display().to_string();
+                format!("module '{}' not found (expected {})", import_dotted, expected)
+            } else if let Some(declared) = declared_mismatch {
+                format!(
+                    "native module '{}' descriptor declares module name '{}'",
+                    display, declared
+                )
+            } else {
+                first_load_error.unwrap_or_else(|| {
+                    format!("module '{}' not found", import_dotted)
+                })
+            };
+            self.error(importer_path, importer_line, 1, message);
+            self.load_failed = true;
+            return None;
+        };
+        let declared = loaded.name().to_string();
+        let interface = plugin_module_interface(&mut self.world, display, &loaded);
+        let mut export_names: Vec<String> = interface
+            .exports
+            .keys()
+            .chain(interface.types.keys())
+            .cloned()
+            .collect();
+        export_names.sort();
+        export_names.dedup();
+        let namespace_id = self.world.alloc_module_id();
+        self.world
+            .register_interface(namespace_id, interface.clone());
+        let snapshot_info = SnapshotPluginModule {
+            library_path: library_path.display().to_string(),
+            descriptor_name: declared,
+            display: display.to_string(),
+            identity: identity.clone(),
+        };
+        let id = self.push_module(ModuleData {
+            id: 0,
+            namespace_id,
+            identity: identity.clone(),
+            dotted: display.to_string(),
+            display: display.to_string(),
+            path: Some(library_path),
+            path_display: Some(display.to_string()),
+            source: String::new(),
+            stmts: Vec::new(),
+            kind: ModuleKind::DynamicPlugin,
+            boundary: Boundary::Plugin(plugin.name.clone()),
+            plugin_native: Some(snapshot_info),
+            resolved_imports: Vec::new(),
+            interface,
+            own_bindings: Vec::new(),
+            import_bindings: Vec::new(),
+            namespace_imports: Vec::new(),
+            export_names,
+        });
+        self.plugin_native_cache.insert(identity, id);
+        self.order.push(id);
+        let _ = importer_boundary;
+        let m = &self.modules[id];
+        Some((id, m.namespace_id, m.display.clone()))
+    }
+
+    fn resolve_import_module_legacy(
         &mut self,
         dotted: &str,
         importer_path: Option<String>,
@@ -483,6 +1027,8 @@ impl Loader {
                 source: String::new(),
                 stmts: Vec::new(),
                 kind: ModuleKind::Native,
+                boundary: Boundary::Root,
+                plugin_native: None,
                 resolved_imports: Vec::new(),
                 interface,
                 own_bindings: Vec::new(),
@@ -515,6 +1061,7 @@ impl Loader {
                     &mapped_display,
                     importer_path,
                     importer_line,
+                    Boundary::Root,
                 )?;
                 let m = &self.modules[id];
                 Some((id, m.namespace_id, m.display.clone()))
@@ -554,6 +1101,13 @@ impl Loader {
                                             source: String::new(),
                                             stmts: Vec::new(),
                                             kind: ModuleKind::DynamicPlugin,
+                                            boundary: Boundary::Root,
+                                            plugin_native: Some(levitas_syntax::snapshot::SnapshotPluginModule {
+                                                library_path: plugin_path.display().to_string(),
+                                                descriptor_name: dotted.to_string(),
+                                                display: dotted.to_string(),
+                                                identity: format!("native:{}", dotted),
+                                            }),
                                             resolved_imports: Vec::new(),
                                             interface,
                                             own_bindings: Vec::new(),
@@ -900,26 +1454,59 @@ fn build_module_snapshot(
     let mut source_indices: HashMap<usize, usize> = HashMap::new();
     for m in modules {
         if m.kind == ModuleKind::Source {
-            let index = snapshot.add_source(&m.identity, m.stmts.clone());
+            let index = snapshot.add_source_with_display(&m.identity, &m.display, m.stmts.clone());
             source_indices.insert(m.id, index);
         }
     }
-    let mut bind = |decl: &ImportDeclSpec| match modules.get(decl.dep_graph_id).map(|m| m.kind) {
-        Some(ModuleKind::Source) => {
-            if let Some(&index) = source_indices.get(&decl.dep_graph_id) {
-                snapshot.bind_source(&decl.dotted, index);
+    let resolution_for = |decl: &ImportDeclSpec,
+                          modules: &[ModuleData],
+                          source_indices: &HashMap<usize, usize>|
+     -> Option<levitas_syntax::snapshot::SnapshotResolution> {
+        match modules.get(decl.dep_graph_id) {
+            Some(dep) if dep.kind == ModuleKind::Source => {
+                source_indices
+                    .get(&decl.dep_graph_id)
+                    .copied()
+                    .map(levitas_syntax::snapshot::SnapshotResolution::Source)
+            }
+            Some(dep) if dep.kind == ModuleKind::DynamicPlugin => {
+                match &dep.plugin_native {
+                    Some(info) => Some(
+                        levitas_syntax::snapshot::SnapshotResolution::PluginModule(
+                            info.clone(),
+                        ),
+                    ),
+                    None => Some(levitas_syntax::snapshot::SnapshotResolution::Plugin),
+                }
+            }
+            _ => None,
+        }
+    };
+    let bind = |snapshot: &mut levitas_syntax::snapshot::ModuleSnapshot,
+                    importer_identity: &str,
+                    decl: &ImportDeclSpec| {
+        if let Some(resolution) = resolution_for(decl, modules, &source_indices) {
+            snapshot.bind_edge(importer_identity, &decl.dotted, resolution.clone());
+            match resolution {
+                levitas_syntax::snapshot::SnapshotResolution::Source(index) => {
+                    snapshot.bind_source(&decl.dotted, index);
+                }
+                levitas_syntax::snapshot::SnapshotResolution::Plugin => {
+                    snapshot.bind_plugin(&decl.dotted);
+                }
+                levitas_syntax::snapshot::SnapshotResolution::PluginModule(info) => {
+                    snapshot.bind_plugin_module(&decl.dotted, info);
+                }
             }
         }
-        Some(ModuleKind::DynamicPlugin) => snapshot.bind_plugin(&decl.dotted),
-        _ => {}
     };
     for m in modules {
         for decl in &m.resolved_imports {
-            bind(decl);
+            bind(&mut snapshot, &m.identity, decl);
         }
     }
     for decl in extra_resolved {
-        bind(decl);
+        bind(&mut snapshot, "repl:root", decl);
     }
     snapshot
 }
@@ -1043,6 +1630,8 @@ fn check_source_module(
         source: source.to_string(),
         stmts,
         kind: ModuleKind::Source,
+        boundary: Boundary::Root,
+        plugin_native: None,
         resolved_imports: Vec::new(),
         interface: ModuleInterface::default(),
         own_bindings: Vec::new(),
@@ -1075,7 +1664,7 @@ fn extract_import_decls(stmts: &[Stmt]) -> Vec<ParsedImport> {
                     kind: ParsedImportKind::Namespace { binding },
                 });
             }
-            StmtKind::FromImport { module, items } => {
+            StmtKind::FromImport { module, items, exported } => {
                 let dotted = module.join(".");
                 let items = items
                     .iter()
@@ -1086,7 +1675,7 @@ fn extract_import_decls(stmts: &[Stmt]) -> Vec<ParsedImport> {
                 out.push(ParsedImport {
                     dotted,
                     line: stmt.line,
-                    kind: ParsedImportKind::From { items },
+                    kind: ParsedImportKind::From { items, exported: *exported },
                 });
             }
             _ => {}
@@ -1681,6 +2270,7 @@ impl CheckerSession {
             remap_dep_cache(&mut self.loader.by_canonical, &id_map);
             remap_dep_cache(&mut self.loader.native_cache, &id_map);
             remap_dep_cache(&mut self.loader.plugin_cache, &id_map);
+            remap_dep_cache(&mut self.loader.plugin_native_cache, &id_map);
             let old_nominals = std::mem::take(&mut self.module_nominals);
             self.module_nominals = old_nominals
                 .into_iter()
@@ -1795,14 +2385,15 @@ impl CheckerSession {
         for decl in parsed {
             let Some((dep_id, dep_ns, dep_display)) = self.loader.resolve_import_module(
                 &decl.dotted,
+                &Boundary::Root,
                 Some("<source>".to_string()),
                 decl.line,
             ) else {
                 continue;
             };
-            let kind = match decl.kind {
-                ParsedImportKind::Namespace { binding } => ImportSpecKind::Namespace { binding },
-                ParsedImportKind::From { items } => ImportSpecKind::From { items },
+            let (kind, reexport) = match decl.kind {
+                ParsedImportKind::Namespace { binding } => (ImportSpecKind::Namespace { binding }, false),
+                ParsedImportKind::From { items, exported } => (ImportSpecKind::From { items }, exported),
             };
             resolved.push(ImportDeclSpec {
                 dotted: decl.dotted,
@@ -1811,6 +2402,7 @@ impl CheckerSession {
                 dep_display,
                 line: decl.line,
                 kind,
+                reexport,
             });
         }
         if self.loader.load_failed {

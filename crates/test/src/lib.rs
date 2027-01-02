@@ -85,12 +85,9 @@ fn gate_test_file(
     let effective_root = root
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let mut options = levitas_types::CheckOptions::new()
+    let options = levitas_types::CheckOptions::new()
         .root(effective_root)
         .dynamic_plugins(plugins_enabled);
-    if plugins_enabled {
-        options = options.plugin_search_dir("src");
-    }
     let result = levitas_types::check_file(path, &options);
     if !result.has_errors() {
         return Ok(result);
@@ -128,7 +125,6 @@ pub fn run_file_with_root_plugins(
         interp.register_bundled_modules().map_err(|e| e)?;
         if plugins_enabled {
             interp.set_dynamic_plugin_loading(true);
-            interp.add_plugin_search_dir(PathBuf::from("src"));
         }
         interp
             .run_with_snapshot(&stmts, checked.source_snapshot())

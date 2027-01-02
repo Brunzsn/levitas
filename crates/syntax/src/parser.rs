@@ -56,6 +56,7 @@ enum TokTag {
     For,
     ImportKw,
     FromKw,
+    ExportKw,
     Return,
     Break,
     Continue,
@@ -135,6 +136,7 @@ impl Parser {
             TokenKind::For => TokTag::For,
             TokenKind::ImportKw => TokTag::ImportKw,
             TokenKind::FromKw => TokTag::FromKw,
+            TokenKind::ExportKw => TokTag::ExportKw,
             TokenKind::Return => TokTag::Return,
             TokenKind::Break => TokTag::Break,
             TokenKind::Continue => TokTag::Continue,
@@ -392,7 +394,8 @@ impl Parser {
             TokTag::While => self.parse_while_statement(line),
             TokTag::For => self.parse_for_statement(line),
             TokTag::ImportKw => self.parse_import_statement(line, top_level),
-            TokTag::FromKw => self.parse_from_import_statement(line, top_level),
+            TokTag::FromKw => self.parse_from_import_statement(line, top_level, false),
+            TokTag::ExportKw => self.parse_export_from_statement(line, top_level),
             TokTag::Return => self.parse_return_statement(line),
             TokTag::Break => { self.bump(); Ok(Stmt { line, kind: StmtKind::Break }) }
             TokTag::Continue => { self.bump(); Ok(Stmt { line, kind: StmtKind::Continue }) }
@@ -456,7 +459,18 @@ impl Parser {
         Ok(Stmt { line, kind: StmtKind::Import { module, alias } })
     }
 
-    fn parse_from_import_statement(&mut self, line: usize, top_level: bool) -> PResult<Stmt> {
+    fn parse_export_from_statement(&mut self, line: usize, top_level: bool) -> PResult<Stmt> {
+        if !top_level {
+            return Err(self.error_at(&self.tokens[self.pos], "'export' is only allowed at the top level"));
+        }
+        self.bump();
+        if !self.check(&TokenKind::FromKw) {
+            return Err(self.error_at(&self.tokens[self.pos], "expected 'from' after 'export'"));
+        }
+        self.parse_from_import_statement(line, true, true)
+    }
+
+    fn parse_from_import_statement(&mut self, line: usize, top_level: bool, exported: bool) -> PResult<Stmt> {
         if !top_level {
             return Err(self.error_at(&self.tokens[self.pos], "'from' is only allowed at the top level"));
         }
@@ -474,7 +488,7 @@ impl Parser {
             if !self.eat(&TokenKind::Comma) { break; }
             if !self.import_item_continues() { break; }
         }
-        Ok(Stmt { line, kind: StmtKind::FromImport { module, items } })
+        Ok(Stmt { line, kind: StmtKind::FromImport { module, items, exported } })
     }
 
     fn parse_return_statement(&mut self, line: usize) -> PResult<Stmt> {

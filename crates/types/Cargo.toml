@@ -9,3 +9,4 @@ levitas-core.workspace = true
 levitas-diagnostics.workspace = true
 levitas-syntax.workspace = true
 levitas-plugin-loader.workspace = true
+levitas-project.workspace = true

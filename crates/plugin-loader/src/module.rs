@@ -849,14 +849,34 @@ fn read_host_type_def(
 impl PluginModule {
     /// Load and validate a plugin shared library for module_name.
     pub fn load(path: &Path, module_name: &str) -> Result<PluginModule, PluginLoadError> {
-        if module_name == "std"
-            || module_name.contains('.')
-            || !is_valid_export_name(module_name)
-        {
-            return Err(PluginLoadError::new(
-                "host",
-                format!("invalid dynamic plugin module name '{}'", module_name),
-            ));
+        Self::load_impl(path, module_name, Some(module_name))
+    }
+
+    /// Load and validate a plugin shared library without requiring the ABI
+    /// descriptor module name up front. `display_name` is used in load error
+    /// messages (for plugin-qualified module names such as `json._sys`).
+    pub fn load_with_display(
+        path: &Path,
+        display_name: &str,
+    ) -> Result<PluginModule, PluginLoadError> {
+        Self::load_impl(path, display_name, None)
+    }
+
+    fn load_impl(
+        path: &Path,
+        module_name: &str,
+        expected: Option<&str>,
+    ) -> Result<PluginModule, PluginLoadError> {
+        if let Some(expected) = expected {
+            if expected == "std"
+                || expected.contains('.')
+                || !is_valid_export_name(expected)
+            {
+                return Err(PluginLoadError::new(
+                    "host",
+                    format!("invalid dynamic plugin module name '{}'", expected),
+                ));
+            }
         }
         let canonical = std::fs::canonicalize(path).map_err(|e| {
             PluginLoadError::new(
@@ -871,14 +891,16 @@ impl PluginModule {
         })?;
         let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = guard.modules.get(&canonical) {
-            if existing.name != module_name {
-                return Err(PluginLoadError::new(
-                    "host",
-                    format!(
-                        "native module '{}' descriptor declares module name '{}'",
-                        module_name, existing.name
-                    ),
-                ));
+            if let Some(expected) = expected {
+                if existing.name != expected {
+                    return Err(PluginLoadError::new(
+                        "host",
+                        format!(
+                            "native module '{}' descriptor declares module name '{}'",
+                            expected, existing.name
+                        ),
+                    ));
+                }
             }
             return Ok(PluginModule { inner: existing.clone() });
         }
@@ -976,15 +998,27 @@ impl PluginModule {
                 format!("native module '{}' has invalid module name bytes", module_name),
             )
         })?;
-        if declared_name != module_name {
+        if declared_name == "std" || !is_valid_export_name(&declared_name) {
             return Err(PluginLoadError::new(
                 "host",
                 format!(
-                    "native module '{}' descriptor declares module name '{}'",
+                    "native module '{}' descriptor declares invalid module name '{}'",
                     module_name, declared_name
                 ),
             ));
         }
+        if let Some(expected) = expected {
+            if declared_name != expected {
+                return Err(PluginLoadError::new(
+                    "host",
+                    format!(
+                        "native module '{}' descriptor declares module name '{}'",
+                        expected, declared_name
+                    ),
+                ));
+            }
+        }
+        let module_name = declared_name.as_str();
 
         let mut exports = Vec::new();
         if desc.exports_len > 0 {

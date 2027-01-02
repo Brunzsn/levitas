@@ -24,6 +24,8 @@ pub(in crate::interpreter) struct ImportDeclInfo {
     pub(in crate::interpreter) dotted: String,
     pub(in crate::interpreter) kind: ImportKind,
     pub(in crate::interpreter) dep_id: Option<usize>,
+    /// True when this declaration is an `export from` re-export.
+    pub(in crate::interpreter) reexport: bool,
 }
 
 impl ImportDeclInfo {
@@ -98,6 +100,21 @@ impl LoadStack {
 }
 
 
+pub(in crate::interpreter) fn reexport_names(decls: &[ImportDeclInfo]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for decl in decls {
+        if !decl.reexport {
+            continue;
+        }
+        if let ImportKind::From { items } = &decl.kind {
+            for (_, binding) in items {
+                out.insert(binding.clone());
+            }
+        }
+    }
+    out
+}
+
 pub(in crate::interpreter) fn extract_import_decls(stmts: &[Stmt]) -> Vec<ImportDeclInfo> {
     let mut out = Vec::new();
     for stmt in stmts {
@@ -105,12 +122,12 @@ pub(in crate::interpreter) fn extract_import_decls(stmts: &[Stmt]) -> Vec<Import
             StmtKind::Import { module, alias } => {
                 let dotted = module.join(".");
                 let binding = alias.clone().unwrap_or_else(|| module.last().cloned().unwrap_or_default());
-                out.push(ImportDeclInfo { dotted, kind: ImportKind::Import { binding }, dep_id: None });
+                out.push(ImportDeclInfo { dotted, kind: ImportKind::Import { binding }, dep_id: None, reexport: false });
             }
-            StmtKind::FromImport { module, items } => {
+            StmtKind::FromImport { module, items, exported } => {
                 let dotted = module.join(".");
                 let items = items.iter().map(|(name, alias)| (name.clone(), alias.clone().unwrap_or_else(|| name.clone()))).collect();
-                out.push(ImportDeclInfo { dotted, kind: ImportKind::From { items }, dep_id: None });
+                out.push(ImportDeclInfo { dotted, kind: ImportKind::From { items }, dep_id: None, reexport: *exported });
             }
             _ => {}
         }
@@ -143,6 +160,7 @@ impl Interpreter {
         &mut self,
         loaded: &mut Vec<LoadedModule>,
         stack: &mut LoadStack,
+        importer_identity: Option<&str>,
         dotted: &str,
         root: &Path,
         snapshot: &ModuleSnapshot,
@@ -158,10 +176,6 @@ impl Interpreter {
             }
             if let Some(id) = self.loader.module_cache.get(&identity) { return Ok(*id); }
             let mapped = mapped_module_path(root, &segments);
-            // Lazy materialization (SPEC 10.6): registration recorded
-            // only the descriptor; the init hook (if any) runs now, once
-            // per interpreter, and its failure aborts loading before the
-            // importing module's body runs.
             let Some(module) = self.loader.native_modules.get(dotted).cloned() else {
                 return Err(err_kind(0, "io", format!("module '{}' not found (expected {})", dotted, mapped.display())));
             };
@@ -174,16 +188,19 @@ impl Interpreter {
             loaded.push(LoadedModule { id, stmts: Vec::new(), decls: Vec::new() });
             return Ok(id);
         }
-        // Execute the module graph observed by the compile gate instead of
-        // re-reading source files from disk (which may have changed since).
-        if let Some(resolution) = snapshot.resolution(dotted) {
+        if let Some(resolution) = snapshot.resolution_for(importer_identity, dotted) {
             match resolution {
                 SnapshotResolution::Source(index) => {
-                    let source = snapshot.source(index).ok_or_else(|| {
+                    let source = snapshot.source(index).cloned().ok_or_else(|| {
                         err_kind(0, "value", "internal error: module snapshot source missing")
                     })?;
-                    let identity = source.identity.clone();
-                    let stmts = source.stmts.clone();
+                    let identity = source.identity;
+                    let stmts = source.stmts;
+                    let display = if source.display.is_empty() {
+                        dotted.to_string()
+                    } else {
+                        source.display
+                    };
                     if let Some(pos) = stack.position(&identity) {
                         let mut names: Vec<String> = stack.frames[pos..].iter().map(|f| f.display.clone()).collect();
                         names.push(stack.frames[pos].display.clone());
@@ -192,15 +209,16 @@ impl Interpreter {
                     if let Some(id) = self.loader.module_cache.get(&identity) { return Ok(*id); }
                     let id = self
                         .loader
-                        .alloc_module_env(dotted.to_string(), Rc::from(identity.as_str()));
+                        .alloc_module_env(display.clone(), Rc::from(identity.as_str()));
                     let pos = loaded.len();
                     loaded.push(LoadedModule { id, stmts, decls: Vec::new() });
                     let decls = extract_import_decls(&loaded[pos].stmts);
+                    self.loader.modules[id].reexport_bindings = reexport_names(&decls);
                     loaded[pos].decls = decls;
-                    stack.push(LoadFrame { identity: identity.clone(), display: dotted.to_string() });
+                    stack.push(LoadFrame { identity: identity.clone(), display: display.clone() });
                     for i in 0..loaded[pos].decls.len() {
                         let dep_dotted = loaded[pos].decls[i].dotted.clone();
-                        let dep_id = self.load_module_graph(loaded, stack, &dep_dotted, root, snapshot)?;
+                        let dep_id = self.load_module_graph(loaded, stack, Some(&identity), &dep_dotted, root, snapshot)?;
                         loaded[pos].decls[i].dep_id = Some(dep_id);
                     }
                     stack.pop();
@@ -222,6 +240,26 @@ impl Interpreter {
                     let mapped = mapped_module_path(root, &segments);
                     return Err(err_kind(0, "io", format!("module '{}' not found (expected {})", dotted, mapped.display())));
                 }
+                SnapshotResolution::PluginModule(info) => {
+                    if let Some(id) = self.loader.module_cache.get(&info.identity) {
+                        return Ok(*id);
+                    }
+                    if let Some(pos) = stack.position(&info.identity) {
+                        let mut names: Vec<String> = stack.frames[pos..].iter().map(|f| f.display.clone()).collect();
+                        names.push(stack.frames[pos].display.clone());
+                        return Err(err_kind(0, "value", format!("circular import: {}", names.join(" -> "))));
+                    }
+                    let id = self
+                        .materialize_plugin_native(
+                            &info.display,
+                            &info.identity,
+                            &info.descriptor_name,
+                            Path::new(&info.library_path),
+                        )
+                        .map_err(|e| host_err(0, &e))?;
+                    loaded.push(LoadedModule { id, stmts: Vec::new(), decls: Vec::new() });
+                    return Ok(id);
+                }
             }
         }
         let mapped = mapped_module_path(root, &segments);
@@ -229,9 +267,6 @@ impl Interpreter {
             Ok(p) => p,
             Err(e) => {
                 if e.kind() == std::io::ErrorKind::NotFound || !mapped.exists() {
-                    // Dynamic plugin fallback (SPEC 10.8): single-identifier
-                    // non-std module names probe enabled plugin search dirs
-                    // only after the source mapping finds no file.
                     if segments.len() == 1 && dotted != "std" {
                         let plugin_identity = format!("native:{}", dotted);
                         if let Some(id) = self.loader.module_cache.get(&plugin_identity) {
@@ -272,11 +307,12 @@ impl Interpreter {
         let pos = loaded.len();
         loaded.push(LoadedModule { id, stmts, decls: Vec::new() });
         let decls = extract_import_decls(&loaded[pos].stmts);
+        self.loader.modules[id].reexport_bindings = reexport_names(&decls);
         loaded[pos].decls = decls;
         stack.push(LoadFrame { identity: identity.clone(), display: dotted.to_string() });
         for i in 0..loaded[pos].decls.len() {
             let dep_dotted = loaded[pos].decls[i].dotted.clone();
-            let dep_id = self.load_module_graph(loaded, stack, &dep_dotted, root, snapshot)?;
+            let dep_id = self.load_module_graph(loaded, stack, Some(&identity), &dep_dotted, root, snapshot)?;
             loaded[pos].decls[i].dep_id = Some(dep_id);
         }
         stack.pop();
@@ -305,7 +341,7 @@ impl Interpreter {
         let root = self.loader.project_root.clone();
         let mut stack = LoadStack::with_root(LoadFrame { identity: "repl:root".to_string(), display: "main".to_string() });
         for decl in resolved.iter_mut() {
-            let dep_id = self.load_module_graph(loaded, &mut stack, &decl.dotted.clone(), &root, snapshot)?;
+            let dep_id = self.load_module_graph(loaded, &mut stack, Some("repl:root"), &decl.dotted.clone(), &root, snapshot)?;
             decl.dep_id = Some(dep_id);
         }
         for lm in loaded.iter() {
@@ -314,6 +350,8 @@ impl Interpreter {
         // The REPL root is one persistent module: an import binding that
         // already exists there (from an earlier input) cannot be rebound,
         // whether by the same or a different module (\u00a79.7).
+        let root_reexports = reexport_names(decls);
+        self.loader.modules[0].reexport_bindings.extend(root_reexports);
         for binding in decls.iter().flat_map(|d| d.bindings()) {
             if self.loader.modules[0].import_contains(&binding) {
                 return Err(err_kind(0, "value", format!("duplicate import binding '{}'", binding)));

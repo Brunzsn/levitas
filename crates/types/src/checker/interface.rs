@@ -189,6 +189,28 @@ impl<'w> Checker<'w> {
                 interface.types.insert(name, export);
             }
         }
+        let mut reexports: Vec<String> = self.module.reexports.iter().cloned().collect();
+        reexports.sort();
+        for name in reexports {
+            if name.starts_with('_') {
+                continue;
+            }
+            let Some(binding) = self.module.globals.get(&name).cloned() else {
+                continue;
+            };
+            match binding.kind {
+                GlobalKind::ImportValue => {
+                    let ty = self.resolve_deep(&binding.ty);
+                    interface.exports.insert(name, ty);
+                }
+                GlobalKind::ImportType => {
+                    if let Some(export) = binding.type_export {
+                        interface.types.insert(name, export);
+                    }
+                }
+                _ => {}
+            }
+        }
         interface
     }
 
