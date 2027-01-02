@@ -12,7 +12,7 @@ use crate::ty::{
 use crate::world::World;
 use levitas_core::host::{Arity, MethodKind, NativeExport, NativeModule, MAX_ARITY};
 use levitas_plugin_loader::{library_filename, PluginExportKind, PluginModule};
-use levitas_project::{ResolvedPlugin, ResolvedProject};
+use levitas_plugin::{ResolvedPlugin, ResolvedProject};
 use levitas_syntax::snapshot::SnapshotPluginModule;
 use levitas_syntax::ast::{Expr, ExprKind, FormattedPart, MatchBody, Stmt, StmtKind};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -453,7 +453,7 @@ impl Loader {
             return self.project_error.is_none();
         }
         self.project_loaded = true;
-        match ResolvedProject::load(&self.root, &levitas_project::compiler_version()) {
+        match ResolvedProject::load(&self.root, &levitas_plugin::compiler_version()) {
             Ok(project) => {
                 self.project = Some(project);
                 true
@@ -558,7 +558,7 @@ impl Loader {
                     .filter(|_| !first_is_dep_alias)
                 {
                     let library_available =
-                        levitas_project::find_plugin_library(&root_plugin).is_some();
+                        levitas_plugin::find_plugin_library(&root_plugin).is_some();
                     if library_available || root_plugin.has_native_part() {
                         let rest: Vec<String> =
                             segments.iter().map(|s| s.to_string()).collect();
@@ -775,7 +775,7 @@ impl Loader {
             let m = &self.modules[id];
             return Some((id, m.namespace_id, m.display.clone()));
         }
-        let library_available = levitas_project::find_plugin_library(plugin).is_some();
+        let library_available = levitas_plugin::find_plugin_library(plugin).is_some();
         if library_available || plugin.has_native_part() {
             return self.resolve_native_plugin_module(
                 plugin,
@@ -829,10 +829,10 @@ impl Loader {
             return None;
         }
         let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Some(preferred) = levitas_project::find_plugin_library(plugin) {
+        if let Some(preferred) = levitas_plugin::find_plugin_library(plugin) {
             candidates.push(preferred);
         }
-        for candidate in levitas_project::list_plugin_libraries(&plugin.prebuilt_dir()) {
+        for candidate in levitas_plugin::list_plugin_libraries(&plugin.prebuilt_dir()) {
             if !candidates.contains(&candidate) {
                 candidates.push(candidate);
             }
@@ -847,7 +847,7 @@ impl Loader {
                         "plugin '{}' {} does not support this platform (host target {})",
                         plugin.name,
                         plugin.version,
-                        levitas_project::host_target_triple()
+                        levitas_plugin::host_target_triple()
                     ),
                 );
             } else {

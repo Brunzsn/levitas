@@ -265,6 +265,7 @@ version = "0.2.0"
 name = "levitas"
 version = "0.2.0"
 dependencies = [
+ "levitas-abi",
  "levitas-core",
  "levitas-executor",
  "levitas-plugin-loader",
@@ -322,9 +323,9 @@ dependencies = [
  "levitas-executor",
  "levitas-fmt",
  "levitas-lint",
+ "levitas-plugin",
  "levitas-plugin-loader",
  "levitas-plugin-test-support",
- "levitas-project",
  "levitas-repl",
  "levitas-syntax",
  "levitas-test",
@@ -395,28 +396,28 @@ dependencies = [
 name = "levitas-plugin"
 version = "0.2.0"
 dependencies = [
- "levitas-abi",
+ "levitas-plugin-loader",
 ]
 
 [[package]]
 name = "levitas-plugin-arity-fixture"
 version = "0.2.0"
 dependencies = [
- "levitas-plugin",
+ "levitas",
 ]
 
 [[package]]
 name = "levitas-plugin-collision-fixture"
 version = "0.2.0"
 dependencies = [
- "levitas-plugin",
+ "levitas",
 ]
 
 [[package]]
 name = "levitas-plugin-fixture"
 version = "0.2.0"
 dependencies = [
- "levitas-plugin",
+ "levitas",
 ]
 
 [[package]]
@@ -431,46 +432,39 @@ dependencies = [
 name = "levitas-plugin-panic-entry-fixture"
 version = "0.2.0"
 dependencies = [
- "levitas-plugin",
+ "levitas",
 ]
 
 [[package]]
 name = "levitas-plugin-panic-signature-fixture"
 version = "0.2.0"
 dependencies = [
- "levitas-plugin",
+ "levitas",
 ]
 
 [[package]]
 name = "levitas-plugin-protocol-close-fixture"
 version = "0.2.0"
 dependencies = [
- "levitas-plugin",
+ "levitas",
 ]
 
 [[package]]
 name = "levitas-plugin-protocol-next-fixture"
 version = "0.2.0"
 dependencies = [
- "levitas-plugin",
+ "levitas",
 ]
 
 [[package]]
 name = "levitas-plugin-reserved-host-type-fixture"
 version = "0.2.0"
 dependencies = [
- "levitas-plugin",
+ "levitas",
 ]
 
 [[package]]
 name = "levitas-plugin-test-support"
-version = "0.2.0"
-dependencies = [
- "levitas-plugin-loader",
-]
-
-[[package]]
-name = "levitas-project"
 version = "0.2.0"
 dependencies = [
  "levitas-plugin-loader",
@@ -616,8 +610,8 @@ version = "0.2.0"
 dependencies = [
  "levitas-core",
  "levitas-diagnostics",
+ "levitas-plugin",
  "levitas-plugin-loader",
- "levitas-project",
  "levitas-syntax",
 ]
 

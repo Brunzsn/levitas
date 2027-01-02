@@ -1,0 +1,14 @@
+[package]
+name = "levitas-plugin-panic-signature-fixture"
+version.workspace = true
+edition.workspace = true
+description = "Test fixture plugin whose signature expression panics during module entry"
+publish = false
+
+[lib]
+name = "lvpanicsig"
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+levitas = { workspace = true, default-features = false, features = ["plugin"] }

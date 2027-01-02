@@ -418,16 +418,16 @@ fn checked_module_slot_map(
     Ok(slots)
 }
 
-fn load_root_manifest(root: &Path) -> Result<Option<levitas_project::Manifest>, String> {
+fn load_root_manifest(root: &Path) -> Result<Option<levitas_plugin::Manifest>, String> {
     let manifest_path = root.join("levitas.toml");
     if !manifest_path.is_file() {
         return Ok(None);
     }
-    let manifest = levitas_project::Manifest::load(root)?;
+    let manifest = levitas_plugin::Manifest::load(root)?;
     if let Some(info) = manifest.plugin() {
-        levitas_project::check_plugin_manifest_compat(
+        levitas_plugin::check_plugin_manifest_compat(
             info,
-            &levitas_project::compiler_version(),
+            &levitas_plugin::compiler_version(),
         )?;
     }
     Ok(Some(manifest))
@@ -455,8 +455,8 @@ fn plugin_compile_gate(root: &Path, native_enabled: bool) -> Result<(), String> 
 }
 
 fn validate_plugin_native(
-    manifest: &levitas_project::Manifest,
-    info: &levitas_project::PluginInfo,
+    manifest: &levitas_plugin::Manifest,
+    info: &levitas_plugin::PluginInfo,
     native_enabled: bool,
 ) -> Result<(), String> {
     if !native_enabled {
@@ -465,16 +465,16 @@ fn validate_plugin_native(
     let root = &manifest.dir;
     let prebuilt_host = root
         .join("prebuilt")
-        .join(levitas_project::host_target_triple());
+        .join(levitas_plugin::host_target_triple());
     let mut libraries: Vec<PathBuf> = Vec::new();
     if prebuilt_host.is_dir() {
-        libraries = levitas_project::list_plugin_libraries(&prebuilt_host);
+        libraries = levitas_plugin::list_plugin_libraries(&prebuilt_host);
     }
     if libraries.is_empty() {
         if root.join("native").join("Cargo.toml").is_file() {
             return Err(format!(
                 "native crate compilation during lv build is under construction; place prebuilt artifacts under prebuilt/{}/",
-                levitas_project::host_target_triple()
+                levitas_plugin::host_target_triple()
             ));
         }
         return Ok(());
@@ -515,7 +515,7 @@ fn validate_plugin_native(
             ));
         }
         let public = rel_segments.iter().all(|seg| !seg.starts_with('_'));
-        levitas_project::validate_public_native_exports(&module, &display, public)?;
+        levitas_plugin::validate_public_native_exports(&module, &display, public)?;
     }
     Ok(())
 }
@@ -523,20 +523,20 @@ fn validate_plugin_native(
 fn prepare_plugin_build(
     root: &Path,
     native_enabled: bool,
-) -> Result<(levitas_project::Manifest, levitas_project::PluginInfo, Vec<u8>, String, String), String> {
-    let manifest = levitas_project::Manifest::load(root)?;
+) -> Result<(levitas_plugin::Manifest, levitas_plugin::PluginInfo, Vec<u8>, String, String), String> {
+    let manifest = levitas_plugin::Manifest::load(root)?;
     let Some(info) = manifest.plugin().cloned() else {
         return Err("project is not a plugin project".to_string());
     };
-    levitas_project::check_plugin_manifest_compat(
+    levitas_plugin::check_plugin_manifest_compat(
         &info,
-        &levitas_project::compiler_version(),
+        &levitas_plugin::compiler_version(),
     )?;
-    levitas_project::ResolvedProject::load(root, &levitas_project::compiler_version())?;
+    levitas_plugin::ResolvedProject::load(root, &levitas_plugin::compiler_version())?;
     plugin_compile_gate(root, native_enabled)?;
     validate_plugin_native(&manifest, &info, native_enabled)?;
     let (bytes, filename, checksum) =
-        levitas_project::build_plugin_tarball(root, &info)?;
+        levitas_plugin::build_plugin_tarball(root, &info)?;
     Ok((manifest, info, bytes, filename, checksum))
 }
 
@@ -931,12 +931,12 @@ fn cmd_fmt(rest: &[String]) -> i32 {
     if failed || (parsed.check_only && would_change) { 1 } else { 0 }
 }
 
-fn load_dependency_manifest(root: &Path) -> Result<levitas_project::Manifest, i32> {
+fn load_dependency_manifest(root: &Path) -> Result<levitas_plugin::Manifest, i32> {
     if !root.join("levitas.toml").is_file() {
         eprintln!("error: no levitas.toml found in '{}'", root.display());
         return Err(1);
     }
-    match levitas_project::Manifest::load(root) {
+    match levitas_plugin::Manifest::load(root) {
         Ok(manifest) => Ok(manifest),
         Err(message) => {
             eprintln!("error: {}", message);
@@ -947,15 +947,15 @@ fn load_dependency_manifest(root: &Path) -> Result<levitas_project::Manifest, i3
 
 fn canonical_alias_name(
     root: &Path,
-    manifest: &levitas_project::Manifest,
+    manifest: &levitas_plugin::Manifest,
     name: &str,
 ) -> Result<String, String> {
     if let Some(dep) = manifest.dependencies.get(name) {
         return Ok(match &dep.source {
-            levitas_project::DependencySource::Registry { plugin, .. } => plugin.clone(),
-            levitas_project::DependencySource::Path { path, .. } => {
+            levitas_plugin::DependencySource::Registry { plugin, .. } => plugin.clone(),
+            levitas_plugin::DependencySource::Path { path, .. } => {
                 let dir = root.join(path);
-                let plugin_manifest = levitas_project::Manifest::load(&dir)?;
+                let plugin_manifest = levitas_plugin::Manifest::load(&dir)?;
                 plugin_manifest
                     .plugin()
                     .map(|p| p.name.clone())
@@ -976,8 +976,8 @@ fn cmd_install(rest: &[String]) -> i32 {
         Ok(manifest) => manifest,
         Err(code) => return code,
     };
-    let compiler = levitas_project::compiler_version();
-    let old_lock = match levitas_project::Lockfile::load(&root) {
+    let compiler = levitas_plugin::compiler_version();
+    let old_lock = match levitas_plugin::Lockfile::load(&root) {
         Ok(lock) => lock,
         Err(message) => {
             eprintln!("error: {}", message);
@@ -985,12 +985,12 @@ fn cmd_install(rest: &[String]) -> i32 {
         }
     };
     let lock_valid = old_lock.as_ref().is_some_and(|lock| {
-        levitas_project::lock_satisfies_manifest(&root, &manifest, lock, &compiler).is_ok()
+        levitas_plugin::lock_satisfies_manifest(&root, &manifest, lock, &compiler).is_ok()
     });
     if lock_valid {
         let lock = old_lock.expect("checked");
         if let Err(message) =
-            levitas_project::resolve_for_install_locked(&root, &lock, parsed.offline)
+            levitas_plugin::resolve_for_install_locked(&root, &lock, parsed.offline)
         {
             eprintln!("error: {}", message);
             return 1;
@@ -1001,13 +1001,13 @@ fn cmd_install(rest: &[String]) -> i32 {
         eprintln!("error: levitas.lock is missing or out of date (--locked)");
         return 1;
     }
-    let options = levitas_project::ResolveOptions {
+    let options = levitas_plugin::ResolveOptions {
         offline: parsed.offline,
         locked: false,
         update_only: Some(Vec::new()),
     };
     if let Err(message) =
-        levitas_project::resolve_and_install(&root, &manifest, &options, &compiler)
+        levitas_plugin::resolve_and_install(&root, &manifest, &options, &compiler)
     {
         eprintln!("error: {}", message);
         return 1;
@@ -1025,7 +1025,7 @@ fn cmd_add(rest: &[String]) -> i32 {
         Ok(manifest) => manifest,
         Err(code) => return code,
     };
-    let compiler = levitas_project::compiler_version();
+    let compiler = levitas_plugin::compiler_version();
     let update_target: String;
     let (alias, dependency) = if let Some(dir) = &parsed.dep_path {
         if !parsed.paths.is_empty() || parsed.registry.is_some() {
@@ -1039,7 +1039,7 @@ fn cmd_add(rest: &[String]) -> i32 {
             base.join(dir)
         };
         let dep_dir = std::fs::canonicalize(&dep_dir).unwrap_or(dep_dir);
-        let plugin_manifest = match levitas_project::Manifest::load(&dep_dir) {
+        let plugin_manifest = match levitas_plugin::Manifest::load(&dep_dir) {
             Ok(m) => m,
             Err(e) => {
                 eprintln!("error: {}", e);
@@ -1051,12 +1051,12 @@ fn cmd_add(rest: &[String]) -> i32 {
             return 1;
         };
         let canonical = info.name.clone();
-        let relative = levitas_project::relative_path_string(&root, &dep_dir);
+        let relative = levitas_plugin::relative_path_string(&root, &dep_dir);
         let alias = canonical.clone();
         update_target = canonical;
-        let dependency = levitas_project::Dependency {
+        let dependency = levitas_plugin::Dependency {
             alias: alias.clone(),
-            source: levitas_project::DependencySource::Path {
+            source: levitas_plugin::DependencySource::Path {
                 path: relative,
                 requirement: None,
             },
@@ -1072,11 +1072,11 @@ fn cmd_add(rest: &[String]) -> i32 {
             Some((p, r)) => (p.to_string(), r.to_string()),
             None => (spec.clone(), ">=0.0.0".to_string()),
         };
-        if !levitas_project::is_valid_plugin_name(&plugin) {
+        if !levitas_plugin::is_valid_plugin_name(&plugin) {
             eprintln!("error: invalid plugin name '{}'", plugin);
             return 2;
         }
-        let requirement = match levitas_project::VersionReq::parse(&req_text) {
+        let requirement = match levitas_plugin::VersionReq::parse(&req_text) {
             Ok(req) => req,
             Err(e) => {
                 eprintln!("error: {}", e);
@@ -1085,9 +1085,9 @@ fn cmd_add(rest: &[String]) -> i32 {
         };
         let alias = plugin.clone();
         update_target = plugin.clone();
-        let dependency = levitas_project::Dependency {
+        let dependency = levitas_plugin::Dependency {
             alias: alias.clone(),
-            source: levitas_project::DependencySource::Registry {
+            source: levitas_plugin::DependencySource::Registry {
                 plugin,
                 requirement,
                 registry: parsed.registry.clone(),
@@ -1096,13 +1096,13 @@ fn cmd_add(rest: &[String]) -> i32 {
         (alias, dependency)
     };
     manifest.dependencies.insert(alias, dependency);
-    let options = levitas_project::ResolveOptions {
+    let options = levitas_plugin::ResolveOptions {
         offline: parsed.offline,
         locked: parsed.locked,
         update_only: Some(vec![update_target]),
     };
     if let Err(message) =
-        levitas_project::resolve_and_install(&root, &manifest, &options, &compiler)
+        levitas_plugin::resolve_and_install(&root, &manifest, &options, &compiler)
     {
         eprintln!("error: {}", message);
         return 1;
@@ -1133,14 +1133,14 @@ fn cmd_remove(rest: &[String]) -> i32 {
         eprintln!("error: dependency '{}' is not declared in levitas.toml", alias);
         return 1;
     }
-    let compiler = levitas_project::compiler_version();
-    let options = levitas_project::ResolveOptions {
+    let compiler = levitas_plugin::compiler_version();
+    let options = levitas_plugin::ResolveOptions {
         offline: parsed.offline,
         locked: parsed.locked,
         update_only: Some(Vec::new()),
     };
     if let Err(message) =
-        levitas_project::resolve_and_install(&root, &manifest, &options, &compiler)
+        levitas_plugin::resolve_and_install(&root, &manifest, &options, &compiler)
     {
         eprintln!("error: {}", message);
         return 1;
@@ -1162,8 +1162,8 @@ fn cmd_update(rest: &[String]) -> i32 {
         Ok(manifest) => manifest,
         Err(code) => return code,
     };
-    let compiler = levitas_project::compiler_version();
-    let old_lock = levitas_project::Lockfile::load(&root).unwrap_or(None);
+    let compiler = levitas_plugin::compiler_version();
+    let old_lock = levitas_plugin::Lockfile::load(&root).unwrap_or(None);
     let update_only = if parsed.paths.is_empty() {
         None
     } else {
@@ -1192,13 +1192,13 @@ fn cmd_update(rest: &[String]) -> i32 {
         }
         Some(targets)
     };
-    let options = levitas_project::ResolveOptions {
+    let options = levitas_plugin::ResolveOptions {
         offline: parsed.offline,
         locked: parsed.locked,
         update_only,
     };
     if let Err(message) =
-        levitas_project::resolve_and_install(&root, &manifest, &options, &compiler)
+        levitas_plugin::resolve_and_install(&root, &manifest, &options, &compiler)
     {
         eprintln!("error: {}", message);
         return 1;
@@ -1234,7 +1234,7 @@ fn cmd_publish(rest: &[String]) -> i32 {
         println!("{}", artifact.display());
         return 0;
     }
-    let location = match levitas_project::resolve_registry(parsed.registry.as_deref()) {
+    let location = match levitas_plugin::resolve_registry(parsed.registry.as_deref()) {
         Ok(location) => location,
         Err(message) => {
             eprintln!("error: {}", message);
@@ -1244,23 +1244,23 @@ fn cmd_publish(rest: &[String]) -> i32 {
     let mut dependencies = Vec::new();
     for dep in manifest.dependencies.values() {
         match &dep.source {
-            levitas_project::DependencySource::Registry { plugin, requirement, registry } => {
-                dependencies.push(levitas_project::IndexDependency {
+            levitas_plugin::DependencySource::Registry { plugin, requirement, registry } => {
+                dependencies.push(levitas_plugin::IndexDependency {
                     plugin: plugin.clone(),
                     requirement: requirement.clone(),
                     registry: registry.clone(),
                 });
             }
-            levitas_project::DependencySource::Path { path, requirement } => {
+            levitas_plugin::DependencySource::Path { path, requirement } => {
                 let dep_dir = root.join(path);
-                let name = levitas_project::Manifest::load(&dep_dir)
+                let name = levitas_plugin::Manifest::load(&dep_dir)
                     .ok()
                     .and_then(|m| m.plugin().map(|p| p.name.clone()))
                     .unwrap_or_else(|| dep.alias.clone());
-                dependencies.push(levitas_project::IndexDependency {
+                dependencies.push(levitas_plugin::IndexDependency {
                     plugin: name,
                     requirement: requirement.clone().unwrap_or_else(|| {
-                        levitas_project::VersionReq::parse(">=0.0.0").unwrap()
+                        levitas_plugin::VersionReq::parse(">=0.0.0").unwrap()
                     }),
                     registry: None,
                 });
@@ -1276,7 +1276,7 @@ fn cmd_publish(rest: &[String]) -> i32 {
         }
     }
     targets.sort();
-    let entry = levitas_project::IndexVersion {
+    let entry = levitas_plugin::IndexVersion {
         name: info.name.clone(),
         version: info.version.clone(),
         dependencies,
@@ -1286,7 +1286,7 @@ fn cmd_publish(rest: &[String]) -> i32 {
         yanked: false,
         tarball: None,
     };
-    match levitas_project::publish_to_local(&location, entry, &bytes) {
+    match levitas_plugin::publish_to_local(&location, entry, &bytes) {
         Ok(_) => 0,
         Err(message) => {
             eprintln!("error: {}", message);
@@ -1309,11 +1309,11 @@ fn cmd_yank(rest: &[String]) -> i32 {
         eprintln!("error: expected <name>@<version>");
         return 2;
     };
-    if !levitas_project::is_valid_plugin_name(name) {
+    if !levitas_plugin::is_valid_plugin_name(name) {
         eprintln!("error: invalid plugin name '{}'", name);
         return 2;
     }
-    let version = match levitas_project::Version::parse(version_text) {
+    let version = match levitas_plugin::Version::parse(version_text) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("error: {}", e);
@@ -1322,14 +1322,14 @@ fn cmd_yank(rest: &[String]) -> i32 {
     };
     let root = resolve_root(parsed.root);
     let _ = root;
-    let location = match levitas_project::resolve_registry(parsed.registry.as_deref()) {
+    let location = match levitas_plugin::resolve_registry(parsed.registry.as_deref()) {
         Ok(location) => location,
         Err(message) => {
             eprintln!("error: {}", message);
             return 1;
         }
     };
-    match levitas_project::yank_in_local(&location, name, &version) {
+    match levitas_plugin::yank_in_local(&location, name, &version) {
         Ok(()) => 0,
         Err(message) => {
             eprintln!("error: {}", message);

@@ -93,7 +93,7 @@ narrowing, host boundaries). See "Static type-checking front end" below.
    ┌───────────────────┐  ┌──────────────────────────────────────────┐
    │ levitas-stdlib    │  │ levitas-plugin-loader (host loader)       │
    │ builtins·methods  │  │   ▲ levitas-abi (versioned C ABI)         │
-   │ crates/levitas-   │  │   └ levitas-plugin (safe Rust SDK)        │
+   │ crates/levitas-   │  │   └ levitas::plugin (safe SDK, feature)   │
    │ std/* modules     │  │ dynamic plugin cdylibs loaded on import   │
    └───────────────────┘  └──────────────────────────────────────────┘
 ```
@@ -358,7 +358,7 @@ runtime adaptation state, if added later, is per isolate.
    executor loader/plugins.rs
        └─► levitas-plugin-loader (platform dlopen, ABI validation, marshalling)
                ├─► levitas-abi (LvModuleDesc / LvHostApi, LV_ABI_VERSION)
-               └─► plugin cdylib (authored with levitas-plugin safe SDK)
+               └─► plugin cdylib (authored with levitas::plugin safe SDK)
 ```
 
 ## Dependency rules
@@ -420,9 +420,11 @@ runtime adaptation state, if added later, is per isolate.
   depend on `levitas-types` for the compile gate (the repl/test crates gate
   each input/test file; the embedding facade gates all public execution entry
   points); tooling crates are only invoked by the CLI subcommands.
-- `levitas-abi` has no dependencies. `levitas-plugin` depends on
-  `levitas-abi`; `levitas-plugin-loader` depends on `levitas-abi` and
-  `levitas-core`.
+- `levitas-abi` has no dependencies. The `levitas` facade optionally
+  depends on `levitas-abi` for its `plugin` feature (the `levitas::plugin`
+  authoring SDK); `levitas-plugin-loader` depends on `levitas-abi` and
+  `levitas-core`; `levitas-plugin` (plugin manifests, dependency resolution,
+  store, registry, and packaging) depends on `levitas-plugin-loader`.
 - `levitas-cli` feature-gates the optional `levitas-fmt`, `levitas-lint`,
   `levitas-repl`, and `levitas-test` crates and forwards bundled module
   features; runtime crates never depend on CLI/tooling.

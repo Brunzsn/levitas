@@ -1,78 +1,203 @@
-//! Safe Rust SDK for authoring dynamically loaded Levitas native plugins
-//! (SPEC 10.8).
-//!
-//! A plugin crate depends only on this SDK and builds as a cdylib. It
-//! declares one module, its exports (sync functions, async functions,
-//! constants), and optional host types using export_module!:
-//!
-//! use levitas_plugin::{arity, export_module, Context, NativeResult, Value};
-//!
-//! fn add(_ctx: &mut Context, args: &[Value]) -> NativeResult {
-//!     Ok(Value::int(args[0].as_int()? + args[1].as_int()?))
-//! }
-//! fn later(_ctx: &mut Context, args: &[Value]) -> AsyncNativeResult {
-//!     Ok(AsyncNativeStart::ready(Value::int(args[0].as_int()? + 1)))
-//! }
-//! fn counter_type() -> HostType<Counter> {
-//!     HostType::new("counter")
-//!         .read_only_method("get", arity::exact(0), get)
-//!         .mutating_method("add", arity::exact(1), add_one)
-//! }
-//!
-//! export_module! {
-//!     name = "mytest",
-//!     functions = { "add" => arity::exact(2) => add(a, b) },
-//!     async_functions = { "later" => arity::exact(1) => later(x) },
-//!     host_types = [counter_type],
-//! }
-//!
-//! Parameter names in parentheses declare the keyword argument names for an
-//! export, in positional order (`add(a, b)` accepts `add(a = 1, b = 2)`); an
-//! export without them stays positional-only.
-//!
-//! Checked static types may be attached with `signatures = { "add" =>
-//! sig([ty::INT, ty::INT], ty::INT) }` for function/async exports and
-//! `constant_types = { "VERSION" => ty::STRING }` for constants. Host type
-//! methods/properties/iterators use the `*_typed` builder methods. Omitted
-//! declarations stay untyped (`any`).
-//!
-//! The macro generates the single C ABI entry symbol lv_plugin_entry_v3
-//! and per-export shims. Values are owned reference-counted handles; cloning
-//! retains, and returning transfers ownership to the host. Host types are
-//! built with HostType<T> and listed under host_types; their state lives in
-//! the plugin and is exposed through methods, properties, display, equality,
-//! iterators, close, and isolate transfer policies exactly like native types.
+#![forbid(unsafe_code)]
 
-mod async_ops;
-mod context;
-mod error;
-mod exports;
-mod host_api;
-mod host_type;
-mod types;
-mod value;
+//! Project/plugin distribution support for Levitas (SPEC §14):
+//! manifests, semver requirements, dependency resolution, lockfiles, the
+//! global store, tarball packaging, and local-directory registries.
 
-pub use levitas_abi as abi;
-pub use levitas_abi::LvArity as Arity;
-pub use levitas_abi::LV_ABI_VERSION;
+pub mod archive;
+pub mod context;
+pub mod json;
+pub mod lock;
+pub mod manifest;
+pub mod registry;
+pub mod resolve;
+pub mod semver;
+pub mod store;
+pub mod toml;
 
-pub mod arity {
-    use super::Arity;
-    pub const fn exact(n: usize) -> Arity {
-        Arity::exact(n)
+pub use context::{
+    alias_conflicts_own_module, check_plugin_manifest_compat, find_plugin_library, lock_satisfies_manifest,
+    list_plugin_libraries, relative_path_string, ResolvedPlugin, ResolvedProject,
+};
+pub use lock::{LockEntry, Lockfile};
+pub use manifest::{
+    is_valid_alias, is_valid_plugin_name, Dependency, DependencySource, Manifest, PluginInfo,
+    ProjectKind,
+};
+pub use registry::{
+    fetch_index, fetch_tarball, install_from_registry, parse_index_document, publish_to_local,
+    resolve_registry, yank_in_local, IndexDependency, IndexDocument, IndexVersion, RegistryKind,
+    RegistryLocation, DEFAULT_REGISTRY_URL, UNDER_CONSTRUCTION,
+};
+pub use resolve::{resolve_and_install, resolve_for_install_locked, ResolveOptions};
+pub use semver::{Version, VersionReq};
+pub use store::{
+    find_store_plugin, install_tarball, levitas_home, normalize_checksum, store_plugin_dir,
+};
+
+use archive::{make_targz, TarEntry};
+use manifest::MANIFEST_FILE;
+use std::path::Path;
+
+/// Compiler version used for `[plugin] levitas` compatibility checks.
+pub fn compiler_version() -> Version {
+    Version::parse(env!("CARGO_PKG_VERSION"))
+        .unwrap_or_else(|_| Version::new(0, 2, 0))
+}
+
+/// Strip Windows verbatim prefixes from a path.
+pub fn strip_verbatim_prefix(path: &std::path::Path) -> std::path::PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return std::path::PathBuf::from(format!(r"\\{}", rest));
     }
-    pub const fn range(min: usize, max: Option<usize>) -> Arity {
-        Arity::range(min, max)
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return std::path::PathBuf::from(rest);
     }
-    pub const fn any() -> Arity {
-        Arity::any()
+    path.to_path_buf()
+}
+
+pub fn canonicalize_clean(path: &std::path::Path) -> std::path::PathBuf {
+    match std::fs::canonicalize(path) {
+        Ok(p) => strip_verbatim_prefix(&p),
+        Err(_) => strip_verbatim_prefix(path),
     }
 }
 
-pub use async_ops::*;
-pub use context::*;
-pub use error::*;
-pub use exports::*;
-pub use host_type::*;
-pub use types::*;
-pub use value::*;
+/// Host target triple used for `prebuilt/<target-triple>/`.
+pub fn host_target_triple() -> String {
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x86_64",
+        "aarch64" => "aarch64",
+        "x86" => "i686",
+        "arm" => "armv7",
+        "riscv64" => "riscv64gc",
+        other => other,
+    };
+    match std::env::consts::OS {
+        "windows" => {
+            let env = if cfg!(target_env = "gnu") { "gnu" } else { "msvc" };
+            format!("{}-pc-windows-{}", arch, env)
+        }
+        "macos" => format!("{}-apple-darwin", arch),
+        "linux" => {
+            let env = if cfg!(target_env = "musl") { "musl" } else { "gnu" };
+            format!("{}-unknown-linux-{}", arch, env)
+        }
+        other => format!("{}-unknown-{}", arch, other),
+    }
+}
+
+/// Platform shared-library filename for a single module / plugin name.
+pub fn library_filename(name: &str) -> String {
+    levitas_plugin_loader::library_filename(name)
+}
+
+pub fn is_shared_library_path(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("dll") | Some("so") | Some("dylib")
+    )
+}
+
+/// Validate that every public export of a public native module declares a
+/// checked typed signature (SPEC §14.5).
+pub fn validate_public_native_exports(
+    module: &levitas_plugin_loader::PluginModule,
+    module_display: &str,
+    module_public: bool,
+) -> Result<(), String> {
+    if !module_public {
+        return Ok(());
+    }
+    for export in module.exports() {
+        if export.name.starts_with('_') {
+            continue;
+        }
+        let typed = match export.kind {
+            levitas_plugin_loader::PluginExportKind::Constant => export.ty.is_some(),
+            levitas_plugin_loader::PluginExportKind::Function
+            | levitas_plugin_loader::PluginExportKind::AsyncFunction => export.sig.is_some(),
+        };
+        if !typed {
+            return Err(format!(
+                "native module '{}' export '{}' must declare a typed signature",
+                module_display, export.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Collect the immutable plugin tarball contents: `levitas.toml` at the root,
+/// the `.lv` module tree, and `prebuilt/<target-triple>/` artifacts.
+pub fn collect_plugin_package(plugin_dir: &Path) -> Result<Vec<TarEntry>, String> {
+    let manifest_path = plugin_dir.join(MANIFEST_FILE);
+    if !manifest_path.is_file() {
+        return Err(format!(
+            "plugin project is missing '{}'",
+            manifest_path.display()
+        ));
+    }
+    let manifest_bytes = std::fs::read(&manifest_path)
+        .map_err(|e| format!("cannot read '{}': {}", manifest_path.display(), e))?;
+    let mut entries = vec![TarEntry { path: MANIFEST_FILE.to_string(), data: manifest_bytes }];
+    let mut stack = vec![(plugin_dir.to_path_buf(), String::new())];
+    while let Some((dir, prefix)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<_> = rd.flatten().collect();
+        children.sort_by_key(|e| e.file_name());
+        for entry in children {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let path = entry.path();
+            if path.is_dir() {
+                if prefix.is_empty()
+                    && (name == "native" || name == "target" || name.starts_with('.'))
+                {
+                    continue;
+                }
+                if !prefix.is_empty() && name.starts_with('.') {
+                    continue;
+                }
+                if !prefix.is_empty() && path.join(MANIFEST_FILE).is_file() {
+                    continue;
+                }
+                let next_prefix = if prefix.is_empty() {
+                    name
+                } else {
+                    format!("{}/{}", prefix, name)
+                };
+                stack.push((path, next_prefix));
+            } else if path.is_file() {
+                let rel = if prefix.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{}/{}", prefix, name)
+                };
+                let is_lv = path.extension().and_then(|e| e.to_str()) == Some("lv");
+                let is_prebuilt = prefix == "prebuilt" || prefix.starts_with("prebuilt/");
+                if is_lv || is_prebuilt {
+                    let data = std::fs::read(&path)
+                        .map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
+                    entries.push(TarEntry { path: rel, data });
+                }
+            }
+        }
+    }
+    Ok(entries)
+}
+
+/// Build the deterministic plugin tarball bytes plus `<name>-<version>.tar.gz`
+/// filename and SHA-256 checksum.
+pub fn build_plugin_tarball(
+    plugin_dir: &Path,
+    info: &PluginInfo,
+) -> Result<(Vec<u8>, String, String), String> {
+    let entries = collect_plugin_package(plugin_dir)?;
+    let bytes = make_targz(entries)?;
+    let checksum = archive::sha256_hex(&bytes);
+    let filename = format!("{}-{}.tar.gz", info.name, info.version);
+    Ok((bytes, filename, checksum))
+}

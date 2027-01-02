@@ -12,20 +12,11 @@ members = [
     "crates/fmt",
     "crates/ir",
     "crates/levitas",
+    "crates/levitas/fixtures/*",
     "crates/lint",
     "crates/lir",
     "crates/plugin",
-    "crates/plugin-fixture",
-    "crates/plugin-arity-fixture",
-    "crates/plugin-collision-fixture",
-    "crates/plugin-protocol-next-fixture",
-    "crates/plugin-protocol-close-fixture",
-    "crates/plugin-reserved-host-type-fixture",
-    "crates/plugin-panic-entry-fixture",
-    "crates/plugin-panic-signature-fixture",
     "crates/plugin-loader",
-    "crates/plugin-test-support",
-    "crates/project",
     "crates/repl",
     "crates/stdlib",
     "crates/syntax",
@@ -45,8 +36,7 @@ levitas = { path = "crates/levitas" }
 levitas-abi = { path = "crates/abi" }
 levitas-plugin = { path = "crates/plugin" }
 levitas-plugin-loader = { path = "crates/plugin-loader" }
-levitas-project = { path = "crates/project" }
-levitas-plugin-test-support = { path = "crates/plugin-test-support" }
+levitas-plugin-test-support = { path = "crates/levitas/fixtures/plugin-test-support" }
 levitas-core = { path = "crates/core" }
 levitas-diagnostics = { path = "crates/diagnostics" }
 levitas-syntax = { path = "crates/syntax" }

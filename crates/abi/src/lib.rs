@@ -6,7 +6,8 @@
 //! `#[repr(C)]` data layouts, constants, and function-pointer signatures.
 //! The host-side loader/marshalling implementation lives in
 //! `levitas-plugin-loader`; plugin authors normally use the safe SDK in
-//! `levitas-plugin`. The matching C header is `include/levitas_plugin.h`
+//! `levitas::plugin` (the `plugin` feature of the `levitas` facade). The
+//! matching C header is `include/levitas_plugin.h`
 //! in this crate.
 //!
 //! Layout rules:

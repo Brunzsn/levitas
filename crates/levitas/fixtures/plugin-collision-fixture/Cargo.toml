@@ -1,0 +1,14 @@
+[package]
+name = "levitas-plugin-collision-fixture"
+version.workspace = true
+edition.workspace = true
+description = "Test fixture plugin with colliding value-export and host-type names"
+publish = false
+
+[lib]
+name = "lvcollide"
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+levitas = { workspace = true, default-features = false, features = ["plugin"] }

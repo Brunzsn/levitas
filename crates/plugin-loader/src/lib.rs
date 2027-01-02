@@ -5,7 +5,7 @@
 //! opaque value-handle boxes, and the C ABI function table live here.
 //! Everything above it (executor module resolution, embedding API, CLI)
 //! works through the safe [`PluginModule`] interface, and plugin authors use
-//! the safe `levitas-plugin` SDK.
+//! the safe `levitas::plugin` SDK.
 //!
 //! Loaded libraries are kept resident for the process lifetime; the registry
 //! deduplicates loads by canonical path, so function pointers and callbacks

@@ -4954,7 +4954,8 @@ implements the same host contract as compiled-in native modules (§10.6: host
 values, synchronous and asynchronous callables, `Arity` metadata, error and
 `HostContext` rules, frozen exports, and per-interpreter identity) across a
 stable, versioned C ABI boundary, wrapped for plugin authors by the safe Rust
-SDK. One plugin library may declare one or more native modules in the plugin's
+SDK (`levitas::plugin`, enabled by the `plugin` feature of the `levitas`
+facade). One plugin library may declare one or more native modules in the plugin's
 namespace (§9.2). Checked type signatures are carried in the native module
 descriptors; public (non-underscore) native exports of a plugin must declare
 typed signatures (§14.5), while exports of a private (`_`-prefixed) native
@@ -6005,7 +6006,7 @@ parser = { plugin = "json-parser", version = "1.0" }
 - **Plugin layout.** A plugin directory contains `levitas.toml`, its `.lv`
   module tree at the directory root (the same name-to-file rule as the root
   project, §9.2), and optionally a `native/` Rust crate built with the
-  `levitas-plugin` SDK (§10.8) that declares one or more native modules. A
+  `levitas::plugin` SDK (§10.8) that declares one or more native modules. A
   plugin's source modules and native modules share one namespace; a native
   module whose path collides with a source module is a load-time error.
 - **Native artifacts.** A plugin's compiled native libraries live under

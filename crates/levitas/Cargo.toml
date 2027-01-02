@@ -2,13 +2,24 @@
 name = "levitas"
 version.workspace = true
 edition.workspace = true
-description = "Public embedding API for the Levitas interpreter"
+description = "Public embedding API and plugin SDK for the Levitas interpreter"
+exclude = ["fixtures"]
 
 [lib]
 doctest = false
 
 [features]
-default = ["all"]
+default = ["host", "all"]
+# Embedding/host API (Interpreter, InterpreterBuilder, ...).
+host = [
+    "dep:levitas-core",
+    "dep:levitas-syntax",
+    "dep:levitas-executor",
+    "dep:levitas-stdlib",
+    "dep:levitas-types",
+]
+# Plugin-authoring SDK (levitas::plugin); plugin cdylibs enable only this.
+plugin = ["dep:levitas-abi"]
 all = ["stdlib"]
 # Bundled std.* modules (forwarded to levitas-stdlib).
 # `stdlib` enables every module; individual features enable one module.
@@ -24,23 +35,24 @@ stdlib = [
     "task",
     "time",
 ]
-cell = ["levitas-stdlib/cell"]
-channel = ["levitas-stdlib/channel"]
-env = ["levitas-stdlib/env"]
-fs = ["levitas-stdlib/fs"]
-isolate = ["levitas-stdlib/isolate"]
-json = ["levitas-stdlib/json"]
-math = ["levitas-stdlib/math"]
-process = ["levitas-stdlib/process"]
-task = ["levitas-stdlib/task"]
-time = ["levitas-stdlib/time"]
+cell = ["host", "levitas-stdlib/cell"]
+channel = ["host", "levitas-stdlib/channel"]
+env = ["host", "levitas-stdlib/env"]
+fs = ["host", "levitas-stdlib/fs"]
+isolate = ["host", "levitas-stdlib/isolate"]
+json = ["host", "levitas-stdlib/json"]
+math = ["host", "levitas-stdlib/math"]
+process = ["host", "levitas-stdlib/process"]
+task = ["host", "levitas-stdlib/task"]
+time = ["host", "levitas-stdlib/time"]
 
 [dependencies]
-levitas-core.workspace = true
-levitas-syntax.workspace = true
-levitas-executor = { workspace = true, default-features = false }
-levitas-stdlib = { workspace = true, default-features = false }
-levitas-types.workspace = true
+levitas-abi = { workspace = true, optional = true }
+levitas-core = { workspace = true, optional = true }
+levitas-syntax = { workspace = true, optional = true }
+levitas-executor = { workspace = true, default-features = false, optional = true }
+levitas-stdlib = { workspace = true, default-features = false, optional = true }
+levitas-types = { workspace = true, optional = true }
 
 [dev-dependencies]
 levitas-plugin-loader.workspace = true

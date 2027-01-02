@@ -66,7 +66,7 @@ Suite layout:
   and isolate module-transfer cases use the fixture project under
   `fixtures/project/`, and filesystem cases read fixtures under `fixtures/fs/`.
 - `lang_plugin`: dynamic native plugin interop (SPEC 10.8), mirroring the
-  `lang_host` cases through the built `crates/plugin-fixture` cdylib
+  `lang_host` cases through the built `crates/levitas/fixtures/plugin-fixture` cdylib
   (`import lvtestplugin`): namespace/import/local export calls, host-value
   method/property, iterator, callback, error, and list-transfer crossings.
   The fixture library is checked with an incremental

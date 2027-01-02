@@ -1,0 +1,14 @@
+[package]
+name = "levitas-plugin-arity-fixture"
+version.workspace = true
+edition.workspace = true
+description = "Test fixture plugin declaring an unbounded arity range"
+publish = false
+
+[lib]
+name = "lvbadarity"
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+levitas = { workspace = true, default-features = false, features = ["plugin"] }

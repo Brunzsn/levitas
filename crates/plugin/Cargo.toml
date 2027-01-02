@@ -2,10 +2,10 @@
 name = "levitas-plugin"
 version.workspace = true
 edition.workspace = true
-description = "Safe Rust SDK for authoring dynamically loaded Levitas native plugins"
+description = "Plugin project manifests, dependency resolution, lockfiles, store, registry, and packaging for Levitas"
 
 [lib]
 doctest = false
 
 [dependencies]
-levitas-abi.workspace = true
+levitas-plugin-loader.workspace = true
