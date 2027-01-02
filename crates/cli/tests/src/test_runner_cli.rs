@@ -83,9 +83,13 @@ fn cli_test_plugin_policy_gates_imports() {
     assert_eq!(stdout(&out), "FAIL sample_test\n\n0 passed, 1 failed\n");
     let err = stderr(&out);
     assert!(err.contains("module 'missingplugin' not found"), "stderr={err}");
-    assert!(err.contains("src"), "plugin search dir under root/src: {err}");
+    assert!(
+        !err.contains("src"),
+        "there are no implicit plugin search directories: {err}"
+    );
+    assert!(err.contains("missingplugin.lv"), "stderr={err}");
 
-    let out = run_cli(&["test", "--no-plugins", "--root", root, path], None);
+    let out = run_cli(&["test", "--no-native", "--root", root, path], None);
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(stdout(&out), "FAIL sample_test\n\n0 passed, 1 failed\n");
     let err = stderr(&out);

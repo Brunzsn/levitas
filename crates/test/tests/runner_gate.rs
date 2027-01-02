@@ -120,7 +120,7 @@ fn syntax_error_fails_without_execution() {
 }
 
 #[test]
-fn plugin_policy_matches_runner_project_root_and_search_dir() {
+fn plugin_policy_matches_runner_project_root_without_implicit_search_dirs() {
     let project = TempProject::new("plugin_policy");
     let test_file = project.write(
         "tests/plugin_test.lv",
@@ -139,8 +139,12 @@ fn plugin_policy_matches_runner_project_root_and_search_dir() {
         "error: {enabled_error}"
     );
     assert!(
-        enabled_error.contains("src"),
-        "plugin search dir should resolve under project root/src: {enabled_error}"
+        enabled_error.contains("missingplugin.lv"),
+        "expected root module candidate: {enabled_error}"
+    );
+    assert!(
+        !enabled_error.contains("src"),
+        "there are no implicit plugin search directories: {enabled_error}"
     );
 
     let disabled = run_files_with_root_plugins(&[test_file], None, Some(&project.dir), false);

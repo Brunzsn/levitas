@@ -20,23 +20,61 @@ fn install_fixture(project: &TempProject, module_name: &str) {
 }
 
 fn install_library(project: &TempProject, module_name: &str, library: &std::path::Path) {
-    let dest = project.dir.join("src").join(library_filename(module_name));
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent).expect("create src");
-    }
-    std::fs::copy(library, dest).expect("copy fixture plugin");
+    let bytes = std::fs::read(library).expect("read fixture plugin");
+    install_library_bytes(project, module_name, module_name, &bytes);
 }
 
-fn write_fixture_bytes(project: &TempProject, rel: &str) {
-    let path = project.dir.join(rel);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).expect("create parent");
-    }
-    std::fs::copy(
-        fixture_library().expect("build lvtestplugin fixture"),
-        path,
+fn install_library_bytes(
+    project: &TempProject,
+    alias: &str,
+    plugin_name: &str,
+    library_bytes: &[u8],
+) {
+    let plugin_rel = format!("plugin_deps/{alias}");
+    let plugin_dir = project.dir.join(&plugin_rel);
+    let prebuilt = plugin_dir
+        .join("prebuilt")
+        .join(levitas_plugin::host_target_triple());
+    std::fs::create_dir_all(&prebuilt).expect("create plugin prebuilt dir");
+    std::fs::write(prebuilt.join(library_filename(plugin_name)), library_bytes)
+        .expect("write fixture plugin");
+    std::fs::write(
+        plugin_dir.join("levitas.toml"),
+        format!(
+            "[plugin]\nname = \"{plugin_name}\"\nversion = \"0.1.0\"\nlevitas = \">=0.2.0\"\n"
+        ),
     )
-    .expect("copy fixture bytes");
+    .expect("write plugin manifest");
+    register_path_dependency(project, alias, &plugin_rel);
+}
+
+fn register_path_dependency(project: &TempProject, alias: &str, rel_path: &str) {
+    let manifest_path = project.dir.join("levitas.toml");
+    let existing = std::fs::read_to_string(&manifest_path).unwrap_or_default();
+    let entry = format!("{alias} = {{ path = \"{rel_path}\" }}\n");
+    if existing.contains(&format!("{alias} =")) {
+        // Dependency already declared; just ensure the lockfile is current.
+    } else {
+        let mut updated = existing;
+        if !updated.is_empty() && !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        if updated.is_empty() {
+            updated.push_str("[dependencies]\n");
+        } else if !updated.contains("[dependencies]") {
+            updated.push_str("\n[dependencies]\n");
+        }
+        updated.push_str(&entry);
+        std::fs::write(&manifest_path, updated).expect("write root manifest");
+    }
+    let root = project.dir.to_str().expect("root");
+    let out = run_cli_in(&["install", "--root", root], &project.dir, None);
+    assert!(
+        out.status.success(),
+        "install path dependency failed: stdout={} stderr={}",
+        stdout(&out),
+        stderr(&out)
+    );
 }
 
 #[test]
@@ -59,14 +97,18 @@ fn cli_loads_plugins_from_project_src_by_default_and_honors_no_plugins() {
     assert_eq!(stdout(&out), "42\n");
     assert_eq!(stderr(&out), "");
 
-    // --no-plugins opts out for run.
-    let out = run_cli_in(&["run", "--no-plugins", "main.lv"], &project.dir, None);
+    // --no-native opts out of loading compiled plugin libraries for run.
+    let out = run_cli_in(&["run", "--no-native", "main.lv"], &project.dir, None);
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(stdout(&out), "");
-    assert!(stderr(&out).contains("module 'lvtestplugin' not found"), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("native plugin modules are disabled"),
+        "{}",
+        stderr(&out)
+    );
 
-    // Search dir is project-root relative, never CWD: running from elsewhere
-    // with an absolute entry path still finds <entry-root>/src.
+    // Manifest/lock resolution is project-root relative, never CWD: running
+    // from elsewhere with an absolute entry path still finds the project root.
     let entry = project.dir.join("main.lv");
     let elsewhere = std::env::temp_dir();
     let out = run_cli_in(&["run", entry.to_str().expect("entry path")], &elsewhere, None);
@@ -100,7 +142,7 @@ fn cli_plugin_load_and_descriptor_errors_abort_before_user_code() {
     // Corrupt library file.
     let project = TempProject::new("badlib");
     project.write("main.lv", "print(\"before\")\nimport lvtestplugin\n");
-    project.write(&format!("src/{}", library_filename("lvtestplugin")), "definitely not a shared library");
+    install_library_bytes(&project, "lvtestplugin", "lvtestplugin", b"definitely not a shared library");
     let out = run_cli_in(&["run", "main.lv"], &project.dir, None);
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(stdout(&out), "");
@@ -113,7 +155,9 @@ fn cli_plugin_load_and_descriptor_errors_abort_before_user_code() {
     // Library built for lvtestplugin but imported under another name.
     let project = TempProject::new("mismatch");
     project.write("main.lv", "print(\"before\")\nimport other\n");
-    write_fixture_bytes(&project, &format!("src/{}", library_filename("other")));
+    let fixture_bytes =
+        std::fs::read(fixture_library().expect("build lvtestplugin fixture")).expect("read fixture");
+    install_library_bytes(&project, "other", "other", &fixture_bytes);
     let out = run_cli_in(&["run", "main.lv"], &project.dir, None);
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(stdout(&out), "");
@@ -137,7 +181,7 @@ fn cli_test_runner_enables_plugins_by_default_and_accepts_no_plugins() {
     assert_eq!(stdout(&out), "3\nok   sample_test\n\n1 passed, 0 failed\n");
 
     let out = run_cli_in(
-        &["test", "--no-plugins", "--root", project.dir.to_str().expect("root")],
+        &["test", "--no-native", "--root", project.dir.to_str().expect("root")],
         &project.dir,
         None,
     );
@@ -166,12 +210,16 @@ fn repl_imports_plugins_by_default_and_honors_no_plugins() {
     );
 
     let out = run_cli_in(
-        &["repl", "--no-plugins"],
+        &["repl", "--no-native"],
         &project.dir,
         Some("import lvtestplugin\nexit\n"),
     );
     assert!(out.status.success(), "stderr={}", stderr(&out));
-    assert!(stderr(&out).contains("module 'lvtestplugin' not found"), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("native plugin modules are disabled"),
+        "{}",
+        stderr(&out)
+    );
 }
 
 #[test]
@@ -218,9 +266,13 @@ fn cli_plugin_async_exports_and_host_types_work_end_to_end() {
     );
 
     // Opting out still blocks plugins even when they provide async/host types.
-    out = run_cli_in(&["run", "--no-plugins", "main.lv"], &project.dir, None);
+    out = run_cli_in(&["run", "--no-native", "main.lv"], &project.dir, None);
     assert_eq!(out.status.code(), Some(1));
-    assert!(stderr(&out).contains("module 'lvtestplugin' not found"), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("native plugin modules are disabled"),
+        "{}",
+        stderr(&out)
+    );
 }
 
 #[test]
@@ -366,20 +418,23 @@ async function g() -> bool {
     );
     assert!(out.status.success(), "stderr={}", stderr(&out));
 
-    // --no-plugins fails before probing even when the library is installed.
+    // --no-native fails before probing even when the library is installed.
     let out = run_cli_in(
-        &["check", "--no-plugins", "--root", project.dir.to_str().expect("root"), main.to_str().expect("main")],
+        &["check", "--no-native", "--root", project.dir.to_str().expect("root"), main.to_str().expect("main")],
         &project.dir,
         None,
     );
     assert_eq!(out.status.code(), Some(1));
-    assert!(stderr(&out).contains("dynamic plugin loading disabled"), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("native plugin modules are disabled"),
+        "{}",
+        stderr(&out)
+    );
 
     // Load-time validation failures surface from the check gate.
     let corrupt = TempProject::new("plugin_check_corrupt");
-    corrupt.write("levitas.toml", "");
     corrupt.write("main.lv", "import lvtestplugin\nfunction f() -> none { }\n");
-    corrupt.write(&format!("src/{}", library_filename("lvtestplugin")), "definitely not a library");
+    install_library_bytes(&corrupt, "lvtestplugin", "lvtestplugin", b"definitely not a library");
     let out = run_cli_in(
         &["check", "--root", corrupt.dir.to_str().expect("root"), "main.lv"],
         &corrupt.dir,
@@ -389,9 +444,10 @@ async function g() -> bool {
     assert!(stderr(&out).contains("cannot load native module 'lvtestplugin'"), "{}", stderr(&out));
 
     let mismatch = TempProject::new("plugin_check_mismatch");
-    mismatch.write("levitas.toml", "");
     mismatch.write("main.lv", "import other\nfunction f() -> none { }\n");
-    write_fixture_bytes(&mismatch, &format!("src/{}", library_filename("other")));
+    let fixture_bytes = std::fs::read(fixture_library().expect("build lvtestplugin fixture"))
+        .expect("read fixture");
+    install_library_bytes(&mismatch, "other", "other", &fixture_bytes);
     let out = run_cli_in(
         &["check", "--root", mismatch.dir.to_str().expect("root"), "main.lv"],
         &mismatch.dir,
@@ -474,7 +530,12 @@ main()
     let out = run_cli_in(&["check", "--root", project.dir.to_str().unwrap(), "main.lv"], &project.dir, None);
     assert!(out.status.success(), "check stderr={}", stderr(&out));
     let out = run_cli_in(&["build", "--root", project.dir.to_str().unwrap(), "main.lv"], &project.dir, None);
-    assert!(out.status.success(), "build stderr={}", stderr(&out));
+    assert_eq!(out.status.code(), Some(1), "build stderr={}", stderr(&out));
+    assert!(
+        stderr(&out).contains("standalone runnable builds (lv build) are under construction"),
+        "build stderr={}",
+        stderr(&out)
+    );
     let out = run_cli_in(&["run", "main.lv"], &project.dir, None);
     assert!(out.status.success(), "run stderr={}", stderr(&out));
     assert_eq!(stdout(&out), "true true\n[true, true, true]\n");
@@ -486,13 +547,11 @@ fn cli_rejects_plugin_host_type_and_value_export_name_collision() {
     let project = TempProject::new("plugin_collision");
     project.write("levitas.toml", "");
     project.write("main.lv", "import lvcollide\n");
-    let dest = project.dir.join("src").join(library_filename("lvcollide"));
-    std::fs::create_dir_all(dest.parent().expect("src dir")).expect("create src");
-    std::fs::copy(
-        collision_fixture_library().expect("build lvcollide fixture"),
-        &dest,
-    )
-    .expect("copy collision fixture");
+    install_library(
+        &project,
+        "lvcollide",
+        &collision_fixture_library().expect("build lvcollide fixture"),
+    );
 
     let out = run_cli_in(
         &["check", "--root", project.dir.to_str().expect("root"), "main.lv"],
@@ -533,13 +592,11 @@ fn cli_rejects_plugin_host_type_reserved_builtin_name() {
          }\n\
          main()\n",
     );
-    let dest = project.dir.join("src").join(library_filename("lvreservedhost"));
-    std::fs::create_dir_all(dest.parent().expect("src dir")).expect("create src");
-    std::fs::copy(
-        reserved_host_type_fixture_library().expect("build lvreservedhost fixture"),
-        &dest,
-    )
-    .expect("copy reserved host type fixture");
+    install_library(
+        &project,
+        "lvreservedhost",
+        &reserved_host_type_fixture_library().expect("build lvreservedhost fixture"),
+    );
 
     // Before reserved-name validation, the typed export's unqualified
     // `ty::host("file")` resolved to the built-in std.fs `file` type and this
@@ -640,9 +697,7 @@ fn plugin_loader_rejects_unbounded_arity_metadata_before_typecheck_or_call() {
     let project = TempProject::new("plugin_bad_arity");
     project.write("levitas.toml", "");
     project.write("main.lv", "print(\"before\")\nimport lvbadarity\n");
-    let dest = project.dir.join("src").join(library_filename("lvbadarity"));
-    std::fs::create_dir_all(dest.parent().expect("src dir")).expect("create src");
-    std::fs::copy(&path, &dest).expect("copy lvbadarity fixture");
+    install_library(&project, "lvbadarity", &path);
 
     for args in [
         vec!["check", "--root", project.dir.to_str().expect("root"), "main.lv"],

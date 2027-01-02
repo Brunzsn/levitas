@@ -273,7 +273,11 @@ fn plugin_policy_gates_repl_imports() {
     assert!(!stdout.contains("888"), "stdout={stdout}");
     assert!(stdout.contains("2\n"), "stdout={stdout}");
     assert!(stderr.contains("module 'missingplugin' not found"), "stderr={stderr}");
-    assert!(stderr.contains("src"), "stderr={stderr}");
+    assert!(
+        !stderr.contains("src"),
+        "there are no implicit plugin search directories: {stderr}"
+    );
+    assert!(stderr.contains("missingplugin.lv"), "stderr={stderr}");
 
     let (code, stdout, stderr) = run_repl(Some(&project.dir), false, input);
     assert_eq!(code, 0, "stderr={stderr}");

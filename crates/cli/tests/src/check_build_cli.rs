@@ -8,8 +8,8 @@ fn cli_help_lists_check_and_build() {
     let out = run_cli(&["--help"], None);
     assert!(out.status.success());
     let text = stdout(&out);
-    assert!(text.contains("lv check [--root DIR] [--no-plugins] [paths...]"), "{text}");
-    assert!(text.contains("lv build [--root DIR] [--no-plugins] [paths...]"), "{text}");
+    assert!(text.contains("lv check [--root DIR] [--no-native] [paths...]"), "{text}");
+    assert!(text.contains("lv build [--root DIR] [--no-native] [entry.lv | paths...]"), "{text}");
 }
 
 #[test]
@@ -159,11 +159,16 @@ function main() -> none {
 "#,
     );
     let out = run_cli(&["build", file.to_str().unwrap()], None);
-    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(out.status.code(), Some(1), "stderr={}", stderr(&out));
     assert_eq!(stdout(&out), "");
-    assert_eq!(stderr(&out), "");
+    assert!(
+        stderr(&out).contains("standalone runnable builds (lv build) are under construction"),
+        "stderr={}",
+        stderr(&out)
+    );
 
-    // Multi-module build compiles every reachable source module.
+    // Multi-module build runs the compile gate over every reachable module
+    // before reporting the still-under-construction executable emission.
     let project2 = TempProject::new("build_mods");
     project2.write("levitas.toml", "");
     project2.write(
@@ -178,8 +183,13 @@ function main() -> none {
         &["build", "--root", project2.dir.to_str().unwrap(), main.to_str().unwrap()],
         None,
     );
-    assert!(out.status.success(), "stderr={}", stderr(&out));
-    assert_eq!(stderr(&out), "");
+    assert_eq!(out.status.code(), Some(1), "stderr={}", stderr(&out));
+    assert_eq!(stdout(&out), "");
+    assert!(
+        stderr(&out).contains("standalone runnable builds (lv build) are under construction"),
+        "stderr={}",
+        stderr(&out)
+    );
 }
 
 #[test]
@@ -202,7 +212,12 @@ fn check_and_build_accept_double_dash_paths() {
     let out = run_cli(&["check", "--", file.to_str().unwrap()], None);
     assert!(out.status.success(), "stderr={}", stderr(&out));
     let out = run_cli(&["build", "--", file.to_str().unwrap()], None);
-    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(out.status.code(), Some(1), "stderr={}", stderr(&out));
+    assert!(
+        stderr(&out).contains("standalone runnable builds (lv build) are under construction"),
+        "stderr={}",
+        stderr(&out)
+    );
 }
 
 #[test]
@@ -230,7 +245,12 @@ function main() -> none {
 "#,
     );
     let out = run_cli(&["build", file.to_str().unwrap()], None);
-    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(out.status.code(), Some(1), "stderr={}", stderr(&out));
+    assert!(
+        stderr(&out).contains("standalone runnable builds (lv build) are under construction"),
+        "stderr={}",
+        stderr(&out)
+    );
     let out = run_cli(&["check", file.to_str().unwrap()], None);
     assert!(out.status.success(), "stderr={}", stderr(&out));
 }
@@ -608,7 +628,12 @@ describe()
     let out = run_cli(&["check", file.to_str().unwrap()], None);
     assert!(out.status.success(), "stderr={}", stderr(&out));
     let out = run_cli(&["build", file.to_str().unwrap()], None);
-    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(out.status.code(), Some(1), "stderr={}", stderr(&out));
+    assert!(
+        stderr(&out).contains("standalone runnable builds (lv build) are under construction"),
+        "stderr={}",
+        stderr(&out)
+    );
     let out = run_cli(&["run", file.to_str().unwrap()], None);
     assert!(out.status.success(), "stderr={}", stderr(&out));
     assert_eq!(stdout(&out), "true 0 true true\n");
